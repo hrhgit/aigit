@@ -23,6 +23,7 @@ pub mod plugin_path;
 pub mod registration;
 
 pub mod run_lock;
+pub mod settings;
 pub mod tell;
 pub mod testing;
 pub mod util;

@@ -9,9 +9,11 @@ use crate::owned_step;
 use crate::plan::{Action, PlannedStep};
 use crate::program::{self, ProgramResolution};
 use crate::repo::RepoContext;
+use crate::settings;
 use crate::steps::{StepRecord, StepStatus};
 use crate::{NAME, Result, err, platform};
 use aigit_plugin_kit::aigit::{self, Point};
+use aigit_plugin_kit::daemon;
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,13 +59,15 @@ fn alarms_path(data_dir: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct SelfRegistration {
     pub points: aigit::RegistrationReport,
+    /// 后台底座会不会定时来核对仓库设置。
+    pub daemon: bool,
     pub program: ProgramResolution,
 }
 
 impl SelfRegistration {
     /// 钩子点完整且分派路径指向有效目标（或合法自定义覆盖）。
     pub fn ok(&self) -> bool {
-        self.points.complete && self.program.is_healthy_binding()
+        self.points.complete && self.daemon && self.program.is_healthy_binding()
     }
 
     /// 是否因用户自定义/仓库外 `aigit.setup.program` 指向不存在的文件而阻塞。
@@ -87,6 +91,12 @@ impl SelfRegistration {
                 "运行 aigit setup 自动登记".into(),
             ));
         }
+        if !self.daemon {
+            return Some((
+                "aigit-setup 没有登记定时核对（错过的仓库设置不会自动补上）".into(),
+                "运行 aigit setup 自动登记".into(),
+            ));
+        }
         self.program.problem_and_hint()
     }
 }
@@ -100,6 +110,7 @@ pub fn check_registration(git: &Git) -> Result<aigit::RegistrationReport> {
 pub fn inspect_registration(git: &Git) -> Result<SelfRegistration> {
     Ok(SelfRegistration {
         points: check_registration(git)?,
+        daemon: daemon::is_registered(git, NAME)?,
         program: program::resolve(Some(git), NAME)?,
     })
 }
@@ -195,7 +206,10 @@ pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
         cleared = true;
         res = program::resolve(ctx.git.as_ref(), NAME)?;
     }
-    let changed = res.register(ctx.aigit_cwd(), REGISTER_POINTS)?;
+    let mut changed = res.register(ctx.aigit_cwd(), REGISTER_POINTS)?;
+    if let Some(git) = &ctx.git {
+        changed |= daemon::register(git, NAME, true)?;
+    }
     Ok(changed || cleared)
 }
 
@@ -203,16 +217,20 @@ pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
 pub fn unregister(ctx: &RepoContext) -> Result<bool> {
     let res = program::resolve(ctx.git.as_ref(), NAME)?;
     let val = res.unregister(ctx.aigit_cwd(), REGISTER_POINTS)?;
+    let mut changed = val;
     if let Some(git) = &ctx.git {
         clear_all_alarms(&git.data_dir);
+        changed |= daemon::register(git, NAME, false)?;
     }
-    Ok(val)
+    Ok(changed)
 }
 
 /// 只读返回 `aigit setup status --json`（符合插件统一约定：`ok`、`installed`、`alarms`、`held`）。
 pub fn run_status(start: &Path) -> Result<Value> {
     let git = Git::discover(start, false)?;
     let reg = check_registration(&git)?;
+    let refused = settings::adopt::problem(&git)
+        .map(|p| json!({"kind": "settings_refused", "dir": "", "text": p.text, "since": p.since}));
     let alarms: Vec<Value> = load_alarms_readonly(&git.data_dir)
         .into_iter()
         .filter(|a| Path::new(&a.dir).is_dir())
@@ -225,6 +243,7 @@ pub fn run_status(start: &Path) -> Result<Value> {
                 "since": a.since,
             })
         })
+        .chain(refused)
         .collect();
     Ok(json!({
         "ok": true,
@@ -260,11 +279,13 @@ pub fn render_status_text(val: &Value) -> String {
 pub fn run_on_event(start: &Path) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+    let git = Git::discover(start, false)?;
+    // 收到什么事件都核对：主干没变或设置没变时只花一次查询。
+    tick(&git, start)?;
     let raw_events = parse_dir_connected_events(&input);
     if raw_events.is_empty() {
         return Ok(());
     }
-    let git = Git::discover(start, false)?;
     let saved = SavedConfig::load_at(Some(&git), Some(start))?;
     let resolved = config::resolve_at(&saved, None, config::FilterArgs::default(), Some(start))?;
     if !resolved.plugins.contains(&Plugin::Agent) {
@@ -342,6 +363,14 @@ fn connect_extra_hosts(git: &Git, dirs: &[PathBuf], failures: &mut Vec<String>) 
         failures.extend(msg);
     }
     Ok(())
+}
+
+/// 核对本机用的是不是主干现在的仓库设置。设置写坏了只记警报，等人改好，不重试这个事件。
+pub fn tick(git: &Git, start: &Path) -> Result<()> {
+    match settings::adopt::refresh(git, start, false) {
+        Err(e) if settings::adopt::problem(git).is_none() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn parse_dir_connected_events(input: &str) -> Vec<(String, Option<String>)> {

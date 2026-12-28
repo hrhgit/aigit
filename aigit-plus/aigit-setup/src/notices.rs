@@ -75,10 +75,10 @@ pub fn unconfigured_test_notice(
     }
     if let Some(suggested) = detect_test_framework(repo_root) {
         Some(format!(
-            "落地后不会跑测试，要跑就配 git config aigit-test.cmd '{suggested}'（或自定义命令）"
+            "落地后不会跑测试，要跑就配 aigit settings set aigit-test.cmd '{suggested}'（或自定义命令）"
         ))
     } else {
-        Some("落地后不会跑测试，要跑就配 git config aigit-test.cmd '<命令>'".into())
+        Some("落地后不会跑测试，要跑就配 aigit settings set aigit-test.cmd '<命令>'".into())
     }
 }
 

@@ -14,10 +14,10 @@ use crate::plan_steps::{
     make_generated_step, make_init_step, make_owned_step, make_plugin_install_step,
 };
 use crate::plugins;
-use crate::project_policy;
 use crate::remote::{self, MachineNamePlan};
 use crate::remote_preflight;
 use crate::repo::{self, RepoContext};
+use crate::settings;
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
 use serde_json::Value;
@@ -49,7 +49,7 @@ pub(crate) enum Action {
     },
     AddOriginRemote(String),
     SaveConfig,
-    ProjectPolicy(Option<project_policy::Policy>),
+    Settings,
     SetMachineName(String),
     UninstallPlugin(Plugin),
     Remove(crate::remove::RemoveAction),
@@ -240,12 +240,7 @@ fn build_setup_plan(
     // Keep the previous managed list until all removals succeed. On an
     // interruption the next invocation must be able to plan them again.
     steps.push(make_config_step(cfg));
-    if let Some(step) = project_policy::plan(
-        ctx,
-        &center,
-        opts.main_branch.as_deref(),
-        cfg.plugins.contains(&Plugin::Test),
-    )? {
+    if let Some(step) = settings::adopt::step(ctx, &center, opts.main_branch.as_deref())? {
         steps.push(step);
     }
 
@@ -261,6 +256,10 @@ fn build_setup_plan(
         steps.push(make_plugin_install_step(&insp, opts.repair));
     }
 
+    // 仓库设置和新工作目录都靠它收事件，装哪些插件都要登记。
+    if !ctx.bare {
+        steps.push(make_dir_hook_step(ctx, opts.repair)?);
+    }
     if cfg.plugins.contains(&Plugin::Agent) {
         add_agent_steps(ctx, opts, &mut steps)?;
     }
@@ -317,9 +316,6 @@ fn add_agent_steps(
         repo::list_workdirs(ctx)
     };
     let project = !ctx.bare && !global;
-    if !ctx.bare {
-        steps.push(make_dir_hook_step(ctx, opts.repair)?);
-    }
     let owned_step = if project {
         make_owned_step(&workdirs, opts.repair)?
     } else {
@@ -418,9 +414,7 @@ fn execute_setup_plan(
             ));
         }
         match &action {
-            Action::Init { .. }
-            | Action::InstallPlugin(Plugin::Test)
-            | Action::ProjectPolicy(_) => {
+            Action::Init { .. } | Action::InstallPlugin(Plugin::Test) | Action::Settings => {
                 effects.recheck_test = true;
             }
             _ => {}
@@ -536,12 +530,12 @@ fn run_one_action(
             let changed = config::save(git, cfg).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
-        Action::ProjectPolicy(policy) => {
+        Action::Settings => {
             let git = ctx
                 .git
                 .as_ref()
-                .expect("a project policy requires a repository");
-            project_policy::apply(git, policy)
+                .expect("repository settings require a repository");
+            settings::adopt::refresh(git, ctx.aigit_cwd(), true)
                 .map(|changed| (changed, None))
                 .map_err(|e| (e, None))
         }

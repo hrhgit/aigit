@@ -53,11 +53,13 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 用 `aigit setup --repair --dry-run` 查看范围，再运行 `aigit setup --repair`。插件在自己的数据目录中把不兼容的原文件移进 `incompatible/`。Agent 在下一次收到事件时重新记录，测试插件在空闲时重建状态库。再次运行 `aigit setup --check` 核对结果。
 
-### 仓库自己的检查
+### 仓库共用的设置
 
-`aigit setup` 从主干提交读取 `.aigit/setup.json`。初建中心时读取作为主干起点的提交。`pre_land` 按顺序列检查名，对应同一提交中 `.aigit/checks/<名字>.sh` 的脚本。`test_command` 在安装 `aigit-test` 时提供整套测试命令，本机显式设置的 `aigit-test.cmd` 优先。当前 aigit 仓库不登记落地前检查，格式、编译和测试都留到落地以后，并以 `cargo test` 作为落地后的测试命令。
+`aigit setup` 采用主干上的 `.aigit/config`，里面写着整个仓库共用的检查、测试和提醒设置，盖过本机同名的。初建中心时读作为主干起点的提交。之后主干上的设置变了会自动换上，不用重跑。写法、归属和 `aigit settings` 命令见[统一设置](settings.md)。
 
-安装已登记的检查脚本和 Git 配置副本到 `.git/aigit/setup/`，用本仓库的 `include.path` 生效。未登记的 `.aigit/checks` 脚本不会被安装，也不会参与落地判断。修改检查规则后先落地，再重跑 setup。`--dry-run` 列出安装计划，`--check` 核对副本与登记，整套 `--remove` 撤掉配置引用，`--purge` 一并清掉生成副本。重建时重新从主干安装。
+不论装哪些插件，非裸仓库都登记 `aigit-setup` 收事件并由后台底座定时核对，自动采用靠的就是它。`--dry-run` 列出要写的文件，`--check` 核对本机用的是不是主干现在这份，整套 `--remove` 撤掉引用，`--purge` 一并清掉生成的文件。
+
+当前 aigit 仓库不登记落地前检查，格式、编译和测试都留到落地以后，落地后的测试命令是 `cargo test`。
 
 ## 多机同步与机器名
 

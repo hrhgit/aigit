@@ -75,10 +75,14 @@ fn install_uninstall_mode_off_and_jobs_env() {
         &[
             "config",
             "aigit-test.cmd",
-            &format!("echo \"$AIGIT_TEST_JOBS\" > '{}'", jobs_out.display()),
+            &format!(
+                "echo \"$AIGIT_TEST_JOBS $WHERE\" > '{}'",
+                jobs_out.display()
+            ),
         ],
     );
     lab.git(&lab.repo(), &["config", "aigit-test.jobs", "3"]);
+    lab.git(&lab.repo(), &["config", "aigit-test.env", "WHERE=here=1"]);
     lab.git(&lab.repo(), &["config", "aigit-test.mode", "off"]);
 
     // With mode=off, plain `run` skips.
@@ -90,7 +94,7 @@ fn install_uninstall_mode_off_and_jobs_env() {
     let forced = lab.test_run(true);
     assert_eq!(forced["skipped"], false, "{forced}");
     assert_eq!(forced["passed"], true, "{forced}");
-    assert_eq!(fs::read_to_string(&jobs_out).unwrap().trim(), "3");
+    assert_eq!(fs::read_to_string(&jobs_out).unwrap().trim(), "3 here=1");
 
     // Uninstall removes `test` from `aigit.onEvent` and reports changed.
     let u1 = lab.test_cmd(&["uninstall", "--json"]);

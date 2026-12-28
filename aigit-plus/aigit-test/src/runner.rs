@@ -39,6 +39,8 @@ pub struct RunEnv<'a> {
     pub commit: &'a str,
     pub block_name: &'a str,
     pub jobs: usize,
+    /// `aigit-test.env`
+    pub vars: &'a [(String, String)],
     pub timeout_secs: u64,
     /// Set `AIGIT_TEST_CLEAN=1` during periodic clean rebuilds.
     pub clean: bool,
@@ -63,6 +65,7 @@ pub fn execute_command(
     cmd.current_dir(test_dir)
         .stdout(output.try_clone()?)
         .stderr(output.try_clone()?)
+        .envs(env.vars.iter().map(|(k, v)| (k, v)))
         .env("AIGIT_TEST_JOBS", env.jobs.to_string())
         .env("AIGIT_TEST_COMMIT", env.commit)
         .env("AIGIT_TEST_BLOCK", env.block_name);

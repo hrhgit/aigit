@@ -10,11 +10,16 @@ pub fn register(git: &Git, name: &str, enabled: bool) -> Result<bool> {
     if !enabled {
         return git.unset_local_config(&key);
     }
-    if git.config_local(&key)?.as_deref() == Some("v1") {
+    if is_registered(git, name)? {
         return Ok(false);
     }
     git.set_local_config(&key, "v1")?;
     Ok(true)
+}
+
+pub fn is_registered(git: &Git, name: &str) -> Result<bool> {
+    let value = git.config_local(&format!("{PREFIX}{name}"))?;
+    Ok(value.as_deref() == Some("v1"))
 }
 
 /// 在旧程序还活着时保存启动路径。释放业务锁和子进程后从这个路径交接，

@@ -372,6 +372,7 @@ mod tests {
             ignores: vec![],
             timeout_secs: 1800,
             jobs: 1,
+            env: vec![],
             dir: "work".into(),
             alarm_after: 3,
             gone_days: 14,

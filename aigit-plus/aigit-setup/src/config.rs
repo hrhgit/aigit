@@ -232,7 +232,7 @@ impl SavedConfig {
     }
 }
 
-fn available_plugins_at(start: Option<&Path>) -> Result<Vec<Plugin>> {
+pub(crate) fn available_plugins_at(start: Option<&Path>) -> Result<Vec<Plugin>> {
     let mut plugins = Plugin::ALL.to_vec();
     for installed in installed_plugins_at(start)? {
         if !matches!(

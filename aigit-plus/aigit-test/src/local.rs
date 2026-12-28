@@ -137,6 +137,7 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
     for unit in &mut report.units {
         let mut cmd = platform::prepare(platform::shell_command(&unit.cmd))?;
         cmd.current_dir(&report.workdir)
+            .envs(config.env.iter().map(|(k, v)| (k, v)))
             .env("AIGIT_TEST_JOBS", config.jobs.to_string())
             .env("AIGIT_TEST_BLOCK", &unit.block);
         testing::isolate_test_env(&mut cmd);

@@ -162,15 +162,10 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         );
     }
     if center.initialized
-        && let Some(step) = crate::project_policy::plan(
-            &ctx,
-            &center,
-            None,
-            resolved.plugins.contains(&Plugin::Test),
-        )?
+        && let Some(step) = crate::settings::adopt::step(&ctx, &center, None)?
         && step.record.status == crate::steps::StepStatus::Planned
     {
-        problems.push("仓库检查或测试命令未按主干登记，请重跑 aigit setup".into());
+        problems.push("本机还没用上主干现在的仓库设置，请重跑 aigit setup".into());
     }
 
     let main_hook = if center.initialized {
@@ -317,19 +312,19 @@ fn check_hosts_and_dir_hook(
         exclude: None,
         unclaimed: Vec::new(),
     };
+    let (dir_hook_registered, dir_hook_problem, dir_hook_hint) = check_dir_hook(ctx, problems)?;
     if !resolved.plugins.contains(&Plugin::Agent) {
         let generated_check = check_generated(ctx, false, notices)?;
         return Ok(HostBundle {
             hosts: Vec::new(),
-            dir_hook_registered: None,
-            dir_hook_problem: None,
-            dir_hook_hint: None,
+            dir_hook_registered,
+            dir_hook_problem,
+            dir_hook_hint,
             generated: generated_check,
             host_summary: None,
             paths: no_paths(),
         });
     }
-    let (dir_hook_registered, dir_hook_problem, dir_hook_hint) = check_dir_hook(ctx, problems)?;
     let workdirs = repo::list_workdirs(ctx);
     let host_checks = crate::ext_hosts_steps::check(ctx, &workdirs, global, None, notices)?;
     crate::check_extra::note_problems(&host_checks, problems);

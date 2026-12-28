@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "aigit-setup"
 path = "src/main.rs"
 
+[[bin]]
+name = "aigit-settings"
+path = "src/settings_main.rs"
+
 [dependencies]
 aigit-host-kit = { path = "../aigit-agent/host-kit" }
 clap.workspace = true

@@ -13,6 +13,7 @@ use crate::peer::{hit_main_label, hit_peer_label};
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
 use aigit_plugin_kit::aigit::MERGE_MAIN;
+use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -45,6 +46,31 @@ impl ChangeKeys {
         let a = self.added.get(key).map_or(0, Vec::len) as isize;
         a - *self.removed.get(key).unwrap_or(&0) as isize
     }
+}
+
+/// 可以设置的项：编号规则和提醒开关。
+pub fn settings() -> Vec<Setting> {
+    let of = |kind, key, title| Setting::new(Scope::Repo, kind, key, "交叉检查", title);
+    vec![
+        of(Kind::Switch, "aigit-crosscheck.tell", "会撞时提醒 agent").default("true"),
+        of(
+            Kind::List,
+            "aigit-crosscheck.unique.*.paths",
+            "编号规则看哪些文件",
+        ),
+        of(
+            Kind::Text,
+            "aigit-crosscheck.unique.*.pattern",
+            "编号怎么认（正则）",
+        ),
+        of(
+            Kind::Choice,
+            "aigit-crosscheck.unique.*.in",
+            "编号在行里还是路径里",
+        )
+        .choices(&["line", "path"])
+        .default("line"),
+    ]
 }
 
 /// 读配置里的规则。写错的规则不用，原因放进第二个返回值，`status` 里看得到。

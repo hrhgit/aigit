@@ -2,6 +2,7 @@
 
 use crate::Result;
 use crate::git::Repo;
+use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 
 /// 一类文件的两条线。0 表示关掉那一条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,29 @@ impl Default for Config {
     fn default() -> Self {
         Self::read(|_| Ok(vec![])).expect("不读配置就不会出错")
     }
+}
+
+/// 可以设置的项，默认值和 [`Config::read`] 一致。
+pub fn settings() -> Vec<Setting> {
+    let of = |kind, key: &str, title: &str| {
+        Setting::new(
+            Scope::Repo,
+            kind,
+            &format!("aigit-bigfile.{key}"),
+            "文件大小",
+            title,
+        )
+    };
+    let lines = |key, default, title| of(Kind::Number, key, title).default(default);
+    vec![
+        lines("warnLines", "600", "代码过多少行列进状态"),
+        lines("maxLines", "1000", "代码过多少行必须拆"),
+        lines("docWarnLines", "200", "文档过多少行列进状态"),
+        lines("docMaxLines", "300", "文档过多少行必须拆"),
+        lines("days", "14", "热点榜看最近几天").min(1),
+        of(Kind::List, "docs", "哪些文件算文档").default("*.md *.rst *.adoc"),
+        of(Kind::List, "exclude", "哪些文件不管"),
+    ]
 }
 
 impl Config {

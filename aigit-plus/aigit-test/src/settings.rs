@@ -1,0 +1,44 @@
+//! 可以设置的项，供 `aigit settings` 列出，默认值和 [`crate::config::Config`] 一致。
+//! `runner`、`environment` 要和各机收发测试结论的登记一起换，仍由 `aigit test install` 管。
+
+use aigit_plugin_kit::settings::{Kind, Scope, Setting};
+
+pub fn all() -> Vec<Setting> {
+    let of = |scope, kind, key: &str, title: &str| {
+        Setting::new(scope, kind, &format!("aigit-test.{key}"), "测试", title)
+    };
+    let repo = |kind, key, title| of(Scope::Repo, kind, key, title);
+    let machine = |kind, key, title| of(Scope::Machine, kind, key, title);
+    vec![
+        repo(Kind::Text, "cmd", "测试整个仓库的命令"),
+        repo(Kind::Text, "fastCmd", "快速检查的命令"),
+        repo(Kind::Choice, "mode", "落地后测哪些")
+            .choices(&["part", "all", "off"])
+            .default("part"),
+        repo(Kind::Number, "timeout", "一次测试最多跑多少秒")
+            .default("1800")
+            .min(1),
+        repo(Kind::Switch, "autoBlocks", "自动挑受影响的测试块").default("false"),
+        repo(Kind::Switch, "graphCheck", "按依赖关系核对测试块").default("true"),
+        repo(Kind::Number, "alarmAfter", "连续几次失败才报警")
+            .default("3")
+            .min(1),
+        repo(Kind::Number, "goneDays", "测试消失后提醒几天")
+            .default("14")
+            .min(1),
+        repo(Kind::List, "report", "测试报告放在哪"),
+        repo(Kind::List, "global", "改了就要全测的文件"),
+        repo(Kind::List, "ignore", "改了不用测的文件"),
+        repo(Kind::Text, "block.*.cmd", "这一块的测试命令"),
+        repo(Kind::Text, "block.*.fastCmd", "这一块的快速检查命令"),
+        repo(Kind::Text, "block.*.merge", "几块合成一次跑时共用的开头"),
+        repo(Kind::List, "block.*.paths", "这一块管哪些文件"),
+        repo(Kind::List, "block.*.report", "这一块的测试报告放在哪"),
+        machine(Kind::Number, "jobs", "同时跑几个测试").min(1),
+        machine(Kind::Text, "dir", "在哪个目录里测"),
+        machine(Kind::List, "env", "测试时带上的环境变量，写成 名字=值"),
+        machine(Kind::Switch, "readSet", "记录测试读了哪些文件").default("true"),
+        machine(Kind::Number, "readSetRefreshDays", "几天重新记录一次").default("7"),
+        machine(Kind::Number, "readSetRefreshRuns", "几轮重新记录一次").default("50"),
+    ]
+}

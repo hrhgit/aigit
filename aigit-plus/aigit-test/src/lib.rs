@@ -27,6 +27,7 @@ pub mod regression;
 pub mod round_commit;
 pub mod runner;
 pub mod schema;
+pub mod settings;
 pub mod shared;
 pub mod state;
 pub mod status;

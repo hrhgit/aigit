@@ -34,7 +34,7 @@ BASE_BINS = (
     "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile", "aigit-card",
     "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
 )
-EXTRA_CUR_BINS = ("aigit-web", "aigit-who", "aigit-review")
+EXTRA_CUR_BINS = ("aigit-settings", "aigit-web", "aigit-who", "aigit-review")
 ALL_CUR_BINS = BASE_BINS + EXTRA_CUR_BINS
 
 SYS_TOOLS = (

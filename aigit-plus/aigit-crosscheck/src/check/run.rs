@@ -6,7 +6,7 @@ use crate::git::Repo;
 use crate::locks;
 use crate::state::{self, Hit, Loaded, State};
 use crate::{NAME, Result, tell, unique};
-use aigit_plugin_kit::git::parse_bool;
+use aigit_plugin_kit::git::{drop_cleared, parse_bool};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -36,7 +36,7 @@ impl Config {
         let mut installed = false;
         let mut tell = None;
         let mut rules = Vec::new();
-        for (key, value) in pairs {
+        for (key, value) in drop_cleared(pairs) {
             match key.as_str() {
                 "aigit.onevent" => installed |= value.is_some_and(|v| v.trim() == NAME),
                 "aigit-crosscheck.tell" => tell = value,

@@ -38,7 +38,7 @@ pub(crate) enum RemoveAction {
     UnregisterDirHook,
     Plugin(Plugin),
     ClearConfig,
-    ProjectPolicy,
+    Settings,
     PurgeCenter,
     /// 一次批量调用 `aigit-agent` 撤额外宿主。
     ExtraHosts(ext_hosts::Call),
@@ -211,7 +211,6 @@ pub(crate) fn agent_removal(
             steps.push(step);
         }
         steps.push(make_exclude_remove_step(ctx)?);
-        steps.push(make_dir_hook_remove_step(git)?);
     }
     Ok(steps)
 }
@@ -246,9 +245,9 @@ fn build_remove_plan(
         if exclude::plan(git, ctx.project_dir(), &[])?.has_block {
             steps.push(make_exclude_remove_step(ctx)?);
         }
-        if on_event::is_registered_any(git)? {
-            steps.push(make_dir_hook_remove_step(git)?);
-        }
+    }
+    if !partial && !ctx.bare {
+        steps.push(make_dir_hook_remove_step(git)?);
     }
 
     // 2. 反序卸载插件（把 saved.managed 里的也并进来，避免漏卸切换角色留下的插件）。
@@ -268,18 +267,18 @@ fn build_remove_plan(
 
     // 3. 整套卸载只清除角色和插件选择。
     if !partial {
-        if crate::project_policy::is_registered(git)? {
+        if crate::settings::adopt::is_registered(git)? {
             let record = StepRecord::simple(
-                "project-policy",
-                "project_policy",
+                "settings",
+                "settings",
                 "include.path",
                 StepStatus::Planned,
-                "撤销仓库检查和测试命令的登记",
+                "撤掉仓库设置的登记",
             )
             .with_affects(vec![".git/config".into()]);
             steps.push(PlannedRemove {
                 record,
-                action: Some(RemoveAction::ProjectPolicy),
+                action: Some(RemoveAction::Settings),
                 disclose_global: false,
             });
         }
@@ -548,9 +547,7 @@ pub(crate) fn execute(
             Ok(out.changed)
         }
         RemoveAction::ClearConfig => config::clear(git).map_err(|e| (e, None)),
-        RemoveAction::ProjectPolicy => {
-            crate::project_policy::unregister(git).map_err(|e| (e, None))
-        }
+        RemoveAction::Settings => crate::settings::adopt::unregister(git).map_err(|e| (e, None)),
         RemoveAction::PurgeCenter => repo::purge_center(git).map_err(|e| (e, None)),
         RemoveAction::ExtraHosts(call) => {
             let (changed, _) = ext_hosts_steps::execute(&call, ctx, rec)?;

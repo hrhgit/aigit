@@ -4,6 +4,7 @@ use aigit_crosscheck::git::Repo;
 use aigit_crosscheck::{NAME, REGISTER_POINTS, Result, aigit, check, locks, report, state, tell};
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::settings;
 use clap::{Parser, Subcommand};
 use std::io::Read;
 use std::path::Path;
@@ -46,6 +47,8 @@ enum Cmd {
     Status,
     /// 现在就检查一遍
     Check,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 由 aigit 调用：收到事件后检查一遍
     #[command(name = "on-event")]
     OnEvent,
@@ -61,8 +64,14 @@ fn main() {
 
 fn dispatch(cli: &Cli) -> Result<()> {
     let g = &cli.global;
+    if let Cmd::Settings = cli.cmd {
+        let all = aigit_crosscheck::unique::settings();
+        g.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let repo = Repo::discover(&g.start()?)?;
     match cli.cmd {
+        Cmd::Settings => unreachable!("上面已经答完"),
         Cmd::Install => {
             // 仅持 manage.lock 串行化登记修改，不持 check.lock 执行外部命令，也不阻断并发事件检查。
             let _manage = locks::lock_manage(&repo)?;

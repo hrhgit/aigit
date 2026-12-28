@@ -109,6 +109,8 @@ enum Cmd {
     /// 内部入口：由 `aigit` 在有事件时调用，处理 `dir_connected`
     #[command(name = "on-event", hide = true)]
     OnEvent,
+    #[command(name = "_tick", hide = true)]
+    Tick,
 }
 
 fn main() {
@@ -134,6 +136,11 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             }
             Cmd::OnEvent => {
                 on_event::run_on_event(&start)?;
+                Ok(0)
+            }
+            Cmd::Tick => {
+                let git = aigit_plugin_kit::git::Git::discover(&start, false)?;
+                on_event::tick(&git, &start)?;
                 Ok(0)
             }
         };

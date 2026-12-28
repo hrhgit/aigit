@@ -389,6 +389,21 @@ fn config_and_config_all_surface_git_errors() {
         assert!(git.config_all("aigit.unsetKey").unwrap().is_empty());
     }
 
+    // An empty value clears the ones before it, as for git's `credential.helper`.
+    repo.git(&["config", "--add", "aigit.preLand", ""]);
+    for third in [None, Some("third")] {
+        if let Some(third) = third {
+            repo.git(&["config", "--add", "aigit.preLand", third]);
+        }
+        for how in [How::Program, How::Library] {
+            if how == How::Library && library_is_off() {
+                continue;
+            }
+            let all = repo.open(how).config_all("aigit.preLand").unwrap();
+            assert_eq!(all, third.into_iter().collect::<Vec<_>>());
+        }
+    }
+
     // Corrupt .git/config causes git config to exit 128.
     let cfg = repo.dir().join(".git/config");
     let before = fs::read_to_string(&cfg).unwrap();

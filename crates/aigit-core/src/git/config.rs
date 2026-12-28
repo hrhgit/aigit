@@ -5,6 +5,19 @@ use crate::inside::Inside;
 use crate::platform;
 use std::time::Duration;
 
+/// The values after the last empty one, trimmed.
+fn after_cleared<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut kept = vec![];
+    for value in values.map(str::trim) {
+        if value.is_empty() {
+            kept.clear();
+        } else {
+            kept.push(value.to_string());
+        }
+    }
+    kept
+}
+
 impl Git {
     pub fn config(&self, key: &str) -> Result<Option<String>> {
         if let Some(values) = self.inside(|lib| lib.config(key)) {
@@ -78,12 +91,10 @@ impl Git {
     fn config_all_git(&self, args: &[&str], label: &str) -> Result<Vec<String>> {
         let out = self.exec(args, &[], None)?;
         match out.code {
-            0 => Ok(out
-                .stdout
-                .split('\0')
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .collect()),
+            0 => {
+                let stdout = out.stdout.strip_suffix('\0').unwrap_or(&out.stdout);
+                Ok(after_cleared(stdout.split('\0')))
+            }
             1 => Ok(vec![]),
             _ => err("git", format!("git {label} 失败：{}", out.stderr.trim())),
         }
@@ -95,14 +106,12 @@ impl Git {
         Ok(())
     }
 
-    /// Every value of a key that may be set several times, in the order git reads them.
+    /// Every value of a key that may be set several times, in the order git reads
+    /// them. An empty value clears the ones before it, as git does for
+    /// `credential.helper`.
     pub fn config_all(&self, key: &str) -> Result<Vec<String>> {
         if let Some(values) = self.inside(|lib| lib.config(key)) {
-            return Ok(values
-                .into_iter()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .collect());
+            return Ok(after_cleared(values.iter().map(String::as_str)));
         }
         self.config_all_git(
             &["config", "--get-all", "-z", key],

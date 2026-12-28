@@ -136,6 +136,7 @@
 | `aigit-test.ignore` | 无 | 忽略文件路径通配（可多值）；优先级低于 `global` 和块 `paths`，仅在改到的未归类文件全部命中时跳过测试 |
 | `aigit-test.timeout` | `1800` | 单次测试命令超时秒数；超时算失败、注明超时，Unix 先给进程组发 `SIGTERM` 宽限 3.5 秒（让 `aigit-readfs` 干净卸载）再 `SIGKILL` |
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
+| `aigit-test.env` | 无 | 只属于这台机器的环境变量，写成 `名字=值`（可多值），运行测试命令时带上，如构建目录 `CARGO_TARGET_DIR=/data/target`。命令本身归仓库共用（见[统一设置](settings.md)），快速检查仍用自己的构建目录 |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
 | `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |

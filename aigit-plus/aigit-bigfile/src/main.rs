@@ -4,6 +4,7 @@ use aigit_bigfile::git::Repo;
 use aigit_bigfile::{NAME, REGISTER_POINTS, Result, config::Config, events, rules, status, task};
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::settings;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
@@ -48,6 +49,8 @@ enum Cmd {
         /// 仓库里的路径
         path: String,
     },
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 由 aigit 调用：标准输入一行一个事件
     #[command(name = "on-event")]
     OnEvent,
@@ -62,6 +65,11 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if let Cmd::Settings = cli.cmd {
+        let all = aigit_bigfile::config::settings();
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let repo = Repo::discover(&cli.global.start()?)?;
     // 每条命令给出 JSON 和给人看的文字，按 `--json` 打印其中一个。
     let (json, text) = match &cli.cmd {
@@ -89,6 +97,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = task::render(&t);
             (t, text)
         }
+        Cmd::Settings => unreachable!("上面已经答完"),
         Cmd::OnEvent => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;

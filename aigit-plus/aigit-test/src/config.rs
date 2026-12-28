@@ -58,6 +58,8 @@ pub struct Config {
     pub ignores: Vec<String>,
     pub timeout_secs: u64,
     pub jobs: usize,
+    /// `aigit-test.env`: extra variables for the test commands on this machine.
+    pub env: Vec<(String, String)>,
     pub dir: PathBuf,
     pub alarm_after: u32,
     pub gone_days: u32,
@@ -148,6 +150,7 @@ impl Config {
             ignores: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             jobs: platform::default_jobs(),
+            env: Vec::new(),
             dir: repo.state_dir.join("work"),
             alarm_after: DEFAULT_ALARM_AFTER,
             gone_days: DEFAULT_GONE_DAYS,
@@ -194,6 +197,17 @@ impl Config {
                 "aigit-test.ignore" if !val.is_empty() => config.ignores.push(val.to_string()),
                 "aigit-test.timeout" => config.timeout_secs = positive("aigit-test.timeout")?,
                 "aigit-test.jobs" => config.jobs = positive("aigit-test.jobs")? as usize,
+                "aigit-test.env" => match val.split_once('=') {
+                    Some((name, value)) if !name.trim().is_empty() => {
+                        config.env.push((name.trim().into(), value.into()));
+                    }
+                    _ => {
+                        return err(
+                            "config",
+                            format!("aigit-test.env 要写成 名字=值，不是 {val:?}"),
+                        );
+                    }
+                },
                 "aigit-test.dir" if !val.is_empty() => config.dir = repo.repo_root.join(val),
                 "aigit-test.alarmafter" => {
                     config.alarm_after = positive("aigit-test.alarmAfter")? as u32;

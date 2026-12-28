@@ -82,6 +82,8 @@ enum Cmd {
         #[arg(long)]
         fresh: bool,
     },
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
     #[command(name = "on-event")]
     OnEvent,
@@ -126,6 +128,11 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 report.text(),
                 report.exit_code(),
             )
+        }
+        Cmd::Settings => {
+            let all = aigit_test::settings::all();
+            let json = aigit_plugin_kit::settings::answer(&all).to_string();
+            (json, aigit_plugin_kit::settings::text(&all), 0)
         }
         Cmd::Exec { command } => return aigit_test::owned::exec(&start, command, cli.global.json),
         #[cfg(windows)]

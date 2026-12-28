@@ -261,6 +261,19 @@ fn config_regexp_in_and_local_config_preserve_multiline_values_and_errors() {
     );
     assert_eq!(git.config_local("aigit-test-kit.absent").unwrap(), None);
 
+    // An empty value clears the ones before it; a key without a value does not.
+    content.push_str("\tcheck =\n\tcheck = go test\n\tflag\n\tgone = 1\n\tgone =\n");
+    std::fs::write(&cfg, &content).unwrap();
+    let pair = |key: &str, value: &str| (format!("aigit-test-kit.{key}"), value.to_string());
+    let cleared = vec![pair("flag", ""), pair("check", "go test"), pair("flag", "")];
+    assert_eq!(
+        config_regexp_in(&repo, r"^aigit-test-kit\.").unwrap(),
+        cleared
+    );
+    assert_eq!(git.config_regexp(r"^aigit-test-kit\.").unwrap(), cleared);
+    assert_eq!(git.config_all("aigit-test-kit.check").unwrap(), ["go test"]);
+    assert!(git.config_all("aigit-test-kit.gone").unwrap().is_empty());
+
     // Invalid regex (exit code >= 2) returns Err with code "config".
     let err = config_regexp_in(&repo, "[").unwrap_err();
     assert_eq!(err.code, "config");
