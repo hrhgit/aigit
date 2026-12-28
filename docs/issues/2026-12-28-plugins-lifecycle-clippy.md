@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-plugins
 seen: 2026-12-28 windows-wsl 53a0647b
 ---

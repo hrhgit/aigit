@@ -309,7 +309,7 @@ fn mixed_errors_and_independent_scopes_remain_failed() {
     let result = s.result("a");
     assert_eq!(result["origin"]["commit"], s.broken, "{result}");
     assert_eq!(result["origin"]["all_errors"], false);
-    let key = format!("aigit-test-fast:@all:{}", s.broken);
+    let key = format!("aigit-test:@all:{}", s.broken);
     let responsible = s.scene.state("b");
     assert!(
         responsible["inbox"]["notes"]
