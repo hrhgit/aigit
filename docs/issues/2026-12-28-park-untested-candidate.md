@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-core
 seen: 2026-12-28 windows-wsl 30820345c
 seen: 2026-12-28 windows-wsl 3ec5b9bd
@@ -38,3 +38,5 @@ seen: 2026-12-28 windows-wsl 7bab3009
 **影响：** 停下步骤的事后核对仅检查牵连文件。丙只改 `app.c`，集合只有 `api.h`，所以不会再算一轮，主干继续编译失败。放回时同样可能留下无法编译的主干，并写下表示放回完成的尾注。
 
 **已知原因：** 普通落一版的 `enqueue` 只接受 `expect.queue`。队列会按执行时的主干重新合并版本，入队前读到的主干和版本原来的父提交都不会约束落地时的候选。详见[写请求与 expect](../plugins/kernel-interface/writes.md#enqueue)。
+
+**怎么修的：** 内核不用改，设计选错了请求。`advance` 不带 `merge` 时只接受接在当前主干后面的提交，主干动过就回 `not_fast_forward`，主干保持原样。停和放回改成 `git commit-tree` 加 `advance`，被拒就按新主干重算重判。用上面停下的步骤重跑：丙抢先落地后，判过的提交被拒，主干没动，重算的那份编译不过所以不停。丙改回后再落，主干正是判过的提交，放回也走通。见[具体设计](../plan-native/park.md#停的步骤)。
