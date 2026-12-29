@@ -49,6 +49,17 @@ impl Cards {
         let worker = self.worker(card);
         let machine = worker.plan.on.as_ref().or(worker.machine.as_ref());
         row["worker_machine"] = json!(machine);
+        row["execution_machine"] = json!(machine.or_else(|| {
+            self.local_machine
+                .get_or_init(|| {
+                    let git = self.git()?;
+                    let info =
+                        aigit_plugin_kit::center::request(&git.common_dir, &json!({"op":"main"}))
+                            .ok()?;
+                    info["machine"].as_str().map(str::to_owned)
+                })
+                .as_ref()
+        }));
         row["worker_id"] = json!(worker.id);
         row["launch"] = worker.launch_view();
         row["model"] = json!(worker.plan.model);

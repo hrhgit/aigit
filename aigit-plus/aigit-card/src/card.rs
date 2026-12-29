@@ -442,6 +442,7 @@ pub struct Cards {
     pub mail: std::collections::BTreeMap<String, crate::relay::Mail>,
     pub outgoing: crate::relay::Outbox,
     pub(crate) root: Option<PathBuf>,
+    pub(crate) local_machine: std::cell::OnceCell<Option<String>>,
     pub(crate) collected: bool,
     pub(crate) trunk: Option<crate::history::TrunkState>,
 }

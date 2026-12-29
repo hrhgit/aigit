@@ -504,15 +504,6 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
                 cards.observe(card, &mut answer["card"]);
-                if card.plan.to.is_some() {
-                    let row = &mut answer["card"];
-                    row["execution_machine"] = if row["worker_machine"].is_null() {
-                        aigit_plugin_kit::center::request(work, &json!({"op":"main"}))?["machine"]
-                            .clone()
-                    } else {
-                        row["worker_machine"].clone()
-                    };
-                }
                 if let Some(hint) = wait::hint(&git, card, &mut None) {
                     answer["card"]["wait_hint"] = json!(hint);
                 }

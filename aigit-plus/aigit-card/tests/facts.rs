@@ -177,6 +177,10 @@ fn synced_change_without_a_path_leaves_local_and_queued_cards_alone() {
     let shown = repo.aigit(&repo.repo, &["card", "show", id]);
     let card = &shown["card"];
     assert!(cards.contains(card));
+    assert_eq!(
+        card["execution_machine"],
+        repo.aigit(&repo.repo, &["status"])["machine"]
+    );
     assert_eq!(card["dir"], "");
     assert_eq!(card["pending"], json!([]));
     assert_eq!(card["actual"], json!([]));
