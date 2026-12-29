@@ -741,7 +741,7 @@ mod tests {
         assert!(may_wake_with(&st, &StubRegistry));
 
         // A live subagent belonging to another root slot does not block slot 0.
-        st.register_agent("\01/peer-sub", None, true, false, 102);
+        st.register_agent("\x001/peer-sub", None, true, false, 102);
         assert!(may_wake_with(&st, &StubRegistry));
     }
 }

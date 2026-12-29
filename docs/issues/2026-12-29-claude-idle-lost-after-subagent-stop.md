@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-29 claude-code-dev f7bf2e01
 ---
@@ -15,3 +15,5 @@ seen: 2026-12-29 claude-code-dev f7bf2e01
 **已知原因：** aigit-plus/aigit-agent/src/core/session/mod.rs：enter_subagent 调 touch_hook，把主会话的 idle 改成 Busy；turn.rs 的 finish_helper 收尾不恢复，之后也没有主会话的 Stop，于是一直是忙。可考虑子 agent 的 hook 不改主会话的空闲标记：Claude 叫醒前本来就会核对会话登记里的 status。不核对空闲的宿主（agy）要另看。
 
 **范围：** 出错的是各家共用的核心代码。隔离重放同一顺序，Codex 也会从闲着变成忙；agy 和 dsh 走同一段代码，未实测。实际使用中目前只在 Claude Code 上见过。
+
+**处理：** 子 agent 的 hook 与收尾不再改动主会话空闲标记；对不核对空闲的宿主（如 agy），叫醒前检查该主会话名下无未结束子 agent
