@@ -1,47 +1,17 @@
 //! 跨机换机交接：基于已记版本与草稿同步，核对真实文件和 git 对象。
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, copy_bin};
+mod common;
+
+use aigit_plugin_kit::testing::{RunOut, TestRepo};
+use common::{machines, sync};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
 const REF: &str = "refs/aigit/facts/card";
 
 #[path = "handoff/delivery.rs"]
 mod delivery;
 #[path = "handoff/golden.rs"]
 mod golden;
-
-fn install(repo: &mut TestRepo) {
-    repo.set_env("AIGIT_NO_RUNNER", "1");
-    copy_bin(
-        &repo.aigit,
-        repo.bin_dir.join(repo.aigit.file_name().unwrap()),
-    );
-    copy_bin(BIN, repo.bin_dir.join(Path::new(BIN).file_name().unwrap()));
-    repo.init_aigit();
-    repo.aigit(&repo.repo, &["card", "install"]);
-}
-
-fn machine(seed: &TestRepo, remote: &Path, name: &str, drafts: bool) -> TestRepo {
-    let mut repo = TestRepo::from_seed("card-handoff", name, BIN, &seed.repo);
-    repo.git(
-        &repo.repo,
-        &["remote", "set-url", "origin", remote.to_str().unwrap()],
-    );
-    repo.config("aigit.machineName", name);
-    for bin in ["aigit-multi", "aigit-versions"] {
-        let path = build_bin(Path::new(BIN), bin, bin);
-        copy_bin(&path, repo.bin_dir.join(path.file_name().unwrap()));
-    }
-    install(&mut repo);
-    let mut args = vec!["multi", "install", "origin"];
-    if !drafts {
-        args.push("--no-drafts");
-    }
-    repo.aigit(&repo.repo, &args);
-    repo.aigit(&repo.repo, &["multi", "stop"]);
-    repo
-}
 
 struct Trio {
     _seed: TestRepo,
@@ -52,27 +22,14 @@ struct Trio {
 
 impl Trio {
     fn new(name: &str, initial_files: &[(&str, &[u8])], drafts: bool) -> Self {
-        let seed = TestRepo::new("card-handoff", name, BIN);
-        if initial_files.is_empty() {
-            seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-        } else {
-            for (rel, bytes) in initial_files {
-                let full = seed.repo.join(rel);
-                if let Some(parent) = full.parent() {
-                    fs::create_dir_all(parent).unwrap();
-                }
-                fs::write(&full, bytes).unwrap();
-            }
-            seed.git(&seed.repo, &["add", "."]);
-            seed.git(&seed.repo, &["commit", "-qm", "init"]);
-        }
-        let remote = seed.root.join("remote.git");
-        let path = remote.to_str().unwrap();
-        seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-        seed.git(&seed.repo, &["push", "-q", path, "main"]);
-        let a = machine(&seed, &remote, "alpha", drafts);
-        let b = machine(&seed, &remote, "beta", drafts);
-        let c = machine(&seed, &remote, "gamma", drafts);
+        let flags: &[&str] = if drafts { &[] } else { &["--no-drafts"] };
+        let (seed, [a, b, c]) = machines(
+            "card-handoff",
+            name,
+            ["alpha", "beta", "gamma"],
+            initial_files,
+            flags,
+        );
         for repo in [&c, &b, &a] {
             sync(repo);
         }
@@ -97,10 +54,6 @@ impl Trio {
         sync(&self.b);
         id
     }
-}
-
-fn sync(repo: &TestRepo) {
-    repo.aigit(&repo.repo, &["multi", "run", "--once"]);
 }
 
 fn refresh(repo: &TestRepo) {

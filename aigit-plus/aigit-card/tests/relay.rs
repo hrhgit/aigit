@@ -1,57 +1,21 @@
 //! 三机统一中继回归：只由当前执行机改状态、过期换机拒绝、运行中换机续办与失败恢复、换机保字段、快照清理与乱序收敛。
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, copy_bin};
-use serde_json::{Value, json};
-use std::{fs, path::Path};
+mod common;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
+use aigit_plugin_kit::testing::{RunOut, TestRepo};
+#[cfg(unix)]
+use common::BIN;
+use common::{machines, sync};
+use serde_json::{Value, json};
+use std::fs;
+
 const REF: &str = "refs/aigit/facts/card";
 
-fn install(repo: &mut TestRepo) {
-    repo.set_env("AIGIT_NO_RUNNER", "1");
-    copy_bin(
-        &repo.aigit,
-        repo.bin_dir.join(repo.aigit.file_name().unwrap()),
-    );
-    copy_bin(BIN, repo.bin_dir.join(Path::new(BIN).file_name().unwrap()));
-    repo.init_aigit();
-    repo.aigit(&repo.repo, &["card", "install"]);
-}
-
-fn machine(seed: &TestRepo, remote: &Path, name: &str) -> TestRepo {
-    let mut repo = TestRepo::from_seed("card-relay", name, BIN, &seed.repo);
-    repo.git(
-        &repo.repo,
-        &["remote", "set-url", "origin", remote.to_str().unwrap()],
-    );
-    repo.config("aigit.machineName", name);
-    for bin in ["aigit-multi", "aigit-versions"] {
-        let path = build_bin(Path::new(BIN), bin, bin);
-        copy_bin(&path, repo.bin_dir.join(path.file_name().unwrap()));
-    }
-    install(&mut repo);
-    repo.aigit(&repo.repo, &["multi", "install", "origin"]);
-    repo.aigit(&repo.repo, &["multi", "stop"]);
-    repo
-}
-
 fn trio(name: &str) -> (TestRepo, TestRepo, TestRepo, TestRepo) {
-    let seed = TestRepo::new("card-relay", name, BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let a = machine(&seed, &remote, "alpha");
-    let b = machine(&seed, &remote, "beta");
-    let c = machine(&seed, &remote, "gamma");
+    let (seed, [a, b, c]) = machines("card-relay", name, ["alpha", "beta", "gamma"], &[], &[]);
     for repo in [&c, &b, &a] {
         sync(repo);
     }
     (seed, a, b, c)
-}
-
-fn sync(repo: &TestRepo) {
-    repo.aigit(&repo.repo, &["multi", "run", "--once"]);
 }
 
 fn call(repo: &TestRepo, command: &str, request: Value) -> RunOut {
@@ -78,11 +42,19 @@ fn snapshot_relay(repo: &TestRepo) -> Value {
     snap["relay"].clone()
 }
 
-fn sync_rounds(repos: &[&TestRepo], order: &[usize], rounds: usize) {
-    for _ in 0..rounds {
-        for &idx in order {
-            sync(repos[idx]);
+const A: usize = 0;
+const B: usize = 1;
+const C: usize = 2;
+
+// 按原顺序轮转到每个指定步骤，保留途中其他机器的同步。每步至少同步一次：
+// 同一台机器连写两次表示先收到请求，下一轮才发出答复。
+fn sync_through<const N: usize>(repos: [&TestRepo; 3], mut order: [usize; N], steps: &[usize]) {
+    for step in steps {
+        let count = order.iter().position(|site| site == step).unwrap() + 1;
+        for &site in &order[..count] {
+            sync(repos[site]);
         }
+        order.rotate_left(count);
     }
 }
 
@@ -167,15 +139,9 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
     assert_eq!(stopping["state"], "paused", "{stopping}");
     assert_eq!(stopping["reason"], "stopped", "{stopping}");
     assert!(stopping["on"].is_null(), "{stopping}");
-    assert!(
-        snapshot_relay(&b)["answers"].get(&fail_req).is_none(),
-        "{}",
-        snapshot_relay(&b)
-    );
-    assert_eq!(
-        snapshot_relay(&b)["answers"][&late_stop]["error"],
-        "changed"
-    );
+    let relay = snapshot_relay(&b);
+    assert!(relay["answers"].get(&fail_req).is_none(), "{relay}");
+    assert_eq!(relay["answers"][&late_stop]["error"], "changed");
 
     // 3. 进程退出后交接失败（中途关掉草稿同步）：乙必须恢复原任务 active 及 order.say，并把原因答复丙。
     b.config("aigit-multi.drafts", "off");
@@ -196,7 +162,8 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
 
     // 4. 恢复草稿同步后再试一次运行中换机：进入暂停等待，释放锁后续办成功且保留 order.say。
     b.config("aigit-multi.drafts", "v1:versions");
-    sync_rounds(&[&a, &b, &c], &[2, 1, 0], 3);
+    // 乙重新公布草稿能力，丙看到后才能重试。
+    sync_through([&a, &b, &c], [C, B, A], &[B, C]);
     let held =
         aigit_plugin_kit::fsutil::lock_exclusive(&lock_dir.join(format!("{id}.lock"))).unwrap();
     let ok_req = c.aigit(&c.repo, &["card", "move", id, "--on", "gamma"])["request"]
@@ -221,7 +188,8 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
         &c.repo,
         &["card", "start", id, "--dir", c.repo.to_str().unwrap()],
     );
-    sync_rounds(&[&a, &b, &c], &[2, 1, 0], 3);
+    // 丙发接手回执，乙收到后再发换机答复，最后丙收答复。
+    sync_through([&a, &b, &c], [C, B, A], &[C, B, B, C]);
     assert_eq!(
         show_card(&c, id)["operations"][&ok_req]["response"]["ok"],
         true
@@ -231,8 +199,9 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
 /// 回归：2026-12-29-card-drop-after-move；发卡机与旧执行机不自行改状态，多次换机和打乱同步顺序结果一致。
 #[test]
 fn drop_after_move_reaches_current_worker_across_shuffled_sync_orders() {
-    for (idx, order) in [[0, 1, 2], [2, 0, 1], [0, 2, 1]].into_iter().enumerate() {
+    for (idx, order) in [[A, B, C], [C, A, B], [A, C, B]].into_iter().enumerate() {
         let (_seed, a, b, c) = trio(&format!("drop-after-move-{idx}"));
+        let advance = |steps: &[usize]| sync_through([&a, &b, &c], order, steps);
         let sent = a.aigit(
             &a.repo,
             &[
@@ -258,38 +227,41 @@ fn drop_after_move_reaches_current_worker_across_shuffled_sync_orders() {
             &["card", "start", id, "--dir", b.repo.to_str().unwrap()],
         );
         b.aigit(&b.repo, &["card", "move", id, "--on", "gamma"]);
-        sync_rounds(&[&a, &b, &c], &order, 2);
+        advance(&[B, C]);
         c.aigit(
             &c.repo,
             &["card", "start", id, "--dir", c.repo.to_str().unwrap()],
         );
-        sync_rounds(&[&a, &b, &c], &order, 2);
+        advance(&[C, A, B]);
         assert_eq!(show_card(&c, id)["state"], "active");
 
         // 换过一次机器后，由旧执行机乙叫停、发卡机甲继续，再由发卡机甲放弃：都转给当前执行机丙。
         let stop_out = b.aigit(&b.repo, &["card", "stop", id]);
         assert_eq!(stop_out["pending"], true, "{stop_out}");
         assert_eq!(show_card(&b, id)["state"], "active");
-        sync_rounds(&[&a, &b, &c], &order, 4);
+        // 乙发停卡，丙收后再发，甲看到暂停，乙收到答复。
+        advance(&[B, C, C, A, B]);
         assert_eq!(show_card(&c, id)["reason"], "stopped");
         assert_eq!(show_card(&a, id)["reason"], "stopped");
 
         let cont_out = a.aigit(&a.repo, &["card", "continue", id, "--say", "再看一眼"]);
         assert_eq!(cont_out["pending"], true, "{cont_out}");
-        sync_rounds(&[&a, &b, &c], &order, 4);
-        assert_eq!(show_card(&c, id)["state"], "waiting");
-        assert_eq!(show_card(&c, id)["order"]["say"], "再看一眼");
+        advance(&[A, C, C, A]);
+        let resumed = show_card(&c, id);
+        assert_eq!(resumed["state"], "waiting");
+        assert_eq!(resumed["order"]["say"], "再看一眼");
         c.aigit(
             &c.repo,
             &["card", "start", id, "--dir", c.repo.to_str().unwrap()],
         );
-        sync_rounds(&[&a, &b, &c], &order, 3);
+        advance(&[C, A, B]);
 
         let dropped = a.aigit(&a.repo, &["card", "drop", id, "--result", "改做别的"]);
         assert_eq!(dropped["pending"], true, "{dropped}");
         assert_eq!(show_card(&a, id)["state"], "active");
 
-        sync_rounds(&[&a, &b, &c], &order, 5);
+        // 甲收到放弃答复后，再发已撤掉请求的快照，丙才能清掉答复。
+        advance(&[A, C, C, A, A, C]);
         for repo in [&a, &b, &c] {
             refresh(repo);
             let card = show_card(repo, id);
@@ -453,16 +425,18 @@ fn answered_relay_requests_are_cleaned_from_snapshots_after_requester_observes_r
     assert_eq!(snapshot_relay(&b)["answers"], json!({}));
 
     c.aigit(&c.repo, &["card", "continue", id, "--say", "继续"]);
-    sync_rounds(&[&a, &b, &c], &[2, 1, 0], 3);
+    let repos = [&a, &b, &c];
+    sync_through(repos, [C, B, A], &[C, B, B, C]);
     c.aigit(&c.repo, &["card", "move", id, "--on", "gamma"]);
-    sync_rounds(&[&a, &b, &c], &[2, 1, 0], 3);
+    // 这次乙发的是交接内容，等丙接手后才能答复换机请求。
+    sync_through(repos, [C, B, A], &[C, B, B, C]);
     c.aigit(
         &c.repo,
         &["card", "start", id, "--dir", c.repo.to_str().unwrap()],
     );
-    sync_rounds(&[&a, &b, &c], &[0, 2, 1], 3);
+    sync_through(repos, [A, C, B], &[C, B, B, C]);
     a.aigit(&a.repo, &["card", "drop", id]);
-    sync_rounds(&[&a, &b, &c], &[1, 0, 2], 5);
+    sync_through(repos, [B, A, C], &[A, C, C, A, A, C]);
 
     for repo in [&a, &b, &c] {
         refresh(repo);
@@ -535,8 +509,8 @@ echo '{"ok":true,"complete":true,"models":[{"model":"after","efforts":["xhigh"]}
     );
     let stale = c.aigit(&c.repo, &["card", "continue", id, "--speed", "fast"]);
     let bad = a.aigit(&a.repo, &["card", "continue", id, "--model", "wrong"]);
-    sync_rounds(&[&a, &b], &[0, 1], 2);
-    sync(&a);
+    let repos = [&a, &b, &c];
+    sync_through(repos, [A, B], &[A, B, B, A]);
     assert_eq!(
         show_card(&a, id)["operations"][bad["request"].as_str().unwrap()]["response"]["error"],
         "model"
@@ -548,9 +522,8 @@ echo '{"ok":true,"complete":true,"models":[{"model":"after","efforts":["xhigh"]}
             "card", "continue", id, "--model", "after", "--effort", "xhigh", "--speed", "standard",
         ],
     );
-    sync_rounds(&[&a, &b], &[0, 1], 2);
-    sync_rounds(&[&c, &b], &[0, 1], 2);
-    sync(&c);
+    sync_through(repos, [A, B], &[A, B, B]);
+    sync_through(repos, [C, B], &[C, B, B, C]);
     assert_eq!(
         show_card(&c, id)["operations"][stale["request"].as_str().unwrap()]["response"]["error"],
         "changed"

@@ -97,8 +97,9 @@ fn accepted_move_survives_a_round_without_the_requester() {
     refresh(&b);
     sync(&b);
     sync(&c);
-    assert_eq!(show_card(&c, &id)["state"], "waiting");
-    assert_eq!(show_card(&c, &id)["operations"][key]["pending"], true);
+    let waiting = show_card(&c, &id);
+    assert_eq!(waiting["state"], "waiting");
+    assert_eq!(waiting["operations"][key]["pending"], true);
     c.aigit(
         &c.repo,
         &["card", "start", &id, "--dir", c.repo.to_str().unwrap()],
@@ -107,13 +108,10 @@ fn accepted_move_survives_a_round_without_the_requester() {
     sync(&b);
     sync(&b);
     sync(&c);
-    assert_eq!(
-        show_card(&c, &id)["operations"][key]["response"]["ok"],
-        true
-    );
+    let expected = show_card(&c, &id)["operations"][key]["response"].clone();
+    assert_eq!(expected["ok"], true);
 
     // 已答复后重放带旧请求的快照，也只能返回这次交接原有的答复。
-    let expected = show_card(&c, &id)["operations"][key]["response"].clone();
     let replay = b.root.join("replay.json");
     let raw = c.git(&c.repo, &["cat-file", "blob", REF]);
     let mut replayed_snapshot: Value = serde_json::from_str(&raw).unwrap();
@@ -217,7 +215,8 @@ fn newer_stop_reaches_target_even_if_original_machine_already_offered() {
     assert_eq!(denied.json["error"], "not_queued", "{denied:?}");
     assert!(!c.repo.join("source.txt").exists());
 
-    sync_rounds(&[&a, &b, &c], &[2, 1, 0], 3);
+    // 丙发出拒绝接手的回执，乙收到再回信，甲、丙分别看到停卡和换机结果。
+    sync_through([&a, &b, &c], [C, B, A], &[C, B, B, A, C]);
     assert_eq!(
         show_card(&a, &id)["operations"][stop_key]["response"]["ok"],
         true

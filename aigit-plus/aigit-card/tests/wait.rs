@@ -1,15 +1,17 @@
 //! 任务卡定时等待：到点前不开工、到点后通知派工、停止与提前继续、迟到 retry 被拒、跨机可见与换机清理。
+mod common;
+
 use aigit_plugin_kit::{
     now,
-    testing::{RunOut, TestRepo, build_bin, copy_bin, wait_for},
+    testing::{RunOut, TestRepo, wait_for},
 };
+use common::{BIN, machines, sync};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
 const REF: &str = "refs/aigit/facts/card";
 
 struct Lab {
@@ -21,11 +23,7 @@ struct Lab {
 impl Lab {
     fn new(name: &str) -> Self {
         let mut repo = TestRepo::new("card-wait", name, BIN);
-        copy_bin(
-            BIN,
-            repo.bin_dir
-                .join(format!("aigit-card{}", std::env::consts::EXE_SUFFIX)),
-        );
+        repo.link_bin(BIN, "aigit-card");
         repo.set_env("AIGIT_NO_RUNNER", "1");
         repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
         repo.init_aigit();
@@ -422,7 +420,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
     );
     assert_ne!(late_with_order.code, 0);
     assert_eq!(late_with_order.json["error"], "changed");
-    assert!(lab.show(&id)["wait"].is_null());
+    let continued = lab.show(&id);
+    assert!(continued["wait"].is_null());
 
     let late_without_order = lab.repo.aigit_raw(
         &lab.repo.repo,
@@ -431,7 +430,7 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "retry",
             &id,
             "--expect",
-            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
+            continued["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -493,40 +492,9 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
     );
     assert_ne!(late_stopped.code, 0);
     assert_eq!(late_stopped.json["error"], "not_active");
-    assert_eq!(lab.show(&id)["state"], "paused");
-    assert!(lab.show(&id)["wait"].is_null());
-}
-
-fn install_multi(repo: &mut TestRepo) {
-    repo.set_env("AIGIT_NO_RUNNER", "1");
-    copy_bin(
-        &repo.aigit,
-        repo.bin_dir.join(repo.aigit.file_name().unwrap()),
-    );
-    copy_bin(BIN, repo.bin_dir.join(Path::new(BIN).file_name().unwrap()));
-    repo.init_aigit();
-    repo.aigit(&repo.repo, &["card", "install"]);
-}
-
-fn peer(seed: &TestRepo, remote: &Path, name: &str) -> TestRepo {
-    let mut repo = TestRepo::from_seed("card-wait-multi", name, BIN, &seed.repo);
-    repo.git(
-        &repo.repo,
-        &["remote", "set-url", "origin", remote.to_str().unwrap()],
-    );
-    repo.config("aigit.machineName", name);
-    for bin in ["aigit-multi", "aigit-versions"] {
-        let path = build_bin(Path::new(BIN), bin, bin);
-        copy_bin(&path, repo.bin_dir.join(path.file_name().unwrap()));
-    }
-    install_multi(&mut repo);
-    repo.aigit(&repo.repo, &["multi", "install", "origin", "--drafts"]);
-    repo.aigit(&repo.repo, &["multi", "stop"]);
-    repo
-}
-
-fn sync(repo: &TestRepo) {
-    repo.aigit(&repo.repo, &["multi", "run", "--once"]);
+    let stopped = lab.show(&id);
+    assert_eq!(stopped["state"], "paused");
+    assert!(stopped["wait"].is_null());
 }
 
 fn refresh(repo: &TestRepo) -> RunOut {
@@ -544,16 +512,13 @@ fn refresh(repo: &TestRepo) -> RunOut {
 
 #[test]
 fn cross_machine_facts_show_wait_support_remote_continue_and_clear_on_move() {
-    let seed = TestRepo::new("card-wait-multi", "seed", BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-
-    let a = peer(&seed, &remote, "alpha");
-    let b = peer(&seed, &remote, "beta");
-    let c = peer(&seed, &remote, "gamma");
+    let (_seed, [a, b, c]) = machines(
+        "card-wait-multi",
+        "seed",
+        ["alpha", "beta", "gamma"],
+        &[],
+        &["--drafts"],
+    );
     for repo in [&c, &b, &a] {
         sync(repo);
     }

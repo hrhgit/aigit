@@ -1,40 +1,14 @@
+mod common;
+
 use aigit_plugin_kit::{
     now,
-    testing::{RunOut, TestRepo, build_bin, copy_bin},
+    testing::{RunOut, TestRepo},
 };
+use common::{BIN, install, machines, sync};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::fs;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
 const REF: &str = "refs/aigit/facts/card";
-
-fn install(repo: &mut TestRepo) {
-    repo.set_env("AIGIT_NO_RUNNER", "1");
-    copy_bin(
-        &repo.aigit,
-        repo.bin_dir.join(repo.aigit.file_name().unwrap()),
-    );
-    copy_bin(BIN, repo.bin_dir.join(Path::new(BIN).file_name().unwrap()));
-    repo.init_aigit();
-    repo.aigit(&repo.repo, &["card", "install"]);
-}
-
-fn machine(seed: &TestRepo, remote: &Path, name: &str) -> TestRepo {
-    let mut repo = TestRepo::from_seed("card", name, BIN, &seed.repo);
-    repo.git(
-        &repo.repo,
-        &["remote", "set-url", "origin", remote.to_str().unwrap()],
-    );
-    repo.config("aigit.machineName", name);
-    for bin in ["aigit-multi", "aigit-versions"] {
-        let path = build_bin(Path::new(BIN), bin, bin);
-        copy_bin(&path, repo.bin_dir.join(path.file_name().unwrap()));
-    }
-    install(&mut repo);
-    repo.aigit(&repo.repo, &["multi", "install", "origin"]);
-    repo.aigit(&repo.repo, &["multi", "stop"]);
-    repo
-}
 
 fn new(repo: &TestRepo, goal: &str) -> Value {
     let out = repo.aigit_raw(
@@ -47,24 +21,13 @@ fn new(repo: &TestRepo, goal: &str) -> Value {
     out.json
 }
 
-fn sync(repo: &TestRepo) {
-    repo.aigit(&repo.repo, &["multi", "run", "--once"]);
-}
-
 fn list(repo: &TestRepo) -> Value {
     repo.aigit(&repo.repo, &["card", "ls", "--all"])["cards"].clone()
 }
 
 #[test]
 fn two_machines_exchange_only_their_own_cards_and_forget() {
-    let seed = TestRepo::new("card", "seed", BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let a = machine(&seed, &remote, "alpha");
-    let b = machine(&seed, &remote, "beta");
+    let (_seed, [a, b]) = machines("card", "seed", ["alpha", "beta"], &[], &[]);
     let aid = a.aigit(&a.repo, &["status"])["machine"].clone();
     let bid = b.aigit(&b.repo, &["status"])["machine"].clone();
     let card = new(&a, "甲");
@@ -76,14 +39,10 @@ fn two_machines_exchange_only_their_own_cards_and_forget() {
     assert_eq!(other["related"][0]["machine"], aid);
     sync(&b);
     sync(&a);
-    assert!(
-        list(&a)
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["machine"] == bid)
-    );
-    assert_eq!(list(&a).as_array().unwrap().len(), 2);
+    let rows = list(&a);
+    let cards = rows.as_array().unwrap();
+    assert!(cards.iter().any(|c| c["machine"] == bid));
+    assert_eq!(cards.len(), 2);
     let before = b.git(&b.repo, &["rev-parse", REF]);
     let result = b.aigit_raw(&b.repo, &["card", "done", id, "--result", "错"], &[], None);
     assert_eq!(result.json["error"], "remote", "{result:?}");
@@ -97,8 +56,9 @@ fn two_machines_exchange_only_their_own_cards_and_forget() {
     );
     b.aigit(&b.repo, &["multi", "forget", "alpha"]);
     sync(&b);
-    assert_eq!(list(&b).as_array().unwrap().len(), 1);
-    assert!(list(&b)[0]["machine"].is_null());
+    let remaining = list(&b);
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert!(remaining[0]["machine"].is_null());
 }
 
 fn solo() -> TestRepo {
@@ -196,14 +156,7 @@ fn synced_change_without_a_path_leaves_local_and_queued_cards_alone() {
 
 #[test]
 fn incompatible_card_source_does_not_abort_the_round_and_recovers_on_replacement() {
-    let seed = TestRepo::new("card", "old-source", BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let a = machine(&seed, &remote, "alpha");
-    let b = machine(&seed, &remote, "beta");
+    let (_seed, [a, b]) = machines("card", "old-source", ["alpha", "beta"], &[], &[]);
     let aid = a.aigit(&a.repo, &["status"])["machine"].clone();
     let old = blob(&a, r#"{"format":1,"cards":[]}"#);
     a.git(
@@ -367,14 +320,7 @@ fn refresh_bounds_actual_paths_and_text_without_losing_local_content() {
 
 #[test]
 fn a_card_for_another_machine_is_taken_there_and_followed_here() {
-    let seed = TestRepo::new("card", "seed-on", BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let a = machine(&seed, &remote, "alpha");
-    let b = machine(&seed, &remote, "beta");
+    let (_seed, [a, b]) = machines("card", "seed-on", ["alpha", "beta"], &[], &[]);
     sync(&b);
     sync(&a);
     let goal = "长".repeat(1500);
@@ -404,17 +350,17 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&a);
     sync(&b);
     sync(&b);
-    let taken = list(&b)
+    let rows = list(&b);
+    let taken = rows
         .as_array()
         .unwrap()
         .iter()
         .filter(|c| c["machine"].is_null())
-        .cloned()
         .collect::<Vec<_>>();
     assert_eq!(taken.len(), 1, "{taken:?}");
-    let there = &taken[0];
+    let there = taken[0];
     assert_eq!(there["id"], id);
-    assert_eq!(list(&b).as_array().unwrap().len(), 1);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(there["state"], "waiting");
     assert_eq!(there["goal"], goal);
     assert!(there["on"].is_null());
@@ -427,9 +373,10 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     let state = || a.aigit(&a.repo, &["card", "show", id])["card"].clone();
     sync(&b);
     sync(&a);
-    assert_eq!(state()["state"], "active");
-    assert_eq!(state()["dir"], dir);
-    assert_eq!(state()["worker_id"], id);
+    let active = state();
+    assert_eq!(active["state"], "active");
+    assert_eq!(active["dir"], dir);
+    assert_eq!(active["worker_id"], id);
     assert_eq!(list(&a).as_array().unwrap().len(), 1);
     assert_eq!(
         a.aigit(&a.repo, &["card", "status", "--all-machines"])["sent"][0]["worker_id"],
@@ -470,8 +417,9 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     b.aigit(&b.repo, &["card", "stop", there, "--blocked", "需要确认"]);
     sync(&b);
     sync(&a);
-    assert_eq!(state()["reason"], "blocked");
-    assert_eq!(state()["result"], "需要确认");
+    let blocked = state();
+    assert_eq!(blocked["reason"], "blocked");
+    assert_eq!(blocked["result"], "需要确认");
     relay(&["continue", id]);
     b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
     let before = b.aigit(&b.repo, &["card", "show", there]);
@@ -536,9 +484,10 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     assert_eq!(late.json["error"], "changed", "{late:?}");
     sync(&b);
     sync(&a);
-    assert_eq!(state()["state"], "closed");
-    assert_eq!(state()["reason"], "done");
-    assert_eq!(state()["result"], "那边做完");
+    let closed = state();
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(closed["reason"], "done");
+    assert_eq!(closed["result"], "那边做完");
 
     // 还排着就放弃的，那边也不再做。
     let sent = send("beta");
@@ -607,15 +556,7 @@ fn publishing_keeps_all_open_cards_and_dependency_results() {
 
 #[test]
 fn a_third_machine_reads_logs_pauses_resumes_and_takes_over_a_card() {
-    let seed = TestRepo::new("card", "relay", BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let a = machine(&seed, &remote, "alpha");
-    let b = machine(&seed, &remote, "beta");
-    let c = machine(&seed, &remote, "gamma");
+    let (_seed, [a, b, c]) = machines("card", "relay", ["alpha", "beta", "gamma"], &[], &[]);
     for repo in [&c, &b, &a] {
         sync(repo);
     }
@@ -712,14 +653,7 @@ fn a_third_machine_reads_logs_pauses_resumes_and_takes_over_a_card() {
 
 #[test]
 fn cross_machine_prerequisite_waits_for_trunk_landing_and_blocks_on_revert() {
-    let seed = TestRepo::new("card", "seed-after-live", BIN);
-    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
-    let remote = seed.root.join("remote.git");
-    let path = remote.to_str().unwrap();
-    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
-    seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let a = machine(&seed, &remote, "alpha");
-    let b = machine(&seed, &remote, "beta");
+    let (_seed, [a, b]) = machines("card", "seed-after-live", ["alpha", "beta"], &[], &[]);
     let aid = a.aigit(&a.repo, &["status"])["machine"]
         .as_str()
         .unwrap()
