@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local 1e7e6abe
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local 1e7e6abe
 **影响：** 后台保存草稿就可能改变共同主干，影响所有跟进目录。
 
 **已知原因：** work::versions 只读取提交和基线，选取所有已连接且最新版本未落地的改动。resolution::participants 以作者目录或接手目录确定参与者，restore::reconcile 在检查通过后把补记版本的整份改动放回。
+
+**处理：** 放回和重放候选前核对每份参与版本的补记标签，等待明确发布。复现原场景后验证草稿留在目录，移走未完成文件并发布后正常放回。

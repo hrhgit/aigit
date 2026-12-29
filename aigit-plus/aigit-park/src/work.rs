@@ -9,6 +9,7 @@ use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Result, now};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -17,6 +18,16 @@ use std::time::Duration;
 pub struct Version {
     pub commit: String,
     pub base: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Version {
+    pub fn is_backfill(&self) -> bool {
+        self.labels
+            .get("recorded-by")
+            .is_some_and(|by| by == "backfill")
+    }
 }
 
 #[derive(Deserialize)]

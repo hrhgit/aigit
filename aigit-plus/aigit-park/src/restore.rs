@@ -59,8 +59,9 @@ pub fn reconcile(
     }
     let mut versions = resolution::participants(git, client, park, &journal)?;
     let commits = resolution::commits(&versions);
+    let backfill = versions.iter().find(|(_, version)| version.is_backfill());
     if let Some(repair) = &journal.repair {
-        if repair.versions == commits {
+        if repair.versions == commits && backfill.is_none() {
             return land(probes, client, store, id, &journal);
         }
         journal.repair = None;
@@ -88,7 +89,15 @@ pub fn reconcile(
         }
         _ => false,
     };
-    let result = match resolution::prepare(git, park, &mut journal, &mut versions)? {
+    let problem = match backfill {
+        Some((dir, _)) => Some(Problem::new(
+            "backfill",
+            format!("目录 {dir} 只有后台补记的版本，请检查改动后发布修复"),
+            json!({"dir":dir}),
+        )),
+        None => resolution::prepare(git, park, &mut journal, &mut versions)?,
+    };
+    let result = match problem {
         Some(problem) => Err(problem),
         None if !journal.waiting.is_empty() => {
             if journal.attempt.take().is_some() || previous_waiting != journal.waiting_paths {

@@ -77,6 +77,40 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
 }
 
 #[test]
+fn a_backfill_is_saved_but_must_not_restore_an_unfinished_draft() {
+    let lab = Lab::new("backfill");
+    let author = lab.connect("author");
+    lab.land(&author, &[("api.txt", BAD)]);
+    lab.fast();
+    lab.enable();
+    lab.reconcile();
+    assert!(lab.hold(&author));
+    let parked = lab.main_commit();
+    lab.write(&author, "api.txt", FIXED);
+    lab.write(&author, "unfinished.txt", "work in progress\n");
+    lab.config("aigit.recordAfter", "1");
+    lab.wait("background version", || {
+        lab.aigit(&lab.repo, &["queue", "run"]);
+        let status = lab.aigit(&author, &["status", "--no-plugins"]);
+        status["status"]["version"]["labels"]["recorded-by"] == "backfill"
+    });
+    lab.reconcile();
+    assert_eq!(lab.main_commit(), parked);
+    assert!(lab.hold(&author));
+    assert_eq!(
+        lab.status()["parks"][0]["attempt"]["problem"]["reason"],
+        "backfill"
+    );
+    assert_eq!(lab.read(&author, "unfinished.txt"), "work in progress\n");
+    fs::remove_file(author.join("unfinished.txt")).unwrap();
+    lab.aigit(&author, &["publish"]);
+    lab.reconcile();
+    assert_eq!(lab.count("Aigit-Unpark"), 1);
+    assert_eq!(lab.on_main("api.txt"), FIXED.trim_end());
+    assert!(!lab.repo.join("unfinished.txt").exists());
+}
+
+#[test]
 fn bad_removal_is_read_only_and_preserves_the_normal_notice() {
     let lab = Lab::new("still-broken");
     let a = lab.connect("a");
