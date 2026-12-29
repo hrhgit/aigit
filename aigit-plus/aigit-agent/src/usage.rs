@@ -26,7 +26,7 @@ fn program_help() -> String {
   context     读写同一中心各 agent 共用的上下文
   wake-token  打印叫醒口令（默认缺少时新建，--if-exists 只读）
   whoami      查看本机与当前会话身份
-  sessions    读取各宿主保存的历史会话元数据
+  sessions    查看本机或各机器上的会话
   turns       查看本机请求记录
   recent      看一个会话最近说了什么、调了什么工具
   models      列出宿主能用的模型和思考强度
@@ -83,7 +83,7 @@ pub fn text(command: Option<&str>) -> String {
             "用法：aigit agent wake-token [--if-exists] [--json]：默认缺少时新建口令；--if-exists 只读，缺少时 token 为 null".into()
         }
         Some("whoami") => "用法：aigit agent whoami [--json]".into(),
-        Some("sessions") => "用法：aigit agent sessions [--json]：读取各宿主保存的历史会话元数据".into(),
+        Some("sessions") => "用法：aigit agent sessions [--all-machines | --on <机器>] [--json]，默认读本机，也可以按机器名、短号或机器号查看已同步的会话".into(),
         Some("turns") => crate::core::TURNS_USAGE.into(),
         Some("recent") => crate::core::RECENT_USAGE.into(),
         Some("models") => crate::core::MODELS_USAGE.into(),

@@ -71,26 +71,25 @@
 
 一次请求里一个会话停下几次（被叫醒接着做），只要中间没有新的开始，取最后一次停下的结果。
 
-## 别的机器能看到什么
+## 查看其他机器的会话和请求
 
-负责人 2026-12-27 定：一起干活的各方完全互信，原话不必藏在本机。机器之间传[任务卡](../card.md)，自动卡以原话为目标，手写卡带目标和结果。下面是现在的行为。
+同一个仓库内的机器默认完全互信。可以从当前工作目录查各台机器的会话。
 
-`aigit-message` 刷新会话名单时一并上报请求，**只报 `agent`、`session`、`start`、`end`、`state`**。原话和回复留在本机。标题走已有的会话名单。
-
-- 放在消息状态的独立扩展 `turns` 里，规则和会话名单一样：没变化不改，旧程序看不懂也不影响。
-- 只报最近 7 天、最多 500 次，超出的先去掉旧的。
-- 读不到本机记录时留着上一次报的，不报成空。
-
-`aigit message turns --json` 只读已经收到的数据，不联网、不刷新：
-
-```json
-{"ok":true,"machines":[{
-  "machine":"3e02…","local":false,
-  "turns_at":1798384000,"turns":[{"agent":"codex","session":"…","start":1,"end":2,"state":"done"}],
-  "sessions_at":1798384000,"sessions":[{"agent":"codex","session":"…","dir":"…","title":"…","idle_since":null}]}]}
+```sh
+aigit agent sessions --all-machines
+aigit agent sessions --on windows-wsl --json
+aigit agent sessions --on self --json
 ```
 
-那台机器还没报过请求时，`turns` 和 `turns_at` 是 `null`，和“报了，一次都没有”分开。
+不指定机器时，`aigit agent sessions` 直接读取本机各宿主的历史会话。`--on` 接受机器名、机器号、唯一短号或代表本机的 `self`。`--all-machines` 合并本机最新记录和其他机器上次同步的名单。查询只读，后台尚未刷新时也能看到本机新开的会话。
+
+跨机查询的 `sessions` 每项带 `machine`、`local` 和 `to_agent`。远程会话的 `snapshot_at` 是该机名单上次变化的时间。本机按原有规则给出 `current_sessions` 和 `capabilities`。读取其他机器的名单失败时，`--all-machines` 仍显示本机记录，原因放在 `errors`。要主动刷新本机并同步，使用 `aigit message sessions --refresh`。
+
+[消息插件](../../multi/max.md) 刷新时一并上报最近 7 天的请求，每台机器至多保留最近 500 次。`aigit message turns --json` 只读已经同步的快照。`turns` 包括原话、回复、目录、起止时间、状态、最近活动时间和截短标记。旧版机器可以只上报宿主、会话号、起止时间和状态。尚未上报的机器以 `turns: null` 和 `turns_at: null` 表示。读取失败时保留上次成功的记录，内容相同则保留原上报时间。
+
+超出共享范围的请求，可以通过[任务卡](../card.md)按需查询。`aigit card show <卡号> --full --json` 让执行机从本地历史中读取归属这张卡的请求，独立于上述 7 天和 500 条的范围。首次返回 `details_pending: true` 时，等同步后再用原命令查看。内容以执行机保存的记录为准，仍受本页开头所述的宿主缺失字段和每段 4000 字符限制。
+
+`aigit card show <卡号> --recent` 查看近期对话和工具调用，优先读取已同步的活动记录。`aigit message recent <宿主> <会话号> --on <机器>` 可直接查看该会话上报的近期活动。
 
 ## 还没做
 

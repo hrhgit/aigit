@@ -2,8 +2,11 @@
 
 use crate::{extension, hosts};
 use aigit_plugin_kit::{
-    Result, err,
+    Error, Result, aigit,
+    center::Stream,
+    err,
     git::{Git, normalize_repo_path},
+    machines, platform,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,10 +14,142 @@ use std::path::{Path, PathBuf};
 
 /// Query every bundled host. One unavailable host does not hide records from
 /// the other hosts, while the structured error remains visible to callers.
-pub fn command(cwd: &Path) -> Value {
-    collect(cwd, None).unwrap_or_else(|error| {
+pub fn command(cwd: &Path, args: &[String]) -> Value {
+    let flags: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect();
+    // message 的后台刷新调用不带机器参数的 sessions，直接走本机索引。
+    let result = match flags.as_slice() {
+        [] => collect(cwd, None),
+        ["--all-machines"] => across(cwd, None),
+        ["--on", name] if !name.trim().is_empty() && !name.starts_with('-') => {
+            across(cwd, Some(name.trim()))
+        }
+        _ => err("usage", crate::usage::text(Some("sessions"))),
+    };
+    result.unwrap_or_else(|error| {
         json!({"ok":false,"error":error.code,"message":error.message,"sessions":[],"errors":[]})
     })
+}
+
+fn resolve(cwd: &Path, name: &str, local: &str) -> Result<String> {
+    if name == "self" || name == local {
+        return Ok(local.to_owned());
+    }
+    if name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(name.to_owned());
+    }
+    let mut rows = aigit::json(cwd, &["multi", "status", "--json"])
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, mut reply)| reply["machines"].take().as_array().cloned())
+        .unwrap_or_default();
+    if !rows
+        .iter()
+        .any(|entry| entry["machine"] == local && entry["forgotten"] != true)
+    {
+        let local_name = Git::discover(cwd, false)?
+            .config("aigit.machineName")?
+            .filter(|name| !name.trim().is_empty())
+            .or_else(platform::hostname);
+        rows.push(json!({"machine":local,"name":local_name,"self":true}));
+    }
+    let row = machines::resolve(&rows, name)?;
+    Ok(row["machine"]
+        .as_str()
+        .expect("resolved machine ID")
+        .to_owned())
+}
+
+fn across(cwd: &Path, query: Option<&str>) -> Result<Value> {
+    let info = Stream::open_with(cwd, None, &[("AIGIT_NO_RUNNER", std::ffi::OsStr::new("1"))])?
+        .ask(&json!({"op":"main","on_disk":true}))?;
+    let local = info["machine"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Error::new("aigit", "中心未返回机器号"))?;
+    let selected = query.map(|name| resolve(cwd, name, local)).transpose()?;
+    let mut result = if selected.as_deref().is_none_or(|id| id == local) {
+        collect(cwd, None)?
+    } else {
+        json!({"ok":true,"sessions":[],"errors":[],"current_sessions":{},"capabilities":{}})
+    };
+    result["local_machine"] = json!(local);
+    for row in result["sessions"].as_array_mut().unwrap() {
+        row["machine"] = json!(local);
+        row["local"] = json!(true);
+        row["to_agent"] = json!(format!(
+            "{}/{}",
+            row["agent"].as_str().unwrap(),
+            row["session"].as_str().unwrap()
+        ));
+    }
+    if selected.as_deref() == Some(local) {
+        return Ok(result);
+    }
+    let (ok, mut remote) = aigit::json(cwd, &["message", "sessions", "--json"]).unwrap_or_default();
+    if !ok || remote["ok"] != true || !remote["sessions"].is_array() {
+        let why = remote["message"]
+            .as_str()
+            .unwrap_or("读不到已同步的会话列表");
+        if selected.is_some() {
+            return err("message_sessions", why);
+        }
+        result["errors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"source":"message","error":"message_sessions","message":why}));
+        return Ok(result);
+    }
+    if let Some(id) = &selected
+        && let Some(agents) = remote["capabilities"][id]["agents"].as_object()
+    {
+        result["capabilities"] = json!(agents);
+    }
+    let sessions = result["sessions"].as_array_mut().unwrap();
+    for row in remote["sessions"].as_array_mut().unwrap() {
+        let Some(id) = row["machine"].as_str() else {
+            continue;
+        };
+        if id != local && selected.as_deref().is_none_or(|target| target == id) {
+            sessions.push(row.take());
+        }
+    }
+    result["extension_errors"] = remote["extension_errors"].take();
+    Ok(result)
+}
+
+pub(super) fn text(value: &Value) -> String {
+    let sessions = value["sessions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut lines = vec![format!("已读取 {} 条历史会话", sessions.len())];
+    if value["local_machine"].is_string() {
+        for row in sessions {
+            let machine = row["machine"].as_str().unwrap_or_default();
+            let label = if row["local"] == true {
+                "本机"
+            } else {
+                machine
+            };
+            let title = row["title"]
+                .as_str()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let address = row["to_agent"].as_str().unwrap_or_default();
+            lines.push(format!("{label}  {address}  {title}"));
+        }
+        for issue in value["errors"].as_array().into_iter().flatten() {
+            if let Some(message) = issue["message"].as_str() {
+                lines.push(message.to_owned());
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// Use the same repository scope as the public history command. A commit

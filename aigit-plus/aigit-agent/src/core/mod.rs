@@ -168,13 +168,8 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
         }
         "sessions" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
-            let value = sessions::command(&cwd);
-            Some(finish(&value, json, |v| {
-                format!(
-                    "已读取 {} 条历史会话",
-                    v["sessions"].as_array().map_or(0, Vec::len)
-                )
-            }))
+            let value = sessions::command(&cwd, rest);
+            Some(finish(&value, json, sessions::text))
         }
         "recent" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
