@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-29 ruihuas-MacBook-Air.local 03f3824f
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local 03f3824f
 **影响：** 同步反复失败，主干和任务卡状态滞后。实测在测试空闲并持有 worker.lock 时把本机旧库及其附属文件移入 test/incompatible/ 后，同步恢复。
 
 **已知原因：** state.rs 的 repair_format 只处理 shared::db_dir 返回的目录。接收机返回 received，但共享结论处理仍会打开本机库。
+
+**处理：** 修复持同一把测试锁核对本机和接收两份库，分别保留旧库。双库格式 3 的回归覆盖两次修复和重新接收。

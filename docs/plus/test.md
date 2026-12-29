@@ -165,7 +165,7 @@
 ## 状态与后台进程
 
 - **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"4"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
-- **显式修复。** `aigit setup --repair` 按警报调用 `aigit test install --repair`。插件取得现有测试锁后复核当前使用的库，将不兼容的库及其配套文件移到同目录的 `incompatible/`，建立新库。正在运行测试时返回 `busy`。
+- **显式修复。** `aigit setup --repair` 按警报调用 `aigit test install --repair`。插件取得现有测试锁后同时核对本机 `test/state.db` 和接收库 `test/received/state.db`，将不兼容的库及其配套文件移到同目录的 `incompatible/`，建立新库。正在运行测试时返回 `busy`。
 
 - **测试记录。** `state.db` 存块状态（`block_state`）、逐条失败（`failures`）、已送达与暂留待办（`tells`、`held_tells`）、单个测试基线（`test_cases`）、`tests_gone` 警报及待发队列（`gone_alarms`、`pending_tells`）、读集（`read_sets`）、未覆盖文件（`uncovered`）、运行历史（`run_history`，保留 90 天）与块定义指纹（`unit_defs`）。每轮状态改动、定义指纹、`tests_gone` 队列与待写主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘；失败待办对账在事务外持 `test/tells.lock` 进行。
 - **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v6/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。

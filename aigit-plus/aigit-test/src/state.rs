@@ -113,7 +113,7 @@ pub struct StateDb {
     db_dir: std::path::PathBuf,
 }
 
-/// Explicit repair and normal writes must agree on the lock and active database.
+/// A source change can touch both databases under the same worker lock.
 pub fn repair_format(repo: &crate::git::Repo) -> Result<Vec<std::path::PathBuf>> {
     let Some(_lock) = WorkerLock::try_acquire(&repo.state_dir)? else {
         return crate::err(
@@ -121,25 +121,26 @@ pub fn repair_format(repo: &crate::git::Repo) -> Result<Vec<std::path::PathBuf>>
             "测试正在运行，请待测试结束后重跑 aigit setup --repair",
         );
     };
-    let config = crate::config::Config::load(repo)?;
-    let dir = crate::shared::db_dir(repo, &config);
-    let path = dir.join(DB_FILE);
-    if !path.try_exists()? {
-        return Ok(Vec::new());
+    let mut preserved = Vec::new();
+    for dir in [&repo.state_dir, &repo.state_dir.join("received")] {
+        let path = dir.join(DB_FILE);
+        if !path.try_exists()? {
+            continue;
+        }
+        match open_readonly(&path) {
+            Ok(_) => continue,
+            Err(SchemaError::Sql(e)) => return Err(e.into()),
+            Err(SchemaError::Format(_)) => {}
+        }
+        let sidecars = [
+            dir.join("state.db-shm"),
+            dir.join("state.db-wal"),
+            dir.join("state.db-journal"),
+        ];
+        preserved.push(fsutil::preserve_incompatible(dir, &path, &sidecars)?);
+        StateDb::open(dir)?;
     }
-    match open_readonly(&path) {
-        Ok(_) => return Ok(Vec::new()),
-        Err(SchemaError::Sql(e)) => return Err(e.into()),
-        Err(SchemaError::Format(_)) => {}
-    }
-    let sidecars = [
-        dir.join("state.db-shm"),
-        dir.join("state.db-wal"),
-        dir.join("state.db-journal"),
-    ];
-    let preserved = fsutil::preserve_incompatible(&dir, &path, &sidecars)?;
-    StateDb::open(&dir)?;
-    Ok(vec![preserved])
+    Ok(preserved)
 }
 
 impl StateDb {

@@ -360,6 +360,55 @@ fn mismatched_state_db_format_errors_without_overwriting() {
 }
 
 #[test]
+fn receiver_repair_restores_both_databases_before_switching_sources() {
+    let lab = Lab::new("receiver-repair");
+    let repo = lab.repo();
+    lab.git(&repo, &["config", "aigit-test.cmd", "exit 0"]);
+    let runner = "a".repeat(32);
+    lab.git(&repo, &["config", "aigit-test.runner", &runner]);
+    let state = lab.test_state_dir();
+    for dir in [&state, &state.join("received")] {
+        fs::create_dir_all(dir).unwrap();
+        rusqlite::Connection::open(dir.join("state.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                            INSERT INTO meta VALUES ('format', '3');",
+            )
+            .unwrap();
+    }
+    let repair = || lab.test_cmd(&["install", "--repair", "--json"]);
+    let result = repair();
+    assert_eq!(result.code, 0, "{}", result.out);
+    let saved = result.json["preserved"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    for path in saved {
+        let db = std::path::Path::new(path.as_str().unwrap()).join("state.db");
+        let old: String = rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key='format'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(old, "3");
+    }
+    let again = repair();
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert_eq!(again.json["preserved"], serde_json::json!([]));
+    let request = serde_json::json!({
+        "op":"receive", "protocol":1, "name":"test",
+        "main":lab.git(&repo, &["rev-parse", "HEAD"]), "sources":{}
+    });
+    let received = lab.aigit_raw(
+        &repo,
+        &["test", "multi-facts", "--json"],
+        &[],
+        Some(&request.to_string()),
+    );
+    assert_eq!(received.json["ok"], true, "{}", received.out);
+}
+
+#[test]
 fn test_command_does_not_inherit_aigit_dir_or_aigit_exe() {
     let lab = Lab::new("strip-aigit-env");
     let script = "if [ -n \"${AIGIT_DIR+x}\" ] || [ -n \"${AIGIT_EXE+x}\" ]; then \
