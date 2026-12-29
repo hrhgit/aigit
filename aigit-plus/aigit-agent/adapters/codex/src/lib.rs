@@ -6,7 +6,9 @@ mod history;
 mod launch;
 mod lineage;
 mod models;
+mod quota;
 mod recent;
+mod stop;
 mod wake;
 
 use aigit_host_kit::contract::{
@@ -18,6 +20,7 @@ use aigit_host_kit::fields::{
 };
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
+use aigit_host_kit::quota::{Quota, TurnSelector, TurnStop};
 use aigit_host_kit::recent::{MarkerMatch, Said};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -72,6 +75,22 @@ impl Host for Codex {
 
     fn models(&self) -> Result<ModelList, LaunchError> {
         models::list()
+    }
+
+    fn can_quota(&self) -> bool {
+        true
+    }
+
+    fn quota(&self, model: Option<&str>) -> Result<Quota, LaunchError> {
+        Ok(quota::read(model))
+    }
+
+    fn can_stop_reason(&self) -> bool {
+        true
+    }
+
+    fn stop_reason(&self, session: &str, selector: &TurnSelector) -> Result<TurnStop, LaunchError> {
+        Ok(stop::read(session, selector))
     }
 
     fn session_env(&self) -> &'static [&'static str] {

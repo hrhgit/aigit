@@ -52,7 +52,7 @@ fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
         && window.covers(millis(&record["timestamp"]))
 }
 
-fn open(session: &str) -> Result<File, LaunchError> {
+pub(super) fn open(session: &str) -> Result<File, LaunchError> {
     let home = super::history::resolve_home()
         .map_err(|message| LaunchError::new("session_unreadable", message))?;
     let name = format!("-{session}.jsonl");

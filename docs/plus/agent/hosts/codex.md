@@ -6,6 +6,17 @@
 
 `aigit-agent-codex` 负责原生 hook、反向叫醒与全局装卸。它和 Claude Code 共用 [Rust 命令入口](../../../../aigit-plus/aigit-agent/host-kit/src/adapter.rs)，经 [v1 协议](../host-wire.md)向 `aigit-agent` 提交事实。安装及信任步骤见[宿主包](../../../../aigit-plus/aigit-agent/hosts/codex/README.md)。
 
+## 查额度和停止原因
+
+在执行目录运行 `aigit agent quota codex [--model <模型>] --json`。省略模型时读启动配置的默认模型。字段含义见[共用约定](../quota.md)。
+
+- 适配器读取 Codex 的配置、所选 profile 和提供方。直连时在同一目录启动官方 app-server，调用 `account/read` 和 `account/rateLimits/read`，按模型取对应限制，读取窗口和额外额度。无法判断提供方时返回 `unknown`。
+- 提供方指向运行中的本机 Magpie 时，用 curl 只读 `GET /v1/magpie/quotas?kept=1&holds=0`。按模型目录、组成员、停用项、账号选择和允许的模型找到订阅，再用缓存的 `pin` 对应各自窗口。只见中转余额时答 `unknown / balance_only`。缓存保留原读数时间，已过重置点的窗口需要新读数。
+- 组内有确定可用的成员就答 `available`。覆盖不全时标 `complete=false`，其余成员都已用完也只能答 `unknown`。全部确认用完才答 `exhausted`。每个账号取阻塞窗口中最晚的重置时间，再取各账号中最早的一个。百分比分窗口列出。
+- `aigit agent stop-reason codex <会话号> (--turn <回合号> | --start <Unix 秒>) --json` 读取该会话的最终 `task_complete.error.codex_error_info`。用量耗尽、临时限流、连接失败、支出上限和登录失败分别报告。同秒多轮、只有重试、只有文字或单独的 HTTP 429 都答 `unknown`。
+
+2026-12-30 在 Mac 上用临时仓库指定本次构建的程序，实测完整查询命令。一次复测中，订阅 60.6 毫秒，返回可用和四个窗口。默认中转 61.9 毫秒，只有余额。自动组 57.6 毫秒，确认可用、覆盖不全。直连和耗尽用脱敏样例验证。
+
 ## 子 agent 实测事实
 
 1. **身份识别**：子线程的工具 hook 与 `SubagentStop` 带同一 `agent_id`，主线程无此字段。
