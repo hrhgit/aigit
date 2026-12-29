@@ -20,11 +20,11 @@ aigit test status --json
 
 巡检先核对最新报告。主干提交、测试定义和环境一致且没有待处理的失败或通知时，直接结束。两个入口都唤起快检时，后到的一方拿到同一把锁后再读报告和版本记录。同一块、同一提交、同一配置和构建环境沿用原来的 `attempt.id`、日志和判定。普通测试前的快编和按需补查也查这份记录。
 
-直接写成 `cargo check …` 或 `cargo +工具链 check …` 的简单命令用同一份环境计算摘要、查工具版本、记录 `system.inputs` 和运行编译。保留 `PATH`、用户目录、Rust 和 Cargo 的工具链、目标和参数，以及常用的 SDK、C/C++、CMake、pkg-config 和依赖下载设置。启动终端的会话变量、继承的 `RUST_LOG` 和回溯开关等不带入编译。外层目录和 Cargo 用户目录的配置文件变化也会让巡检重查。
+直接写成 `cargo check …` 或 `cargo +工具链 check …` 的简单命令默认继承项目的构建环境。`build.rs`、`env!` 和编译器包装脚本可以直接读取 `PROTOC`、`SQLX_OFFLINE`、`PYO3_PYTHON`、`AIGIT_BUILD_COMMIT`、`AIGIT_BUILD_DIRTY` 和项目自定的变量。快检用同一份环境查工具版本、记录构建信息和运行编译。所有保留的变量都计入快检的 `environment` 摘要，增删变量或改变取值会重新查找匹配的结果。外层目录和 Cargo 用户目录的配置文件变化也会让巡检重查。
 
-项目的 `build.rs` 或编译器包装脚本还要读其他变量时，用 `aigit-test.env` 显式指定，例如 `git config --local --add aigit-test.env BUILD_MODE=ci`。显式值在筛选后覆盖，指定的 `RUST_LOG` 也生效。执行器照常单独设置临时目录、构建目录和测试块信息。
+直接快编先去掉继承的 `RUST_LOG`、回溯开关、终端显示设置和启动会话号等，再用 `aigit-test.env` 覆盖同名变量。例如 `git config --local --add aigit-test.env BUILD_MODE=ci` 让两个入口使用相同的构建模式，显式指定的 `RUST_LOG` 也会传给 Cargo。执行器照常隔离宿主和 Git 上下文，单独设置临时目录、构建目录和测试块信息。
 
-自定义脚本、组合命令和带 `--config`、`--manifest-path`、`--target-dir` 或 `-C` 的命令沿用原有的环境继承与隔离规则。脚本能读到的 `RUST_LOG` 等变量变化时，脚本单独重查。同一轮同时有脚本和直接快编时，最新报告的 `environment` 合并两类环境摘要，各块的版本记录只用本块的摘要。
+自定义脚本、组合命令和带 `--config`、`--manifest-path`、`--target-dir` 或 `-C` 的命令沿用原有的环境继承与隔离规则。脚本能读到的 `RUST_LOG`、`TERM_SESSION_ID` 或 `CLAUDE_SESSION_ID` 变化时，脚本单独重查。执行前已清掉的 `CLAUDE_CODE_SESSION_ID` 和 `CODEX_THREAD_ID` 不影响复用。同一轮同时有脚本和直接快编时，最新报告的 `environment` 合并两类环境摘要，各块的版本记录只用本块的摘要。
 
 ## 按实际基线补查
 
@@ -37,7 +37,7 @@ aigit test fast --commit "$base" --block block:api --json
 
 每次只查一个已配置的快检。全局用 `@all`，命名块用 `block:<名字>`。Rust 调用方可用 `aigit_test::fast::lookup(&repo, commit, block)`。提交须在当前主干历史中。关停或未配置时返回 `fast_disabled`，提交无效时返回 `fast_commit`。成功取到记录时退出码为 0，`ok` 表示查询成功。检查结果看 `check.passed`，超时看 `timed_out`。用 `main`、`definition`、`environment`、`check.block` 和 `check.command` 核对所需版本、配置、环境、范围和命令。
 
-按需查询和后台共用 `test/fast/worker.lock` 与独立检出。先拿锁再查记录，缺失时执行一次，其余请求等待后读取同一份记录。版本记录在 `test/fast/versions/<完整提交号>/<摘要>.json`，内容与查询返回值相同。摘要包含提交、块定义、命令、配置和本机环境。快检使用配置覆盖后的环境变量，包括 `RUSTFLAGS`、`CARGO_BUILD_TARGET` 和 `PATH`，并核对可找到的 Cargo、Rust 和 C/C++ 编译工具的路径、大小与修改时间。环境只保存摘要，排除工作目录、会话编号和执行器重设的临时目录等值。脚本内部自行切换的工具和外部文件变化需要通过配置或环境变量体现。
+按需查询和后台共用 `test/fast/worker.lock` 与独立检出。先拿锁再查记录，缺失时执行一次，其余请求等待后读取同一份记录。版本记录在 `test/fast/versions/<完整提交号>/<摘要>.json`，内容与查询返回值相同。摘要包含提交、块定义、命令、配置和本机环境。快检使用配置覆盖后的环境变量，包括 `RUSTFLAGS`、`CARGO_BUILD_TARGET` 和 `PATH`，并核对可找到的 Cargo、Rust 和 C/C++ 编译工具的路径、大小与修改时间。环境只保存摘要，执行器会重设的临时目录、`CARGO_TARGET_DIR` 等变量的原值不计入摘要。脚本内部自行切换的工具和外部文件变化需要通过配置或环境变量体现。
 
 版本记录保存单次快检的结果、诊断、已编出的 target 列表（`built_targets`）、运行尝试（`attempt`）和实际编译环境 `system`（超时和 `not_run` 不写入缓存）。逐条二分由最新主干的后台流程单独执行，编译条目不做边界复核。历史补查不发修复提醒，`check.culprit` 和 `check.dir` 留空。已确认的逐条归因按 `(版本, 条目)` 另存，主干前进后仍可供后续对照复用。最新主干的 `test/fast/results.json` 保存快检视图，`test/state.db` 的 `failures` 与 `tells` 保存统一的失败条目与待办状态。补查 B 后，C 的最新报告与版本记录仍可读。补查占用检出目录时，主干事件唤起的快检排队等待，拿到锁后读取当时最新的主干。
 
@@ -78,6 +78,7 @@ cargo test -p aigit-test --test all fast::
 - 接收机从 A 快进到 C，补查 B 后再查 B 和 C。实际执行顺序为 C、B，各一次，慢测零次。检查前后对比工作目录文件、暂存内容和最新报告。
 - 两个工作目录并发查同一提交和块，实际执行一次。改变 `RUSTFLAGS`、换块、换命令、改并行数各增加一次，回查原环境命中旧记录，合计五次。
 - Unix 用例用临时的 Cargo 和 Rust 脚本记录实际输入。巡检后再收到落地事件，清掉最新报告仍只留一次编译、一份版本记录和原执行日志。依次改变编译参数、目标、外部 Cargo 配置、显式日志设置和工具链，各增加一次。反过来先落地再巡检，改变日志与终端变量，具名脚本读到两组值，全仓快编只执行一次。
+- 项目变量用例核对 Cargo 收到的工具路径、离线开关、版本标记、自定义变量和显式覆盖值。只改 `PROJECT_SCHEMA` 或 `PROTOC` 各增加一次编译，恢复原值复用原记录。脚本用例分别改变两个 Claude 会话号，只有 `CLAUDE_SESSION_ID` 变化时增加一次执行。
 - 补查中主干前进，原基线和新主干各执行一次。另用真实 Cargo 检查核对旧版本的 `E0308` 诊断。
 - 即使后台已有通过记录且占着锁，`local`、`exec` 和直接编译仍各自执行并返回实际输出与退出状态。后台快检不能替代主动通过，也不触发落地。
 

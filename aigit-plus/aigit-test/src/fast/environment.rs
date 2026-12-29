@@ -80,87 +80,99 @@ impl Inputs {
     }
 }
 
-// Inherited logging and terminal/session settings belong to the launcher.
-// Apply explicit aigit-test.env settings after selection, including RUST_LOG.
-fn cargo_variable(key: &OsStr) -> bool {
-    let Some(name) = key.to_str() else {
-        return false;
-    };
-    let upper = name.to_ascii_uppercase();
-    let name = upper.as_str();
-    match name {
-        "RUST_LOG" | "RUST_BACKTRACE" | "RUST_LIB_BACKTRACE" | "RUSTUP_LOG" | "CARGO_LOG"
-        | "CARGO_TERM_COLOR" | "CARGO_TERM_VERBOSE" | "CARGO_TERM_QUIET" => false,
-        "HOME" | "USERPROFILE" | "HOMEDRIVE" | "HOMEPATH" | "SYSTEMROOT" | "WINDIR"
-        | "COMSPEC" | "PATHEXT" | "APPDATA" | "LOCALAPPDATA" | "PROGRAMFILES"
-        | "PROGRAMFILES(X86)" | "PROGRAMDATA" | "XDG_CONFIG_HOME" | "XDG_CACHE_HOME"
-        | "DEVELOPER_DIR" | "INCLUDE" | "LIB" | "LIBPATH" | "CPATH" | "C_INCLUDE_PATH"
-        | "CPLUS_INCLUDE_PATH" | "LIBRARY_PATH" | "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH"
-        | "LD" | "NM" | "RANLIB" | "STRIP" | "CPPFLAGS" | "MAKE" | "MAKEFLAGS"
-        | "NUM_JOBS" | "SOURCE_DATE_EPOCH" | "BINDGEN_EXTRA_CLANG_ARGS" | "LIBCLANG_PATH"
-        | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "SSL_CERT_DIR"
-        | "SSL_CERT_FILE" => true,
-        _ => {
-            build::is_build_input(name)
-                || ["HOST_", "TARGET_", "OPENSSL_", "DEP_", "VCPKG_", "SCCACHE_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-        }
-    }
-}
+// build.rs and env! can depend on arbitrary names. Strip only known launcher
+// settings from inherited Cargo inputs, before applying aigit-test.env.
+const LAUNCHER_VARS: &[&str] = &[
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    "RUSTUP_LOG",
+    "CARGO_LOG",
+    "CARGO_TERM_COLOR",
+    "CARGO_TERM_VERBOSE",
+    "CARGO_TERM_QUIET",
+    "CARGO_TERM_PROGRESS_WHEN",
+    "CARGO_TERM_PROGRESS_WIDTH",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TERM_SESSION_ID",
+    "COLORTERM",
+    "COLUMNS",
+    "LINES",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "PAGER",
+    "GIT_PAGER",
+    "GH_PAGER",
+    "STARSHIP_SESSION_KEY",
+    "STARSHIP_SHELL",
+    "ZSH_TMUX_AUTOSTART",
+    "ZSH_TMUX_AUTOSTARTED",
+    "AIGIT_INSTALL_ROOT",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_TOOL_CALL_ID",
+    "CODEX_APP_TOOLS_PIPE_PATH",
+    "CODEX_MCP_PARENT_BINDING",
+    "CODEX_MCP_PARENT_PID",
+    "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY",
+    "BROWSER_USE_ACCESS_EXECUTOR_ID",
+    "BROWSER_USE_ACCESS_PIPE_PATH",
+    "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
+];
 
 pub(super) fn fingerprint(config: &Config) -> String {
     digest(config, &effective(config, false), None)
 }
 
 fn effective(config: &Config, cargo: bool) -> BuildEnv {
-    let mut env: BuildEnv = std::env::vars_os()
-        .filter(|(key, _)| !cargo || cargo_variable(key))
-        .collect();
-    for (name, value) in &config.env {
-        env.insert(name.into(), value.into());
-    }
+    // Let Command apply the platform's environment key rules without spawning it.
     let mut child = crate::platform::shell_command("");
-    aigit_plugin_kit::testing::isolate_test_env(&mut child);
-    for (name, value) in child.get_envs() {
-        if value.is_none() {
-            env.remove(name);
+    child.env_clear().envs(std::env::vars_os());
+    if cargo {
+        for name in LAUNCHER_VARS {
+            child.env_remove(name);
         }
     }
-    env
+    for (name, value) in &config.env {
+        child.env(name, value);
+    }
+    aigit_plugin_kit::testing::isolate_test_env(&mut child);
+    // runner, owned and schedule replace or clear these for every fast command.
+    for name in [
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "CARGO_TARGET_DIR",
+        "AIGIT_TEST_COMMIT",
+        "AIGIT_TEST_BLOCK",
+        "AIGIT_TEST_JOBS",
+        "AIGIT_TEST_CLEAN",
+        crate::schedule::PARENT_ENV,
+    ] {
+        child.env_remove(name);
+    }
+    child
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+        .collect()
 }
 
 fn digest(config: &Config, env: &BuildEnv, external: Option<&str>) -> String {
     let mut bytes = Vec::new();
-    push_field(&mut bytes, "build-context-v1");
+    push_field(&mut bytes, "build-context-v2");
     push_field(&mut bytes, &config.environment);
     push_field(&mut bytes, &config.jobs.to_string());
     if let Some(external) = external {
         push_field(&mut bytes, external);
     }
     for (name, value) in env {
-        let key = name.to_string_lossy();
-        // The runner replaces these or they identify the requesting session.
-        if matches!(
-            key.as_ref(),
-            "PWD"
-                | "OLDPWD"
-                | "SHLVL"
-                | "_"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "CARGO_TARGET_DIR"
-                | "AIGIT_TEST_COMMIT"
-                | "AIGIT_TEST_BLOCK"
-                | "AIGIT_TEST_JOBS"
-                | "AIGIT_TEST_CLEAN"
-                | crate::schedule::PARENT_ENV
-                | "CODEX_THREAD_ID"
-                | "CLAUDE_SESSION_ID"
-        ) {
-            continue;
-        }
         for field in [name, value] {
             let raw = field.as_encoded_bytes();
             bytes.extend_from_slice(&(raw.len() as u64).to_be_bytes());

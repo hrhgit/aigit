@@ -219,7 +219,17 @@ esac
 
 #[cfg(unix)]
 fn automatic_round(lab: &mut Lab, event: bool, host: &str, ready: impl Fn() -> bool) {
-    for name in ["RUST_LOG", "TERM_SESSION_ID"] {
+    for name in [
+        "RUST_LOG",
+        "TERM_SESSION_ID",
+        "TERM_PROGRAM",
+        "COLORTERM",
+        "CODEX_SESSION_ID",
+        "CODEX_TOOL_CALL_ID",
+        "CLAUDE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "BUILD_MODE", // Overridden by aigit-test.env.
+    ] {
         lab.env.push((name.into(), host.into()));
     }
     let output = if event {
@@ -299,6 +309,76 @@ fn tick_then_landing_share_the_actual_build_and_attempt() {
     });
     assert_eq!(fs::read_dir(versions).unwrap().count(), 6);
     assert_eq!(fs::read_dir(dir.join("attempts")).unwrap().count(), 6);
+}
+
+#[test]
+#[cfg(unix)]
+fn cargo_inherits_project_inputs_and_reuses_only_matching_runs() {
+    let mut lab = automatic_lab("fast-project-env");
+    lab.write_exec(
+        lab.bin_dir.join("cargo"),
+        r#"#!/bin/sh
+case "$1" in
+  -V) echo "cargo-$PROJECT_SCHEMA" ;;
+  check)
+    echo "$PROTOC:$SQLX_OFFLINE:$PYO3_PYTHON:$AIGIT_BUILD_COMMIT:$AIGIT_BUILD_DIRTY:$PROJECT_SCHEMA:$BUILD_MODE" >> "$HOME/inputs" ;;
+esac
+"#,
+    );
+    for (name, value) in [
+        ("PROTOC", "protoc-a"),
+        ("SQLX_OFFLINE", "true"),
+        ("PYO3_PYTHON", "python3"),
+        ("AIGIT_BUILD_COMMIT", "abc123"),
+        ("AIGIT_BUILD_DIRTY", "0"),
+        ("PROJECT_SCHEMA", "v1"),
+    ] {
+        lab.env.push((name.into(), value.into()));
+    }
+    let commit = lab.main();
+    let current = |lab: &Lab| lookup(lab, &lab.repo(), &commit, "@all", "one");
+    let inputs = lab.root.join("inputs");
+    automatic_round(&mut lab, true, "terminal", || inputs.exists());
+    let first = current(&lab);
+    assert_eq!(first["system"]["cargo"], "cargo-v1");
+    lab.env.push(("PROJECT_SCHEMA".into(), "v2".into()));
+    automatic_round(&mut lab, false, "daemon", || {
+        fs::read_to_string(&inputs).unwrap().contains(":v2:")
+    });
+    let changed = current(&lab);
+    assert_ne!(first["environment"], changed["environment"]);
+    assert_ne!(first["attempt"]["id"], changed["attempt"]["id"]);
+    assert_eq!(changed["system"]["cargo"], "cargo-v2");
+    lab.env.push(("PROJECT_SCHEMA".into(), "v1".into()));
+    assert_eq!(current(&lab), first);
+    lab.env.push(("PROTOC".into(), "protoc-b".into()));
+    assert_ne!(current(&lab)["environment"], first["environment"]);
+    assert_eq!(
+        fs::read_to_string(inputs).unwrap(),
+        "protoc-a:true:python3:abc123:0:v1:explicit\n\
+         protoc-a:true:python3:abc123:0:v2:explicit\n\
+         protoc-b:true:python3:abc123:0:v1:explicit\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn script_reuse_tracks_only_visible_session_variables() {
+    let mut lab = Lab::new("fast-script-session");
+    lab.config(
+        "aigit-test.fastCmd",
+        r#"echo "$CLAUDE_SESSION_ID:${CLAUDE_CODE_SESSION_ID-unset}" >> "$HOME/scripts""#,
+    );
+    let commit = lab.main();
+    let current = |lab: &Lab| lookup(lab, &lab.repo(), &commit, "@all", "one");
+    lab.env.push(("CLAUDE_SESSION_ID".into(), "first".into()));
+    lab.env.push(("CLAUDE_CODE_SESSION_ID".into(), "a".into()));
+    let first = current(&lab);
+    lab.env.push(("CLAUDE_CODE_SESSION_ID".into(), "b".into()));
+    assert_eq!(current(&lab), first);
+    lab.env.push(("CLAUDE_SESSION_ID".into(), "second".into()));
+    assert_ne!(current(&lab)["environment"], first["environment"]);
+    assert_eq!(lab.read(&lab.root, "scripts"), "first:unset\nsecond:unset\n");
 }
 
 #[test]
