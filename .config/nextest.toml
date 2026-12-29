@@ -1,0 +1,8 @@
+nextest-version = { required = "0.9.154" }
+
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
+report-skipped = "ignored"

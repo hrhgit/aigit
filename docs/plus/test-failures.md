@@ -44,14 +44,21 @@ Cargo JSON 输出里出现 `compiler-artifact` 代表对应 `target` 已编出�
 
 命令成功（退出 0）但报告缺失或无用例（测试在该提交尚未存在）时，重跑判定为“好”。
 
-**Nextest 完整配法（Rust 仓库）：**
+**Nextest 和 Windows 编译检查。** 本仓库把两项检查都配成具名块。默认的 `part` 轮次和 `aigit test run --all` 都覆盖这两块。设置来自 `.aigit/config`。在没有仓库共用设置的 Rust 仓库里，可以这样配置。
 
 ```sh
-git config aigit-test.fastCmd 'cargo check --tests --message-format=json'
-git config aigit-test.cmd 'cargo nextest run --profile ci --no-fail-fast'
-git config aigit-test.report 'target/nextest/ci/junit.xml'
-git config aigit-test.rerun "cargo nextest run --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'"
+git config aigit-test.block.nextest.fastCmd 'cargo check --workspace --all-targets --keep-going --message-format=json'
+git config aigit-test.block.nextest.cmd 'cargo-nextest nextest run --workspace --profile ci --no-tests=pass'
+git config aigit-test.block.nextest.report 'target/nextest/ci/junit.xml'
+git config aigit-test.block.nextest.rerun "cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'"
+git config aigit-test.block.windows.cmd 'cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --keep-going --message-format=json'
 ```
+
+把本仓库的 `.config/nextest.toml` 放在 Rust 工作区根目录。它要求 Nextest 0.9.154 或更新的版本，收集所有失败，并在 Cargo 默认构建目录下写出 `target/nextest/ci/junit.xml`。直接调用 `cargo-nextest nextest run`，缺少可执行文件时 shell 返回 `127`，于是 aigit-test 记为“没跑起来”。`--no-tests=pass` 允许在较早提交上重跑一个尚不存在的用例。
+
+要补查某版主干的快速编译，用 `aigit test fast --commit <完整提交号> --block block:nextest`。Windows 块凭 Cargo JSON 判断编译条目，运行机需要 `x86_64-pc-windows-gnu` 目标和对应的 C 编译工具。使用 rustup 的机器可以用 `rustup target add x86_64-pc-windows-gnu` 安装目标。
+
+后台进程找不到 `cargo` 或 `cargo-nextest` 时，通过本机 Git 设置 `aigit-test.env` 补上工具所在的目录。例如 `git config --local --add aigit-test.env "PATH=$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"`。
 
 未配 `rerun` 但配了 `report` 时，二分仍跑整块命令，但只按 JUnit 报告里这一条的结果判定，不受同次运行里其他测试的影响。
 

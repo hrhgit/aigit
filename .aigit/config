@@ -1,8 +1,18 @@
 # 整个仓库共用的设置，落地后各机自动采用，见 docs/plus/settings.md。
 [aigit-test]
-	cmd = cargo test
 	# windows-wsl
 	runner = 762910304361ff1ffbff1b5eb1e432d4
+
+# 两块都检查整个仓库。普通主干检查和 --all 都会跑到两块。
+[aigit-test "block.nextest"]
+	cmd = cargo-nextest nextest run --workspace --profile ci --no-tests=pass
+	report = target/nextest/ci/junit.xml
+	rerun = cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'
+	fastCmd = cargo check --workspace --all-targets --keep-going --message-format=json
+
+[aigit-test "block.windows"]
+	cmd = cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --keep-going --message-format=json
+
 [aigit-setup "dispatch"]
 	enabled = true
 [aigit-setup "issue"]
