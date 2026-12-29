@@ -62,7 +62,16 @@ aigit test status --json
 aigit test run
 ```
 
-后续主干推进，运行机照常自动选块和归因。接收机只读结果，`test run` 通过返回 0，红灯返回 1，尚在等待返回 2。强制重测的 `--fresh`、`--all` 在运行机执行。`aigit test install --runner local` 恢复单机测试，`aigit test uninstall` 同时撤掉测试和事实登记。切换接收来源或退出接收时，撤掉旧来源在本机挂的待办和用例提示。重新接入即使主干没变也按新收到的结论结算。
+后续主干推进，运行机照常自动选块和归因。接收机的 `test run` 通过返回 0，红灯返回 1，尚在等待返回 2。`aigit test install --runner local` 恢复单机测试，`aigit test uninstall` 同时撤掉测试和事实登记。切换接收来源或退出接收时，撤掉旧来源在本机挂的待办和用例提示。重新接入即使主干没变也按新收到的结论结算。
+
+### 在另一台机器上测一次
+
+两机都启用多机现状单并安装 `aigit test` 后，可在本机运行 `aigit test run --on windows-wsl --fresh`。可选 `--all` 跑整套，`--fresh` 跳过测试结果缓存。机器可写名字、机器号或其前缀。命令排队后返回测试号和本次主干提交号。
+
+- `aigit test status <测试号>` 查看最近一次收到的进度、结果和尝试号。`aigit test status --on windows-wsl` 列出安排给该机的测试。
+- `aigit test stop <测试号>` 在发起机请求停止。停止请求随同步到达，收到运行机确认后状态才变成 `stopped`。两端都已保存请求时，重复同步沿用原测试号。进程中断的测试标为 `interrupted`，重新发起会产生新的测试号。
+- 运行机按发起时的提交号和运行机上的测试设置执行。目标机器是当前主干的运行机时，沿用平时的结算和共享。若排到时主干已变化，或目标机器平时只接收测试结论，另开目录测试原提交，结果只回给这次请求。
+- 请求和回执使用 `aigit-multi.fact.test-jobs=v1:both:test`，有独立的 `refs/aigit/facts/test-jobs`。各机分别写发起的请求、停止标记和接到的测试结果。日志字节单独传输。
 
 ### 以后的默认：谁落地谁测，结果共用（未实现）
 
@@ -99,7 +108,7 @@ aigit test run
 
 在运行机执行 `aigit test log <尝试号> --json`，从 `path` 读取 `test/attempts/<尝试号>/output.log`。标准输出和标准错误按写入顺序合在一起，保留原始字节。旁边的 `record.json` 记录本次执行。 `verified: false` 表示还没有完整校验值。
 
-要给接收机看，先在运行机对这一次执行 `aigit test log <尝试号> --publish`，再在接收机执行 `aigit test log <尝试号> --json`。前者向配置的多机远端发布单个 Git 对象，引用为 `refs/aigit/test-logs/<日志 SHA-256>`。后者按已收记录取回，核对长度和校验值后才给出本机路径。远端须允许该引用。日志可能含敏感内容，显式发布后远端会保留。原始日志和逐轮记录没有自动清理期限。
+接收机直接执行 `aigit test log <尝试号> --json`。已发布的日志当次取回，尚未发布的立即发出请求并返回 `log_pending`。运行机收到请求后发布该次日志，接收机自动下载并核对长度和校验值，再执行同一命令可拿到本机路径。运行机也能用 `aigit test log <尝试号> --publish` 主动发布。远端须允许单个日志对象的引用 `refs/aigit/test-logs/<日志 SHA-256>`。原始日志和逐轮记录没有自动清理期限。
 
 验证入口为 `aigit-plus/aigit-test/tests/records.rs` 和 `aigit-pro/aigit-multi/tests/shared_tests.rs`。多机测试在同一台机器上使用独立临时仓库和临时裸远端，实际运行插件和 Git。错环境通过改变标签模拟，迟到和缺项通过重放旧对象及缺项对象模拟。真实编译错误用临时 Rust 项目产生。
 

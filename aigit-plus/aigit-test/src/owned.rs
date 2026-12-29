@@ -38,6 +38,7 @@ pub(crate) fn run(
         }
     };
     let interrupts = platform::Interrupts::install()?;
+    crate::remote::check_stop()?;
     let scratch = scratch_dir(state_dir)?;
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());
@@ -73,6 +74,9 @@ fn wait(
     let started = Instant::now();
     let mut poll = Duration::from_millis(2);
     loop {
+        if crate::remote::cancelled() {
+            return Ok(End::Interrupted(0));
+        }
         if let Some(signal) = interrupts.received() {
             return Ok(End::Interrupted(signal));
         }

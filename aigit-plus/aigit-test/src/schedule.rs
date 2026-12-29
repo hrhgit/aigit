@@ -208,6 +208,7 @@ pub fn enter(
     let mut jobs = jobs;
     let mut lock = lock;
     loop {
+        crate::remote::check_stop()?;
         if let Some(signal) = interrupts.received() {
             return Ok(Admission::Interrupted(signal));
         }

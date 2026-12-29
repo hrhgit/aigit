@@ -31,6 +31,7 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
 }
 
 pub fn tick(repo: &Repo) -> Result<()> {
+    crate::remote::tick(repo)?;
     wake(repo, true)
 }
 
@@ -307,11 +308,29 @@ fn should_wake_worker(
 
 /// Foreground `aigit test run [--all]`: waits for any active worker, tests latest main, returns.
 pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
+    run_requested(repo, opts, None)
+}
+
+pub(crate) fn run_requested(
+    repo: &Repo,
+    opts: RunOpts,
+    mut remote: Option<(&str, &mut Vec<crate::records::Attempt>)>,
+) -> Result<RunReport> {
     let force_all = opts.force_all;
     if let Some(notice) = skip_notice(&Config::load(repo)?, force_all) {
         return skipped_report(repo, notice);
     }
-    let lock = WorkerLock::acquire_blocking(&repo.state_dir)?;
+    let lock = if remote.is_some() {
+        loop {
+            crate::remote::check_stop()?;
+            if let Some(lock) = WorkerLock::try_acquire(&repo.state_dir)? {
+                break lock;
+            }
+            crate::schedule::wait_for_change();
+        }
+    } else {
+        WorkerLock::acquire_blocking(&repo.state_dir)?
+    };
     // Reload config inside `worker.lock` so a run that waited behind another
     // worker never executes stale pre-lock config or prunes newly added blocks.
     let config = Config::load(repo)?;
@@ -325,14 +344,26 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
             "主干 refs/aigit/main 不存在，请先运行 aigit init",
         );
     };
-    if config.receives() {
+    if let Some((commit, attempts)) = remote.as_mut() {
+        crate::remote::check_stop()?;
+        if config.receives() || main != *commit {
+            drop(lock);
+            return crate::remote::isolated(repo, &config, commit, opts, attempts);
+        }
+    } else if config.receives() {
         return crate::shared::report(repo, &config, &main, opts);
     }
     let db = StateDb::open(&repo.state_dir)?;
     cleanup_stale_running(&db, repo)?;
     crate::shared::finish_interrupted(repo, &db, &config)?;
+    let capture = remote
+        .map(|(_, attempts)| crate::shared::sequence(&db).map(|before| (attempts, before)))
+        .transpose()?;
     let res = engine::test_commit(repo, &db, &config, &main, opts);
     db.clear_finished()?;
+    if let Some((attempts, before)) = capture {
+        *attempts = crate::shared::attempts_after(&db, &main, before)?;
+    }
     drop(db);
     drop(lock);
     // Wake the background worker if a newer landing arrived while we held the

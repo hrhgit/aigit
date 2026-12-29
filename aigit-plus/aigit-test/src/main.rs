@@ -2,7 +2,7 @@
 
 use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
-use aigit_test::{REGISTER_POINTS, Result, status, worker};
+use aigit_test::{REGISTER_POINTS, Result, remote, status, worker};
 use clap::{Parser, Subcommand};
 
 use aigit_plugin_kit::Global;
@@ -55,7 +55,20 @@ enum Cmd {
     #[command(about = uninstall_about())]
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
-    Status,
+    Status {
+        /// 查看一项跨机测试的进度、结果和尝试号
+        #[arg(conflicts_with = "on")]
+        id: Option<String>,
+        /// 列出安排在这台机器上的测试
+        #[arg(long)]
+        on: Option<String>,
+    },
+    /// 停止本机发起的跨机测试
+    Stop { id: String },
+    #[command(name = "_remote-tests", hide = true)]
+    RemoteTests,
+    #[command(name = "_remote-logs", hide = true)]
+    RemoteLogs,
     /// 查看本机各仓库的测试，或设置本机同时运行的路数
     Jobs {
         /// 最多同时运行几路测试，0 为不限
@@ -87,8 +100,11 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// 前台立刻测一次最新主干
+    /// 测一次当前主干，指定机器时排队并返回测试号
     Run {
+        /// 在这台机器上测（机器名或机器号）
+        #[arg(long)]
+        on: Option<String>,
         /// 忽略 aigit-test.mode，强制整套跑
         #[arg(long)]
         all: bool,
@@ -164,7 +180,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let job = match &cli.cmd {
         Cmd::Exec { .. } => Some(("exec", None)),
         Cmd::Local { plan: false } => Some(("local", None)),
-        Cmd::Run { .. } => Some(("run", None)),
+        Cmd::Run { on: None, .. } => Some(("run", None)),
         Cmd::FastCheck { commit, .. } => Some(("fast", Some(commit.as_str()))),
         Cmd::Review => Some(("_review", None)),
         Cmd::Judge => Some(("judge", None)),
@@ -268,8 +284,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             return Ok(aigit_test::platform::exit_code(status));
         }
         Cmd::MultiFacts => {
-            let request = serde_json::from_reader(std::io::stdin().lock())?;
-            let reply = aigit_test::shared::receive(&discover()?, request)?;
+            let request: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+            let reply = if request["name"] == "test-jobs" {
+                remote::receive(&discover()?, &request)?
+            } else {
+                aigit_test::shared::receive(&discover()?, request)?
+            };
             (reply.to_string(), reply.to_string(), 0)
         }
         Cmd::Install { .. } | Cmd::Uninstall => {
@@ -300,6 +320,9 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             if aigit_plugin_kit::daemon::register(&repo, aigit_test::NAME, install)? {
                 said["changed"] = serde_json::json!(true);
             }
+            if remote::register(&repo, install)? {
+                said["changed"] = serde_json::json!(true);
+            }
             if install {
                 said["preserved"] = serde_json::json!(preserved);
                 if !preserved.is_empty() {
@@ -328,7 +351,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             }
             (said.to_string(), text, 0)
         }
-        Cmd::Status => {
+        Cmd::Status { id, on } if id.is_some() || on.is_some() => {
+            let (data, text) = remote::status(&discover()?, id.as_deref(), on.as_deref())?;
+            (data.to_string(), text, 0)
+        }
+        Cmd::Stop { id } => {
+            let (data, text) = remote::stop(&discover()?, id)?;
+            (data.to_string(), text, 0)
+        }
+        Cmd::Status { .. } => {
             let repo = discover()?;
             let report = match status::collect(&repo) {
                 Err(e) if e.is_code("format") && cli.global.json => {
@@ -348,14 +379,26 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let text = status::render_text(&report);
             (serde_json::to_string(&report)?, text, 0)
         }
-        Cmd::Run { all, fresh } => {
+        Cmd::Run {
+            on: Some(on),
+            all,
+            fresh,
+        } => {
+            let (data, text) = remote::submit(&discover()?, on, *all, *fresh)?;
+            (data.to_string(), text, 0)
+        }
+        Cmd::Run {
+            on: None,
+            all,
+            fresh,
+        } => {
             let opts = RunOpts {
                 force_all: *all,
                 fresh: *fresh,
                 ..RunOpts::default()
             };
             let report = worker::run_foreground(&discover()?, opts)?;
-            let (text, code) = (render_run_text(&report), run_exit_code(&report));
+            let (text, code) = (render_run_text(&report), report.exit_code());
             (serde_json::to_string(&report)?, text, code)
         }
         Cmd::FastCheck { commit, block } => {
@@ -384,6 +427,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 0,
             )
         }
+        Cmd::RemoteTests => return remote::work(&discover()?).map(|()| 0),
+        Cmd::RemoteLogs => return remote::transfer(&discover()?).map(|()| 0),
         Cmd::Tick => return worker::tick(&discover()?).map(|()| 0),
         Cmd::OnEvent => return worker::handle_on_event(&discover()?).map(|()| 0),
         Cmd::Fast => return aigit_test::fast::run(&discover()?).map(|()| 0),
@@ -393,26 +438,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     Ok(code)
 }
 
-/// `aigit test run`：测试失败时的退出码。
-const EXIT_FAILED: i32 = 1;
 /// `aigit test run`：没测成（没配命令、`mode=off`、超时、命令起不来）时的退出码。
 const EXIT_NOT_TESTED: i32 = 2;
-
-/// 通过 0；有块真失败 1；没测成（跳过，或失败的块全是超时或没跑起来）2。
-fn run_exit_code(r: &RunReport) -> i32 {
-    if r.skipped {
-        return EXIT_NOT_TESTED;
-    }
-    if r.passed {
-        return 0;
-    }
-    let failed: Vec<_> = r.units.iter().filter(|u| u.state != "pass").collect();
-    if !failed.is_empty() && failed.iter().all(|u| u.timed_out || u.not_run) {
-        EXIT_NOT_TESTED
-    } else {
-        EXIT_FAILED
-    }
-}
 
 fn render_run_text(r: &RunReport) -> String {
     if r.skipped {
@@ -472,7 +499,6 @@ fn render_run_text(r: &RunReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::run_exit_code;
     use aigit_test::engine::{RunReport, UnitSummary};
 
     fn report(skipped: bool, passed: bool, units: &[(&str, bool)]) -> RunReport {
@@ -526,7 +552,7 @@ mod tests {
         ];
 
         for (input, expected, case) in cases {
-            assert_eq!(run_exit_code(&input), expected, "{case}");
+            assert_eq!(input.exit_code(), expected, "{case}");
         }
     }
 }

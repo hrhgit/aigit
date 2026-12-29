@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 mod compiler_review;
+mod remote_jobs;
 
 fn install_agent(author: &Machine) {
     static AGENT: OnceLock<PathBuf> = OnceLock::new();
@@ -164,7 +165,20 @@ fn same_commit_retests_keep_both_logs_and_reject_late_or_incomplete_facts() {
     assert!(!c.remote_refs().keys().any(|r| r.contains("test-logs")));
     for (round, bytes) in rounds.iter().zip([b"first\n".as_slice(), b"second\n"]) {
         let id = round["attempts"][0]["id"].as_str().unwrap();
-        call(client, &["test", "log", id], 1);
+        let pending = call(client, &["test", "log", id], 1);
+        assert_eq!(pending["error"], "log_pending", "{pending}");
+        client.run_once_ok();
+        ci.run_once_ok();
+        common::wait_for("日志按需发布并自动下载", || {
+            ci.run_once_ok();
+            client.run_once_ok();
+            client
+                .repo()
+                .join(".git/aigit/test/attempts")
+                .join(id)
+                .join("output.log")
+                .is_file()
+        });
         call(ci, &["test", "log", id, "--publish"], 0);
         let log = call(client, &["test", "log", id], 0);
         assert_eq!(log["verified"], true);

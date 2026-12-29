@@ -69,30 +69,30 @@ fn remote(repo: &Repo) -> Result<String> {
         .ok_or_else(|| Error::new("remote", "没有配置多机远端"))
 }
 
-/// Raw bytes are never put into a daily fact. Only an explicit request on the
-/// runner exports this one blob. Receivers verify the saved fact before use.
+/// Only a requested log is transferred. Verify the saved evidence before use.
 pub fn log(repo: &Repo, id: &str, publish: bool) -> Result<Value> {
     if !valid_id(id) {
         return err("usage", "需要完整的尝试号");
     }
     let config = Config::load(repo)?;
-    if config.receives() && publish {
-        return err("usage", "请在运行机发布日志");
-    }
     let dir = repo.state_dir.join("attempts").join(id);
     let path = dir.join("output.log");
-    let attempt = if config.receives() {
-        rounds(repo, &config, None)?
+    let record = dir.join("record.json");
+    let (attempt, runner): (Attempt, Option<String>) = if record.is_file() {
+        (serde_json::from_slice(&fs::read(record)?)?, None)
+    } else if publish {
+        return err("unknown_attempt", "运行机没有这次测试的记录");
+    } else if let Some((attempt, runner)) = crate::remote::find_attempt(repo, id)? {
+        (attempt, Some(runner))
+    } else if config.receives() {
+        let attempt = rounds(repo, &config, None)?
             .into_iter()
             .flat_map(|r| r.attempts)
             .find(|a| a.id == id)
-            .ok_or_else(|| Error::new("unknown_attempt", "没有收到这次测试的记录"))?
+            .ok_or_else(|| Error::new("unknown_attempt", "没有收到这次测试的记录"))?;
+        (attempt, config.runner)
     } else {
-        let record = dir.join("record.json");
-        if !record.is_file() {
-            return err("unknown_attempt", "本机没有这次测试的记录");
-        }
-        serde_json::from_slice(&fs::read(record)?)?
+        return err("unknown_attempt", "本机没有这次测试的记录");
     };
     let Some(hash) = &attempt.log_sha256 else {
         if publish {
@@ -101,17 +101,18 @@ pub fn log(repo: &Repo, id: &str, publish: bool) -> Result<Value> {
         return Ok(json!({"ok":true, "path":path, "attempt":attempt, "verified":false}));
     };
     let reference = format!("refs/aigit/test-logs/{hash}");
-    if config.receives() && !path.is_file() {
+    if let Some(runner) = runner.filter(|_| !path.is_file()) {
         let remote = remote(repo)?;
         // Fetch the exact object from the advertised ref, without changing
         // the receiver's main or FETCH_HEAD.
-        let object = repo.ok(&["ls-remote", "--refs", "--", &remote, &reference])?;
-        let oid = object.split_whitespace().next().ok_or_else(|| {
-            Error::new(
-                "log_unavailable",
-                "远端没有该份日志，请在运行机执行 aigit test log <尝试号> --publish",
-            )
-        })?;
+        let object = repo.ok(&["ls-remote", "--refs", "--", &remote, &reference]);
+        let Some(oid) = object
+            .as_ref()
+            .ok()
+            .and_then(|s| s.split_whitespace().next())
+        else {
+            return crate::remote::request_log(repo, &runner, id);
+        };
         repo.checked(&[
             "fetch",
             "--no-tags",

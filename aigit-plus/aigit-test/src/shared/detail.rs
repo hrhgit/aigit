@@ -106,15 +106,30 @@ impl Item {
     }
 }
 
-pub(super) fn next(db: &StateDb) -> Result<u64> {
-    let seq = db
+pub(crate) fn sequence(db: &StateDb) -> Result<u64> {
+    Ok(db
         .get_meta("round_sequence")?
         .unwrap_or_default()
         .parse::<u64>()
-        .unwrap_or(0)
-        + 1;
+        .unwrap_or(0))
+}
+
+pub(super) fn next(db: &StateDb) -> Result<u64> {
+    let seq = sequence(db)? + 1;
     db.set_meta("round_sequence", &seq.to_string())?;
     Ok(seq)
+}
+
+/// 只能返回持有本轮工作锁期间写下的测试。若还没建本轮记录就失败，
+/// 不能把同一提交之前的日志误报为本轮执行的结果。
+pub(crate) fn attempts_after(db: &StateDb, commit: &str, before: u64) -> Result<Vec<Attempt>> {
+    let current = sequence(db)?;
+    if current > before
+        && let Some(data) = db.get_meta(&key("self", commit, current))?
+    {
+        return Ok(serde_json::from_str::<Conclusion>(&data)?.attempts);
+    }
+    Ok(Vec::new())
 }
 
 pub(super) fn key(source: &str, commit: &str, seq: u64) -> String {

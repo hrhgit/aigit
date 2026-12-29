@@ -28,6 +28,7 @@ pub mod platform;
 pub mod readset;
 pub mod records;
 pub mod regression;
+pub mod remote;
 pub mod repair;
 pub mod rerun;
 pub mod round_commit;

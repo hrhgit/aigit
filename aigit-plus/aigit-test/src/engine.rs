@@ -52,6 +52,28 @@ pub struct RunReport {
     pub note: Option<String>,
 }
 
+impl RunReport {
+    /// 本机命令和跨机回执都要区分通过、实际失败和没测成。
+    pub fn exit_code(&self) -> i32 {
+        if self.skipped {
+            return 2;
+        }
+        if self.passed {
+            return 0;
+        }
+        let mut failed = self
+            .units
+            .iter()
+            .filter(|unit| unit.state != "pass")
+            .peekable();
+        if failed.peek().is_some() && failed.all(|unit| unit.timed_out || unit.not_run) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
 /// How one test of main goes (`aigit test run`'s options).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunOpts {

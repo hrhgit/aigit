@@ -15,6 +15,7 @@ use crate::{Error, Result, err, evidence};
 pub(crate) use detail::ACTIVE_ROUND;
 pub(crate) use detail::Item;
 pub(crate) use detail::Snapshot;
+pub(crate) use detail::{attempts_after, sequence};
 pub(crate) use gone::Received;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
