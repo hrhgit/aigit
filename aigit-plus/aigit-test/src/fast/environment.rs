@@ -131,10 +131,31 @@ pub(super) fn fingerprint(config: &Config) -> String {
     digest(config, &effective(config, false), None)
 }
 
+// Opt-in for a repository whose editor and login service have different
+// environments. Project-specific inputs can still be supplied by config.env.
+fn build_variable(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let name = name.to_ascii_uppercase();
+    build::is_build_input(&name)
+        || name.starts_with("AIGIT_BUILD_")
+        || matches!(
+            name.as_str(),
+            "HOME" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA" | "SYSTEMROOT" | "WINDIR"
+                | "COMSPEC" | "PATHEXT" | "INCLUDE" | "LIB" | "LIBPATH" | "DEVELOPER_DIR"
+                | "SSH_AUTH_SOCK" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY"
+                | "SSL_CERT_DIR" | "SSL_CERT_FILE"
+        )
+}
+
 fn effective(config: &Config, cargo: bool) -> BuildEnv {
     // Let Command apply the platform's environment key rules without spawning it.
     let mut child = crate::platform::shell_command("");
-    child.env_clear().envs(std::env::vars_os());
+    let isolated = cargo && config.isolate_fast_cargo;
+    child.env_clear().envs(
+        std::env::vars_os().filter(|(name, _)| !isolated || build_variable(name)),
+    );
     if cargo {
         for name in LAUNCHER_VARS {
             child.env_remove(name);

@@ -24,6 +24,8 @@ aigit test status --json
 
 直接快编先去掉继承的 `RUST_LOG`、回溯开关、终端显示设置和启动会话号等，再用 `aigit-test.env` 覆盖同名变量。例如 `git config --local --add aigit-test.env BUILD_MODE=ci` 让两个入口使用相同的构建模式，显式指定的 `RUST_LOG` 也会传给 Cargo。执行器照常隔离宿主和 Git 上下文，单独设置临时目录、构建目录和测试块信息。
 
+若编辑器和系统服务还带着大量不同的环境变量，可在该仓库用 `git config --local aigit-test.isolateFastCargo true`。直接 Cargo 快检只继承构建诊断识别的工具链变量（含 `PATH`、`RUSTFLAGS`、`CARGO_*`、编译器和 SDK 设置）、`AIGIT_BUILD_*`、用户目录、平台运行库和网络连接所需设置。用 `aigit-test.env` 固定两个入口的工具搜索路径及项目额外需要的变量。上述实际输入变化仍会重查。设回 `false` 恢复默认继承。
+
 自定义脚本、组合命令和带 `--config`、`--manifest-path`、`--target-dir` 或 `-C` 的命令沿用原有的环境继承与隔离规则。脚本能读到的 `RUST_LOG`、`TERM_SESSION_ID` 或 `CLAUDE_SESSION_ID` 变化时，脚本单独重查。执行前已清掉的 `CLAUDE_CODE_SESSION_ID` 和 `CODEX_THREAD_ID` 不影响复用。同一轮同时有脚本和直接快编时，最新报告的 `environment` 合并两类环境摘要，各块的版本记录只用本块的摘要。
 
 ## 按实际基线补查

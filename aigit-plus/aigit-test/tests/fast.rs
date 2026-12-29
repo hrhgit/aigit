@@ -363,6 +363,33 @@ esac
 
 #[test]
 #[cfg(unix)]
+fn isolated_cargo_check_uses_the_same_inputs_from_the_service_and_the_editor() {
+    let mut lab = automatic_lab("fast-stable-environment");
+    lab.config("aigit-test.isolateFastCargo", "true");
+    let dir = lab.test_state_dir().join("fast");
+    let latest = dir.join("results.json");
+    lab.env.push(("XPC_SERVICE_NAME".into(), "daemon".into()));
+    automatic_round(&mut lab, false, "daemon", || latest.exists());
+    let original = lab.test_status()["fast"].clone();
+    fs::remove_file(&latest).unwrap();
+    lab.env.push(("XPC_SERVICE_NAME".into(), "editor".into()));
+    lab.env.push(("EDITOR_SESSION".into(), "private".into()));
+    automatic_round(&mut lab, true, "editor", || latest.exists());
+    assert_eq!(lab.test_status()["fast"], original);
+    assert_eq!(fs::read_dir(dir.join("attempts")).unwrap().count(), 1);
+    let checks = lab.root.join("checks");
+    lab.env.push(("RUSTFLAGS".into(), "two".into()));
+    automatic_round(&mut lab, false, "daemon", || {
+        fs::read_to_string(&checks).unwrap().contains(":two:")
+    });
+    assert_eq!(
+        fs::read_to_string(checks).unwrap(),
+        "unset:unset:one:target-a:explicit\nunset:unset:two:target-a:explicit\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn script_reuse_tracks_only_visible_session_variables() {
     let mut lab = Lab::new("fast-script-session");
     lab.config(

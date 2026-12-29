@@ -67,6 +67,12 @@ pub fn all() -> Vec<Setting> {
         machine(Kind::Text, "fixer", "自动修复的宿主，可附模型和思考强度"),
         machine(Kind::Text, "dir", "在哪个目录里测"),
         machine(Kind::List, "env", "测试时带上的环境变量，写成 名字=值"),
+        machine(
+            Kind::Switch,
+            "isolateFastCargo",
+            "直接 Cargo 快检只继承工具链、系统必需项和本机指定的变量",
+        )
+        .default("false"),
         machine(Kind::Switch, "readSet", "记录测试读了哪些文件").default("true"),
         machine(Kind::Number, "readSetRefreshDays", "几天重新记录一次").default("7"),
         machine(Kind::Number, "readSetRefreshRuns", "几轮重新记录一次").default("50"),

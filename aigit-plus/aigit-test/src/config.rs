@@ -55,6 +55,7 @@ pub struct Config {
     pub(crate) fast_commands: BTreeMap<String, String>,
     pub(crate) global_fast_blocks: BTreeSet<String>,
     pub(crate) share_fast: bool,
+    pub(crate) isolate_fast_cargo: bool,
     pub(crate) fingerprint: String,
     pub(crate) comparison_config: String,
     pub mode: Mode,
@@ -155,6 +156,7 @@ impl Config {
             global_fast_blocks: BTreeSet::new(),
             fast_commands: BTreeMap::new(),
             share_fast: false,
+            isolate_fast_cargo: false,
             fingerprint: aigit_plugin_kit::diagnostics::fingerprint(&fields)?,
             comparison_config: aigit_plugin_kit::diagnostics::fingerprint(
                 &fields
@@ -228,6 +230,9 @@ impl Config {
                 }
                 "aigit-test.sharefast" => {
                     config.share_fast = parse_bool("aigit-test.shareFast", val)?
+                }
+                "aigit-test.isolatefastcargo" => {
+                    config.isolate_fast_cargo = parse_bool("aigit-test.isolateFastCargo", val)?
                 }
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.runner" => config.runner = crate::shared::parse_runner(val)?,

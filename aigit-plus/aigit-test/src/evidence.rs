@@ -388,6 +388,7 @@ mod tests {
             global_fast_blocks: BTreeSet::new(),
             fast_commands: BTreeMap::new(),
             share_fast: false,
+            isolate_fast_cargo: false,
             fingerprint: String::new(),
             comparison_config: String::new(),
             runner: None,
