@@ -23,6 +23,8 @@
 ## 页面上有什么
 
 - **多机同步。** 从本机的 `aigit multi status` 读取共有主干和各机器的位置。现状单里仍活跃的机器即使没有工作目录也会列出，显示最近更新时间、滞后和过期情况。测试区显示配置的运行机、环境与等待原因。见 [共用测试](../multi/facts.md)。
+- **各机派工。** 打开总览或点“刷新”时读取各机的派工状态、忙闲、可用 agent、系统、版本和更新时间。发卡先选机器，再按这台机器提供的名单选 agent、模型和思考强度。每台机器单独记住上次的选择。派工明确关闭的机器不能选，未知时显示未知，交给命令核对。
+- **任务卡。** 每张卡只列一次。点“进度”读完整改动、落地、待落地、请求、回复、日志和最近操作。详细信息还没传齐时保留已收到的内容和提示。卡片变化时重读正在看的进度，也能手动刷新。未关闭的卡可以补话、换机器、停止或继续。
 - **谁在改什么。** 按机器、目录列出：谁（名字三段，见 `../core/names.md`）、在改哪些文件、闲着、忙着还是卡住了。
 - **会撞的地方。** 改动之间、改动和主干之间的冲突，交叉检查挑出来的会坏的调用。
 - **主干。** 排着的条目、最近的落地和结果；主干的测试好没好，坏了是哪次落地、谁在修。
@@ -94,7 +96,11 @@
 | `GET /overview` | 总览页面（HTML、CSS、JS 手写，`include_str!` 编进程序） |
 | `GET /api/state` | 现在的总览，JSON |
 | `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`work`（工作记录变了）、`gap` |
-| `GET /api/models` | `aigit agent models` 的回答，发任务卡的表单打开时问 |
+| `GET /api/models` | 本机的 `aigit agent models --json` |
+| `GET /api/models?all=1` | `aigit agent models --all-machines --json` 的 `machines` |
+| `GET /api/models?on=<机器>` | `aigit agent models --on <机器> --json`，切换目标时重新读取 |
+| `GET /api/card?id=<卡号>` | `aigit card show <卡号> --full --log --recent --json` |
+| `GET /api/sessions` | 打开远端留言框时只读 `aigit message sessions --json` |
 | `GET /api/health` | `pid`、`seq`、`clients` |
 | `POST /api/stop` | 优雅退出（停掉监听线程和拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
 | `POST /api/do` | 动手，见“第二版怎么做的” |
@@ -106,7 +112,7 @@
 - `machines`：每台机器 `machine`（机器号，本机直接从中心 `{"op":"main"}` 的 `machine` 拿，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分，未知机器改动始终 `local: false`。
 - 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
 - `state`：`busy`、`idle`、`stuck`（按现状：有报警、和主干冲突或有未完成的要办话 `todo: true`；`agent.blocked` 只是历史累计次数，不把健康目录标成 `stuck`，页面上只作统计提示）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲来自 Agent 状态摘要的 `idle` 字段（有时间戳为 `idle`，否则为 `busy`）。
-- `cards`：本机发出和接手的派工卡，还没结束的和一天内结束的，取自 `aigit card status` 的 `sent`。没装 `aigit-card` 是 `null`。
+- `cards`：各机的派工卡，取自 `aigit card status --all-machines --json` 的 `sent`。读不到时是 `null`。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中（`other` 为 `null` 时 `b` 是 `null`，已关闭改动优先从主干落地补全标题与三段名字），没装是 `null`。
 - `main`：`commit`、`queue`（排着的条目）、`landings`（主干最近几步的提交：按第一父提交线的步排先后，同一步里由合并提交带进来的侧边提交跟在那一步下面，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`flaky`、`unknown`，`failures` 读 `culprit` 对象生成 `culprit_landing`（含 `external`）对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`；仅 `flaky` 不触发 `tests_failing` 决策），没装退回主干提交上 `tests: pass|fail|flaky` 的说明，都没有是 `null`。
 - `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 等带 `dirs` 的插件收完每个目录下面的条目后，仍保留顶层不带 `dir` 的仓库级报警（如 `corrupt_state`），不重复收目录级汇总。坏了的落地前检查取自 `aigit queue ls` 的 `alarms`，`kind` 是 `hook_infra`，`plugin` 是检查程序名。
@@ -133,10 +139,15 @@
 | `revert` | `landing`（主干上的落地提交） | `aigit revert <提交> --no-wait` |
 | `tell` | `dir`、`text`，`todo`（默认 true）、`paths` | `aigit -C <目录> agent tell --key web-<毫秒> [--todo] [--path=…] --text=aigit-web：<话>` |
 | `card` | `goal`、`to`、`model`、`effort`，可选 `done_when`、`bounds`、`files`、`on` | `aigit card new --by=web --goal=… --to=…`，见[派工](dispatch.md) |
+| `card-stop`、`card-continue` | `card`，继续时可选 `say` | `aigit card stop <卡号>`、`aigit card continue <卡号> [--say=…]` |
+| `card-say` | `card`、`text` | `aigit card say <卡号> --text <正文>` |
+| `card-move` | `card`、`on` | `aigit card move <卡号> --on <机器>` |
+| `message` | `on`、`to`、`text`，可选 `path`、`todo` | `aigit message send <机器> <正文> --to-agent <宿主>/<会话号> [--path <文件>] [--todo] --json` |
 
 - 落地不跑 `aigit land`：它先在那个目录里 `sync`，会动 agent 正在用的文件，也够不着别的机器上的目录。发的是 `aigit land` 发的同一个 `enqueue`，说明留空（用改动的标题），所以主干上的结果一样；落的是页面上看到的那一版，目录里还没记下的修改不算。那个目录之后照常跟主干。
 - 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿发一次 `{"protocol":2,"op":"queue","entry":<号>}`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。
 - 挂话只挂本机 `aigit dirs` 列出的目录，别的机器上的目录显式拒绝。每句话一个新键，不顶掉之前挂的。没装 `aigit-agent` 时命令失败，原因照样给页面。
+- 远端留言从“各机派工”或远端目录打开。按机器选已有会话，文件栏填一个仓库内路径，保留路径中的空格。勾选“要它办的事”才传 `--todo`。投递情况看命令的回答。
 - 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的条目最后的样子）、`pending`、`error`、`message`。落了、主干已有、检查程序说要等算成；被拒是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的；若报错提到“没有找到程序”且尚未说明，附带一句提示配 `git config --add aigit.pluginPath <目录>`（立即生效、不用重启服务）。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
 - 做完马上叫拿数据的线程重看一遍，不等事件。
 

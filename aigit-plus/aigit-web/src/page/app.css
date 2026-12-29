@@ -24,6 +24,9 @@ b{font-weight:600}
 .files{font-size:12px;color:var(--soft);overflow-wrap:anywhere}.files code{margin-inline-end:10px;color:var(--mid)}
 .acts{display:flex;gap:12px;white-space:nowrap}
 .act{font-size:13px;color:var(--soft)}.act:hover{color:var(--ink);text-decoration:underline;text-underline-offset:4px}
+.card-actions{display:flex;flex-wrap:wrap;gap:4px 14px;margin:4px 0}
+#progress{width:min(720px,calc(100% - 32px));overflow-wrap:anywhere}
+#progress .text{white-space:pre-wrap;font-size:13px}
 @media(hover:hover){.acts{opacity:0;transition:opacity .12s}:hover>.acts,:focus-within>.acts{opacity:1}}
 details.rest summary{cursor:pointer;padding:8px 0;font-size:13px;color:var(--soft)}details.rest summary:hover{color:var(--ink)}
 .ev{display:grid;grid-template-columns:64px 72px minmax(0,1fr);gap:0 8px;padding:5px 0;font-size:13px;overflow-wrap:anywhere}.ev.fresh{animation:flash 1.4s ease-out}

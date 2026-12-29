@@ -94,18 +94,13 @@ impl Source {
         aigit_json(&self.cwd, args, self.timeout)
     }
 
-    /// 各宿主能用的模型和思考强度，发任务卡的表单打开时才问。
-    pub fn models(&self) -> Value {
-        self.ask(&["agent", "models"])
-    }
-
     /// 主干上记着的问题和还没记的候选（`aigit-issue`）。
     pub fn issues(&self) -> Value {
         self.ask(&["issue", "list", "--all", "--main"])
     }
 
     /// 插件的回答原样给页面；没答成的也说成 `ok: false`。
-    fn ask(&self, args: &[&str]) -> Value {
+    pub(crate) fn ask(&self, args: &[&str]) -> Value {
         match run_aigit(&self.cwd, args, None, self.timeout) {
             Ok(ran) if ran.value.is_object() => ran.value,
             Ok(ran) => json!({"ok": false, "message": ran.message()}),
@@ -375,6 +370,7 @@ impl Source {
         }
         let status = match name {
             "agent" => self.json(&["agent", "status", "--summary"]),
+            "card" => self.json(&["card", "status", "--all-machines"]),
             _ => self.json(&[name, "status"]),
         };
         match status {

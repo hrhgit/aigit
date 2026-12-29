@@ -61,7 +61,7 @@ pub fn run_aigit(
     timeout: Duration,
 ) -> Result<Ran, String> {
     let mut cmd = aigit_command(cwd);
-    if matches!(args, [_, "status"]) {
+    if matches!(args, [_, "status"] | ["card", "status", "--all-machines"]) {
         cmd.env("AIGIT_IN_PLUGIN_STATUS", "1");
     }
     cmd.args(args).arg("--json");

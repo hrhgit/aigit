@@ -9,8 +9,7 @@ let busy = false;
 // 每种动手：确认框的标题、说明、按钮字，和要发的请求。`ds` 是按钮上的 data-*。
 const PLANS = {
   card: () => {
-    const last = JSON.parse(localStorage.getItem("aigit-card") || "{}");
-    const others = (state?.machines || []).filter((m) => !m.local && m.machine && m.name);
+
     const field = (id, label, value = "") => `<p><label>${label}<input type="text" id="card-${id}" value="${esc(value)}"></label></p>`;
     return {
       title: "发任务卡",
@@ -19,29 +18,60 @@ const PLANS = {
         ${field("done_when", "怎样算做完（可不填）")}
         <p><label>边界，不能越过的，一行一条（可不填）<textarea id="card-bounds" rows="2"></textarea></label></p>
         ${field("files", "预计改的文件，空格隔开（可不填）")}
+        ${machinePicker()}
         ${pick("to", "哪家 agent")}${pick("model", "模型")}${pick("effort", "思考强度")}
-        <p class="muted" id="card-models">正在问各家有哪些模型…</p>
-        ${others.length ? `<p><label>在哪台机器上做 <select id="card-on"><option value="">本机</option>${others.map((m) => `<option value="${esc(m.machine)}">${esc(m.name)}</option>`).join("")}</select></label></p>` : ""}`,
+        <p class="muted" id="card-models" role="status"></p>`,
       ok: "发出",
-      ready: () => choices(last),
+      ready: choices,
       req: () => {
         const get = (id) => $("card-" + id)?.value.trim() || "";
         const req = { op: "card", bounds: get("bounds").split("\n").filter((b) => b.trim()), files: get("files").split(/\s+/).filter(Boolean) };
         for (const id of ["goal", "done_when", "to", "model", "effort", "on"]) if (get(id)) req[id] = get(id) === OTHER ? get(id + "-own") : get(id);
-        localStorage.setItem("aigit-card", JSON.stringify({ to: req.to, model: req.model, effort: req.effort }));
+        localStorage.setItem(preferenceKey(req.on), JSON.stringify({ to: req.to, model: req.model, effort: req.effort }));
         return req;
       },
     };
   },
+  "card-say": (ds) => ({
+    title: "给任务卡补话",
+    body: `<p>「${esc(ds.goal)}」 · ${esc(ds.place)}</p>
+      <label>补充的话<textarea id="card-say" rows="4" required></textarea></label>`,
+    ok: "发出",
+    req: () => ({ op: "card-say", card: ds.card, text: $("card-say").value }),
+  }),
+  "card-move": (ds) => ({
+    title: "换机器",
+    body: `<p>「${esc(ds.goal)}」 · 当前在 ${esc(ds.place)}</p>
+      ${machinePicker(ds.machine)}<p class="muted" id="card-models" role="status"></p>`,
+    ok: "换过去",
+    ready: () => moveChoices(ds),
+    req: () => ({ op: "card-move", card: ds.card, on: $("card-on").value }),
+  }),
+  message: (ds) => ({
+    title: "给远端会话留言",
+    body: `<p><label>机器 <select id="message-on"></select></label></p>
+      <p><label>接收会话 <select id="message-to" required></select></label></p>
+      <p class="muted" id="message-note" role="status"></p>
+      <p><label>仓库内的文件（可不填）<input id="message-path" type="text" value="${esc(ds.path)}"></label></p>
+      <p><label>留言<textarea id="message-text" rows="4" required></textarea></label></p>
+      <p><label><input type="checkbox" id="message-todo" checked> 要它办的事</label></p>`,
+    ok: "发出",
+    ready: () => sessionChoices(ds),
+    req: () => ({
+      op: "message", on: $("message-on").value, to: $("message-to").value,
+      text: $("message-text").value, path: $("message-path").value.trim() || undefined,
+      todo: $("message-todo").checked,
+    }),
+  }),
   "card-stop": (ds) => ({
     title: "停下这张卡",
-    body: `<p>停下「${esc(ds.goal)}」。正在做的 agent 会被结束，改动和会话都留着，之后可以继续（<code>aigit card stop ${esc(short(ds.card))}</code>）。</p>`,
+    body: `<p>停下「${esc(ds.goal)}」 · ${esc(ds.place)}。正在做的 agent 会被结束，改动和会话都留着，之后可以继续（<code>aigit card stop ${esc(short(ds.card))}</code>）。</p>`,
     ok: "停下",
     req: () => ({ op: "card-stop", card: ds.card }),
   }),
   "card-continue": (ds) => ({
     title: "继续这张卡",
-    body: `<p>「${esc(ds.goal)}」在原来的会话里接着做（<code>aigit card continue ${esc(short(ds.card))}</code>）。</p>
+    body: `<p>「${esc(ds.goal)}」 · ${esc(ds.place)}，在原来的会话里接着做（<code>aigit card continue ${esc(short(ds.card))}</code>）。</p>
       <p><label>补充告诉它的话（可不填）<textarea id="card-say" rows="3"></textarea></label></p>`,
     ok: "继续",
     req: () => ({ op: "card-continue", card: ds.card, say: $("card-say").value }),
@@ -107,32 +137,11 @@ function fill(id, values, own, want, change) {
   const options = values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`);
   if (own) options.push(`<option>${OTHER}</option>`);
   select.innerHTML = options.join("");
+  input.value = "";
   if (values.includes(want)) select.value = want;
   else if (own && (want || !values.length)) { select.value = OTHER; input.value = want || ""; }
   select.onchange = () => { input.hidden = select.value !== OTHER; change?.(select.value); };
   select.onchange();
-}
-
-async function choices(last) {
-  fill("to", [], true, last.to);
-  fill("model", [], true, last.model);
-  fill("effort", [], true, last.effort);
-  const got = await fetch("/api/models").then((r) => r.json()).catch((e) => ({ message: String(e) }));
-  const note = $("card-models");
-  if (!note) return;
-  const hosts = got.hosts || [];
-  note.textContent = hosts.length ? "" : `没能列出模型，请手填：${got.message || "原因未知"}`;
-  if (!hosts.length) return;
-  fill("to", hosts.map((h) => h.agent), true, last.to, (to) => {
-    const host = hosts.find((h) => h.agent === to);
-    const models = host?.models || [];
-    const keep = to === last.to ? last : {};
-    note.textContent = host && !host.ok ? `没能列出 ${to} 的模型，请手填：${host.message}` : "";
-    fill("model", models.map((m) => m.model), !host?.complete, keep.model, (name) => {
-      const efforts = models.find((m) => m.model === name)?.efforts || [];
-      fill("effort", efforts, !efforts.length, efforts.includes(last.effort) ? last.effort : keep.effort);
-    });
-  });
 }
 
 function ask(plan) {
@@ -175,6 +184,7 @@ async function act(name, ds) {
   busy = false;
   document.body.classList.remove("acting");
   renderActs();
+  if (row.out.ok && req.op.startsWith("card")) refreshProgress(req.card);
 }
 
 function renderActs() {

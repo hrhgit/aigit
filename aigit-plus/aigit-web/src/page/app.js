@@ -109,6 +109,9 @@ function actButtons(m, d, withAgent) {
   if (m.local && withAgent && d.dir && d.gone !== true) {
     b.push(`<button class="act" data-act="tell" data-dir="${esc(d.dir)}">挂一句话</button>`);
   }
+  if (!m.local && m.machine && d.gone !== true) {
+    b.push(`<button class="act" data-act="message" data-machine="${esc(m.machine)}">远端留言</button>`);
+  }
   return b.length ? `<div class="acts">${b.join("")}</div>` : "";
 }
 
@@ -255,21 +258,31 @@ const CARD_STATE = {
 };
 
 function renderCards() {
+  if (!Array.isArray(state.cards)) return NO_DATA;
   const cards = state.cards || [];
   const running = state.dispatch_running && new Set(state.dispatch_running.map((job) => job.id));
-  const place = (id) => (state.machines || []).find((m) => m.machine === id)?.name || short(id);
+
   return cards.map((c) => {
     const [text, kind] = CARD_STATE[c.reason || c.state] || [c.state, ""];
-    const goal = c.goal.trim().split("\n")[0];
-    const act = c.machine || c.state === "closed" ? "" : c.state === "paused" ? ["card-continue", "继续"] : ["card-stop", "停止"];
+    const goal = (c.goal || "").trim().split("\n")[0];
+    const machine = c.on || c.machine || localMachine();
+    const place = machineName(machine);
+    const attrs = `data-card="${esc(c.id)}" data-goal="${esc(goal)}" data-place="${esc(place)}" data-machine="${esc(machine)}"`;
+    const button = (op, label) => `<button class="act" data-act="${op}" ${attrs}>${label}</button>`;
+    const active = c.state !== "closed";
+    const actions = [`<button class="act" data-progress="${esc(c.id)}">进度</button>`];
+    if (active) {
+      actions.push(button("card-say", "补话"), button("card-move", "换机器"));
+      actions.push(c.state === "paused" ? button("card-continue", "继续") : button("card-stop", "停止"));
+    }
     const meta = [
-      [c.to, c.model, c.effort].filter(Boolean).join(" "), c.on && place(c.on),
-      running && !c.on && c.state !== "closed" && (running.has(c.id) ? "派工进程在运行" : "派工进程未运行"),
+      [c.to, c.model, c.effort].filter(Boolean).join(" "), place, c.agent,
+      running && machine === localMachine() && c.state !== "closed" && (running.has(c.id) ? "派工进程在运行" : "派工进程未运行"),
       c.confirmed == null ? "" : c.confirmed ? "对方已确认" : "待对方确认",
       c.waiting_for?.length && "等 " + c.waiting_for.join("、"),
       ago(c.end || c.start), short(c.id),
     ].filter(Boolean).join(" · ");
-    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(goal)}</b>${act && ` <button class="act" data-act="${act[0]}" data-card="${esc(c.id)}" data-goal="${esc(goal)}">${act[1]}</button>`}
+    return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(goal)}</b><div class="card-actions">${actions.join("")}</div>
       <div class="muted">${esc(meta)}</div>${c.result ? `<div class="text">${esc(c.result)}</div>` : ""}</div>`;
   }).join("") || NONE("这一天没有派出去的卡");
 }
@@ -294,6 +307,7 @@ function render() {
   headline();
   $("sec-cards").hidden = !installed("card");
   $("cards").innerHTML = renderCards();
+  refreshProgress();
   $("who").innerHTML = renderWho();
   $("conflicts").innerHTML = renderConflicts();
   $("main").innerHTML = renderMain();

@@ -13,7 +13,11 @@ use std::time::Duration;
 const INDEX: &str = include_str!("page/overview.html");
 static CSS: LazyLock<String> = LazyLock::new(|| [BASE_CSS, include_str!("page/app.css")].concat());
 const JS: &str = include_str!("page/app.js");
-const ACT_JS: &str = include_str!("page/act.js");
+const ACT_JS: &str = concat!(
+    include_str!("page/act.js"),
+    "\n",
+    include_str!("page/machines.js")
+);
 const ISSUES: &str = include_str!("page/issues.html");
 const ISSUES_JS: &str = include_str!("page/issues.js");
 
@@ -139,9 +143,36 @@ pub(crate) fn handle(
             JS.as_bytes(),
         ),
         ("GET", "/api/state") => http::respond(&mut stream, 200, json_type, hub.state().as_bytes()),
-        ("GET", "/api/models") => {
-            let body = hub.source().models().to_string();
-            http::respond(&mut stream, 200, json_type, body.as_bytes())
+        ("GET", "/api/models" | "/api/card" | "/api/sessions") => {
+            let args = match (
+                req.path.as_str(),
+                req.param("on"),
+                req.param("all"),
+                req.param("id"),
+            ) {
+                ("/api/models", None, None, _) => Some(vec!["agent", "models"]),
+                ("/api/models", None, Some("1"), _) => {
+                    Some(vec!["agent", "models", "--all-machines"])
+                }
+                ("/api/models", Some(on), None, _)
+                    if !on.trim().is_empty() && !on.starts_with('-') =>
+                {
+                    Some(vec!["agent", "models", "--on", on])
+                }
+                ("/api/card", _, _, Some(id)) if act::valid_id(id) => {
+                    Some(vec!["card", "show", id, "--full", "--log", "--recent"])
+                }
+                ("/api/sessions", ..) => Some(vec!["message", "sessions"]),
+                _ => None,
+            };
+            let (code, body) = match args {
+                Some(args) => (200, hub.source().ask(&args)),
+                None => (
+                    400,
+                    json!({"ok":false,"error":"usage","message":"请核对机器或卡号"}),
+                ),
+            };
+            http::respond(&mut stream, code, json_type, body.to_string().as_bytes())
         }
         ("GET", "/api/health") => {
             let (seq, clients) = hub.health();
@@ -171,7 +202,8 @@ pub(crate) fn handle(
             _,
             "/" | "/work.css" | "/work.js" | "/api/work" | "/api/turn" | "/overview" | "/app.css"
             | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream" | "/api/do"
-            | "/api/models" | "/issues" | "/issues.js" | "/api/issues",
+            | "/api/models" | "/api/card" | "/api/sessions" | "/issues" | "/issues.js"
+            | "/api/issues",
         ) => http::respond(
             &mut stream,
             405,

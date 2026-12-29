@@ -553,3 +553,61 @@ fn a_card_from_the_page_goes_through_the_card_command() {
         assert_eq!(act(addr, &token, &req).1["command"], command);
     }
 }
+
+#[test]
+fn remote_cards_models_and_file_messages_use_the_selected_machine() {
+    let lab = Lab::new("remote-web");
+    let script = r#"#!/bin/sh
+case "$*" in
+  'status --json') echo '{"ok":true,"installed":true,"sent":[]}' ;;
+  'status --all-machines --json') echo '{"ok":true,"installed":true,"sent":[{"id":"c81f03aa","on":"box2","goal":"检查","state":"active"}]}' ;;
+  'models --all-machines --json') echo '{"ok":true,"machines":[{"machine":"box2","name":"远端","dispatch":true,"hosts":[{"agent":"demo"}]}]}' ;;
+  'models --on box2 --json') echo '{"ok":true,"dispatch":true,"hosts":[{"agent":"demo","models":[{"model":"m","efforts":["high"]}]}]}' ;;
+  'sessions --json') echo '{"ok":true,"sessions":[{"machine":"box2","to_agent":"demo/s1"}]}' ;;
+  'show c81f03aa --full --log --recent --json') echo '{"ok":true,"card":{"actual":["f.txt"],"details_pending":true,"log_text":"正在做"}}' ;;
+  'say c81f03aa --text 继续检查 --json'|'move c81f03aa --on box3 --json'|'send box2 请看 --to-agent demo/s1 --path src/a b.rs --todo --json')
+    echo '{"ok":true}' ;;
+  *) echo '{"ok":false,"error":"unexpected"}'; exit 1 ;;
+esac
+"#;
+    for name in ["agent", "card", "message"] {
+        let path = lab.bin_dir.join(format!("aigit-{name}"));
+        lab.write_exec(&path, script);
+        lab.config(&format!("aigit.{name}.program"), path.to_str().unwrap());
+    }
+    lab.aigit(&lab.repo(), &["plugin", "add", "card", "--status"]);
+    let addr = lab.start();
+    let token = page_token(addr);
+    aigit_plugin_kit::testing::wait_for("远端卡", || {
+        get_json(addr, "/api/state")["cards"][0]["on"] == "box2"
+    });
+    let models = get_json(addr, "/api/models?all=1");
+    assert_eq!(models["machines"][0]["name"], "远端", "{models}");
+    let selected = get_json(addr, "/api/models?on=box2");
+    assert_eq!(
+        selected["hosts"][0]["models"][0]["efforts"][0], "high",
+        "{selected}"
+    );
+    let sessions = get_json(addr, "/api/sessions");
+    assert_eq!(sessions["sessions"][0]["to_agent"], "demo/s1", "{sessions}");
+    let show = get_json(addr, "/api/card?id=c81f03aa");
+    assert_eq!(show["card"]["details_pending"], true, "{show}");
+    assert_eq!(show["card"]["log_text"], "正在做");
+    assert_eq!(get(addr, "/api/card?id=--help").0, 400);
+    for req in [
+        json!({"op":"card-say","card":"c81f03aa","text":"继续检查"}),
+        json!({"op":"card-move","card":"c81f03aa","on":"box3"}),
+        json!({"op":"message","on":"box2","to":"demo/s1","text":"请看","path":"src/a b.rs","todo":true}),
+    ] {
+        assert_eq!(act(addr, "wrong", &req).0, 403);
+        let (_, out) = act(addr, &token, &req);
+        assert_eq!(out["ok"], true, "{out}");
+    }
+    for req in [
+        json!({"op":"card-say","card":"c81f03aa","text":" "}),
+        json!({"op":"card-move","card":"c81f03aa","on":"--help"}),
+        json!({"op":"message","on":"box2","to":"demo","text":"请看"}),
+    ] {
+        assert_eq!(act(addr, &token, &req).0, 400);
+    }
+}

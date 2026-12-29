@@ -18,6 +18,10 @@
     <section id="sec-acts" hidden><h2>刚才的操作</h2><div id="acts"></div></section>
     <section id="sec-cards" hidden><h2>派出去的任务卡</h2><div id="cards"></div>
       <p><button type="button" class="act" data-act="card">发任务卡</button></p></section>
+    <section id="sec-machines"><h2>各机派工 <button class="act" id="refresh-machines">刷新</button></h2>
+      <div id="machine-list" class="muted">正在读取各机信息…</div>
+      <p><button class="act" data-act="message">给远端会话留言</button></p>
+    </section>
     <section id="sec-who"><h2>谁在改什么</h2><div id="who"></div></section>
     <section id="sec-main"><h2>主干</h2><div id="main"></div></section>
   </div>
@@ -28,6 +32,11 @@
     <section id="sec-events"><h2>刚发生的事</h2><div id="events"></div></section>
   </div>
 </main>
+<dialog id="progress">
+  <h2>任务卡进度 <button class="act" id="refresh-progress">刷新</button></h2>
+  <div id="progress-body"></div>
+  <form method="dialog" class="buttons"><button>关闭</button></form>
+</dialog>
 <dialog id="confirm">
   <form method="dialog">
     <h2 id="confirm-title"></h2>

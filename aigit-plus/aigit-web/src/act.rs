@@ -34,11 +34,20 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     }
     if !matches!(
         op.as_str(),
-        "land" | "retry" | "cancel" | "revert" | "card" | "card-stop" | "card-continue"
+        "land"
+            | "retry"
+            | "cancel"
+            | "revert"
+            | "card"
+            | "card-stop"
+            | "card-continue"
+            | "card-say"
+            | "card-move"
+            | "message"
     ) {
         return usage(
             &op,
-            "op 要是 land、retry、cancel、revert、tell、card、card-stop、card-continue 中的一个",
+            "op 要是 land、retry、cancel、revert、tell、card、card-stop、card-continue、card-say、card-move、message 中的一个",
         );
     }
     let mut out = json!({
@@ -50,7 +59,10 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         "retry" | "cancel" => entry_op(&op, &req),
         "revert" => revert(&req),
         "card" => card(&req),
-        "card-stop" | "card-continue" => card_order(&op["card-".len()..], &req),
+        "card-stop" | "card-continue" | "card-say" | "card-move" => {
+            card_order(&op["card-".len()..], &req)
+        }
+        "message" => message(&req),
         _ => unreachable!(),
     };
     let plan = match planned {
@@ -130,9 +142,13 @@ fn succeeded(ran: &Ran) -> bool {
 }
 
 /// 提交号、改动号：只认十六进制，不让它被当成命令的选项。
+pub(crate) fn valid_id(s: &str) -> bool {
+    (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn hex<'a>(req: &'a Value, key: &str) -> Result<&'a str, String> {
     match req[key].as_str() {
-        Some(s) if (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(s),
+        Some(s) if valid_id(s) => Ok(s),
         _ => Err(format!("{key} 要是十六进制的号（4 到 64 个字）")),
     }
 }
@@ -213,9 +229,48 @@ fn card(req: &Value) -> Result<Plan, String> {
     Ok(Plan::new(args, false))
 }
 
-/// `aigit card stop|continue <卡号>`，继续时可以补充一句话。
+fn required(req: &Value, key: &str) -> Result<String, String> {
+    let text = req[key].as_str().unwrap_or_default().trim();
+    if text.is_empty() || text.starts_with('-') || text.contains('\0') {
+        return Err(format!("请填写有效的 {key}"));
+    }
+    Ok(text.into())
+}
+
+fn message(req: &Value) -> Result<Plan, String> {
+    let to = required(req, "to")?;
+    if !to.split_once('/').is_some_and(|(host, session)| {
+        !host.is_empty() && !session.is_empty() && !session.contains('/')
+    }) {
+        return Err("接收者要写成宿主/会话号".into());
+    }
+    let mut args = vec![
+        "message".into(),
+        "send".into(),
+        required(req, "on")?,
+        required(req, "text")?,
+        "--to-agent".into(),
+        to,
+    ];
+    if !req["path"].is_null() {
+        args.extend(["--path".into(), required(req, "path")?]);
+    }
+    match req["todo"] {
+        Value::Bool(true) => args.push("--todo".into()),
+        Value::Bool(false) | Value::Null => (),
+        _ => return Err("todo 要是 true 或 false".into()),
+    }
+    Ok(Plan::new(args, false))
+}
+
+/// 继续时可以补充一句话，补话和换机器各走自己的命令。
 fn card_order(verb: &str, req: &Value) -> Result<Plan, String> {
     let mut args = vec!["card".into(), verb.into(), hex(req, "card")?.into()];
+    match verb {
+        "say" => args.extend(["--text".into(), required(req, "text")?]),
+        "move" => args.extend(["--on".into(), required(req, "on")?]),
+        _ => (),
+    }
     let say = req["say"].as_str().unwrap_or("").trim();
     if say.chars().count() > MAX_TEXT {
         return Err(format!("say 最多 {MAX_TEXT} 个字"));
