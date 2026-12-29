@@ -191,6 +191,143 @@ fn disabled_or_missing_fast_check_never_runs_a_slow_command() {
     assert!(lab.test_status()["fast"].is_null());
 }
 
+#[cfg(unix)]
+fn automatic_lab(name: &str) -> Lab {
+    let mut lab = Lab::new(name);
+    lab.write_exec(
+        lab.bin_dir.join("cargo"),
+        r#"#!/bin/sh
+case "$1" in
+  -V) echo "cargo-${RUST_LOG-unset}" ;;
+  check)
+    echo "${RUST_LOG-unset}:${TERM_SESSION_ID-unset}:$RUSTFLAGS:$CARGO_BUILD_TARGET:$BUILD_MODE" >> "$HOME/checks"
+    echo checked ;;
+esac
+"#,
+    );
+    lab.write_exec(
+        lab.bin_dir.join("rustc"),
+        "#!/bin/sh\necho 'host: example'\n",
+    );
+    lab.config("aigit-test.fastCmd", "cargo check --workspace --all-targets");
+    lab.config("aigit-test.env", "BUILD_MODE=explicit");
+    lab.env.push(("RUSTC".into(), "rustc".into()));
+    lab.env.push(("RUSTFLAGS".into(), "one".into()));
+    lab.env.push(("CARGO_BUILD_TARGET".into(), "target-a".into()));
+    lab
+}
+
+#[cfg(unix)]
+fn automatic_round(lab: &mut Lab, event: bool, host: &str, ready: impl Fn() -> bool) {
+    for name in ["RUST_LOG", "TERM_SESSION_ID"] {
+        lab.env.push((name.into(), host.into()));
+    }
+    let output = if event {
+        lab.call_on_event("{\"kind\":\"landed\"}\n").0
+    } else {
+        lab.test_cmd(&["_tick"])
+    };
+    assert_eq!(output.code, 0, "{output:?}");
+    lab.wait_until("automatic fast command", ready);
+    let dir = lab.test_state_dir().join("fast");
+    drop(aigit_test::state::WorkerLock::acquire_blocking(&dir).unwrap());
+}
+
+#[test]
+#[cfg(unix)]
+fn tick_then_landing_share_the_actual_build_and_attempt() {
+    let mut lab = automatic_lab("fast-automatic");
+    let dir = lab.test_state_dir().join("fast");
+    let latest = dir.join("results.json");
+    let versions = dir.join("versions").join(lab.main());
+    let checks = lab.root.join("checks");
+    automatic_round(&mut lab, false, "daemon", || latest.exists());
+    let first = lab.test_status()["fast"].clone();
+    let record = || -> Value {
+        let mut files = fs::read_dir(&versions).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let original = record();
+    assert_eq!(original["environment"], first["environment"]);
+    assert_eq!(original["system"]["cargo"], "cargo-unset");
+    assert_eq!(original["system"], original["attempt"]["system"]);
+    assert!(original["system"]["inputs"].is_string());
+    // Force the event worker past the snapshot shortcut to the version cache.
+    fs::remove_file(&latest).unwrap();
+    automatic_round(&mut lab, true, "terminal", || latest.exists());
+    assert_eq!(lab.test_status()["fast"], first);
+    assert_eq!(record(), original);
+    let id = original["attempt"]["id"].as_str().unwrap();
+    let attempt = dir.join("attempts").join(id);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(attempt.join("record.json")).unwrap()).unwrap();
+    assert_eq!(saved["id"], id);
+    assert_eq!(saved["system"], original["system"]);
+    assert_eq!(lab.read(&attempt, "output.log"), "checked\n");
+    assert_eq!(fs::read_dir(dir.join("attempts")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(&checks).unwrap(),
+        "unset:unset:one:target-a:explicit\n"
+    );
+
+    lab.env.push(("RUSTFLAGS".into(), "two".into()));
+    automatic_round(&mut lab, false, "daemon", || {
+        fs::read_to_string(&checks).unwrap().contains(":two:")
+    });
+    lab.env.push(("CARGO_BUILD_TARGET".into(), "target-b".into()));
+    automatic_round(&mut lab, true, "terminal", || {
+        fs::read_to_string(&checks).unwrap().contains(":target-b:")
+    });
+    let config = dir.join(".cargo");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "[build]\njobs = 2\n").unwrap();
+    automatic_round(&mut lab, false, "daemon", || {
+        fs::read_to_string(&checks).unwrap().lines().count() == 4
+    });
+    lab.git(
+        &lab.repo(),
+        &["config", "--add", "aigit-test.env", "RUST_LOG=chosen"],
+    );
+    automatic_round(&mut lab, true, "terminal", || {
+        fs::read_to_string(&checks).unwrap().contains("chosen:")
+    });
+    lab.env.push(("RUSTUP_TOOLCHAIN".into(), "other".into()));
+    automatic_round(&mut lab, false, "daemon", || {
+        fs::read_to_string(&checks).unwrap().lines().count() == 6
+    });
+    assert_eq!(fs::read_dir(versions).unwrap().count(), 6);
+    assert_eq!(fs::read_dir(dir.join("attempts")).unwrap().count(), 6);
+}
+
+#[test]
+#[cfg(unix)]
+fn landing_then_tick_rerun_only_the_environment_dependent_script() {
+    let mut lab = automatic_lab("fast-mixed");
+    lab.config("aigit-test.runner", "0123456789abcdef0123456789abcdef");
+    lab.config("aigit-test.block.api.cmd", "true");
+    lab.config(
+        "aigit-test.block.api.fastCmd",
+        r#"echo "$RUST_LOG:$TERM_SESSION_ID" >> "$HOME/scripts""#,
+    );
+    let scripts = lab.root.join("scripts");
+    automatic_round(&mut lab, true, "terminal", || scripts.exists());
+    automatic_round(&mut lab, false, "daemon", || {
+        fs::read_to_string(&scripts).unwrap().contains("daemon")
+    });
+    assert_eq!(
+        fs::read_to_string(scripts).unwrap(),
+        "terminal:terminal\ndaemon:daemon\n"
+    );
+    assert_eq!(
+        lab.read(&lab.root, "checks"),
+        "unset:unset:one:target-a:explicit\n"
+    );
+    let status = lab.test_status();
+    assert_eq!(status["fast"]["checks"].as_array().unwrap().len(), 2);
+}
+
 #[test]
 fn foreground_commands_run_even_with_a_cached_fast_pass_and_busy_worker() {
     let lab = Lab::new("fast-foreground");

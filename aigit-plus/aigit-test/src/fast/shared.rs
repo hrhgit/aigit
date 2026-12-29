@@ -205,7 +205,7 @@ fn save_log(source: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-fn plain_cargo_check(command: &str) -> bool {
+pub(super) fn plain_cargo_check(command: &str) -> bool {
     let mut words = command.split_ascii_whitespace();
     let Some("cargo") = words.next() else {
         return false;
@@ -226,6 +226,9 @@ fn plain_cargo_check(command: &str) -> bool {
 }
 
 pub(crate) fn external_cargo_config(ctx: &EvalCtx<'_>, unit: &TestUnit) -> Result<Option<String>> {
+    if let Some(cargo) = ctx.cargo_env {
+        return Ok(cargo.external.clone());
+    }
     if !plain_cargo_check(&unit.cmd) {
         return Ok(None);
     }
@@ -243,6 +246,10 @@ pub(crate) fn external_cargo_config(ctx: &EvalCtx<'_>, unit: &TestUnit) -> Resul
         || aigit_plugin_kit::platform::home_dir().map(|h| h.join(".cargo")),
         |home| Some(dir.join(home)),
     );
+    cargo_config(dir, home)
+}
+
+pub(super) fn cargo_config(dir: &Path, home: Option<PathBuf>) -> Result<Option<String>> {
     let Some(home) = home else { return Ok(None) };
     let mut bytes = Vec::new();
     // The commit identifies its own .cargo files. Check external configs in

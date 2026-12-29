@@ -6,7 +6,7 @@ pub(crate) use logs::rounds;
 pub use logs::{history, log};
 
 use crate::{Result, runner::RunEnv};
-use aigit_plugin_kit::diagnostics::build::{System, system};
+use aigit_plugin_kit::diagnostics::build::System;
 use aigit_plugin_kit::hash::Sha256;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -78,7 +78,7 @@ impl Attempt {
             complete: false,
             log_sha256: None,
             log_bytes: None,
-            system: system(dir, env.vars, spec.command),
+            system: env.system(dir, spec.command),
             clean: env.clean,
             diagnostics: Default::default(),
             failed_tests: Vec::new(),

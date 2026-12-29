@@ -4,6 +4,7 @@
 use crate::junit::TestCase;
 use crate::records::{Attempt, Invocation};
 use crate::{Error, Result, owned, platform};
+use aigit_plugin_kit::diagnostics::build::{self, BuildEnv, System};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -52,11 +53,21 @@ pub struct RunEnv<'a> {
     pub jobs: usize,
     /// `aigit-test.env`
     pub vars: &'a [(String, String)],
+    pub(crate) build_env: Option<&'a BuildEnv>,
     pub timeout_secs: u64,
     /// Set `AIGIT_TEST_CLEAN=1` during periodic clean rebuilds.
     pub clean: bool,
     pub diagnostics: bool,
     pub fast: bool,
+}
+
+impl RunEnv<'_> {
+    pub(crate) fn system(&self, dir: &Path, command: &str) -> System {
+        match self.build_env {
+            Some(env) => build::system_in(dir, self.vars, command, env),
+            None => build::system(dir, self.vars, command),
+        }
+    }
 }
 
 /// Run `cmd` (a test command: `sh -c <script>`, perhaps under
@@ -84,19 +95,21 @@ pub fn execute_command(
             .map(|command| {
                 Box::new(match &attempt {
                     Some(record) => record.system.clone(),
-                    None => {
-                        aigit_plugin_kit::diagnostics::build::system(test_dir, env.vars, command)
-                    }
+                    None => env.system(test_dir, command),
                 })
             })
     } else {
         None
     };
     let mut cmd = platform::prepare(cmd)?;
+    if let Some(build_env) = env.build_env {
+        cmd.env_clear().envs(build_env);
+    } else {
+        cmd.envs(env.vars.iter().map(|(k, v)| (k, v)));
+    }
     cmd.current_dir(test_dir)
         .stdout(output.try_clone()?)
         .stderr(output.try_clone()?)
-        .envs(env.vars.iter().map(|(k, v)| (k, v)))
         .env("AIGIT_TEST_JOBS", env.jobs.to_string())
         .env("AIGIT_TEST_COMMIT", env.commit)
         .env("AIGIT_TEST_BLOCK", env.block_name);

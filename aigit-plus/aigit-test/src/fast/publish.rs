@@ -41,7 +41,8 @@ pub(super) fn publish_latest(
         let old = last.results.clone();
         let fingerprint = current_config.fingerprint.clone();
         let (fast_cfg, units) = configured(repo, current_config.clone())?;
-        let environment = environment::fingerprint(&fast_cfg);
+        let inputs = environment::Inputs::round(&fast_cfg, &fast_cfg.dir)?;
+        let environment = inputs.snapshot();
         let same_env = last.environment == environment;
         let same_def = old.definition == fingerprint;
         let prior_checks: BTreeMap<String, Check> = if same_env && same_def {
@@ -101,9 +102,9 @@ pub(super) fn publish_latest(
         }
 
         let mut ctx = EvalCtx::new(repo, db, &fast_cfg, &current_main);
-        ctx.fast_environment = Some(environment.clone());
 
         for unit in &units {
+            inputs.select(&mut ctx, unit);
             let before = prior_checks.get(&unit.key);
             let before_main = block_mains
                 .get(&unit.key)

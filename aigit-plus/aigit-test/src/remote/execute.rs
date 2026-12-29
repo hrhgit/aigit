@@ -174,6 +174,7 @@ pub(crate) fn isolated(
             block_name: &unit.name,
             jobs: config.jobs,
             vars: &config.env,
+            build_env: None,
             timeout_secs: config.timeout_secs,
             clean: false,
             diagnostics: false,

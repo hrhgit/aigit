@@ -136,6 +136,7 @@ impl EvalCtx<'_> {
             block_name: &unit.name,
             jobs: self.config.jobs,
             vars: &self.config.env,
+            build_env: None,
             timeout_secs: self.config.timeout_secs,
             clean: false,
             fast: false,

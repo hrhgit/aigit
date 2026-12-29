@@ -1,6 +1,11 @@
 //! Build context shared by test runners and foreground check observations.
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ffi::OsString, path::Path, process::Command};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub type BuildEnv = BTreeMap<OsString, OsString>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct System {
@@ -16,11 +21,12 @@ pub struct System {
     inputs: Option<String>,
 }
 
-fn probe(dir: &Path, vars: &[(String, String)], tool: &str, arg: &str) -> Option<String> {
+fn probe(dir: &Path, env: &BuildEnv, tool: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(tool)
-        .arg(arg)
+        .args(args)
         .current_dir(dir)
-        .envs(vars.iter().map(|(k, v)| (k, v)))
+        .env_clear()
+        .envs(env)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -30,10 +36,18 @@ fn probe(dir: &Path, vars: &[(String, String)], tool: &str, arg: &str) -> Option
 }
 
 pub fn system(dir: &Path, vars: &[(String, String)], command: &str) -> System {
+    let mut env: BuildEnv = std::env::vars_os().collect();
+    env.extend(vars.iter().map(|(k, v)| (k.into(), v.into())));
+    system_in(dir, vars, command, &env)
+}
+
+/// Use the same effective environment for tool discovery and the digest.
+/// Explicit settings count even for project-specific names.
+pub fn system_in(dir: &Path, vars: &[(String, String)], command: &str, env: &BuildEnv) -> System {
     let mut info = System {
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
-        kernel: probe(dir, vars, "uname", "-sr"),
+        kernel: probe(dir, env, "uname", &["-sr"]),
         cargo: None,
         rustc: None,
         host: None,
@@ -48,28 +62,13 @@ pub fn system(dir: &Path, vars: &[(String, String)], command: &str) -> System {
         return info;
     }
     let toolchain = words.clone().next().filter(|s| s.starts_with('+'));
-    let rustc = vars
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "RUSTC")
-        .map(|(_, v)| v.clone())
-        .or_else(|| std::env::var("RUSTC").ok())
-        .unwrap_or_else(|| "rustc".into());
-    let version = |tool: &str, arg: &str| {
-        let out = Command::new(tool)
-            .args(toolchain)
-            .arg(arg)
-            .current_dir(dir)
-            .envs(vars.iter().map(|(k, v)| (k, v)))
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
+    let var = |name: &str| env.get(OsStr::new(name)).and_then(|s| s.to_str());
+    let version = |tool: &str, arg: &str| match toolchain {
+        Some(chain) => probe(dir, env, tool, &[chain, arg]),
+        None => probe(dir, env, tool, &[arg]),
     };
     info.cargo = version("cargo", "-V");
-    info.rustc = version(&rustc, "-vV");
+    info.rustc = version(var("RUSTC").unwrap_or("rustc"), "-vV");
     info.host = info
         .rustc
         .as_ref()
@@ -90,36 +89,36 @@ pub fn system(dir: &Path, vars: &[(String, String)], command: &str) -> System {
         info.target = Some((*target).to_owned());
         info.target_source = "command".into();
     } else if targets.is_empty() {
-        info.target = vars
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "CARGO_BUILD_TARGET")
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok());
+        info.target = var("CARGO_BUILD_TARGET").map(str::to_owned);
         if info.target.is_some() {
             info.target_source = "environment".into();
         } else if !command.contains("--config")
-            && !has_cargo_config(dir, vars)
+            && !has_cargo_config(dir, env)
             && info.host.is_some()
         {
             info.target = info.host.clone();
             info.target_source = "default_host".into();
         }
     }
-    info.inputs = build_inputs(dir, vars);
+    info.inputs = build_inputs(dir, vars, env);
     info
 }
 
-fn has_cargo_config(dir: &Path, vars: &[(String, String)]) -> bool {
+pub fn cargo_home(dir: &Path, env: &BuildEnv) -> Option<PathBuf> {
+    if let Some(home) = env.get(OsStr::new("CARGO_HOME")) {
+        return Some(dir.join(home));
+    }
+    env.get(OsStr::new("HOME"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .map(|home| home.join(".cargo"))
+}
+
+fn has_cargo_config(dir: &Path, env: &BuildEnv) -> bool {
     let has_config =
         |path: &Path| path.join("config").exists() || path.join("config.toml").exists();
-    let home = vars
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "CARGO_HOME")
-        .map(|(_, v)| dir.join(v))
-        .or_else(|| std::env::var_os("CARGO_HOME").map(|v| dir.join(v)))
-        .or_else(|| std::env::home_dir().map(|p| p.join(".cargo")));
+    let home = cargo_home(dir, env);
     home.is_none_or(|p| has_config(&p)) || dir.ancestors().any(|p| has_config(&p.join(".cargo")))
 }
 
@@ -138,32 +137,29 @@ impl System {
     }
 }
 
-fn build_inputs(dir: &Path, vars: &[(String, String)]) -> Option<String> {
-    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    env.extend(vars.iter().map(|(k, v)| (k.into(), v.into())));
+pub fn is_build_input(name: &str) -> bool {
+    name.starts_with("RUST")
+        || name.starts_with("CARGO")
+        || name.starts_with("CMAKE")
+        || name.starts_with("PKG_CONFIG")
+        || [
+            "PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CC", "CXX", "CFLAGS", "CXXFLAGS",
+            "LDFLAGS", "AR",
+        ]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(*prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        })
+}
+
+fn build_inputs(dir: &Path, vars: &[(String, String)], env: &BuildEnv) -> Option<String> {
     let mut bytes = Vec::new();
     for (key, value) in env {
         let name = key.to_string_lossy();
-        let relevant = name.starts_with("RUST")
-            || name.starts_with("CARGO")
-            || name.starts_with("CMAKE")
-            || name.starts_with("PKG_CONFIG")
-            || [
-                "PATH",
-                "SDKROOT",
-                "MACOSX_DEPLOYMENT_TARGET",
-                "CC",
-                "CXX",
-                "CFLAGS",
-                "CXXFLAGS",
-                "LDFLAGS",
-                "AR",
-            ]
-            .iter()
-            .any(|prefix| name == *prefix || name.starts_with(&format!("{prefix}_")))
-            || vars.iter().any(|(key, _)| *key == name);
+        let relevant = is_build_input(&name) || vars.iter().any(|(key, _)| *key == name);
         if relevant && name != "CARGO_TARGET_DIR" {
-            for field in [&key, &value] {
+            for field in [key, value] {
                 let field = field.as_encoded_bytes();
                 bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
                 bytes.extend_from_slice(field);
@@ -172,13 +168,7 @@ fn build_inputs(dir: &Path, vars: &[(String, String)]) -> Option<String> {
     }
     // Cargo resolves these relative to the invocation directory. A target
     // override alone does not make a different Cargo configuration equivalent.
-    let home = vars
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "CARGO_HOME")
-        .map(|(_, v)| dir.join(v))
-        .or_else(|| std::env::var_os("CARGO_HOME").map(|v| dir.join(v)))
-        .or_else(|| std::env::home_dir().map(|p| p.join(".cargo")))?;
+    let home = cargo_home(dir, env)?;
     for root in dir.ancestors().map(|p| p.join(".cargo")).chain([home]) {
         for name in ["config", "config.toml"] {
             match std::fs::read(root.join(name)) {

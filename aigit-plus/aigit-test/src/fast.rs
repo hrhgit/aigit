@@ -19,6 +19,7 @@ mod environment;
 mod publish;
 mod review;
 mod shared;
+pub(crate) use environment::CargoEnvironment;
 pub use review::review;
 pub(crate) use shared::external_cargo_config;
 
@@ -110,8 +111,9 @@ pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
             .unwrap_or(false);
         if main.as_deref() == Some(&previous.main)
             && previous.definition == config.fingerprint
-            && snapshot.environment == environment::fingerprint(config)
             && !pending_fast
+            && snapshot.environment
+                == environment::Inputs::round(config, &dir.join("work"))?.snapshot()
         {
             return Ok(());
         }
@@ -179,8 +181,9 @@ pub fn lookup(repo: &Repo, commit: &str, block: &str) -> Result<Observation> {
         {
             return crate::err("fast_commit", "请指定主干历史中的完整提交号");
         }
+        let inputs = environment::Inputs::single(&config, unit)?;
         let mut ctx = EvalCtx::new(fast, db, &config, commit);
-        ctx.fast_environment = Some(environment::fingerprint(&config));
+        inputs.select(&mut ctx, unit);
         observe(&mut ctx, unit, commit)
     })
 }
@@ -222,8 +225,9 @@ pub(crate) fn observe_commit_with_sharing(
         return Ok(None);
     };
     fast_cfg.share_fast &= share;
+    let inputs = environment::Inputs::single(&fast_cfg, &unit)?;
     let mut ctx = EvalCtx::new(&fast, &db, &fast_cfg, commit);
-    ctx.fast_environment = Some(environment::fingerprint(&fast_cfg));
+    inputs.select(&mut ctx, &unit);
     let res = observe(&mut ctx, &unit, commit);
     db.clear_finished()?;
     res.map(Some)
