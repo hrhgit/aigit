@@ -56,7 +56,9 @@ aigit -C backend test exec -- pytest -k 'create or update'
 - 第一个 `--` 后写原程序和参数。环境变量放在 `aigit` 前，保留引号、原命令自己的 `--` 和外层输出重定向。`cargo build`、`cargo clippy`、`go test`、`npm test`、`lake build` 等也用同一写法。一次只提交一条，避免在同一个脚本里并发启动多条重任务。
 - 已接入且启用测试插件的仓库默认拦截常见前台命令，包括 `cargo test`、`cargo nextest run`、`cargo-nextest nextest run` 和 `pytest`。Claude Code 的 Bash 自动改写，等这次结果即可。Codex、agy 和 dsh 提示重试时，在原目录运行提示给出的完整命令。普通终端、管道、重定向和多条命令需主动使用 `exec`。仓库可用 `git config aigit-agent.testQueue false` 关闭拦截，设回 `true` 恢复。
 - 仓库已按路径划分测试时，可用 `aigit test local --plan` 预览范围，再用 `aigit test local` 执行。范围无法缩小时用 `exec` 指定相关用例。`local` 和后台快检会自行排队。
-- 等候时用 `aigit test jobs` 看本机当前账号跨仓库的运行和排队情况，程序读取加 `--json`。已有同一版本、同一环境的检查覆盖本次需求时，等它完成。只在需要调整整台机器上本账号的并发数时用 `aigit test jobs --limit 2` 设置两路，`--limit 0` 恢复默认不限。
+- 调度器自动记录提交时间和实际执行用时。多个 Agent 同时等结果时，短测试、等得久的请求和占用路数少的会话优先。把互相独立的测试分别提交。有先后依赖的步骤要等前一步结束再交下一步。
+- 用 `aigit test jobs` 查看本账号跨仓库的队列、提交人和预计执行用时。用 `aigit test jobs --recent 10` 对照最近 10 次请求的排队、执行和总耗时，程序读取加 `--json`。首次执行后才有该测试的估计。已有相同版本、相同环境的检查能覆盖需求时，等它完成。
+- 调度器自动识别当前 Agent。脚本已知发起会话时可在 `aigit` 前传 `AIGIT_AGENT=<宿主>/<会话号>`。需要调整本账号的并发数时用 `aigit test jobs --limit 2` 设置两路，`--limit 0` 恢复默认不限。
 
 ## 5. 常用命令
 
