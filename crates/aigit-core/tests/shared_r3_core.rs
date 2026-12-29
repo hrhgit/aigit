@@ -83,6 +83,8 @@ fn init_store(name: &str) -> (Repo, Store, String) {
     (repo, store, base)
 }
 
+#[path = "shared_r3_core/golden.rs"]
+mod golden;
 #[path = "shared_r3_core/integrity.rs"]
 mod integrity;
 #[path = "shared_r3_core/reconcile.rs"]
