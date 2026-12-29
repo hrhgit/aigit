@@ -16,6 +16,8 @@ use std::path::Path;
 /// 一轮开头全部输入的指纹（完整结束一轮才写入；下一轮相同且无定时任务/欠推/错误即空转跳过）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundFingerprint {
+    #[serde(default)]
+    pub manifest_format: u32,
     pub last_event: i64,
     pub branch: String,
     pub main: String,

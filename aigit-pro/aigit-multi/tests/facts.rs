@@ -4,6 +4,8 @@ use crate::common::{Cluster, Machine, has_alarm};
 use serde_json::{Value, json};
 use std::fs;
 
+mod transfer;
+
 fn write_fact(m: &Machine, name: &str, body: &[u8]) -> String {
     let file = m.inner.root.join("data");
     fs::write(&file, body).unwrap();

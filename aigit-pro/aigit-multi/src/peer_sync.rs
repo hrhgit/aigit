@@ -213,11 +213,31 @@ fn promote_seen_peers(
             }
             None => continue,
         };
+        // 不支持的单子只留在 seen 供报警和拒绝注销。不能让它顶掉有效事实，
+        // 更不能把读不懂的来源当成已经撤回了全部事实。
+        if matches!(incoming, ParsedManifest::UnsupportedFormat { .. }) {
+            parsed_cache.insert(r_oid.clone(), incoming);
+            continue;
+        }
         // 本地旧抄本损坏时允许合法新单替换，不永久卡死。
         let current = accepted
             .get(m)
             .and_then(|cur_oid| read_results.get(cur_oid)?.as_ref().ok().cloned());
         if manifest::is_newer(&incoming, current.as_ref()) {
+            if let ParsedManifest::Active(record) = &incoming
+                && let Err(error) = record.restore_facts(repo)
+            {
+                peer_errors.push(PeerError {
+                    machine: m.clone(),
+                    text: format!(
+                        "机器 {} 的事实无法还原（已保留旧抄本）：{}",
+                        short_id(m),
+                        error.message
+                    ),
+                    since: ts,
+                });
+                continue;
+            }
             let acc_ref = refs::local_remote_machine_ref(remote_name, m);
             repo.update_ref(&acc_ref, r_oid)?;
             accepted.insert(m.clone(), r_oid.clone());

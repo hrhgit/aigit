@@ -11,7 +11,7 @@ use aigit_plugin_kit::now;
 use aigit_plugin_kit::{Error, Result, err, short_id};
 pub use center::{CenterConn, MainInfo};
 use serde_json::Value;
-pub const MANIFEST_FORMAT: u32 = 1;
+pub const MANIFEST_FORMAT: u32 = 2;
 
 /// 一个改动归哪台机器：全包唯一一处归属判定，只看中心返回的 `dir.machine`
 /// （`dir` 为 `null`、缺少 `machine`、空串或等于本机机器号都归本机；别的号归那台机器）。

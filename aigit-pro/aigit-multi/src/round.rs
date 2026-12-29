@@ -128,6 +128,7 @@ fn run_one_body(
     let machine_name = cfg.effective_machine_name(&main_info.machine);
     let self_site = repo.site();
     let fingerprint = RoundFingerprint {
+        manifest_format: crate::MANIFEST_FORMAT,
         last_event: main_info.last_event,
         branch: main_info.branch.clone(),
         main: main_info.main.clone(),

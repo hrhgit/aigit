@@ -19,7 +19,7 @@ pub enum SelfManifestState {
     DuplicateMachine { other_site: String, since: i64 },
     /// 本机已被注销。
     Forgotten { seq: i64, since: i64 },
-    /// 远端现状单格式比本机认得的新。
+    /// 远端现状单格式不受支持。
     UnsupportedFormat { format: u32, since: i64 },
 }
 
@@ -44,7 +44,9 @@ impl SelfManifestState {
             )),
             Self::UnsupportedFormat { format, since } => Some((
                 "format",
-                format!("远端本机现状单格式（第 {format} 版）比本机认得的新：请升级同步程序"),
+                format!(
+                    "远端本机现状单格式（第 {format} 版）不受支持：请各机一起升级并重新发布现状单"
+                ),
                 *since,
             )),
         }
@@ -76,7 +78,7 @@ pub fn classify_self_manifest(
                     since: m.written,
                 }
             } else {
-                SelfManifestState::Own(Box::new(m.clone()))
+                SelfManifestState::Own(m.clone())
             }
         }
     }
@@ -149,13 +151,13 @@ pub fn finish_self_manifest(
     let prev_copy_seq = prev_copy_parsed.as_ref().and_then(ParsedManifest::seq);
 
     let Some(r_oid) = remote_oid else {
-        // 远端上已没有本机名下的现状单：若是阻塞态（注销/重号/高格式）则清掉抄本消警报；
+        // 远端上已没有本机名下的现状单：若是注销或重号则清掉抄本消警报；
         // 若是本机自己的旧抄本则先留着（推成了再替换），避免推前被杀丢掉 prev_copy_seq。
         repo.delete_ref(&seen_ref)?;
         if let Some(prev_parsed) = &prev_copy_parsed
             && !matches!(
                 classify_self_manifest(Some(prev_parsed), self_machine, self_site),
-                SelfManifestState::Own(_)
+                SelfManifestState::Own(_) | SelfManifestState::UnsupportedFormat { .. }
             )
         {
             repo.delete_ref(&copy_ref)?;
@@ -257,7 +259,7 @@ mod tests {
 
     fn mk_manifest(machine: &str, site: &str) -> Manifest {
         Manifest {
-            format: 1,
+            format: aigit_multi_kit::MANIFEST_FORMAT,
             machine: machine.into(),
             name: "n".into(),
             site: site.into(),
@@ -272,6 +274,7 @@ mod tests {
             pins: Default::default(),
             drafts_paused: false,
             facts: BTreeMap::new(),
+            parts: Default::default(),
         }
     }
 
@@ -282,7 +285,7 @@ mod tests {
             SelfManifestState::Missing
         );
 
-        let own = ParsedManifest::Active(mk_manifest("m1", "h:/a"));
+        let own = ParsedManifest::Active(Box::new(mk_manifest("m1", "h:/a")));
         assert!(matches!(
             classify_self_manifest(Some(&own), "m1", "h:/a"),
             SelfManifestState::Own(_)

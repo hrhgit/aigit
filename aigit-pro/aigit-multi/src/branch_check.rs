@@ -162,8 +162,8 @@ mod tests {
     use crate::manifest::{ForgottenManifest, Manifest};
 
     fn active(machine: &str, name: &str, branch: &str) -> ParsedManifest {
-        ParsedManifest::Active(Manifest {
-            format: 1,
+        ParsedManifest::Active(Box::new(Manifest {
+            format: aigit_multi_kit::MANIFEST_FORMAT,
             machine: machine.into(),
             name: name.into(),
             site: format!("{name}:/repo"),
@@ -178,7 +178,8 @@ mod tests {
             pins: Default::default(),
             drafts_paused: false,
             facts: BTreeMap::new(),
-        })
+            parts: Default::default(),
+        }))
     }
 
     #[test]

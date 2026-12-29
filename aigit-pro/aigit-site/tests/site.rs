@@ -83,7 +83,7 @@ impl Lab {
 
     fn sheet(&self, id: &str) -> Manifest {
         Manifest {
-            format: 1,
+            format: aigit_multi_kit::MANIFEST_FORMAT,
             machine: id.into(),
             name: format!("box-{id}"),
             site: format!("box-{id}:/work"),
@@ -101,6 +101,7 @@ impl Lab {
             landed: BTreeMap::new(),
             pins: Default::default(),
             facts: BTreeMap::new(),
+            parts: Default::default(),
             drafts_paused: false,
         }
     }
@@ -147,7 +148,7 @@ impl Lab {
     }
 
     fn push(&self, sheet: &Manifest) {
-        let oid = manifest::write_active_commit(&self.repo, sheet).unwrap();
+        let oid = manifest::write_active_commit(&self.repo, sheet, None).unwrap();
         self.repo
             .update_ref(&refs::machine_ref(&sheet.machine), &oid)
             .unwrap();

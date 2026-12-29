@@ -2,6 +2,8 @@
 
 `aigit-multi` 负责向 Git 远端问、拉、推，维护现状单并推进主干。版本、通用事实、主干检查和本机推进前的准备通过本机程序交接。接口只用命令和 JSON，Rust 实现可复用 `aigit-pro/aigit-multi-kit`。安装包从工作区选择可执行程序，新增提供方无须重编 `aigit-multi`。
 
+本机命令用 v1，机器间现状单用[格式 2](remote.md#现状单)。升级时所有机器和读单子的服务一起切换。旧单报 `format`，保留原数据。
+
 ## 登记和调用
 
 | 本机 Git 配置 | 可用值 | 操作 |
@@ -32,7 +34,7 @@
 ## 通用事实
 
 1. 提供方在本机写不可变的 Git blob，用 `git update-ref refs/aigit/facts/<名字> <对象号>` 整份替换。停发可删除自己的本机引用或撤掉发布能力。
-2. `aigit-multi` 只读取本机授权发布的引用。现状单里的 `facts.<名字>` 记录对象号，同一提交树根下的 `fact-<名字>` 指向该 blob。这样一次 Git 传输同时带齐单子和数据，远端也有可达引用。
+2. `aigit-multi` 只读取本机授权发布的引用。现状单的 `facts.<名字>` 记录完整 blob 号，`fact_parts.<名字>` 按顺序列出分块提交号。各块经同一次 Git 推拉到达。接收方按顺序拼回原始字节，核对完整对象号，把 blob 写到本机供插件使用。空 blob 对应空块列表，停发时同时移除两项。
 3. `aigit-multi` 从各机器已接受的现状单按名字收集 `sources`，仅调用本机登记为接收的提供方。空集合也会交接。提供方本身出错时仍调用其余各家，最后汇总失败，下一轮重试。单个来源被拒收时，提供方在 `result.peer_errors` 逐项给出 `machine`、`error` 和 `text`。同步照常收尾，`run --once` 和 `status.last_round` 列出 `peer_errors`，状态页保留警报，下一轮重试。
 4. 提供方读 `git cat-file blob <对象号>`，自行解释格式、选择可信来源、核对适用对象、记录结果、通知本机目录。发送的内容没有本地执行权限。主干变化或接收端配置变化时可以再收到同一批对象。
 
@@ -42,7 +44,7 @@
 
 ## 版本
 
-版本要用 Git 提交的树和父提交，且有关闭、基线等待和保留期，故直接使用版本引用。`offer` 的请求另带 `shared`（共有主干或 null）、`keep_days`、`now`（Unix 秒），返回 `result.changes` 和 `result.landed`，字段见 [现状单](remote.md)。
+版本要用 Git 提交的树和父提交，且有关闭、基线等待和保留期，故直接使用版本引用。`offer` 的请求另带 `shared`（共有主干或 null）、`keep_days`、`now`（Unix 秒），返回 `result.changes`、`result.landed` 和可选的 `result.pins`，字段见 [现状单](remote.md)。
 
 `aigit-multi` 按来源合批取回缺少的版本提交，向版本提供方发 `receive`。此时 `remote` 是主远端名，`sources` 是所有已接受的机器号到现状单提交号的映射，`targets` 为本轮要处理的 `[机器号, 现状单提交号]` 数组。版本提供方只操作本机的对象、中心和暂存引用。
 

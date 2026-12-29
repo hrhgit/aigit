@@ -51,6 +51,19 @@ fn notes(m: &Machine) -> Vec<Value> {
     agent_notes(m, "aigit-test:")
 }
 
+// 保存一份实际拉下来的旧单子，等更新后再把其中的原始对象交给插件。
+fn fetch_before_delivery(client: &Machine, ci: &Machine) -> String {
+    let name = format!("refs/aigit/machines/{}", ci.machine_id());
+    client.inner.git(client.repo(), &["fetch", "origin", &name]);
+    let repo = aigit_multi_kit::Repo::discover(client.repo(), false).unwrap();
+    let parsed = aigit_multi_kit::manifest::read_commit(&repo, "FETCH_HEAD").unwrap();
+    let aigit_multi_kit::manifest::ParsedManifest::Active(sheet) = parsed else {
+        panic!()
+    };
+    sheet.restore_facts(&repo).unwrap();
+    sheet.facts["test"].clone()
+}
+
 fn receive(client: &Machine, ci: &Machine, blob: &str) -> Value {
     let request = json!({"protocol":1,"op":"receive","main":client.main_commit(),"sources":{ci.machine_id():blob}});
     let out = client.inner.aigit_plain(
@@ -138,11 +151,11 @@ fn same_commit_retests_keep_both_logs_and_reject_late_or_incomplete_facts() {
         .as_str()
         .unwrap()
         .to_owned();
+    assert_eq!(fetch_before_delivery(client, ci), old);
     std::fs::write(marker, "").unwrap();
     call(ci, &["test", "run", "--fresh"], 1);
     ci.run_once_ok();
     client.run_once_ok();
-    client.inner.git(client.repo(), &["fetch", "origin", &old]);
     let main = client.main_commit();
     let data = call(client, &["test", "history", &main], 0);
     let rounds = data["rounds"].as_array().unwrap();
@@ -551,7 +564,7 @@ fn a_different_runner_and_an_old_manifest_cannot_confirm_a_new_main() {
     let prior = ci.main_commit();
     let manifest = c.remote_manifest_json(&ci.machine_id());
     let late = manifest["facts"]["test"].as_str().unwrap();
-    client.inner.git(client.repo(), &["fetch", "origin", late]);
+    assert_eq!(fetch_before_delivery(client, ci), late);
     ci.write(&work, "other.txt", "newer\n");
     ci.land(&work);
     call(ci, &["test", "run"], 0);

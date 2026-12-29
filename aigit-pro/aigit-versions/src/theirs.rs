@@ -162,7 +162,7 @@ fn plan_peer_works<'a>(
             ParsedManifest::Active(m) => {
                 let to_receive = theirs_receive::collect_to_receive(pctx, center, &m)?;
                 PeerWork::Active {
-                    manifest: Box::new(m),
+                    manifest: m,
                     to_receive,
                 }
             }

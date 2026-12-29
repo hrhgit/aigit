@@ -134,6 +134,7 @@ pub(crate) fn plan(
         pins: (!offer.pins.is_empty()).then(|| Box::new(offer.pins)),
         drafts_paused: ctx.cfg.drafts.is_none(),
         facts: ctx.fingerprint.facts.clone(),
+        parts: Default::default(),
     };
     let desired_refs = desired.desired_version_refs();
 
@@ -184,14 +185,23 @@ pub(crate) fn advertise(repo: &Repo, pending: &PendingManifest) -> Result<String
     let desired = &pending.manifest;
     let refname = refs::machine_ref(&desired.machine);
     let mut next = desired.clone();
-    if let Some((oid, manifest::ParsedManifest::Active(prev))) = manifest::read_ref(repo, &refname)?
-    {
-        if prev.same_content(desired) && pending.previous_seq.is_none_or(|seq| prev.seq > seq) {
-            return Ok(oid);
+    let previous = match manifest::read_ref(repo, &refname)? {
+        Some((_, manifest::ParsedManifest::UnsupportedFormat { format, .. })) => {
+            return crate::err(
+                "format",
+                format!("本机现状单格式（第 {format} 版）不受支持，已保留原单"),
+            );
         }
-        next.seq = desired.seq.max(prev.seq.saturating_add(1));
-    }
-    let oid = manifest::write_active_commit(repo, &next)?;
+        Some((oid, manifest::ParsedManifest::Active(prev))) => {
+            if prev.same_content(desired) && pending.previous_seq.is_none_or(|seq| prev.seq > seq) {
+                return Ok(oid);
+            }
+            next.seq = desired.seq.max(prev.seq.saturating_add(1));
+            Some(prev)
+        }
+        _ => None,
+    };
+    let oid = manifest::write_active_commit(repo, &next, previous.as_deref())?;
     repo.update_ref(&refname, &oid)?;
     Ok(oid)
 }

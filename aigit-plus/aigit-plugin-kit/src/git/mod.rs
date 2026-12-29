@@ -9,7 +9,7 @@ mod watch;
 
 pub use config::{config_regexp_in, drop_cleared, parse_bool};
 pub use diff::{
-    ConfigOriginEntry, DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at,
+    ConfigOriginEntry, DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at, cat_file_batch_cmd,
     config_list_with_origin_at, diff_names, diff_names_at, diff_raw_hunks, diff_raw_hunks_at,
 };
 pub use discover::{

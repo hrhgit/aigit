@@ -13,6 +13,12 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     if installed && cfg.versions {
         let info = CenterConn::new(&repo.common_dir).main_info(true)?;
         let loaded = load(repo, cfg.remote.as_deref().unwrap_or(""))?;
+        // machines 的 fact_oids 可直接交插件读取。status 只查看单子，不写缓存。
+        for parsed in loaded.ok.values() {
+            if let ParsedManifest::Active(record) = parsed {
+                record.restore_facts(repo)?;
+            }
+        }
         machines = rows(
             &info.machine,
             &loaded.ok,
@@ -35,6 +41,7 @@ pub(super) struct Loaded {
     pub ok: BTreeMap<String, ParsedManifest>,
     pub corrupt: Vec<(String, String)>,
     pub seen: BTreeSet<String>,
+    pub format_alarms: Vec<crate::alarms::Alarm>,
 }
 
 /// 一次 `for-each-ref` + 一次 `cat-file --batch` 读完本机已收下现状单与 `seen` 机器集合。
@@ -44,16 +51,21 @@ pub(super) fn load(repo: &Repo, remote_name: &str) -> Result<Loaded> {
     let raw = repo.list_refs_many(&[&acc_prefix, &seen_prefix])?;
 
     let mut accepted_refs: Vec<(String, String)> = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeMap::new();
     for (refname, oid) in raw {
         if let Some(m) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
             accepted_refs.push((m.to_string(), oid));
         } else if let Some(m) = refs::parse_prefixed_machine(&seen_prefix, &refname) {
-            seen.insert(m.to_string());
+            seen.insert(m.to_string(), oid);
         }
     }
 
-    let oids: Vec<String> = accepted_refs.iter().map(|(_, oid)| oid.clone()).collect();
+    let oids: Vec<String> = accepted_refs
+        .iter()
+        .map(|(_, oid)| oid)
+        .chain(seen.values())
+        .cloned()
+        .collect();
     let batch = manifest::read_commits_map(repo, &oids)?;
     let mut ok = BTreeMap::new();
     let mut corrupt = Vec::new();
@@ -66,7 +78,25 @@ pub(super) fn load(repo: &Repo, remote_name: &str) -> Result<Loaded> {
             None => corrupt.push((m, format!("现状单提交 {oid} 不存在"))),
         }
     }
-    Ok(Loaded { ok, corrupt, seen })
+    let mut format_alarms = Vec::new();
+    for (machine, oid) in &seen {
+        if let Some(Ok(ParsedManifest::UnsupportedFormat {
+            format, written, ..
+        })) = batch.get(oid)
+            && !matches!(
+                ok.get(machine),
+                Some(ParsedManifest::UnsupportedFormat { .. })
+            )
+        {
+            format_alarms.push(crate::alarms::format_alarm(machine, *format, *written));
+        }
+    }
+    Ok(Loaded {
+        ok,
+        corrupt,
+        seen: seen.into_keys().collect(),
+        format_alarms,
+    })
 }
 
 pub(super) fn rows(

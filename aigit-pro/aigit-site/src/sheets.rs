@@ -5,7 +5,7 @@ use aigit_multi_kit::{
     manifest::{self, Manifest, ParsedManifest},
     refs,
 };
-use aigit_plugin_kit::{Result, git::cat_file_batch};
+use aigit_plugin_kit::Result;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,26 +43,8 @@ impl Sheets {
             .map(|(_, oid)| (*oid).clone())
             .collect();
         let fresh = manifest::read_commits_map(repo, &missing)?;
-        let specs: Vec<_> = fresh
-            .iter()
-            .flat_map(|(oid, parsed)| {
-                let Ok(ParsedManifest::Active(m)) = parsed else {
-                    return vec![];
-                };
-                ["message", "card"]
-                    .into_iter()
-                    .filter(|key| m.facts.contains_key(*key))
-                    .map(|key| format!("{oid}:fact-{key}"))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let mut facts = cat_file_batch(
-            &repo.common_dir,
-            &specs.iter().map(String::as_str).collect::<Vec<_>>(),
-        )?
-        .into_iter();
         for (oid, parsed) in fresh {
-            self.entries.insert(oid, Sheet::read(parsed, &mut facts));
+            self.entries.insert(oid, Sheet::read(parsed, repo));
         }
         let mut rows = vec![];
         let mut errors = vec![];
@@ -106,10 +88,7 @@ fn error(id: &str, msg: &str) -> Value {
 }
 
 impl Sheet {
-    fn read(
-        parsed: Result<ParsedManifest>,
-        facts: &mut impl Iterator<Item = Option<Vec<u8>>>,
-    ) -> Self {
+    fn read(parsed: Result<ParsedManifest>, repo: &Repo) -> Self {
         let mut sheet = Self {
             manifest: None,
             forgotten: false,
@@ -125,15 +104,15 @@ impl Sheet {
             Err(e) => sheet.errors.push(format!("读不懂现状单：{}", e.message)),
             Ok(ParsedManifest::Active(m)) => {
                 if m.facts.contains_key("message") {
-                    match facts.next().flatten() {
-                        Some(bytes) => sheet.read_message(&m.machine, &bytes),
-                        None => sheet.errors.push("缺少 fact-message".into()),
+                    match m.read_fact(repo, "message") {
+                        Ok(bytes) => sheet.read_message(&m.machine, &bytes),
+                        Err(e) => sheet.errors.push(e.message),
                     }
                 }
                 if m.facts.contains_key("card") {
-                    let data = facts
-                        .next()
-                        .flatten()
+                    let data = m
+                        .read_fact(repo, "card")
+                        .ok()
                         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
                     match data
                         .and_then(|mut v| (v["format"] == 2).then(|| v["cards"].take()))
@@ -155,7 +134,7 @@ impl Sheet {
                             .push("读不懂 fact-card，需要任务卡格式 2".into()),
                     }
                 }
-                sheet.manifest = Some(m);
+                sheet.manifest = Some(*m);
             }
         }
         sheet

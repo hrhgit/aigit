@@ -139,7 +139,17 @@ impl Cluster {
     pub fn remote_manifest_json(&self, machine_id: &str) -> Value {
         let spec = format!("refs/aigit/machines/{machine_id}:manifest.json");
         let raw = self.machines[0].inner.git(&self.remote, &["show", &spec]);
-        serde_json::from_str(&raw).expect("valid remote manifest json")
+        let repo = aigit_multi_kit::Repo::discover(&self.remote, false).unwrap();
+        let parsed = aigit_multi_kit::manifest::parse(raw.as_bytes(), |ids| {
+            aigit_multi_kit::manifest::read_parts_with(repo.command(), ids)
+        })
+        .unwrap();
+        match parsed {
+            aigit_multi_kit::manifest::ParsedManifest::Active(m) => {
+                serde_json::to_value(m).unwrap()
+            }
+            _ => serde_json::from_str(&raw).unwrap(),
+        }
     }
 
     /// 在 `m` 中造一份现状单提交并直接写入裸远端 `refs/aigit/machines/{machine_id}`，返回提交号。
@@ -254,8 +264,14 @@ pub fn has_alarm(st: &Value, kind: &str) -> bool {
     find_alarm(st, kind).is_some()
 }
 
-/// 在 `m` 仓库里手写一个无父现状单提交并返回其提交号（检查每一步退出码）。
+/// 有效单子按当前协议写入；旧版、未知或损坏的单子原样交给 Git。
 pub fn write_manifest_commit(m: &Machine, json_bytes: &[u8]) -> String {
+    if let Ok(sheet) = serde_json::from_slice::<aigit_multi_kit::manifest::Manifest>(json_bytes)
+        && sheet.format == aigit_multi_kit::MANIFEST_FORMAT
+    {
+        let repo = aigit_multi_kit::Repo::discover(m.repo(), false).unwrap();
+        return aigit_multi_kit::manifest::write_active_commit(&repo, &sheet, None).unwrap();
+    }
     let git = aigit_plugin_kit::platform::git_program();
     let blob = m.inner.exec(
         git,

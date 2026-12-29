@@ -1,7 +1,9 @@
-//! 现状单：格式、读、写成无父提交、比新旧。
+//! 现状单：格式、读、按内容分块、比新旧。
 
+mod parts;
 use crate::refs;
 use crate::{Error, MANIFEST_FORMAT, Repo, Result, err};
+pub use parts::{read_parts_with, write_active_commit, write_forgotten_commit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +78,14 @@ pub struct LandedEntry {
     pub commit: String,
 }
 
+/// 仅供传输使用。重复的块在各自列表中保留，提交的父列表只引用一次。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestParts {
+    pub versions: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fact_parts: BTreeMap<String, Vec<String>>,
+}
+
 /// 正常（未注销）的现状单。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -97,9 +107,11 @@ pub struct Manifest {
     pub changes: BTreeMap<String, ChangeEntry>,
     #[serde(default)]
     pub landed: BTreeMap<String, LandedEntry>,
-    /// 登记的插件提交的 blob，和 manifest.json 一起装进现状单的树。
+    /// 提供方原始 blob 的对象号。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facts: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub parts: ManifestParts,
     /// 暂停草稿时没有声明开关的变化，不能按空清单关掉所有改动。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drafts_paused: bool,
@@ -116,11 +128,13 @@ impl Manifest {
             && self.main == other.main
             && self.synced_shared == other.synced_shared
             && self.merge_rules == other.merge_rules
-            && self.changes == other.changes
-            && self.landed == other.landed
-            && self.pins == other.pins
+            && self.same_versions(other)
             && self.facts == other.facts
             && self.drafts_paused == other.drafts_paused
+    }
+
+    fn same_versions(&self, other: &Self) -> bool {
+        self.changes == other.changes && self.landed == other.landed && self.pins == other.pins
     }
 
     pub fn pinned_versions(&self) -> impl Iterator<Item = &String> {
@@ -171,10 +185,10 @@ impl ForgottenManifest {
     }
 }
 
-/// 读出来的现状单：正常、已注销、或格式号比本机认得的新。
+/// 读出来的现状单：正常、已注销、或格式号不受支持。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedManifest {
-    Active(Manifest),
+    Active(Box<Manifest>),
     Forgotten(ForgottenManifest),
     UnsupportedFormat {
         format: u32,
@@ -214,8 +228,11 @@ impl ParsedManifest {
     }
 }
 
-/// 解析现状单 JSON；遇到不认得的新格式号不报错，返回 `UnsupportedFormat` 以便出 `format` 警报。
-pub fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
+/// 解析现状单 JSON；遇到不支持的格式号不报错，返回 `UnsupportedFormat` 以便出 `format` 警报。
+pub fn parse(
+    bytes: &[u8],
+    read_parts: impl FnOnce(&[String]) -> Result<Vec<u8>>,
+) -> Result<ParsedManifest> {
     let val: Value = serde_json::from_slice(bytes)?;
     let Some(obj) = val.as_object() else {
         return err("manifest", "现状单不是 JSON 对象");
@@ -240,12 +257,23 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
         let f: ForgottenManifest = serde_json::from_value(val)?;
         return Ok(ParsedManifest::Forgotten(f));
     }
-    let m: Manifest = serde_json::from_value(val)?;
-    Ok(ParsedManifest::Active(m))
+    let mut m: Manifest = serde_json::from_value(val)?;
+    if m.facts.keys().ne(m.parts.fact_parts.keys()) {
+        return err("manifest", "事实与分块清单不一致");
+    }
+    let offer = if m.parts.versions.is_empty() {
+        crate::versions::Offer::default()
+    } else {
+        serde_json::from_slice(&read_parts(&m.parts.versions)?)?
+    };
+    m.changes = offer.changes;
+    m.landed = offer.landed;
+    m.pins = (!offer.pins.is_empty()).then(|| Box::new(offer.pins));
+    Ok(ParsedManifest::Active(Box::new(m)))
 }
 
 /// 比新旧：别的机器的现状单只认 `seq` 严格大于手里收下那份的（旧的后到不盖新的）。
-/// 未来格式单子若未带 `seq`，允许收下以暴露 `format` 警报，不静默回退掩盖。
+/// 格式另行判断。没有序号就无法判为过期。
 pub fn is_newer(incoming: &ParsedManifest, current: Option<&ParsedManifest>) -> bool {
     let Some(cur) = current else {
         return true;
@@ -265,47 +293,6 @@ pub fn next_seq(now_secs: i64, prev_seq: Option<i64>) -> i64 {
     }
 }
 
-/// 把一份正常现状单写成无父提交并返回提交号（树里只有一个文件 `manifest.json`）。
-pub fn write_active_commit(repo: &Repo, manifest: &Manifest) -> Result<String> {
-    let json = serde_json::to_vec_pretty(manifest)?;
-    write_raw_commit(repo, &json, &manifest.facts)
-}
-
-/// 把一份已注销现状单写成无父提交并返回提交号。
-pub fn write_forgotten_commit(repo: &Repo, manifest: &ForgottenManifest) -> Result<String> {
-    let json = serde_json::to_vec_pretty(manifest)?;
-    write_raw_commit(repo, &json, &BTreeMap::new())
-}
-
-fn write_raw_commit(
-    repo: &Repo,
-    payload: &[u8],
-    facts: &BTreeMap<String, String>,
-) -> Result<String> {
-    let blob = repo
-        .run_input(&["hash-object", "-w", "--stdin"], Some(payload))?
-        .checked(|| "git hash-object 写现状单".into())?
-        .text();
-    let mut tree_entry = format!("100644 blob {blob}\tmanifest.json\n");
-    for (name, oid) in facts {
-        tree_entry.push_str(&format!("100644 blob {oid}\tfact-{name}\n"));
-    }
-    let tree = repo
-        .run_input(&["mktree"], Some(tree_entry.as_bytes()))?
-        .checked(|| "git mktree 写现状单".into())?
-        .text();
-    let mut cmd = repo.command();
-    cmd.args(["commit-tree", &tree])
-        .env("GIT_AUTHOR_NAME", "aigit-multi")
-        .env("GIT_COMMITTER_NAME", "aigit-multi")
-        .env("GIT_AUTHOR_EMAIL", "aigit-multi@aigit.local")
-        .env("GIT_COMMITTER_EMAIL", "aigit-multi@aigit.local");
-    let commit = aigit_plugin_kit::git::output(&mut cmd, Some(b"aigit-multi manifest\n"))?
-        .checked(|| "git commit-tree 写现状单".into())?
-        .text();
-    Ok(commit)
-}
-
 /// 从一个提交对象读出并解析 `manifest.json`。
 pub fn read_commit(repo: &Repo, commit: &str) -> Result<ParsedManifest> {
     let spec = format!("{commit}:manifest.json");
@@ -316,7 +303,7 @@ pub fn read_commit(repo: &Repo, commit: &str) -> Result<ParsedManifest> {
             format!("读现状单 {commit} 失败：{}", out.stderr.trim()),
         );
     }
-    parse(&out.stdout)
+    parse(&out.stdout, |ids| parts::read_versions(repo, ids))
 }
 
 /// 读本地引用里的现状单（引用不存在返回 `Ok(None)`）。
@@ -342,7 +329,7 @@ pub fn read_commits_batch(repo: &Repo, oids: &[&str]) -> Result<Vec<Result<Parse
     let mut out = Vec::with_capacity(oids.len());
     for (oid, blob) in oids.iter().zip(blobs) {
         match blob {
-            Some(bytes) => out.push(parse(&bytes)),
+            Some(bytes) => out.push(parse(&bytes, |ids| parts::read_versions(repo, ids))),
             None => out.push(err(
                 "manifest",
                 format!("读现状单 {oid} 失败：缺少 manifest.json"),
@@ -370,7 +357,11 @@ pub fn read_commits_map(
 mod tests {
     use super::*;
 
-    fn sample_manifest(seq: i64, commit: &str) -> Manifest {
+    fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
+        super::parse(bytes, |_| unreachable!())
+    }
+
+    fn sample_manifest(seq: i64, commit: &str) -> Box<Manifest> {
         let mut changes = BTreeMap::new();
         changes.insert(
             "aaaaaaaa".into(),
@@ -392,7 +383,7 @@ mod tests {
                 commit: "cccc".into(),
             },
         );
-        Manifest {
+        Box::new(Manifest {
             pins: None,
             format: MANIFEST_FORMAT,
             machine: "m1".into(),
@@ -408,14 +399,31 @@ mod tests {
             landed,
             drafts_paused: false,
             facts: BTreeMap::new(),
-        }
+            parts: Default::default(),
+        })
     }
 
     #[test]
     fn roundtrip_active_forgotten_and_future_format() {
-        let m = sample_manifest(10, "v1");
-        let bytes = serde_json::to_vec(&m).unwrap();
-        assert_eq!(parse(&bytes).unwrap(), ParsedManifest::Active(m.clone()));
+        let mut m = sample_manifest(10, "v1");
+        m.parts.versions.push("part".into());
+        let versions = serde_json::to_vec(&crate::versions::Offer {
+            changes: m.changes.clone(),
+            landed: m.landed.clone(),
+            pins: BTreeSet::new(),
+        })
+        .unwrap();
+        let mut header = serde_json::to_value(&m).unwrap();
+        let obj = header.as_object_mut().unwrap();
+        obj.remove("changes");
+        obj.remove("landed");
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let parsed = super::parse(&bytes, |ids| {
+            assert_eq!(ids, ["part"]);
+            Ok(versions)
+        })
+        .unwrap();
+        assert_eq!(parsed, ParsedManifest::Active(m.clone()));
 
         let refs = m.desired_version_refs();
         assert!(refs.contains("refs/aigit/v/aaaaaaaa/v1"));
@@ -442,10 +450,31 @@ mod tests {
         assert!(is_newer(&parsed_no_seq, Some(&ParsedManifest::Active(m))));
 
         let legacy_no_branch = br#"{
-            "format": 1, "machine": "m1", "name": "box", "site": "box:/r",
-            "written": 100, "seq": 100, "main": "0000", "merge_rules": "1111"
+            "format": 2, "machine": "m1", "name": "box", "site": "box:/r",
+            "written": 100, "seq": 100, "main": "0000", "merge_rules": "1111", "versions": []
         }"#;
         assert!(parse(legacy_no_branch).is_err());
+    }
+
+    #[test]
+    fn pinned_versions_alone_change_the_sheet() {
+        let mut empty = sample_manifest(10, "v1");
+        empty.changes.clear();
+        empty.landed.clear();
+        let mut header = empty.clone();
+        header.parts.versions.push("part".into());
+        let parsed = super::parse(&serde_json::to_vec(&header).unwrap(), |_| {
+            Ok(br#"{"changes":{},"landed":{},"pins":["fixed"]}"#.to_vec())
+        })
+        .unwrap();
+        let ParsedManifest::Active(sheet) = parsed else {
+            panic!("{parsed:?}");
+        };
+        assert!(!sheet.same_content(&empty));
+        assert_eq!(
+            sheet.desired_version_refs(),
+            BTreeSet::from(["refs/aigit/v/pin-m1/fixed".into()])
+        );
     }
 
     #[test]

@@ -159,7 +159,7 @@ aigit setup --remote origin --machine-name desktop
 | `remote_error` | 其它未归类远端错误（原样带 git 报错） | 按报错排查远端 | 已做 |
 | `duplicate_machine` | 另一处用同一机器号 | 拷贝则重 `aigit init`；搬家则 `install --moved` | 已做 |
 | `forgotten` | 本机已被注销 | 重跑 `aigit multi install <远端>` 接回 | 已做 |
-| `format` | 现状单格式比本机认得的新 | 升级同步程序 | 已做 |
+| `format` | 现状单格式不受支持 | [各机一起升级和重新发单](remote.md#从格式-1-升级) | 已做 |
 | `merge_rules` | 合并规则指纹与对端不一致（如只有一台装了 `aigit-mergedriver`） | 在两台各跑一次 `aigit setup` | 已做 |
 | `branch_mismatch` | 远端活跃机器用的主分支名与本机不同（`install` 动手前亦用同一规则拦截） | 统一主分支与 `aigit.main`（如 `git checkout <分支> && git config aigit.main <分支>`） | 已做 |
 | `config` | 运行中读配置失败（留用旧配置） | 修好 git 里的 `aigit-multi.*` | 已做 |

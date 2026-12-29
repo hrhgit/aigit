@@ -188,8 +188,8 @@ fn forget_closes_changes_blocks_forgotten_machine_and_reinstall_rejoins() {
 #[test]
 fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
     let mk = |seq: i64| {
-        ParsedManifest::Active(Manifest {
-            format: 1,
+        ParsedManifest::Active(Box::new(Manifest {
+            format: aigit_multi_kit::MANIFEST_FORMAT,
             machine: "m1".into(),
             name: "n1".into(),
             site: "h:/p".into(),
@@ -203,8 +203,9 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
             landed: BTreeMap::new(),
             pins: Default::default(),
             facts: BTreeMap::new(),
+            parts: Default::default(),
             drafts_paused: false,
-        })
+        }))
     };
     assert!(manifest::is_newer(&mk(20), Some(&mk(15))));
     assert!(!manifest::is_newer(&mk(15), Some(&mk(20))));
@@ -269,7 +270,7 @@ fn format_and_merge_rules_alarms_appear_in_status() {
     );
     let diff_rules_oid = write_manifest_commit(
         a,
-        br#"{"format":1,"machine":"other001","branch":"main","name":"other","site":"h:/o","written":1700000000,"seq":2,"main":"0000","merge_rules":"deadbeef00000000","changes":{},"landed":{}}"#,
+        br#"{"format":2,"machine":"other001","versions":[],"branch":"main","name":"other","site":"h:/o","written":1700000000,"seq":2,"main":"0000","merge_rules":"deadbeef00000000","changes":{},"landed":{}}"#,
     );
     a.inner.git(
         a.repo(),

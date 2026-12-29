@@ -151,6 +151,11 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
         }
     }
 
+    for oid in peers.accepted.values() {
+        if let Some(ParsedManifest::Active(record)) = peers.parsed_cache.get(oid) {
+            record.restore_facts(ctx.repo)?;
+        }
+    }
     let mut failures = Vec::new();
     for (name, cap) in &ctx.cfg.facts {
         if *cap == Capability::Publish {

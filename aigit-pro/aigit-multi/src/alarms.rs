@@ -285,6 +285,17 @@ fn push_not_shared_alarm(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
     });
 }
 
+pub(crate) fn format_alarm(machine: &str, format: u32, since: i64) -> Alarm {
+    Alarm {
+        kind: "format",
+        text: format!(
+            "机器 {} 的现状单格式（第 {format} 版）不受支持：请各机一起升级并重新发布现状单",
+            short_id(machine)
+        ),
+        since,
+    }
+}
+
 fn push_other_manifest_alarms(
     self_machine: &str,
     local_merge_rules: &str,
@@ -303,14 +314,7 @@ fn push_other_manifest_alarms(
         match parsed {
             ParsedManifest::UnsupportedFormat {
                 format, written, ..
-            } => alarms.push(Alarm {
-                kind: "format",
-                text: format!(
-                    "机器 {} 的现状单格式（第 {format} 版）比本机认得的新：请升级同步程序",
-                    short_id(machine_id)
-                ),
-                since: *written,
-            }),
+            } => alarms.push(format_alarm(machine_id, *format, *written)),
             ParsedManifest::Active(m)
                 if !local_merge_rules.is_empty()
                     && !m.merge_rules.is_empty()

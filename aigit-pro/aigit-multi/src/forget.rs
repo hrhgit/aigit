@@ -194,6 +194,11 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
         if m == &main_info.machine {
             continue;
         }
+        if let Some(bad @ ParsedManifest::UnsupportedFormat { .. }) = synced.parsed_cache.get(r_oid)
+        {
+            peers.insert(m.clone(), (r_oid.clone(), bad.clone()));
+            continue;
+        }
         // 只用经 peer_sync 校验并收下的现状单；单个无关对端现状单损坏不阻断注销其它机器。
         let Some(use_oid) = synced.accepted.get(m) else {
             continue;
@@ -248,7 +253,7 @@ fn forget_peer(
             return err(
                 "format",
                 format!(
-                    "机器 {} 的现状单格式（第 {format} 版）比本机认得的新，无法安全注销：请先升级同步程序",
+                    "机器 {} 的现状单格式（第 {format} 版）不受支持，无法安全注销：请各机一起升级并重新发布现状单",
                     short_id(ctx.target_id)
                 ),
             );

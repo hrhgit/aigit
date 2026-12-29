@@ -234,7 +234,8 @@ pub fn cat_file_batch_at(dirs: &RepoDirs, specs: &[&str]) -> Result<Vec<Option<V
     cat_file_batch_cmd(command_for(dirs), specs)
 }
 
-fn cat_file_batch_cmd(mut cmd: Command, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+/// 用调用方的 Git 环境读一批对象（如接收钩子的临时对象目录）。
+pub fn cat_file_batch_cmd(mut cmd: Command, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }

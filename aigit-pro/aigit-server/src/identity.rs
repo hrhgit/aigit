@@ -1,7 +1,7 @@
 //! 用传输层给出的机器号和 Git 作者核对新落地、版本及现状单归属。
 use crate::gate::{Update, absent, git};
+use aigit_multi_kit::manifest::{self, ParsedManifest};
 use aigit_plugin_kit::{Error, Result, err, git::trailers};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub(super) struct Identity {
@@ -71,29 +71,27 @@ impl Identity {
     fn manifest(&mut self, oid: &str) -> Result<()> {
         let data = git(&["cat-file", "blob", &format!("{oid}:manifest.json")], None)?
             .checked(|| "读取现状单".into())?;
-        let item: Value = serde_json::from_slice(&data.stdout)?;
-        if item["format"] != 1 {
-            return err("format", "现状单需要格式 1");
-        }
-        if item["machine"] != self.machine {
-            return err("identity", "现状单上填写的机器和推送身份不同");
-        }
-        if item["forgotten"] == true {
-            return Ok(());
-        }
-        for (change, entry) in item["changes"].as_object().into_iter().flatten() {
-            if let Some(oid) = entry["latest"].as_str() {
+        // 接收时对象仍在 Git 的临时目录里，与其它身份检查共用同一个 git 环境。
+        let parsed = manifest::parse(&data.stdout, |ids| {
+            let mut command = std::process::Command::new(aigit_plugin_kit::platform::git_program());
+            command.env("GIT_NO_REPLACE_OBJECTS", "1");
+            manifest::read_parts_with(command, ids)
+        })?;
+        let item = match parsed {
+            ParsedManifest::UnsupportedFormat { .. } => {
+                return err("format", "现状单格式不受支持，请各机一起升级");
+            }
+            ParsedManifest::Forgotten(m) if m.machine == self.machine => return Ok(()),
+            ParsedManifest::Active(m) if m.machine == self.machine => m,
+            _ => return err("identity", "现状单上填写的机器和推送身份不同"),
+        };
+        for (change, entry) in &item.changes {
+            if let Some(oid) = &entry.latest {
                 self.version(change, oid)?;
             }
         }
-        if let Some(entries) = item["landed"].as_object() {
-            for entry in entries.values() {
-                if let (Some(change), Some(oid)) =
-                    (entry["change"].as_str(), entry["commit"].as_str())
-                {
-                    self.version(change, oid)?;
-                }
-            }
+        for entry in item.landed.values() {
+            self.version(&entry.change, &entry.commit)?;
         }
         Ok(())
     }

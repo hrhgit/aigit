@@ -110,6 +110,7 @@ fn collect_uninstalled(
 struct VersionsView {
     accepted: BTreeMap<String, ParsedManifest>,
     corrupt_accepted: Vec<(String, String)>,
+    format_alarms: Vec<alarms::Alarm>,
     seen_machines: BTreeSet<String>,
     machines: Vec<Value>,
     waiting: Vec<Value>,
@@ -222,6 +223,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         now_secs,
     })
     .iter()
+    .chain(&view.format_alarms)
     .map(alarms::Alarm::to_json)
     .collect();
 
@@ -272,7 +274,7 @@ fn build_trunk_json(
         .accepted
         .get(&snap.main_info.machine)
         .and_then(|p| match p {
-            ParsedManifest::Active(m) => Some(m),
+            ParsedManifest::Active(m) => Some(m.as_ref()),
             _ => None,
         });
     let trunk_snapshot = trunk::resolve_trunk_snapshot(
@@ -345,6 +347,7 @@ fn collect_versions_view(
         return Ok(VersionsView {
             accepted: BTreeMap::new(),
             corrupt_accepted: Vec::new(),
+            format_alarms: Vec::new(),
             seen_machines: BTreeSet::new(),
             machines: Vec::new(),
             waiting: Vec::new(),
@@ -375,6 +378,7 @@ fn collect_versions_view(
     Ok(VersionsView {
         accepted,
         corrupt_accepted,
+        format_alarms: loaded.format_alarms,
         seen_machines,
         machines,
         waiting,
