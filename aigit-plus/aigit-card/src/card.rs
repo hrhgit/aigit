@@ -113,6 +113,15 @@ pub struct Card {
     /// 派出去的卡什么时候发的。`start` 是开工时间。
     pub published: Option<i64>,
     pub log: Option<String>,
+    /// 接受派工的机器沿用原卡号。换机时递增，用来排除前一个工作目录的迟到结果。
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::handoff::Transfer>,
+    #[serde(skip)]
+    pub running: Option<bool>,
     /// 来自外部的消息号。只有发给已有会话时，排队前就有会话和工作目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -169,6 +178,10 @@ impl Card {
             report_pending: false,
             published: None,
             log: None,
+            generation: 0,
+            assigned_by: None,
+            handoff: None,
+            running: None,
             message: None,
             order: None,
             auto: false,
@@ -193,7 +206,7 @@ impl Card {
         card.published = Some(at);
         card
     }
-    /// 正在别的机器上做，那边另有一张接着它的卡。
+    /// 当前由别的机器执行。
     pub fn away(&self) -> bool {
         !self.closed() && self.plan.on.is_some()
     }
@@ -210,7 +223,7 @@ impl Card {
         })
     }
     pub fn owns(&self, agent: Option<&str>, dir: &str) -> bool {
-        if self.machine.is_some() {
+        if self.machine.is_some() || self.plan.on.is_some() {
             return false;
         }
         match self.agent.as_deref() {
@@ -254,6 +267,8 @@ pub struct Cards {
     pub items: Vec<Card>,
     pub errors: Vec<String>,
     unreadable: Vec<String>,
+    pub mail: std::collections::BTreeMap<String, crate::relay::Mail>,
+    pub outgoing: crate::relay::Mail,
 }
 
 impl Cards {
@@ -295,7 +310,7 @@ impl Cards {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.id.starts_with(id));
+            .filter(|(_, c)| c.id.starts_with(id) && self.visible(c));
         let Some((index, first)) = matches.next() else {
             return err("not_found", format!("找不到任务卡 {id}"));
         };

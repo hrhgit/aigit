@@ -28,7 +28,11 @@ pub fn run(
     history.collect(git, dir, cards)?;
     let mut rows = Vec::new();
     let mut lines = Vec::new();
-    for card in cards.items.iter().filter(|c| all || !c.closed()) {
+    for card in cards
+        .items
+        .iter()
+        .filter(|c| (all || !c.closed()) && cards.visible(c))
+    {
         lines.push(format!(
             "{} {} {} {}{}{}",
             card.id,

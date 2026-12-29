@@ -2,11 +2,16 @@ use crate::{
     assign,
     card::{Card, Cards, FORMAT},
     history::History,
+    relay,
 };
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, now};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 const REF: &str = "refs/aigit/facts/card";
 
@@ -34,6 +39,9 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             cards.settle(root)?;
             let history = History::read(work);
             history.collect(git, work, &mut cards)?;
+            if let Some(me) = request.machine.as_deref() {
+                relay::receive(git, work, root, &mut cards, me, &history)?;
+            }
             let result = publish(git, &cards, &history)?;
             drop(lock);
             assign::notify(git, work, &cards, &[])?;
@@ -66,17 +74,41 @@ fn limit(value: &mut Value) {
 
 pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
     let cutoff = now() - 14 * 86400;
+    let needed: BTreeSet<_> = cards
+        .items
+        .iter()
+        .filter(|c| !c.closed())
+        .flat_map(|c| c.plan.after.iter())
+        .collect();
     let mut local = cards
         .items
         .iter()
-        .filter(|c| c.machine.is_none() && (!c.closed() || c.last >= cutoff))
+        .filter(|c| {
+            c.machine.is_none()
+                && (!c.closed()
+                    || c.plan.to.is_some()
+                    || needed.contains(&c.id)
+                    || c.last >= cutoff)
+        })
         .collect::<Vec<_>>();
     local.sort_by_key(|c| (std::cmp::Reverse(c.last), std::cmp::Reverse(c.start), &c.id));
     let rows = local
         .into_iter()
-        .take(200)
         .map(|card| {
             let mut row = history.detail(card);
+            if let Some(transfer) = &card.handoff {
+                row["handoff"] = json!(transfer);
+            }
+            if card.here() && !card.closed() {
+                row["running"] = json!(
+                    fsutil::probe_lock_busy(
+                        &git.data_dir
+                            .join("dispatch")
+                            .join(format!("{}.lock", card.id))
+                    )
+                    .ok()
+                );
+            }
             let fields = row.as_object_mut().unwrap();
             for key in ["requests", "reply", "turns_available", "machine"] {
                 fields.remove(key);
@@ -88,13 +120,14 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
                 .unwrap()
                 .truncate(100);
             // 要在别的机器上做的卡，那边照它写提示，不能截断。
-            if card.closed() || card.plan.on.is_none() {
+            if card.plan.to.is_none() {
                 limit(&mut row);
             }
             row
         })
         .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec(&json!({"format":FORMAT,"cards":rows}))?;
+    let mail = relay::Mail::read(&git.data_dir.join("card"))?;
+    let bytes = serde_json::to_vec(&json!({"format":FORMAT,"cards":rows,"relay":mail}))?;
     let oid = git
         .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
         .checked(|| "写任务卡事实".into())?
@@ -118,14 +151,20 @@ struct Remote {
     live_landings: Vec<String>,
     pending: Vec<String>,
     result_from: Option<String>,
+    running: Option<bool>,
 }
 
-fn parse(bytes: &[u8], machine: &str) -> Result<Vec<Card>> {
+fn parse(bytes: &[u8], machine: &str) -> Result<(Vec<Card>, relay::Mail)> {
     let mut snapshot: Value = serde_json::from_slice(bytes)?;
     if snapshot["format"] != FORMAT {
         return err("format", "不支持的任务卡事实格式");
     }
-    serde_json::from_value::<Vec<Remote>>(snapshot["cards"].take())?
+    let mail = if snapshot["relay"].is_null() {
+        relay::Mail::default()
+    } else {
+        serde_json::from_value(snapshot["relay"].take())?
+    };
+    let rows = serde_json::from_value::<Vec<Remote>>(snapshot["cards"].take())?
         .into_iter()
         .map(|row| {
             let mut card = row.card;
@@ -138,6 +177,7 @@ fn parse(bytes: &[u8], machine: &str) -> Result<Vec<Card>> {
             card.machine = Some(machine.into());
             card.auto = row.auto;
             card.last = row.last;
+            card.running = row.running;
             card.actual = row.actual;
             card.actual_total = row.actual_total;
             card.landed = row.landed;
@@ -146,7 +186,8 @@ fn parse(bytes: &[u8], machine: &str) -> Result<Vec<Card>> {
             card.from_reply = row.result_from.as_deref() == Some("reply");
             Ok(card)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((rows, mail))
 }
 
 // 同一机器的旧快照也属于旧数据。替换和注销都先核对磁盘格式。
@@ -202,6 +243,7 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
 }
 
 pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
+    cards.outgoing = relay::Mail::read(root)?;
     let dir = root.join("received");
     if !dir.exists() {
         return Ok(());
@@ -216,7 +258,10 @@ pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
             .map_err(Error::from)
             .and_then(|bytes| parse(&bytes, &id))
         {
-            Ok(rows) => cards.items.extend(rows),
+            Ok((rows, mail)) => {
+                cards.items.extend(rows);
+                cards.mail.insert(id.to_string(), mail);
+            }
             Err(error) => {
                 let report = format!("{id}：{error}");
                 eprintln!("{report}");

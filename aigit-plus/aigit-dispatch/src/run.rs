@@ -66,6 +66,9 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
 }
 
 fn wanted(card: &Value) -> bool {
+    if !card["on"].is_null() || !card["machine"].is_null() {
+        return false;
+    }
     card["state"] == "active"
         || (card["state"] == "waiting" && card["waiting_for"].as_array().is_some_and(Vec::is_empty))
 }
@@ -484,6 +487,11 @@ fn prompt(card: &Value, goal: Option<&str>) -> String {
         if !items.is_empty() {
             text.push_str(&format!("{title}：\n- {}\n", items.join("\n- ")));
         }
+    }
+    if let Some(context) = card["handoff"]["context"].as_str() {
+        text.push_str(&format!(
+            "上一台机器交接的工作记录（改动已接入当前目录）\n{context}\n"
+        ));
     }
     if let Some(say) = card["order"]["say"].as_str() {
         text.push_str(&format!("后来补充：{say}\n"));

@@ -1,12 +1,17 @@
+mod actions;
 mod assign;
 mod card;
 mod facts;
+mod handoff;
 mod history;
 mod listing;
 mod on_write;
 mod register;
 mod related;
+mod relay;
+mod shared;
 mod state;
+mod target;
 use aigit_plugin_kit::{
     Error, Global, Result, err, fsutil,
     git::{self, Git},
@@ -87,6 +92,24 @@ enum Action {
         /// 带上做这张卡的会话最近的几句话和几次工具调用，不写条数是各 5 条
         #[arg(long, num_args = 0..=1, default_missing_value = "5")]
         recent: Option<usize>,
+        /// 读取任务原文和回复
+        #[arg(long)]
+        full: bool,
+        /// 读取派工日志内容
+        #[arg(long)]
+        log: bool,
+    },
+    /// 给做这张卡的会话补话
+    Say {
+        id: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// 让另一台机器带着记录和改动接着做
+    Move {
+        id: String,
+        #[arg(long)]
+        on: String,
     },
     /// 派工插件认领一张排着的卡
     #[command(hide = true)]
@@ -123,7 +146,10 @@ enum Action {
     /// 列出可以设置的项（供 `aigit settings` 调用）
     Settings,
     Uninstall,
-    Status,
+    Status {
+        #[arg(long)]
+        all_machines: bool,
+    },
     #[command(hide = true)]
     AgentTurnStart,
     #[command(hide = true)]
@@ -142,7 +168,7 @@ fn main() {
     }
 }
 
-fn run(global: &Global, action: Action) -> Result<()> {
+fn run(global: &Global, mut action: Action) -> Result<()> {
     if matches!(action, Action::Settings) {
         let all = register::declared();
         global.say(settings::answer(&all), settings::text(&all));
@@ -159,16 +185,17 @@ fn run(global: &Global, action: Action) -> Result<()> {
     if matches!(action, Action::Install | Action::Uninstall) {
         return register::register(global, &git, matches!(action, Action::Install));
     }
-    if matches!(action, Action::Status) {
+    if let Action::Status { all_machines } = action {
         let mut cards = Cards::checked(&root, &start)?;
-        if cards
-            .items
-            .iter()
-            .any(|c| c.plan.on.is_some() || !c.plan.after.is_empty())
+        if all_machines
+            || cards
+                .items
+                .iter()
+                .any(|c| c.plan.on.is_some() || !c.plan.after.is_empty())
         {
             facts::load(&root, &mut cards)?;
         }
-        return status(global, &git, &cards);
+        return status(global, &git, &cards, all_machines);
     }
     if let Action::FollowUp { agent, key, text } = action {
         let answer = assign::follow_up(&git, &start, &root, &agent, &key, &text)?;
@@ -218,6 +245,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             | Action::Drop { .. }
             | Action::Stop { .. }
             | Action::Continue { .. }
+            | Action::Move { .. }
             | Action::Retry { .. }
             | Action::Start { .. }
             | Action::End { .. }
@@ -240,7 +268,14 @@ fn run(global: &Global, action: Action) -> Result<()> {
             whole = cards.items[cards.find(id)?].plan.clone();
         }
         whole.update(plan.clone());
-        vetted = assign::vet(work, &whole)?;
+        vetted = target::vet(work, &mut whole)?;
+        match &mut action {
+            Action::New { plan, .. } | Action::Edit { plan, .. } => plan.on = whole.on,
+            _ => unreachable!(),
+        }
+    }
+    if let Action::Move { id, on } = &mut action {
+        vetted = actions::prepare_move(&root, work, id, on)?;
     }
     let lock = if writing {
         fs::create_dir_all(&root)?;
@@ -256,6 +291,22 @@ fn run(global: &Global, action: Action) -> Result<()> {
         Cards::checked(&root, work)?
     };
     facts::load(&root, &mut cards)?;
+    if let Action::Say { id, text } = &action {
+        return actions::say(global, work, &cards, &history, id, text);
+    }
+    if writing
+        && actions::route(
+            global,
+            &git,
+            work,
+            &mut cards,
+            &history,
+            &action,
+            vetted.as_deref(),
+        )?
+    {
+        return Ok(());
+    }
     if let Action::Ls {
         all,
         related: None,
@@ -336,13 +387,24 @@ fn run(global: &Global, action: Action) -> Result<()> {
     } else {
         history.collect(&git, work, &mut cards)?;
         match action {
-            Action::Show { id, recent } => {
+            Action::Show {
+                id,
+                recent,
+                full,
+                log,
+            } => {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
                 cards.observe(card, &mut answer["card"]);
-                if let Some(last) = recent {
-                    answer["card"]["recent"] = assign::recent(work, &history, card, last)?;
-                }
+                actions::details(
+                    &git,
+                    work,
+                    &cards,
+                    &history,
+                    cards.worker(card),
+                    relay::Operation::Read { full, log, recent },
+                    &mut answer["card"],
+                )?;
                 lines.push(serde_json::to_string_pretty(&answer["card"])?);
             }
             Action::Ls {
@@ -548,7 +610,7 @@ fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
     Ok(())
 }
 
-fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
+fn status(global: &Global, git: &Git, cards: &Cards, all_machines: bool) -> Result<()> {
     let reg = register::check(git)?;
     let open = cards
         .items
@@ -590,10 +652,13 @@ fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
         .items
         .iter()
         .filter(|c| {
-            c.machine.is_none() && c.plan.to.is_some() && c.end.is_none_or(|end| end > at - 86400)
+            (c.machine.is_none() || all_machines && cards.visible(c))
+                && c.plan.to.is_some()
+                && c.end.is_none_or(|end| end > at - 86400)
         })
         .map(|c| {
             let mut row = c.public();
+            row["machine"] = json!(c.machine);
             cards.observe(c, &mut row);
             row
         })

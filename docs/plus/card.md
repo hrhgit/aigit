@@ -15,10 +15,11 @@ aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
 aigit card edit [<卡号>] …       # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
-aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]]
+aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]] [--full] [--log]
+aigit card say <卡号> --text <补充> / move <卡号> --on <机器>
 aigit card stop [<卡号>] [--blocked <原因>]
 aigit card continue <卡号> [--say <补充>]
-aigit card install / uninstall / status
+aigit card install / uninstall / status [--all-machines]
 ```
 
 都有 `--json`。只有 `--goal` 和 `--result` 必填。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张卡做。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
@@ -141,7 +142,9 @@ aigit card install / uninstall / status
 | `aigit card retry <卡号>` | 自动续跑前回到 `waiting`，再次开工用 `start` |
 | `aigit card end <卡号> [--error <原因> 或 --dropped <原因>] [--order-at <时间>]` | 收场为 `closed/done`。出错记 `paused/failed`，修复被放弃记 `closed/dropped`。指令时间已变就忽略旧回执 |
 
-**指定别的机器时**，那台机器收到后开一张 `follows` 它的新卡，在那边排队开工。这边的卡跟着那张的状态和结果走，每张卡仍然只有一台机器写。跨机器的往返靠定时同步，通常要等一两轮。
+**指定别的机器时**，发卡和执行两端沿用同一个卡号，各写自己这边的记录。列表只显示一张，详情会带上实际会话、目录、改动、落地提交和执行机器。接单确认看 `confirmed`，实际程序运行情况看 `running`，未上报时为 `null`。跨机器的往返靠定时同步。
+
+`card say` 按卡找到当前会话，跨机用 `message send`，返回的 `delivery` 可用于查收件结果。第三台机器也能用 `stop` 和 `continue`，操作会交给当前执行者，卡上 `operations` 给出请求编号、是否待处理和对方的答复。换机接手见[派工](dispatch.md)。
 
 ## 登记
 
@@ -162,13 +165,15 @@ aigit card install / uninstall / status
 
 - **发。** `aigit card multi-facts --json` 答 `refresh`：把本机要发的卡写成一个 blob，引用是 `refs/aigit/facts/card`。内容没变就不动引用。`new`、`edit`、`done`、`drop` 写完卡也更新一次，别的机器不用等满一分钟。更新失败只写标准错误，卡照样写成。
 - **收。** 答 `receive`：把每个来源的 blob 存成 `<AIGIT_DIR>/card/received/<机器号>.json`，这次没列出的来源就删掉。某一家读不懂时报出机器号，留着它上一份，别家照收。
-- **只发自己机器的卡，不转发收来的。** 每张卡只有一个来源，不用合并。
+- **只发自己机器的卡，不转发收来的。** 同一卡号由各端各自上报本地记录。额外请求和答复放在 `relay` 里。
 
 ```json
 {"format":2,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
 ```
 
-**发哪些：** 14 天内动过的卡，和还开着的卡（均含自动建卡）。最多 200 张，先留最近动过的。每张带卡上写的全部，加上算出来的 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。单个文字字段最多 1000 个字符，`actual` 最多 100 个文件，另记 `actual_total`。不带请求原话的列表。远端 `show` 给出这份摘要，`requests` 为空，`turns_available` 为 `false`。
+未关闭的卡、派工卡、仍被依赖的卡以及最近 14 天的其他卡都参加同步。每张带上 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。普通卡摘要中单段文字最多 1000 字，文件摘要列前 100 个，另记 `actual_total`。派工目标和结果保留全文。
+
+`show --full` 取原话、回复和完整改动列表，`--log` 取派工日志 `log_text`，`--recent` 取会话近况。跨机读取优先使用已同步的会话近况。需要执行机提供详情时，第一次查询登记请求并返回 `details_pending: true`，同步后用原命令读取。执行机读不到时会返回 `details_error`。
 
 ### 收到以后
 

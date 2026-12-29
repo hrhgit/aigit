@@ -337,6 +337,18 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
         a.aigit_raw(&a.repo, &args, &[], None)
     };
     assert_eq!(send("gamma").json["error"], "machine");
+    #[cfg(unix)]
+    {
+        let check = |dispatch: bool, effort: &str| {
+            let reply = json!({"ok":true,"dispatch":dispatch,"complete":true,"models":[{"model":"m","efforts":[effort]}]});
+            a.write_exec(a.bin_dir.join("aigit-agent"),&format!("#!/bin/sh\ncase \" $* \" in *' models codex '*' --on '*) echo '{reply}';; *) echo '{{\"ok\":false}}';; esac\n"));
+        };
+        check(false, "high");
+        assert_eq!(send("beta").json["error"], "no_dispatcher");
+        check(true, "medium");
+        assert_eq!(send("beta").json["error"], "effort");
+        check(true, "high");
+    }
     let sent = send("beta");
     assert_eq!(sent.code, 0, "{sent:?}");
     let id = sent.json["card"]["id"].as_str().unwrap();
@@ -352,7 +364,8 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
         .collect::<Vec<_>>();
     assert_eq!(taken.len(), 1, "{taken:?}");
     let there = &taken[0];
-    assert_eq!(there["follows"], id);
+    assert_eq!(there["id"], id);
+    assert_eq!(list(&b).as_array().unwrap().len(), 1);
     assert_eq!(there["state"], "waiting");
     assert_eq!(there["goal"], goal);
     assert!(there["on"].is_null());
@@ -366,6 +379,13 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&b);
     sync(&a);
     assert_eq!(state()["state"], "active");
+    assert_eq!(state()["dir"], dir);
+    assert_eq!(state()["worker_id"], id);
+    assert_eq!(list(&a).as_array().unwrap().len(), 1);
+    assert_eq!(
+        a.aigit(&a.repo, &["card", "status", "--all-machines"])["sent"][0]["worker_id"],
+        id
+    );
     // 发卡的这边叫停、叫继续，那边照办。
     let relay = |args: &[&str]| {
         a.aigit(&a.repo, &[&["card"][..], args].concat());
@@ -432,7 +452,7 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&a);
     sync(&b);
     let rows = list(&b);
-    let taken = rows.as_array().unwrap().iter().find(|c| c["follows"] == id);
+    let taken = rows.as_array().unwrap().iter().find(|c| c["id"] == id);
     assert_eq!(taken.unwrap()["state"], "closed", "{rows}");
     assert_eq!(taken.unwrap()["reason"], "dropped");
 }
@@ -458,4 +478,135 @@ fn old_received_snapshot_is_kept_on_replace_and_forget() {
         assert!(answer.out.contains(&machine));
         assert_eq!(fs::read(&path).unwrap(), old);
     }
+}
+
+#[test]
+fn publishing_keeps_all_open_cards_and_dependency_results() {
+    let repo = solo();
+    let mut card = new(&repo, "one")["card"].clone();
+    let root = repo.data_dir().join("card");
+    card["state"] = json!("waiting");
+    card["to"] = json!("demo");
+    card["on"] = json!("b".repeat(32));
+    card["after"] = json!(["aaaa1234"]);
+    for i in 1..=205 {
+        card["id"] = json!(format!("{i:08x}"));
+        fs::write(root.join(format!("{i:08x}.json")), card.to_string()).unwrap();
+    }
+    card["id"] = json!("aaaa1234");
+    card["start"] = json!(1);
+    card["agent"] = Value::Null;
+    card["dir"] = json!("");
+    card["on"] = Value::Null;
+    card["to"] = Value::Null;
+    card["state"] = json!("closed");
+    card["reason"] = json!("done");
+    fs::write(root.join("aaaa1234.json"), card.to_string()).unwrap();
+    let out = call(&repo, "multi-facts", json!({"protocol":1,"op":"refresh"}));
+    assert_eq!(out.json["result"]["count"], 207, "{out:?}");
+}
+
+#[test]
+fn a_third_machine_reads_logs_pauses_resumes_and_takes_over_a_card() {
+    let seed = TestRepo::new("card", "relay", BIN);
+    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    let remote = seed.root.join("remote.git");
+    let path = remote.to_str().unwrap();
+    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
+    seed.git(&seed.repo, &["push", "-q", path, "main"]);
+    let a = machine(&seed, &remote, "alpha");
+    let b = machine(&seed, &remote, "beta");
+    let c = machine(&seed, &remote, "gamma");
+    for repo in [&c, &b, &a] {
+        sync(repo);
+    }
+    let sent = a.aigit(
+        &a.repo,
+        &[
+            "card",
+            "new",
+            "--goal",
+            "跨机器交接",
+            "--on",
+            "beta",
+            "--to",
+            "demo",
+            "--model",
+            "demo",
+            "--effort",
+            "high",
+        ],
+    );
+    let id = sent["card"]["id"].as_str().unwrap();
+    sync(&a);
+    sync(&b);
+    let log = b.root.join("work.log");
+    fs::write(&log, "收到命令").unwrap();
+    let claim = |repo: &TestRepo| {
+        repo.aigit(
+            &repo.repo,
+            &[
+                "card",
+                "start",
+                id,
+                "--dir",
+                repo.repo.to_str().unwrap(),
+                "--log",
+                log.to_str().unwrap(),
+            ],
+        )
+    };
+    claim(&b);
+    sync(&b);
+    sync(&c);
+    let read = || c.aigit(&c.repo, &["card", "show", id, "--full", "--log"])["card"].clone();
+    assert_eq!(read()["details_pending"], true);
+    let relay = || {
+        sync(&c);
+        sync(&b);
+        let refresh = call(&b, "multi-facts", json!({"op":"refresh","protocol":1}));
+        assert_eq!(refresh.code, 0, "{refresh:?}");
+        sync(&b);
+        sync(&c);
+    };
+    relay();
+    assert_eq!(read()["log_text"], "收到命令");
+    c.aigit(&c.repo, &["card", "stop", id]);
+    relay();
+    let state = || b.aigit(&b.repo, &["card", "show", id])["card"].clone();
+    assert_eq!(state()["reason"], "stopped");
+    c.aigit(&c.repo, &["card", "continue", id, "--say", "继续交接"]);
+    relay();
+    assert_eq!(state()["state"], "waiting");
+    claim(&b);
+    b.write(&b.repo, "draft.txt", "尚未落地");
+    c.aigit(&c.repo, &["card", "move", id, "--on", "gamma"]);
+    relay();
+    assert!(state()["on"].is_string());
+    assert_eq!(list(&c).as_array().unwrap().len(), 1);
+    claim(&c);
+    assert_eq!(
+        fs::read_to_string(c.repo.join("draft.txt")).unwrap(),
+        "尚未落地"
+    );
+    assert_eq!(
+        fs::read_to_string(b.repo.join("draft.txt")).unwrap(),
+        "尚未落地"
+    );
+    assert_eq!(
+        b.aigit_raw(
+            &b.repo,
+            &["card", "start", id, "--dir", b.repo.to_str().unwrap()],
+            &[],
+            None
+        )
+        .json["error"],
+        "not_queued"
+    );
+    sync(&c);
+    sync(&a);
+    assert_eq!(
+        a.aigit(&a.repo, &["card", "show", id])["card"]["state"],
+        "active"
+    );
 }

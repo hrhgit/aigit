@@ -35,7 +35,11 @@ enum Action {
     /// 列出可以设置的项（供 `aigit settings` 调用）
     Settings,
     /// 在跑的、停着的和中断的卡
-    Status,
+    Status {
+        /// 也列出通过多机同步收到的派工卡和最后一次运行状态
+        #[arg(long)]
+        all_machines: bool,
+    },
     /// `aigit-card` 告诉有哪些卡能开工
     #[command(hide = true)]
     CardsReady,
@@ -104,7 +108,7 @@ fn act(global: &Global, action: Action) -> Result<()> {
     match action {
         Action::Install => register(global, &git, true),
         Action::Uninstall => register(global, &git, false),
-        Action::Status => status(global, &git, &cwd, &files),
+        Action::Status { all_machines } => status(global, &git, &cwd, &files, all_machines),
         Action::CardsReady => cards_ready(global, &cwd, &files),
         Action::PreLand => {
             let entry = serde_json::from_reader(std::io::stdin().lock())?;
@@ -177,7 +181,7 @@ fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
     Ok(())
 }
 
-fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
+fn status(global: &Global, git: &Git, cwd: &Path, files: &Files, all_machines: bool) -> Result<()> {
     let reg = check_registration(
         git,
         &RegistrationSpec {
@@ -192,25 +196,37 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
             fix: "aigit dispatch install",
         },
     )?;
-    let cards = center::command_json(cwd, &["card", "status", "--json"])?;
+    let mut args = vec!["card", "status", "--json"];
+    if all_machines {
+        args.push("--all-machines");
+    }
+    let mut cards = center::command_json(cwd, &args)?;
     let (mut running, mut held, mut interrupted) = (vec![], vec![], vec![]);
     let mut text = reg.format_status();
-    for card in cards["sent"].as_array().into_iter().flatten() {
-        if card["state"] == "closed" || !card["on"].is_null() {
+    for card in cards["sent"].as_array_mut().into_iter().flatten() {
+        let remote = card["worker_machine"].is_string();
+        if card["state"] == "closed" || remote && !all_machines {
             continue;
         }
-        let id = card["id"].as_str().unwrap_or_default();
-        let alive = files.running(id)?;
+        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        if !remote {
+            card["running"] = json!(files.running(&id)?);
+        }
+        let alive = card["running"] == true;
         let stopped = card["state"] == "paused";
         let waiting = card["state"] == "waiting";
         text.push_str(&format!(
             "\n{id} {} {} {}",
-            if waiting {
+            if card["confirmed"] == false {
+                "等对方确认"
+            } else if waiting {
                 "等待"
             } else if alive {
                 "在跑"
             } else if stopped {
                 "停着"
+            } else if card["running"].is_null() {
+                "尚未上报是否在跑"
             } else {
                 "中断了，会自动续上"
             },
@@ -220,17 +236,20 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
                 .and_then(|goal| goal.trim().lines().next())
                 .unwrap_or_default(),
         ));
-        let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"],"state":card["state"],"reason":card["reason"],"running":alive});
+        let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"],"state":card["state"],"reason":card["reason"],"running":card["running"],"machine":card["worker_machine"]});
+        if let Some(machine) = card["worker_machine"].as_str() {
+            text.push_str(&format!(" 在 {} 上", aigit_plugin_kit::short_id(machine)));
+        }
         if alive {
             running.push(row)
         } else if stopped {
             held.push(row)
-        } else if !waiting {
+        } else if !waiting && card["running"] == false {
             interrupted.push(row)
         }
     }
     global.say(
-        json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"running":running,"stopped":held,"interrupted":interrupted,"alarms":[],"held":[]}),
+        json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"cards":cards["sent"],"running":running,"stopped":held,"interrupted":interrupted,"alarms":[],"held":[]}),
         text,
     );
     Ok(())

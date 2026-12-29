@@ -68,6 +68,10 @@ impl Card {
 
     pub fn public(&self) -> Value {
         let mut value = json!(self);
+        // 补丁只交给执行机器，状态和详情保留接手所需的上下文。
+        if let Some(transfer) = value["handoff"].as_object_mut() {
+            transfer.remove("patch");
+        }
         if !self.paused() && !self.closed() {
             value["reason"] = Value::Null;
         }
@@ -160,7 +164,7 @@ impl Cards {
     }
 
     fn prerequisite(&self, id: &str) -> Option<&Card> {
-        self.items.iter().find(|c| c.id == id)
+        self.items.iter().find(|c| c.id == id && self.visible(c))
     }
 
     pub fn ready(&self, card: &Card) -> bool {
@@ -182,14 +186,8 @@ impl Cards {
                 .collect();
             row["waiting_for"] = json!(after);
         }
-        if let Some(machine) = &card.plan.on {
-            row["confirmed"] = json!(self.items.iter().any(|other| {
-                other.machine.as_ref() == Some(machine)
-                    && other.plan.follows.as_ref() == Some(&card.id)
-                    && other.ordered_at() >= card.ordered_at()
-                    && (!card.closed() || other.state == card.state)
-            }));
-        }
+        self.observe_worker(card, row);
+        crate::relay::observe(self, card, row);
     }
 
     /// 在写卡和收卡的写锁内更新。派出去的卡由 start 认领，自己做的卡直接恢复。

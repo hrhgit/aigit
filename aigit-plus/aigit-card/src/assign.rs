@@ -28,7 +28,7 @@ pub fn check(git: &Git, work: &Path, plan: &mut Plan) -> Result<()> {
         return err("usage", "派出去的卡要写明 --model 和 --effort");
     }
     if let Some(name) = plan.on.take() {
-        plan.on = machine(work, &name)?;
+        plan.on = crate::target::machine(work, &name)?;
     }
     if plan.on.is_none() && listeners(git)?.is_empty() {
         return err(
@@ -37,100 +37,6 @@ pub fn check(git: &Git, work: &Path, plan: &mut Plan) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// 发卡前问宿主认不认这个模型和强度，明知不行的不发。要跑宿主程序，得几秒，所以不在锁里做。
-/// 宿主答不上，或者它也收没列出的模型，就照发，返回要告诉发卡人的话。
-/// 派到别的机器的不核对，那台机器上的宿主可能不一样。
-pub fn vet(work: &Path, plan: &Plan) -> Result<Option<String>> {
-    let (Some(to), Some(model), Some(effort), None) =
-        (&plan.to, &plan.model, &plan.effort, &plan.on)
-    else {
-        return Ok(None);
-    };
-    let (_, list) = aigit::json(work, &["agent", "models", to, "--json"]).unwrap_or_default();
-    if list["ok"] != true {
-        let why = list["message"].as_str().unwrap_or("aigit-agent 没有回答");
-        if list["error"] == "host_unavailable" {
-            return err("host", format!("不能派给 {to}：{why}"));
-        }
-        return Ok(Some(format!("没能核对模型和思考强度：{why}")));
-    }
-    let models = list["models"].as_array().cloned().unwrap_or_default();
-    let Some(found) = models.iter().find(|m| m["model"] == **model) else {
-        if list["complete"] != true {
-            return Ok(Some(format!(
-                "{to} 没有列出模型 {model}，写错的话开工时才会报错"
-            )));
-        }
-        let names: Vec<_> = models.iter().filter_map(|m| m["model"].as_str()).collect();
-        return err(
-            "model",
-            format!("{to} 没有模型 {model}，现有：{}", names.join("、")),
-        );
-    };
-    let efforts: Vec<_> = found["efforts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if !efforts.is_empty() && !efforts.contains(&effort.as_str()) {
-        return err(
-            "effort",
-            format!(
-                "{model} 没有思考强度 {effort}，可用：{}",
-                efforts.join("、")
-            ),
-        );
-    }
-    Ok(None)
-}
-
-fn machine(work: &Path, name: &str) -> Result<Option<String>> {
-    let me = center::request(work, &json!({"op":"main"}))?["machine"].clone();
-    if me == name {
-        return Ok(None);
-    }
-    let Some((true, status)) = aigit::json(work, &["multi", "status", "--json"]) else {
-        return err("no_multi", "指定机器要先启用多机同步，见 aigit multi");
-    };
-    let all = status["machines"].as_array().cloned().unwrap_or_default();
-    let hits = all
-        .iter()
-        .filter(|m| {
-            m["name"] == name
-                || name.len() >= 4 && m["machine"].as_str().is_some_and(|id| id.starts_with(name))
-        })
-        .collect::<Vec<_>>();
-    let [hit] = hits[..] else {
-        let names = all
-            .iter()
-            .filter_map(|m| m["name"].as_str())
-            .collect::<Vec<_>>();
-        return err(
-            "machine",
-            format!(
-                "{} {name}，现有：{}",
-                if hits.is_empty() {
-                    "找不到机器"
-                } else {
-                    "不止一台机器叫"
-                },
-                names.join("、")
-            ),
-        );
-    };
-    if hit["machine"] == me {
-        return Ok(None);
-    }
-    if !hit["facts"]
-        .as_array()
-        .is_some_and(|facts| facts.iter().any(|f| f == "card"))
-    {
-        return err("no_card", format!("机器 {name} 还没装任务卡，收不到这张卡"));
-    }
-    Ok(hit["machine"].as_str().map(str::to_owned))
 }
 
 fn listeners(git: &Git) -> Result<Vec<String>> {
@@ -267,6 +173,11 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let dropped = obey(root, &mut cards, me)?;
     adopt(git, root, &mut cards, me)?;
     follow(root, &mut cards)?;
+    if cards.mail.values().any(|mail| mail.requested_from(me)) {
+        let history = History::read(work);
+        history.collect(git, work, &mut cards)?;
+        crate::relay::receive(git, work, root, &mut cards, me, &history)?;
+    }
     cards.settle(root)?;
     drop(lock);
     notify(git, work, &cards, &dropped)?;
@@ -284,7 +195,10 @@ fn obey(root: &Path, cards: &mut Cards, me: &str) -> Result<Vec<String>> {
         let Some(there) = cards.items.iter().find(|c| {
             c.machine.is_some()
                 && c.plan.on.as_deref() == Some(me)
-                && card.plan.follows.as_ref() == Some(&c.id)
+                && (card.assigned_by == c.machine
+                    && card.id == c.id
+                    && card.generation == c.generation
+                    || card.plan.follows.as_ref() == Some(&c.id) && card.assigned_by.is_none())
         }) else {
             continue;
         };
@@ -314,11 +228,15 @@ fn obey(root: &Path, cards: &mut Cards, me: &str) -> Result<Vec<String>> {
     Ok(dropped)
 }
 
-/// 每张卡只由一台机器写，所以接手的一方开一张接着它的新卡。
+/// 接单方沿用原卡号，单独保存本机当前执行的进度。
 fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
     let mut plans = vec![];
     for card in &cards.items {
-        let taken = |c: &Card| c.machine.is_none() && c.plan.follows.as_ref() == Some(&card.id);
+        let taken = |c: &Card| {
+            c.machine.is_none()
+                && ((c.id == card.id && c.generation >= card.generation)
+                    || c.plan.follows.as_ref() == Some(&card.id))
+        };
         if card.machine.is_some()
             && card.waiting()
             && card.plan.on.as_deref() == Some(me)
@@ -326,16 +244,39 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
         {
             let mut plan = card.plan.clone();
             plan.on = None;
-            plan.follows = Some(card.id.clone());
-            plans.push((plan, card.by.clone(), card.order.clone()));
+            plans.push((
+                card.id.clone(),
+                plan,
+                card.by.clone(),
+                card.order.clone(),
+                card.machine.clone(),
+                card.generation,
+                card.handoff.clone(),
+            ));
         }
     }
-    for (plan, by, order) in plans {
+    for (id, plan, by, order, source, generation, handoff) in plans {
         let main = git.ok(&["rev-parse", git::MAIN_REF])?;
-        let mut card = Card::queue(cards.id()?, plan, by, main);
+        let mut card = Card::queue(id, plan, by, main);
         card.order = order;
-        card.save(root)?;
-        cards.items.push(card);
+        card.generation = generation;
+        card.assigned_by = source;
+        card.handoff = handoff;
+        if let Some(old) = cards
+            .items
+            .iter_mut()
+            .find(|c| c.machine.is_none() && c.id == card.id)
+        {
+            if old.plan.on.is_none() || old.closed() {
+                continue;
+            }
+            card.by_dir = old.by_dir.clone();
+            card.save(root)?;
+            *old = card;
+        } else {
+            card.save(root)?;
+            cards.items.push(card);
+        }
     }
     Ok(())
 }
@@ -346,11 +287,8 @@ fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
         if card.machine.is_some() || card.plan.on.is_none() || card.closed() {
             continue;
         }
-        let Some(there) = cards.items.iter().find(|c| {
-            c.machine.is_some()
-                && c.machine == card.plan.on
-                && c.plan.follows.as_ref() == Some(&card.id)
-        }) else {
+        let there = cards.worker(card);
+        if std::ptr::eq(card, there) {
             continue;
         };
         // 那边还没看到这边最后说的，它的状态是旧的。那边自己叫停或叫继续的，这边跟上。
@@ -475,6 +413,10 @@ pub fn recent(work: &Path, history: &History, card: &Card, last: usize) -> Resul
 /// 派工插件认领一张排着的卡。只有一个能成，别的得到 `not_queued`。
 pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Result<()> {
     let dir = fs::canonicalize(dir)?;
+    crate::handoff::restore(card, &dir)?;
+    if let Some(transfer) = &mut card.handoff {
+        transfer.patch.clear();
+    }
     let dir = aigit_plugin_kit::platform::normalize_windows_verbatim(&dir.to_string_lossy());
     if card.dir.is_empty() || card.message.is_some() && card.log.is_none() {
         card.dir = dir;
