@@ -18,7 +18,7 @@
 - **联网。** 经 Magpie 时只读它的缓存接口。直连时用宿主官方入口，登录续期由宿主自己做。aigit 不换账号、不购买、不用重置券，也不改 Magpie 的付费回退设置。
 - **查询。** `aigit agent quota <宿主> [--model <模型>] [--json]`，由适配器的可选能力 `quota` 回答。`state` 只有 `available`、`exhausted`、`unknown`。另有 `reset_at`（Unix 秒，可空）、`read_at`、`source`、`reason`（原因码）、`windows`、`complete`（覆盖是否完整）。动态组里任一可用成员有额度就是 `available`，全部确认用完才是 `exhausted`，`reset_at` 取最早能恢复的那个。其余都是 `unknown`。
 - **为什么停。** 适配器按会话和轮次给出结构化的停止原因：`quota`、`rate_limit`、`network`、`billing`、`auth`、`other`、`unknown`，可带 `reset_at`。没有结构化依据就答 `unknown`，不匹配报错文字。
-- **等待。** 卡仍是 `waiting`，另记通用的 `wait`：`reason`、`check_at`、`since`。派工用 `aigit card retry <卡号> --wait <原因码> --check-at <秒>` 写入。`check_at` 之前不算能开工，到点后照常告诉派工。任务卡不懂额度，只管到点。
+- **等待。** 卡仍是 `waiting`，另记通用的 `wait`：`reason`、`check_at`、`since`。派工用 `aigit card retry <卡号> --expect <执行版本> --wait <原因码> --check-at <秒>` 写入。`check_at` 之前不算能开工，到点后照常告诉派工。任务卡不懂额度，只管到点。
 - **到点。** 派工重查额度：可用就在原会话续做；仍用完就写新的 `check_at`；过了重置点仍是 `unknown`，同一个重置点只试一次。等额度不占普通重试次数。
 - **叫起。** 靠 `aigit daemon`。没装时照样记下等待，并在卡和 `aigit dispatch status` 里说明要装它才能到点自动续。
 - **隐私。** 账号、地址和报错原文留在执行机，卡和跨机事实里只放上面这些字段。

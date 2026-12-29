@@ -131,7 +131,7 @@ aigit card install / uninstall / status [--all-machines]
 - 本机排着的卡到达 `wait.check_at` 且所有 `--after` 前置条件满足后可以开工。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。到点后由定时核对（`aigit daemon` 每分钟调 `_tick`）、写卡和请求开头的检查通知派工。
 - agent 运行 `done` 只写下结果，卡仍是 `active`。改动落到主干后由派工插件运行 `end`，这时才是 `closed/done`，等它的卡也才开工。
 - 本机没有登记派工插件时，`new --to` 报 `no_dispatcher`，不留下没人管的卡。
-- 会话在 agent 的第一次请求开头认上。请求开头没有 hook 的宿主（agy）按目录对。
+- 派工把 `start` 返回的 `execution` 通过 `AIGIT_CARD_EXECUTION` 传给宿主。卡用它核对目录和会话。会话可在本轮第一次请求开头认上。
 
 | Git 配置 | 值 | 意思 |
 |---|---|---|
@@ -141,9 +141,11 @@ aigit card install / uninstall / status [--all-machines]
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit card start <卡号> --dir <目录> [--log <文件>]` | 认领，`waiting` 变成 `active` 并清掉 `wait`。未到 `check_at` 或只有一次能成，之后得到 `not_queued` |
-| `aigit card retry <卡号> [--wait <原因码> --check-at <秒>] [--order-at <时间>]` | 自动续跑前回到 `waiting`，沿用原目录、会话、模型和思考强度；带 `--wait` 和 `--check-at` 时记下定时等待（同轮再次写入可更新 `check_at` 并保留 `since`）。旧一轮迟到的 `retry`（`--order-at` 不一致或卡已非执行/同轮定时等待）会被拒；停止、放弃、换机和 `continue` 都会清掉 `wait` |
-| `aigit card end <卡号> [--error <原因> \| --blocked <原因> \| --dropped <原因>] [--order-at <时间>]` | 收场为 `closed/done`。出错记 `paused/failed`，未写结果退出记 `paused/blocked`，修复被放弃记 `closed/dropped`。指令时间已变就忽略旧回执 |
+| `aigit card start <卡号> --dir <目录> [--log <文件>] [--expect <执行版本>]` | 认领后进入 `active`，写下新的执行号，并清掉上轮结果和 `wait`。从中断的 `active` 重新启动时必须带上查到的 `dispatch_revision` |
+| `aigit card retry <卡号> --expect <执行版本> [--wait <原因码> --check-at <秒>]` | 回到 `waiting`，沿用目录、会话、模型和思考强度。到点前可以带上当前的 `dispatch_revision` 更新 `check_at`，同一原因保留 `since` |
+| `aigit card end <卡号> --expect <执行版本> [--error <原因> \| --blocked <原因> \| --dropped <原因>]` | 收场为 `closed/done`。出错记 `paused/failed`，未写结果退出记 `paused/blocked`，修复被放弃记 `closed/dropped` |
+
+`end` 和 `retry` 都用本轮查到的 `dispatch_revision` 写入。任务卡已经换机、换轮或收到新指令时会拒绝迟到的操作。
 
 **指定别的机器时**，发卡和执行两端沿用同一个卡号，各写自己这边的记录。列表只显示一张，详情会带上实际会话、目录、改动、落地提交和执行机器。接单确认看 `confirmed`，实际程序运行情况看 `running`，未上报时为 `null`。跨机器的往返靠定时同步。
 

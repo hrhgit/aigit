@@ -868,7 +868,8 @@ fn auto_retry_requires_a_result_from_the_new_execution() {
     assert_eq!(card["execution_results"][0]["result"], "第一轮");
     assert_eq!(lab.show(&after)["state"], "waiting");
     assert_eq!(
-        fs::read_to_string(lab.repo.repo.join("left.txt")).unwrap(),
-        "mine\n"
+        lab.repo
+            .git(&lab.repo.repo, &["show", "refs/aigit/main:left.txt"]),
+        "mine"
     );
 }
