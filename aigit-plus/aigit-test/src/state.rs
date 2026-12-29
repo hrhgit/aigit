@@ -51,7 +51,7 @@ fn lock_worker_start(state_dir: &Path) -> Result<FileLock> {
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 pub struct WorkerLock {
-    _lock: FileLock,
+    _lock: crate::schedule::HeldLock,
 }
 
 impl WorkerLock {
@@ -71,10 +71,9 @@ impl WorkerLock {
     /// Wait out a probe, but coalesce with an active worker immediately.
     pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
         let _start = lock_worker_start(state_dir)?;
-        Ok(
-            fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?
-                .map(|lock| Self { _lock: lock }),
-        )
+        Ok(fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?.map(|file| Self {
+            _lock: crate::schedule::HeldLock::worker(file, state_dir),
+        }))
     }
 
     /// Foreground runs wait for either kind of holder without blocking wakeups.
@@ -87,8 +86,9 @@ impl WorkerLock {
         if !state_dir.join(START_LOCK_FILE).try_exists()? {
             drop(lock_worker_start(state_dir)?);
         }
+        let file = fsutil::lock_exclusive(&state_dir.join(LOCK_FILE))?;
         Ok(Self {
-            _lock: fsutil::lock_exclusive(&state_dir.join(LOCK_FILE))?,
+            _lock: crate::schedule::HeldLock::worker(file, state_dir),
         })
     }
 }

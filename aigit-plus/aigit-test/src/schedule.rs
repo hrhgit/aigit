@@ -50,6 +50,8 @@ struct Job {
     started: bool,
     state: State,
     resource: Option<Resource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_locks: Vec<Resource>,
     waiting_for_shared_check: bool,
     command: Option<Execution>,
 }
@@ -271,6 +273,7 @@ fn register(
             started: false,
             state: State::Waiting,
             resource,
+            held_locks: Vec::new(),
             parent: parent.map(|p| p.id.clone()),
             root: parent.map_or_else(|| id.clone(), |p| p.root.clone()),
             id,
@@ -394,10 +397,45 @@ pub(crate) fn worker_lock(dir: &Path) -> Result<WorkerLock> {
     })
 }
 
-pub(crate) fn shared_lock(path: &Path) -> Result<FileLock> {
-    acquire(Resource::Shared(path.to_owned()), || {
-        Ok(fsutil::try_lock_exclusive(path)?)
-    })
+// Remember which locks a job actually owns when it queues for its next
+// resource. The existing registration writes carry the list into the queue.
+pub(crate) struct HeldLock {
+    _file: FileLock,
+    resource: Resource,
+}
+
+impl HeldLock {
+    pub(crate) fn worker(file: FileLock, dir: &Path) -> Self {
+        Self::new(file, Resource::Worker(dir.to_owned()))
+    }
+
+    fn new(file: FileLock, resource: Resource) -> Self {
+        CURRENT.with_borrow_mut(|current| {
+            if let Some(entry) = current {
+                entry.job.held_locks.push(resource.clone());
+            }
+        });
+        Self {
+            _file: file,
+            resource,
+        }
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        CURRENT.with_borrow_mut(|current| {
+            if let Some(entry) = current {
+                entry.job.held_locks.retain(|lock| lock != &self.resource);
+            }
+        });
+    }
+}
+
+pub(crate) fn shared_lock(path: &Path) -> Result<HeldLock> {
+    let resource = Resource::Shared(path.to_owned());
+    let file = acquire(resource.clone(), || Ok(fsutil::try_lock_exclusive(path)?))?;
+    Ok(HeldLock::new(file, resource))
 }
 
 /// A successful probe is not ownership. If the actual lock is taken in

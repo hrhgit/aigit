@@ -6,7 +6,7 @@ use crate::bisect::EvalCtx;
 use crate::config::TestUnit;
 use crate::hash::{push_field, sha256_hex};
 use crate::{Result, schedule};
-use aigit_plugin_kit::fsutil::{self, FileLock};
+use aigit_plugin_kit::fsutil;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,7 +83,7 @@ impl CheckRun {
         Ok((observation, false))
     }
 
-    fn lock(&self) -> Result<FileLock> {
+    fn lock(&self) -> Result<schedule::HeldLock> {
         let path = self.bucket.join(format!("{}.lock", self.key));
         schedule::shared_lock(&path)
     }

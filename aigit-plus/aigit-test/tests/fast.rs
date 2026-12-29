@@ -200,6 +200,7 @@ fn automatic_lab(name: &str) -> Lab {
 case "$1" in
   -V) echo "cargo-${RUST_LOG-unset}" ;;
   check)
+    if [ -n "$XPC_SERVICE_NAME$EDITOR_SESSION" ]; then : > "$HOME/has-editor-env"; fi
     echo "${RUST_LOG-unset}:${TERM_SESSION_ID-unset}:$RUSTFLAGS:$CARGO_BUILD_TARGET:$BUILD_MODE" >> "$HOME/checks"
     echo checked ;;
 esac
@@ -376,12 +377,14 @@ fn isolated_cargo_check_uses_the_same_inputs_from_the_service_and_the_editor() {
     lab.env.push(("EDITOR_SESSION".into(), "private".into()));
     automatic_round(&mut lab, true, "editor", || latest.exists());
     assert_eq!(lab.test_status()["fast"], original);
+    assert!(!lab.root.join("has-editor-env").exists());
     assert_eq!(fs::read_dir(dir.join("attempts")).unwrap().count(), 1);
     let checks = lab.root.join("checks");
     lab.env.push(("RUSTFLAGS".into(), "two".into()));
     automatic_round(&mut lab, false, "daemon", || {
         fs::read_to_string(&checks).unwrap().contains(":two:")
     });
+    assert!(!lab.root.join("has-editor-env").exists());
     assert_eq!(
         fs::read_to_string(checks).unwrap(),
         "unset:unset:one:target-a:explicit\nunset:unset:two:target-a:explicit\n"

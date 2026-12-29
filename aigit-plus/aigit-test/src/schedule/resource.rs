@@ -6,7 +6,7 @@ use crate::state::WorkerLock;
 use crate::{Result, git::Repo};
 use aigit_plugin_kit::{fsutil, git};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -188,37 +188,33 @@ fn build(dir: &Path, root: &Path, target: Option<OsString>) -> Resource {
 /// The caller can be registering, polling or switching resources. Use its
 /// current request in place of the saved one, including on the first pass.
 pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
-    let parents: HashSet<_> = jobs
-        .iter()
-        .chain([job])
-        .filter_map(|other| other.parent.as_deref())
-        .collect();
+    let mut resources = Reservations::default();
+    let others = jobs.iter().filter(|other| other.id != job.id);
+    for child in others.clone().chain([job]) {
+        if let Some(parent) = child.parent.as_deref() {
+            resources.children.entry(parent).or_default().push(child);
+        }
+    }
     // Every running root has a place. Only a running leaf is using it.
     let mut places = HashSet::new();
     let mut active = HashSet::new();
-    let mut busy = HashSet::new();
     let mut waiting = Vec::new();
-    for other in jobs.iter().filter(|other| other.id != job.id) {
+    for other in others {
         if other.state == State::Waiting {
             waiting.push(other);
             continue;
         }
-        // A parent may be waiting synchronously, even for a child that has
-        // not started yet. Yield only soft reservations. A real lock can
-        // outlive several resource changes and is always probed separately.
         places.insert(&other.root);
-        if parents.contains(other.id.as_str()) {
-            if matches!(
-                other.resource,
-                Some(Resource::Build(_) | Resource::Worktree(_))
-            ) {
-                continue;
-            }
-        } else {
+        let parent = resources.children.contains_key(other.id.as_str());
+        if !parent {
             active.insert(&other.root);
         }
         if let Some(resource) = &other.resource {
-            busy.insert(resource);
+            if parent && matches!(resource, Resource::Build(_) | Resource::Worktree(_)) {
+                resources.parents.entry(resource).or_default().push(other);
+            } else {
+                resources.busy.insert(resource);
+            }
         }
     }
     waiting.insert(waiting.partition_point(|other| other.order < job.order), job);
@@ -239,10 +235,10 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
             continue;
         }
         if other.id == job.id {
-            return eligible(job, &mut busy);
+            return resources.reserve(job);
         }
         // An inaccessible checkout is reported by its own caller.
-        if eligible(other, &mut busy).unwrap_or(false) {
+        if resources.reserve(other).unwrap_or(false) {
             active.insert(&other.root);
             places.insert(&other.root);
         }
@@ -252,20 +248,66 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
             continue;
         }
         if other.id == job.id {
-            return eligible(job, &mut busy);
+            return resources.reserve(job);
         }
-        if eligible(other, &mut busy).unwrap_or(false) {
+        if resources.reserve(other).unwrap_or(false) {
             active.insert(&other.root);
         }
     }
     Ok(false)
 }
 
-fn eligible<'a>(job: &'a Job, busy: &mut HashSet<&'a Resource>) -> Result<bool> {
-    let Some(resource) = &job.resource else {
-        return Ok(true);
-    };
-    // Also remember unavailable locks, so a burst of identical wakeups
-    // costs one filesystem probe per scheduling pass.
-    Ok(busy.insert(resource) && resource.available()?)
+#[derive(Default)]
+struct Reservations<'a> {
+    busy: HashSet<&'a Resource>,
+    parents: HashMap<&'a Resource, Vec<&'a Job>>,
+    children: HashMap<&'a str, Vec<&'a Job>>,
+}
+
+impl<'a> Reservations<'a> {
+    fn reserve(&mut self, job: &'a Job) -> Result<bool> {
+        let Some(resource) = &job.resource else {
+            return Ok(true);
+        };
+        if let Some(owners) = self.parents.get(resource)
+            && !owners.iter().all(|owner| self.depends_on(owner, job))
+        {
+            return Ok(false);
+        }
+        // Probe each real lock only once per scheduling pass.
+        Ok(self.busy.insert(resource) && resource.available()?)
+    }
+
+    // Only follow dependencies when competing for a live parent's output.
+    // Walking through other outputs covers A waiting for B and B for A.
+    fn depends_on(&self, owner: &'a Job, candidate: &Job) -> bool {
+        if candidate.parent.is_none() && candidate.held_locks.is_empty() {
+            return false;
+        }
+        let mut pending = vec![owner];
+        let mut seen = HashSet::new();
+        while let Some(parent) = pending.pop() {
+            if !seen.insert(&parent.id) {
+                continue;
+            }
+            for child in self.children.get(parent.id.as_str()).into_iter().flatten() {
+                if child.id == candidate.id {
+                    return true;
+                }
+                pending.push(*child);
+                if child.state == State::Waiting
+                    && let Some(resource) = &child.resource
+                {
+                    // A paused worker can hold a real lock across requests.
+                    if candidate.held_locks.contains(resource) {
+                        return true;
+                    }
+                    if let Some(blockers) = self.parents.get(resource) {
+                        pending.extend(blockers.iter().copied());
+                    }
+                }
+            }
+        }
+        false
+    }
 }
