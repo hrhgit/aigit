@@ -207,7 +207,13 @@ fn target(repo: &Repo, name: &str) -> Result<String> {
     Ok(selected["machine"].as_str().unwrap_or_default().to_owned())
 }
 
-pub fn submit(repo: &Repo, name: &str, all: bool, fresh: bool) -> Result<(Value, String)> {
+pub fn submit(
+    repo: &Repo,
+    start: &std::path::Path,
+    name: &str,
+    all: bool,
+    fresh: bool,
+) -> Result<(Value, String)> {
     let submitted_at_ms = schedule::now_ms();
     let on = target(repo, name)?;
     let from = shared::own_machine(repo)?;
@@ -238,7 +244,7 @@ pub fn submit(repo: &Repo, name: &str, all: bool, fresh: bool) -> Result<(Value,
         commit,
         created: (submitted_at_ms / 1000) as i64,
         submitted_at_ms: Some(submitted_at_ms),
-        agent: aigit::identity::current_agent(&std::env::current_dir()?, None),
+        agent: aigit::identity::current_agent(start, None),
         all,
         fresh,
         stop_requested: false,

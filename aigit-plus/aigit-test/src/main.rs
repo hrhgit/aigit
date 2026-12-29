@@ -74,6 +74,9 @@ enum Cmd {
         /// 最多同时运行几路测试，0 为不限
         #[arg(long)]
         limit: Option<usize>,
+        /// 同时列出最近结束的 N 次请求及其排队和执行用时
+        #[arg(long, value_name = "N")]
+        recent: Option<usize>,
     },
     /// 查指定提交的完整测试记录，默认当前主干
     History { commit: Option<String> },
@@ -200,9 +203,24 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         None
     };
     let _admission = if let Some((source, commit)) = job {
+        let options = match &cli.cmd {
+            Cmd::FastCheck { block, .. } => Some(vec![block.into()]),
+            Cmd::Run { all, fresh, .. } => Some(schedule::run_options(*all, *fresh)),
+            Cmd::Judge | Cmd::Review => {
+                let request = stdin.as_ref().expect("review or judge request");
+                Some(
+                    ["block", "command_hash", "tests"]
+                        .into_iter()
+                        .filter_map(|name| request.get(name))
+                        .map(|value| value.to_string().into())
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
         let command = match &cli.cmd {
             Cmd::Exec { command } => Some(command.as_slice()),
-            _ => None,
+            _ => options.as_deref(),
         };
         match schedule::enter_command(&start, source, commit, command)? {
             Admission::Ready(scope) => scope,
@@ -218,8 +236,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let data = aigit_test::records::history(&discover()?, commit.as_deref())?;
             (data.to_string(), serde_json::to_string_pretty(&data)?, 0)
         }
-        Cmd::Jobs { limit } => {
-            let report = schedule::report(*limit)?;
+        Cmd::Jobs { limit, recent } => {
+            let report = schedule::report_with_recent(*limit, *recent)?;
             (serde_json::to_string(&report)?, report.text(), 0)
         }
         Cmd::Log { attempt, publish } => {
@@ -393,7 +411,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             all,
             fresh,
         } => {
-            let (data, text) = remote::submit(&discover()?, on, *all, *fresh)?;
+            let (data, text) = remote::submit(&discover()?, &start, on, *all, *fresh)?;
             (data.to_string(), text, 0)
         }
         Cmd::Run {

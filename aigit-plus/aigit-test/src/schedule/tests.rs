@@ -4,14 +4,17 @@ use super::*;
 
 fn job(order: u64, parent: Option<&Job>, state: State, resource: Resource) -> Job {
     let id = format!("job-{order}");
+    let mut timing = Timing::default();
+    timing.started_at_ms = (state == State::Running).then_some(1);
     Job {
         root: parent.map_or_else(|| id.clone(), |p| p.root.clone()),
         parent: parent.map(|p| p.id.clone()),
         id,
         order,
         agent: None,
-        submitted_at_ms: 0,
+        submitted_at_ms: 1,
         estimated_ms: None,
+        timing,
         pid: 0,
         directory: String::new(),
         source: "exec".into(),
@@ -30,7 +33,12 @@ fn build(output: &str) -> Resource {
     Resource::Build(output.into())
 }
 
-fn pending(order: u64, agent: Option<&str>, submitted_at_ms: u64, estimated_ms: Option<u64>) -> Job {
+fn pending(
+    order: u64,
+    agent: Option<&str>,
+    submitted_at_ms: u64,
+    estimated_ms: Option<u64>,
+) -> Job {
     Job {
         agent: agent.map(str::to_owned),
         submitted_at_ms,
@@ -103,6 +111,54 @@ fn no_history_uses_tickets_and_anonymous_jobs_do_not_share_a_charge() {
     assert_selected(&jobs, 1, &[0]);
     assert_selected(&jobs, 2, &[0, 1]);
     assert_selected(&jobs, 4, &[0, 1, 2, 4]);
+}
+
+#[test]
+fn a_legacy_waiter_and_new_controllers_agree_until_the_queue_drains() {
+    let mut legacy = serde_json::to_value(pending(1, None, 200, None)).unwrap();
+    for key in [
+        "submitted_at_ms",
+        "estimated_ms",
+        "agent",
+        "test_key",
+        "started_at_ms",
+        "wait_ms",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    let first = pending(0, Some("a"), 100, Some(500));
+    let last = pending(2, Some("b"), 300, Some(1));
+    let old: Job = serde_json::from_value(legacy).unwrap();
+    assert_selected(&[first.clone(), old, last.clone()], 1, &[0]);
+    assert_selected(&[first, last], 1, &[2]);
+}
+
+#[test]
+fn either_winner_can_wake_first_without_changing_the_other_place() {
+    let jobs = [
+        pending(0, Some("a"), 100, Some(1)),
+        pending(1, Some("a"), 100, Some(3)),
+        pending(2, Some("b"), 100, Some(10)),
+    ];
+    assert_selected(&jobs, 2, &[0, 1]);
+    for first in [0, 1] {
+        let mut after = jobs.clone();
+        after[first].started = true;
+        after[first].state = State::Running;
+        assert_selected(&after, 2, &[1 - first as u64]);
+    }
+}
+
+#[test]
+fn planning_is_not_a_continuation_and_unknown_durations_still_age() {
+    let mut running = job(0, None, State::Running, build("busy"));
+    running.agent = Some("a".into());
+    let waiting = pending(1, Some("a"), 100, None);
+    let mut planned = pending(2, Some("b"), 1000, None);
+    planned.started = true;
+    planned.source = "local".into();
+    planned.resource = waiting.resource.clone();
+    assert_selected(&[running, waiting, planned], 2, &[1]);
 }
 
 #[test]

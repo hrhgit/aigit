@@ -23,19 +23,13 @@ pub(super) struct Sample {
     pub(super) estimated_ms: Option<u64>,
 }
 
-fn initialized(db: &Connection) -> Result<bool> {
-    let mut stmt = db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?;
-    Ok(stmt.exists([])?)
-}
-
 fn open_existing(home: &Path) -> Result<Option<Connection>> {
     let path = home.join(DB_FILE);
     if !path.try_exists()? {
         return Ok(None);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    // The first writer may have created the file but not yet committed the tables.
-    Ok(initialized(&db)?.then_some(db))
+    Ok(Some(db))
 }
 
 fn lookup(db: &Connection, test_key: &str) -> Result<Option<u64>> {
@@ -56,17 +50,18 @@ pub(super) fn estimate(home: &Path, test_key: &str) -> Result<Option<u64>> {
     lookup(&db, test_key)
 }
 
-pub(super) fn record(home: &Path, sample: &Sample) -> Result<()> {
-    let json = serde_json::to_string(sample)?;
-    std::fs::create_dir_all(home)?;
-    let mut db = Connection::open(home.join(DB_FILE))?;
-    // Serialize finishers before reading the current estimate. The estimate captured
-    // at submission can already be stale and belongs only to the historical sample.
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !initialized(&tx)? {
-        // SQLite integers are signed. Fixed-width big-endian bytes preserve u64 ordering.
-        tx.execute_batch(
-            "CREATE TABLE samples (
+// A long history query should not hold up a finisher. Prepare the WAL database
+// privately so simultaneous first writers never race to change the journal mode.
+fn open_writer(home: &Path) -> Result<Connection> {
+    let path = home.join(DB_FILE);
+    if !path.try_exists()? {
+        std::fs::create_dir_all(home)?;
+        let staging = tempfile::NamedTempFile::new_in(home)?.into_temp_path();
+        let db = Connection::open(&staging)?;
+        // Fixed-width big-endian bytes preserve u64 ordering.
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE samples (
                 id INTEGER PRIMARY KEY,
                 finished_at_ms BLOB NOT NULL,
                 sample TEXT NOT NULL
@@ -77,7 +72,24 @@ pub(super) fn record(home: &Path, sample: &Sample) -> Result<()> {
                 estimate_ms BLOB NOT NULL
              ) WITHOUT ROWID;",
         )?;
+        db.close().map_err(|(_, error)| error)?;
+        if let Err(error) = staging.persist_noclobber(&path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
     }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(db)
+}
+
+pub(super) fn record(home: &Path, sample: &Sample) -> Result<()> {
+    let json = serde_json::to_string(sample)?;
+    let mut db = open_writer(home)?;
+    // Serialize finishers before reading the current estimate. The estimate captured
+    // at submission can already be stale and belongs only to the historical sample.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO samples(finished_at_ms, sample) VALUES (?1, ?2)",
         params![sample.finished_at_ms.to_be_bytes(), json],

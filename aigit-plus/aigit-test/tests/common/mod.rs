@@ -127,6 +127,8 @@ impl Lab {
     fn base_cmd(&self, program: &Path, dir: &Path) -> Command {
         let mut c = self.inner.command(program, dir);
         c.env_remove("AIGIT_NO_RUNNER")
+            .env("AIGIT_INSTALL_ROOT", self.root.join("install"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
             .env_remove("AIGIT_AGENT_BIN");
         for (k, v) in &self.env {
             c.env(k, v);
@@ -387,12 +389,22 @@ impl Lab {
         self.main()
     }
 
-    /// Install a mock `aigit-agent` script into `<root>/bin/aigit-agent` that logs
-    /// every invocation's cwd, arguments, and stdin into `<root>/agent.log`.
+    /// Answer the scheduler's identity lookup separately from the log of
+    /// notifications and other actions checked by the delivery tests.
     pub fn install_mock_agent(&self) {
         let log = self.root.join("agent.log");
         let script = format!(
-            "#!/bin/sh\nstdin_data=$(cat | tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin_data\" >> '{}'\nprintf '{{\"ok\":true}}\\n'\nexit 0\n",
+            r#"#!/bin/sh
+case "$*" in
+    'whoami --json'|'--json whoami')
+        printf '{{"ok":true,"agent":"mock/session"}}\n'
+        exit 0
+        ;;
+esac
+stdin_data=$(cat | tr '\n' ',')
+printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin_data" >> '{}'
+printf '{{"ok":true}}\n'
+"#,
             log.display()
         );
         self.write_exec(self.bin_dir.join("aigit-agent"), &script);

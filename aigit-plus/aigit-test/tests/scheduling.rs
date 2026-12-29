@@ -12,7 +12,9 @@ fn command(home: &Path, dir: &Path) -> Command {
     command
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
+        .env("AIGIT_INSTALL_ROOT", home.join("install"))
         .env("CARGO_HOME", home.join("cargo"))
+        .env_remove("AIGIT_AGENT")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("AIGIT_TEST_PARENT_JOB")
         .current_dir(dir)
@@ -45,6 +47,52 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
 
 fn jobs(home: &Path) -> Value {
     result(spawn(home, home, &["jobs", "--json"]))
+}
+
+fn recent(home: &Path) -> Value {
+    result(spawn(home, home, &["jobs", "--recent", "10", "--json"]))["recent"].take()
+}
+
+#[test]
+fn exec_learns_across_agents_but_distinguishes_test_scopes() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let run = |agent: &str, long: bool| {
+        let mut child = command(home, home);
+        child
+            .env("AIGIT_AGENT", agent)
+            .env_remove("AIGIT_TEST_LONG");
+        if long {
+            child.env("AIGIT_TEST_LONG", "1");
+        }
+        let output = child
+            .args(["exec", "--json", "--"])
+            .arg(aigit_plugin_kit::platform::shell_program())
+            .args(["-c", "exit 0", "private-argument"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    run("mock/a", false);
+    run("mock/b", false);
+    run("mock/b", true);
+    let rows = recent(home);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert!(!rows.to_string().contains("private-argument"));
+    assert_eq!(rows[2]["agent"], "mock/a");
+    assert_eq!(rows[1]["agent"], "mock/b");
+    assert_eq!(rows[1]["test_key"], rows[2]["test_key"]);
+    assert!(rows[2]["estimated_ms"].is_null());
+    assert!(rows[2]["run_ms"].as_u64().unwrap() > 0);
+    assert_eq!(rows[1]["estimated_ms"], rows[2]["run_ms"]);
+    assert_ne!(rows[0]["test_key"], rows[1]["test_key"]);
+    assert!(rows[0]["estimated_ms"].is_null());
+    for row in rows.as_array().unwrap() {
+        let submitted = row["submitted_at_ms"].as_u64().unwrap();
+        let started = row["started_at_ms"].as_u64().unwrap();
+        assert!(submitted > 0 && submitted <= started);
+        assert!(started <= row["finished_at_ms"].as_u64().unwrap());
+    }
 }
 
 fn wait_for_command(home: &Path, pid: u32) {
@@ -168,6 +216,7 @@ fi
 #[cfg(unix)]
 fn nested_plugin_uses_its_parents_slot_and_target_ahead_of_a_waiting_peer() {
     let lab = Lab::new("nested-build");
+    lab.install_mock_agent();
     let home = &lab.root;
     let repo = lab.repo();
     lab.link_bin(crate::common::aigit_bin(), "aigit");
@@ -191,6 +240,11 @@ esac
     wait_for(|| home.join("nested").exists());
     assert_eq!(result(outer)["passed"], true);
     assert_eq!(result(peer)["passed"], true);
+    let rows = recent(home);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["agent"], "mock/session", "{rows}");
+    }
 }
 
 #[test]
@@ -418,7 +472,7 @@ fn job_limit_applies_across_directories_and_nested_tests_can_finish() {
             "--",
             "sh",
             "-c",
-            "test -e nested; echo second > second",
+            "test -e nested && echo second > second",
         ],
     );
     wait_for(|| {
@@ -471,9 +525,21 @@ fn interrupting_a_queued_job_removes_it_without_starting() {
             .any(|job| job["pid"] == second.id() && job["state"] == "waiting")
     });
     assert!(terminate_pid(second.id()));
-    assert_eq!(second.wait_with_output().unwrap().status.code(), Some(143));
-    assert!(!home.join("did-start").exists());
-    assert_eq!(jobs(home)["jobs"].as_array().unwrap().len(), 1);
+    let exit = second.wait_with_output().unwrap().status.code();
+    let still_running = jobs(home);
     fs::write(home.join("go"), "").unwrap();
     assert_eq!(result(first)["passed"], true);
+    assert_eq!(exit, Some(143));
+    assert!(!home.join("did-start").exists());
+    assert_eq!(still_running["jobs"].as_array().unwrap().len(), 1);
+    let rows = recent(home);
+    let cancelled: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["started_at_ms"].is_null())
+        .collect();
+    assert_eq!(cancelled.len(), 1);
+    assert!(cancelled[0]["submitted_at_ms"].is_number());
+    assert!(cancelled[0]["run_ms"].is_null());
 }

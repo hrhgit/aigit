@@ -1,6 +1,7 @@
 //! Rank only new, independent roots. Resource checks happen after selection,
 //! never while comparing jobs or estimating their durations.
 
+use super::super::WAIT;
 use super::{Job, Reservations, Result};
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,11 +13,16 @@ pub(super) fn can_start<'a>(
     resources: &mut Reservations<'a>,
 ) -> Result<bool> {
     let mut used = HashMap::<&str, usize>::new();
-    for agent in occupants.filter_map(|job| job.agent.as_deref()) {
-        *used.entry(agent).or_default() += 1;
+    let mut estimates = Vec::new();
+    for job in occupants {
+        // Keep the same reference duration when a selected caller wakes up
+        // before another winner of the same batch.
+        estimates.extend(job.estimated_ms);
+        if let Some(agent) = job.agent.as_deref() {
+            *used.entry(agent).or_default() += 1;
+        }
     }
 
-    let mut estimates = Vec::new();
     let mut lines = HashMap::<Option<&str>, Vec<&Job>>::new();
     for job in fresh {
         estimates.extend(job.estimated_ms);
@@ -33,7 +39,9 @@ pub(super) fn can_start<'a>(
                     + u128::from(job.estimated_ms.unwrap_or(typical))
                     + occupied as u128 * u128::from(typical.max(1))
             }
-            None => occupied as u128,
+            // With no samples, share a polling round among agents. An agent
+            // already using a slot must still be able to age past new jobs.
+            None => u128::from(job.submitted_at_ms) / WAIT.as_millis() + occupied as u128,
         };
         (value, job.order)
     };

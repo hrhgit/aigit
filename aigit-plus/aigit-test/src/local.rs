@@ -137,6 +137,12 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
     if plan || report.units.is_empty() {
         return Ok(report);
     }
+    crate::schedule::local_selection(
+        report
+            .units
+            .iter()
+            .flat_map(|unit| [unit.block.as_str(), unit.cmd.as_str()]),
+    );
     let single = report.units.len() == 1;
     for unit in &mut report.units {
         if single && unit.cmd.starts_with("cargo ") && unit.cmd.contains("--message-format") {

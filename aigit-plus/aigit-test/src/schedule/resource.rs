@@ -220,15 +220,28 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
             }
         }
     }
-    waiting.insert(waiting.partition_point(|other| other.order < job.order), job);
+    waiting.insert(
+        waiting.partition_point(|other| other.order < job.order),
+        job,
+    );
 
+    // All live controllers must agree on who owns the next slot. An older
+    // controller still polls in ticket order and can otherwise wait forever
+    // for the very job that has reserved its place for that controller.
+    let rank = job.submitted_at_ms != 0 && jobs.iter().all(|entry| entry.submitted_at_ms != 0);
     // Keep ticket order among nested calls and continuations. If every
     // child is blocked, a job resuming between steps can borrow the unused
     // slot. Only such jobs can already own a needed lock.
     let mut deferred = Vec::new();
     let mut fresh = Vec::new();
     for other in waiting {
-        if other.parent.is_none() && !other.started && other.state == State::Waiting {
+        // Planning a local selection alone does not make the first command
+        // a continuation. A real lock holder may need to unblock a child.
+        if rank
+            && other.parent.is_none()
+            && other.held_locks.is_empty()
+            && other.timing.started_at_ms.is_none()
+        {
             fresh.push(other);
             continue;
         }
@@ -267,7 +280,7 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
     } else {
         limit.saturating_sub(places.len())
     };
-    if slots == 0 {
+    if slots == 0 || fresh.is_empty() {
         return Ok(false);
     }
     if fresh.len() == 1 {

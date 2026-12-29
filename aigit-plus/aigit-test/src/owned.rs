@@ -37,6 +37,9 @@ pub(crate) fn run(
             schedule::Admission::Interrupted(signal) => return Ok(End::Interrupted(signal)),
         }
     };
+    // A queued interruption or a failed spawn also invalidates a partial
+    // multi-command measurement, even before there is a child to publish.
+    let mut activity = schedule::Activity::default();
     let interrupts = platform::Interrupts::install()?;
     crate::remote::check_stop()?;
     if let Some(signal) = schedule::before_command(&cmd, &description, &interrupts)? {
@@ -49,24 +52,27 @@ pub(crate) fn run(
     schedule::pass_to(&mut cmd);
     let mut child = platform::spawn(&mut cmd)
         .map_err(|e| Error::new("exec", format!("无法启动测试命令：{e}")))?;
+    let started = Instant::now();
     drop(cmd);
     let result = record(Some(child.id()))
-        .and_then(|()| schedule::Activity::start(&directory, description, commit, child.id()))
-        .map(|activity| {
-            let result = wait(&mut child, timeout, &interrupts).map_err(Into::into);
-            (activity, result)
-        });
+        .and_then(|()| activity.start(&directory, description, commit, child.id()))
+        .and_then(|()| wait(&mut child, timeout, &interrupts).map_err(Into::into));
+    let elapsed = started.elapsed();
 
     // The exit status is the command's. Reclaim its remaining children before
     // forgetting the group or removing any of their temporary files.
     child.finish(platform::TERM_GRACE)?;
     scratch.close()?;
     record(None)?;
-    let (_activity, result) = result?;
-    match interrupts.received() {
-        Some(signal) => Ok(End::Interrupted(signal)),
-        None => result,
+    if let Some(signal) = interrupts.received() {
+        return Ok(End::Interrupted(signal));
     }
+    if let Ok(End::Exited(status)) = &result
+        && status.code().is_some_and(|code| !matches!(code, 126 | 127))
+    {
+        activity.completed(elapsed);
+    }
+    result
 }
 
 fn wait(

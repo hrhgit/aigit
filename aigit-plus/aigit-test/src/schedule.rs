@@ -1,14 +1,21 @@
 //! Per-user admission and visibility for commands from any test repository.
 //! Liveness is an OS lock, so an exited controller cannot keep a place in line.
 
+mod history;
+mod report;
 mod resource;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod timing;
 
+pub use self::report::{Report, report, report_with_recent};
 use self::resource::{Resource, can_start};
+use self::timing::Timing;
+pub(crate) use self::timing::now_ms;
 use crate::state::WorkerLock;
 use crate::{Error, Result, platform};
+use aigit_plugin_kit::aigit::identity;
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -47,6 +54,14 @@ struct Job {
     requested_commit: Option<String>,
     requested_command: Option<String>,
     #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    submitted_at_ms: u64,
+    #[serde(default)]
+    estimated_ms: Option<u64>,
+    #[serde(flatten)]
+    timing: Timing,
+    #[serde(default)]
     started: bool,
     state: State,
     resource: Option<Resource>,
@@ -69,71 +84,6 @@ struct Execution {
     command: String,
     commit: Option<String>,
     pid: u32,
-}
-
-#[derive(Serialize)]
-pub struct Report {
-    ok: bool,
-    limit: usize,
-    jobs: Vec<Job>,
-}
-
-impl Report {
-    pub fn text(&self) -> String {
-        let mut lines = vec![match self.limit {
-            0 => "本机测试并发不限".to_owned(),
-            limit => format!("本机最多同时运行 {limit} 路测试"),
-        }];
-        if self.jobs.is_empty() {
-            lines.push("没有已登记的测试命令".into());
-        }
-        for job in &self.jobs {
-            let state = match job.state {
-                State::Waiting if job.waiting_for_shared_check => "等候同一快检",
-                State::Waiting => "等候",
-                State::Running => "运行",
-            };
-            let commit = job.requested_commit.as_deref().map(crate::git::short_id);
-            let source = commit.map_or_else(
-                || job.source.clone(),
-                |commit| format!("{} {commit}", job.source),
-            );
-            lines.push(format!("{state}  {}  {source}  {}", job.pid, job.directory));
-            if let Some(execution) = &job.command {
-                lines.push(format!(
-                    "  {}  {}  {}",
-                    execution.pid,
-                    execution
-                        .commit
-                        .as_deref()
-                        .map(crate::git::short_id)
-                        .unwrap_or_default(),
-                    execution.command
-                ));
-            } else if let Some(command) = &job.requested_command {
-                lines.push(format!("  {command}"));
-            }
-        }
-        lines.join("\n")
-    }
-}
-
-pub fn report(limit: Option<usize>) -> Result<Report> {
-    let home = home().ok_or_else(|| crate::Error::new("home", "找不到用户目录"))?;
-    if let Some(limit) = limit {
-        settings::set(&home, limit)?;
-    }
-    let jobs = if home.join("jobs").try_exists()? {
-        let _admission = admission(&home)?;
-        live_jobs(&home)?
-    } else {
-        Vec::new()
-    };
-    Ok(Report {
-        ok: true,
-        limit: settings::Limit::default().read(&home)?,
-        jobs,
-    })
 }
 
 struct Registration {
@@ -164,6 +114,7 @@ impl Registration {
                 return Ok(Some(signal));
             }
             if can_start(&self.job, &jobs, self.limit.read(&self.home)?)? {
+                self.job.timing.end_wait();
                 self.job.started = true;
                 self.job.state = State::Running;
                 self.job.waiting_for_shared_check = false;
@@ -189,6 +140,7 @@ impl Registration {
         resource: Resource,
         interrupts: &platform::Interrupts,
     ) -> Result<Option<i32>> {
+        self.job.timing.begin_wait();
         let lock = admission(&self.home)?;
         let jobs = live_jobs(&self.home)?;
         self.job.resource = Some(resource);
@@ -197,19 +149,60 @@ impl Registration {
 }
 
 pub struct Scope {
-    _live: FileLock,
-    _dir: TempDir,
+    lease: Option<(FileLock, TempDir)>,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        CURRENT.with(|current| current.borrow_mut().take());
+        // Release the slot before touching the per-user duration database.
+        drop(self.lease.take());
+        if let Some(entry) = CURRENT.take() {
+            entry.job.record(&entry.home);
+        }
     }
 }
 
 pub enum Admission {
     Ready(Option<Scope>),
     Interrupted(i32),
+}
+
+pub fn run_options(all: bool, fresh: bool) -> Vec<OsString> {
+    let mut flags = Vec::new();
+    if all {
+        flags.push("--all".into());
+    }
+    if fresh {
+        flags.push("--fresh".into());
+    }
+    flags
+}
+
+struct Submission {
+    agent: Option<String>,
+    submitted_at_ms: u64,
+}
+
+pub(crate) fn enter_remote(
+    dir: &Path,
+    commit: &str,
+    agent: Option<String>,
+    submitted_at_ms: u64,
+    all: bool,
+    fresh: bool,
+) -> Result<Admission> {
+    register(
+        dir,
+        "remote",
+        Some(commit),
+        None,
+        None,
+        &run_options(all, fresh),
+        Some(Submission {
+            agent,
+            submitted_at_ms,
+        }),
+    )
 }
 
 pub fn enter_command(
@@ -219,8 +212,11 @@ pub fn enter_command(
     argv: Option<&[OsString]>,
 ) -> Result<Admission> {
     let resource = Resource::initial(dir, source, argv)?;
-    let command = argv.map(|args| render_args(args.iter().map(OsString::as_os_str)));
-    register(dir, source, commit, command, resource)
+    let args = argv.unwrap_or_default();
+    let command = argv
+        .filter(|_| source == "exec")
+        .map(|args| render_args(args.iter().map(OsString::as_os_str)));
+    register(dir, source, commit, command, resource, args, None)
 }
 
 pub fn enter(
@@ -229,7 +225,8 @@ pub fn enter(
     commit: Option<&str>,
     command: Option<String>,
 ) -> Result<Admission> {
-    register(dir, source, commit, command, None)
+    let args = command.as_ref().map(OsString::from);
+    register(dir, source, commit, command, None, args.as_slice(), None)
 }
 
 fn register(
@@ -238,6 +235,8 @@ fn register(
     commit: Option<&str>,
     command: Option<String>,
     resource: Option<Resource>,
+    args: &[OsString],
+    submission: Option<Submission>,
 ) -> Result<Admission> {
     let Some(home) = home() else {
         return Ok(Admission::Ready(None));
@@ -247,6 +246,25 @@ fn register(
         "test scheduling scopes do not nest in one process"
     );
     let interrupts = platform::Interrupts::install()?;
+    let parent_id = std::env::var(PARENT_ENV).ok();
+    let foreground = matches!(source, "exec" | "local" | "run" | "fast");
+    let submitted_at_ms = submission
+        .as_ref()
+        .map_or_else(now_ms, |s| s.submitted_at_ms);
+    let mut timing = Timing::new(dir, source, args);
+    timing.begin_wait();
+    // Only foreground commands query a host or inherit a parent's identity.
+    // Detached workers can inherit the environment of an unrelated session.
+    let mut agent = match submission {
+        Some(request) => request.agent,
+        None if foreground && parent_id.is_none() => identity::current_agent(dir, None),
+        None => None,
+    };
+    let estimated_ms = if source == "local" {
+        None
+    } else {
+        timing.estimate(&home)
+    };
     let lock = admission(&home)?;
     let jobs = live_jobs(&home)?;
     let jobs_dir = home.join("jobs");
@@ -261,15 +279,21 @@ fn register(
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let parent_id = std::env::var(PARENT_ENV).ok();
     let parent = jobs
         .iter()
         .find(|job| parent_id.as_deref() == Some(&job.id) && job.state == State::Running);
+    if foreground && let Some(parent) = parent {
+        agent = parent.agent.clone();
+    }
     let mut registration = Registration {
         home,
         limit: settings::Limit::default(),
         file: slot.path().join("job.json"),
         job: Job {
+            agent,
+            submitted_at_ms,
+            estimated_ms,
+            timing,
             started: false,
             state: State::Waiting,
             resource,
@@ -288,13 +312,25 @@ fn register(
         },
     };
     if let Some(signal) = registration.wait(lock, jobs, &interrupts)? {
+        drop((live, slot));
+        registration.job.record(&registration.home);
         return Ok(Admission::Interrupted(signal));
     }
     CURRENT.with(|current| current.replace(Some(registration)));
     Ok(Admission::Ready(Some(Scope {
-        _live: live,
-        _dir: slot,
+        lease: Some((live, slot)),
     })))
+}
+
+/// The actual local blocks are known only after the worktree has been read.
+/// Resolve their estimate before competing for the first output directory.
+pub(crate) fn local_selection<'a>(parts: impl Iterator<Item = &'a str>) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(entry) = current {
+            entry.job.timing.select(parts);
+            entry.job.estimated_ms = entry.job.timing.estimate(&entry.home);
+        }
+    });
 }
 
 fn admission(home: &Path) -> io::Result<FileLock> {
@@ -475,17 +511,22 @@ fn acquire<T>(resource: Resource, try_lock: impl Fn() -> Result<Option<T>>) -> R
     }
 }
 
-pub(crate) struct Activity;
+#[derive(Default)]
+pub(crate) struct Activity {
+    elapsed: Option<Duration>,
+}
 
 impl Activity {
     pub(crate) fn start(
+        &mut self,
         directory: &Path,
         command: String,
         commit: Option<&str>,
         pid: u32,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         CURRENT.with_borrow_mut(|current| {
             if let Some(entry) = current {
+                entry.job.timing.started_at_ms.get_or_insert_with(now_ms);
                 entry.job.command = Some(Execution {
                     directory: directory.to_string_lossy().into_owned(),
                     command,
@@ -494,9 +535,12 @@ impl Activity {
                 });
                 entry.save()?;
             }
-            Ok::<_, crate::Error>(())
-        })?;
-        Ok(Self)
+            Ok(())
+        })
+    }
+
+    pub(crate) fn completed(&mut self, elapsed: Duration) {
+        self.elapsed = Some(elapsed);
     }
 }
 
@@ -504,9 +548,11 @@ impl Drop for Activity {
     fn drop(&mut self) {
         CURRENT.with_borrow_mut(|current| {
             if let Some(entry) = current {
-                entry.job.command = None;
-                entry.job.resource = None;
-                let _ = entry.save();
+                entry.job.timing.observe(self.elapsed);
+                if entry.job.command.take().is_some() {
+                    entry.job.resource = None;
+                    let _ = entry.save();
+                }
             }
         });
     }
