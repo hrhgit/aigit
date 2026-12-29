@@ -265,7 +265,7 @@ function renderCards() {
   return cards.map((c) => {
     const [text, kind] = CARD_STATE[c.reason || c.state] || [c.state, ""];
     const goal = (c.goal || "").trim().split("\n")[0];
-    const machine = c.on || c.machine || localMachine();
+    const machine = c.worker_machine || c.on || c.machine || localMachine();
     const place = machineName(machine);
     const attrs = `data-card="${esc(c.id)}" data-goal="${esc(goal)}" data-place="${esc(place)}" data-machine="${esc(machine)}"`;
     const button = (op, label) => `<button class="act" data-act="${op}" ${attrs}>${label}</button>`;
@@ -277,7 +277,8 @@ function renderCards() {
     }
     const meta = [
       [c.to, c.model, c.effort].filter(Boolean).join(" "), place, c.agent,
-      running && machine === localMachine() && c.state !== "closed" && (running.has(c.id) ? "派工进程在运行" : "派工进程未运行"),
+      active && (c.running != null || (running && machine === localMachine())) &&
+        ((c.running ?? running.has(c.id)) ? "派工进程在运行" : "派工进程未运行"),
       c.confirmed == null ? "" : c.confirmed ? "对方已确认" : "待对方确认",
       c.waiting_for?.length && "等 " + c.waiting_for.join("、"),
       ago(c.end || c.start), short(c.id),

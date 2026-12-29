@@ -37,7 +37,8 @@ async function refreshMachines() {
   fleet = report.machines || [];
   const rows = fleet.map(m => {
     const agents = (m.hosts || []).filter(h => h.ok !== false).map(h => h.agent).join("、");
-    const busy = m.busy === true ? "忙着" : m.busy === false ? "闲着" : `忙闲 ${describe(m.busy)}`;
+    const busy = typeof m.busy === "number" ? `${m.busy} 张卡在做` : m.busy === true ? "忙着" :
+      m.busy === false ? "闲着" : "忙闲未知";
     const when = typeof m.written === "number" ? new Date(m.written * 1000).toLocaleString("zh-CN") : describe(m.written);
     return `<div class="item"><b>${esc(m.name || m.machine)}</b> ${m.self ? "本机" : ""}
       <span class="chip">${dispatchText(m.dispatch)}</span> ${esc(busy)}
@@ -163,8 +164,16 @@ async function refreshProgress(id) {
   }
   const fields = Object.entries(progressFields).map(([key, title]) =>
     `<h3>${title}</h3><div class="text">${esc(progressText(detail[key]))}</div>`).join("");
-  body.innerHTML = `<div class="muted">${esc(card)} · ${esc(machineName(detail.on || detail.machine || row?.on || row?.machine))}</div>
+  const operations = Object.values(detail.operations || row?.operations || {}).map(({ request, pending, response }) => {
+    const op = { stop: "停止", resume: "继续", move: "换机器" }[request?.operation?.op] || "操作";
+    const result = pending ? "等待对方回复" : response?.ok === true ? "已确认" : response?.message || "未完成";
+    return `${op} · ${machineName(request?.machine)} · ${result}`;
+  });
+  const machine = detail.worker_machine || detail.on || detail.machine || row?.worker_machine || row?.on || row?.machine;
+  body.innerHTML = `<div class="muted">${esc(card)} · ${esc(machineName(machine))}</div>
     <div class="text">${esc(detail.goal || row?.goal)}</div>
+    ${operations.length ? `<h3>卡片操作</h3><div class="text">${esc(operations.join("\n"))}</div>` : ""}
+    ${detail.details_error ? `<p class="warn">${esc(detail.details_error.message || "读取详细进度失败")}</p>` : ""}
     ${detail.details_pending ? '<p class="warn">对方的详细进度还没传齐，可以刷新重看。</p>' : ""}
     ${fields}`;
 }

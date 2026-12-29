@@ -565,8 +565,9 @@ case "$*" in
   'models --on box2 --json') echo '{"ok":true,"dispatch":true,"hosts":[{"agent":"demo","models":[{"model":"m","efforts":["high"]}]}]}' ;;
   'sessions --json') echo '{"ok":true,"sessions":[{"machine":"box2","to_agent":"demo/s1"}]}' ;;
   'show c81f03aa --full --log --recent --json') echo '{"ok":true,"card":{"actual":["f.txt"],"details_pending":true,"log_text":"正在做"}}' ;;
-  'say c81f03aa --text 继续检查 --json'|'move c81f03aa --on box3 --json'|'send box2 请看 --to-agent demo/s1 --path src/a b.rs --todo --json')
-    echo '{"ok":true}' ;;
+  'say c81f03aa --text 继续检查 --json') echo '{"ok":true,"delivery":{"ok":true,"pending":true}}' ;;
+  'send box2 请看 --to-agent demo/s1 --path src/a b.rs --todo --json') echo '{"ok":true,"pending":true}' ;;
+  'move c81f03aa --on box3 --json') echo '{"ok":true,"response":{"ok":false,"error":"running","message":"还在运行"}}' ;;
   *) echo '{"ok":false,"error":"unexpected"}'; exit 1 ;;
 esac
 "#;
@@ -601,7 +602,13 @@ esac
     ] {
         assert_eq!(act(addr, "wrong", &req).0, 403);
         let (_, out) = act(addr, &token, &req);
-        assert_eq!(out["ok"], true, "{out}");
+        if req["op"] == "card-move" {
+            assert_eq!(out["ok"], false, "{out}");
+            assert_eq!(out["error"], "running", "{out}");
+        } else {
+            assert_eq!(out["ok"], true, "{out}");
+            assert_eq!(out["pending"], true, "{out}");
+        }
     }
     for req in [
         json!({"op":"card-say","card":"c81f03aa","text":" "}),

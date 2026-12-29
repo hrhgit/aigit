@@ -91,8 +91,22 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         return failed(out, &code, message);
     }
     if !plan.queued {
+        if op.starts_with("card-") && ran.value["response"]["ok"] == false {
+            let response = &ran.value["response"];
+            let code = response["error"].as_str().unwrap_or("failed");
+            let message = response["message"].as_str().unwrap_or("对方拒绝了操作");
+            return failed(out, code, message.into());
+        }
         out["ok"] = json!(true);
         out["message"] = ran.value["note"].clone();
+        if ran.value["pending"] == true || ran.value["delivery"]["pending"] == true {
+            out["pending"] = json!(true);
+            if matches!(op.as_str(), "message" | "card-say") {
+                out["message"] = json!("留言已保存在本机，等待同步");
+            } else if op.starts_with("card-") {
+                out["message"] = json!("请求已发出，等待对方回复");
+            }
+        }
         return (200, out);
     }
     let entry = entry_of(&ran.value);
