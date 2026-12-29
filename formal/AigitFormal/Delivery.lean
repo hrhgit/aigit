@@ -47,7 +47,7 @@ private def moveSteps (s : Card) (target : Nat) : List Action :=
 
 private def command (s saved : Card) : Command → String × Nat × List Action
   | .claim => ("claim", 0, [.claim s.site])
-  | .stop => ("stop", 0, [.stop s.site])
+  | .stop => ("stop", 0, [.stop s.site s.generation s.order])
   | .resume => ("resume", 0, [.resume s.site])
   | .restart => ("restart", s.issued, [.restart s.site s.issued])
   | .result token => ("result", token, [.result s.site token])
@@ -62,6 +62,7 @@ private def label : Phase → String
   | .paused | .stopping => "paused"
   | .offered => "offered"
   | .declined => "declined"
+  | .cancelled => "cancelled"
 
 private def checkpoints (s saved : Card) : List Command → List Json
   | [] => []
@@ -81,9 +82,25 @@ private def scenario : List Command := [
   .queue, .restart, .result 2, .sync, .claim, .replay, .claim,
   .moveBack, .claim, .claim, .result 1, .result 5, .result 3]
 
+-- One stop was already in transit when the move began. The second was
+-- requested after the sender observed the durable pause at the source.
+private def stopRace : Json :=
+  let active := step {} (.claim 1)
+  let stopping := step active (.move 1 2 active.generation active.order)
+  let late := step stopping (.stop 1 active.generation active.order)
+  let fresh := step late (.stop 1 stopping.generation stopping.order)
+  let finished := run fresh [.exited 1, .receive 2 1, .claim 2]
+  Json.mkObj [
+    ("old_accepted", toJson (decide (late ≠ stopping))),
+    ("fresh_accepted", toJson (decide (fresh ≠ late))),
+    ("site", toJson finished.site), ("state", toJson (label finished.phase)),
+    ("generation", toJson finished.generation),
+    ("target_started", toJson (decide (finished.grants ≠ [])))]
+
 end Dispatch
 
 def golden : Json := Json.mkObj [
+  ("stop_race", Dispatch.stopRace),
   ("inbox", toJson (inboxCases.map (inboxSteps {}))),
   ("dispatch", toJson (Dispatch.checkpoints {} {} Dispatch.scenario))]
 

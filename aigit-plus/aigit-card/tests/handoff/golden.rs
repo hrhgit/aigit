@@ -1,4 +1,4 @@
-use super::{REF, TestRepo, Trio, Value, claim, json, relay, show, sync};
+use super::{REF, TestRepo, Trio, Value, claim, fs, json, refresh, relay, show, sync};
 
 const GOLDEN: &str = include_str!("../../../../formal/delivery-golden.json");
 
@@ -127,4 +127,60 @@ fn delivery_golden() {
         }
         check_card(&trio, &id, row, &tokens);
     }
+}
+
+fn stop_answer(repo: &TestRepo, sent: &Value) -> Value {
+    let raw = repo.git(&repo.repo, &["cat-file", "blob", REF]);
+    let snapshot: Value = serde_json::from_str(&raw).unwrap();
+    snapshot["relay"]["answers"][sent["request"].as_str().unwrap()].clone()
+}
+
+#[test]
+fn delivery_golden_stop_while_exiting() {
+    let traces: Value = serde_json::from_str(GOLDEN).unwrap();
+    let expected = &traces["stop_race"];
+    let trio = Trio::new("delivery-golden-stop", &[], true);
+    let (a, b, c) = (&trio.a, &trio.b, &trio.c);
+    let id = trio.dispatch_to_beta("换机等进程退出期间有旧、新两份停卡请求");
+    assert_eq!(claim(b, &id, &b.repo).code, 0);
+    sync(b);
+    sync(c);
+    let dispatch = b.data_dir().join("dispatch");
+    fs::create_dir_all(&dispatch).unwrap();
+    let held =
+        aigit_plugin_kit::fsutil::lock_exclusive(&dispatch.join(format!("{id}.lock"))).unwrap();
+
+    // Both senders saw the original instruction. Apply the move first.
+    let moving = c.aigit(&c.repo, &["card", "move", &id, "--on", "gamma"]);
+    let old = a.aigit(&a.repo, &["card", "stop", &id]);
+    sync(c);
+    sync(a);
+    sync(b);
+    refresh(b);
+    let answer = stop_answer(b, &old);
+    assert_eq!(answer["ok"], expected["old_accepted"], "{answer}");
+    assert_eq!(answer["error"], "changed", "{answer}");
+
+    // Alpha now sees beta paused for the handoff. Its new stop cancels the move.
+    sync(b);
+    sync(a);
+    let fresh = a.aigit(&a.repo, &["card", "stop", &id]);
+    assert_ne!(old["request"], fresh["request"]);
+    sync(a);
+    sync(b);
+    assert_eq!(stop_answer(b, &fresh)["ok"], expected["fresh_accepted"]);
+    drop(held);
+    refresh(b);
+    sync(b);
+    sync(c);
+
+    let original = show(site(&trio, &expected["site"]), &id);
+    assert_eq!(original["state"], expected["state"], "{original}");
+    assert_eq!(original["generation"], expected["generation"], "{original}");
+    assert!(original["on"].is_null(), "{original}");
+    let key = moving["request"].as_str().unwrap();
+    let operation = &show(c, &id)["operations"][key];
+    assert_eq!(operation["response"]["error"], "cancelled", "{operation}");
+    let attempt = claim(c, &id, &c.repo);
+    assert_eq!(expected["target_started"], attempt.code == 0, "{attempt:?}");
 }

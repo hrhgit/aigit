@@ -3,8 +3,13 @@ One dispatched card. Execution numbers name fresh successful starts. The
 numeric order is ghost information: Rust compares random execution IDs for
 equality. Assume fresh IDs, nonwrapping counters and per-card atomic writes.
 Directory and session match throughout, exercising the weakest executor check.
-Move requests carry generation and order, *not* execution. Order counts
+Move and stop requests carry generation and order, *not* execution. Order counts
 relative advances of this card, abstracting the wall clock.
+
+Stop is checked at the worker, including while it waits for the old process
+to exit. A stop forwarded after publication is checked with its rewritten
+stamp at the target. A cancellation before the target claims returns a
+paused card to the source, while a failed transfer can be restarted there.
 
 Each step projects a committed change of authority. Snapshots can be replayed.
 Publishing requires observing process exit. An incoming claim requires a
@@ -16,7 +21,7 @@ is an independent audit of rights to report results, not OS processes.
 namespace Delivery.Dispatch
 
 inductive Phase where
-  | waiting | active | paused | stopping | offered | incoming | declined
+  | waiting | active | paused | stopping | offered | incoming | declined | cancelled
   deriving DecidableEq, Repr
 
 structure Card where
@@ -34,7 +39,7 @@ inductive Action where
   | claim (site : Nat)
   | restart (site token : Nat)
   | result (site token : Nat)
-  | stop (site : Nat)
+  | stop (site generation order : Nat)
   | resume (site : Nat)
   | move (site target generation order : Nat)
   | exited (site : Nat)
@@ -59,9 +64,11 @@ def step (s : Card) : Action → Card
       if site = s.site ∧ s.phase = .active ∧ token = s.issued then
         { s with result := some token }
       else s
-  | .stop site =>
-      if site = s.site ∧ s.phase = .active then
-        { revoke s with phase := .paused, order := s.order + 1 }
+  | .stop site generation order =>
+      if site = s.site ∧ generation = s.generation ∧ order = s.order ∧
+          (s.phase = .active ∨ s.phase = .stopping ∨ s.phase = .incoming ∨ s.phase = .waiting) then
+        { revoke s with phase := if s.phase = .incoming then .cancelled else .paused,
+                        order := s.order + 1 }
       else s
   | .resume site =>
       if site = s.site ∧ s.phase = .paused then
@@ -86,10 +93,11 @@ def step (s : Card) : Action → Card
         { s with phase := .declined }
       else s
   | .restore target generation =>
-      if target = s.site ∧ generation = s.generation ∧ s.phase = .declined then
+      if target = s.site ∧ generation = s.generation ∧
+          (s.phase = .declined ∨ s.phase = .cancelled) then
         -- The source can be started again only with a new execution ID.
-        { s with phase := .waiting, site := s.peer, peer := target, generation := s.generation + 1,
-                 order := s.order + 1 }
+        { s with phase := if s.phase = .cancelled then .paused else .waiting,
+                 site := s.peer, peer := target, generation := s.generation + 1, order := s.order + 1 }
       else s
 
 def run (s : Card) (xs : List Action) := xs.foldl step s
@@ -119,14 +127,34 @@ theorem stale_move (s : Card) (xs : List Action) (site target generation order :
   · simp [step, Nat.ne_of_lt (Nat.lt_of_lt_of_le h hg)]
   · simp [step, Nat.ne_of_lt (Nat.lt_of_lt_of_le h ho)]
 
+theorem stale_stop (s : Card) (xs : List Action) (site generation order : Nat)
+    (old : generation < s.generation ∨ order < s.order) :
+    step (run s xs) (.stop site generation order) = run s xs := by
+  obtain ⟨_, hg, ho⟩ := monotone s xs
+  rcases old with h | h
+  · simp [step, Nat.ne_of_lt (Nat.lt_of_lt_of_le h hg)]
+  · simp [step, Nat.ne_of_lt (Nat.lt_of_lt_of_le h ho)]
+
+/-- The stop supersedes the saved move. A late exit and the corresponding
+    transfer do not start the target or change the cancelled state. -/
+theorem stop_during_move (s : Card) (target : Nat) (busy : s.phase = .stopping) :
+    let cancelled := step s (.stop s.site s.generation s.order)
+    cancelled.phase = .paused ∧
+    run cancelled [.exited s.site, .receive target (s.generation + 1), .claim target] = cancelled := by
+  simp [step, busy, run, revoke]
+
 def Accounted (s : Card) : Prop :=
   s.grants = if s.phase = .active then [(s.site, s.issued)] else []
 
 theorem accounted_step (s : Card) (a : Action) (h : Accounted s) : Accounted (step s a) := by
   unfold Accounted at *
   cases a <;> simp only [step] <;> split <;> simp_all [grant, revoke]
-  rename_i hclaim
-  rcases hclaim.2 with waiting | incoming <;> simp [*]
+  · rename_i hclaim
+    rcases hclaim.2 with waiting | incoming <;> simp [*]
+  · rename_i hstop
+    rcases hstop.2.2.2 with active | stopping | incoming | waiting <;> simp [*]
+  · rename_i hrestore
+    rcases hrestore.2.2 with declined | cancelled <;> simp [*]
 
 theorem accounted (xs : List Action) : Accounted (run {} xs) := by
   have aux (ys : List Action) (s : Card) (h : Accounted s) : Accounted (run s ys) := by
@@ -153,7 +181,18 @@ theorem replay_ignored (s : Card) (xs : List Action) (target generation : Nat)
   | cons a xs ih =>
     apply ih (step s a)
     unfold Consumed at *
-    cases a <;> simp only [step] <;> split <;> simp_all [grant, revoke] <;> omega
+    cases a <;> simp only [step] <;> split <;> simp_all [grant, revoke]
+    · split <;> simp
+    · omega
+    · constructor
+      · omega
+      · intro impossible
+        omega
+
+theorem stop_before_claim :
+    let s := run {} [.claim 1, .move 1 2 0 0, .exited 1, .receive 2 1, .stop 2 1 2,
+                     .claim 2, .restore 2 1, .claim 1]
+    s.site = 1 ∧ s.phase = .paused ∧ s.grants = [] ∧ s.issued = 1 := by decide
 
 /-- A refusal can return authority to the original machine only after it has
     issued a fresh execution. Replaying the refused offer cannot revive it. -/

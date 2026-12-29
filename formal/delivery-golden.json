@@ -1,4 +1,11 @@
-{"inbox":
+{"stop_race":
+ {"target_started": false,
+  "state": "paused",
+  "site": 1,
+  "old_accepted": false,
+  "generation": 0,
+  "fresh_accepted": true},
+ "inbox":
  [[{"waiting": true,
     "ticket": 0,
     "sent": false,
