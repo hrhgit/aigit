@@ -70,7 +70,7 @@ enum Command {
         refresh: bool,
     },
     /// 查看已保存在本机的各机器请求记录。
-    Turns,
+    Turns(turns::Args),
     /// 查看另一台机器上报的最近对话和工具活动。
     Recent(recent::Args),
     /// 列出可以设置的项（供 aigit settings 调用）
@@ -160,7 +160,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             *refresh,
         ),
         Command::Recent(args) => recent::command(&cli.global, &git, &start, args),
-        Command::Turns => turns::command(&cli.global, &git, &start),
+        Command::Turns(args) => turns::command(&cli.global, &git, &start, args),
         Command::MultiFacts | Command::Settings => unreachable!(),
     }
 }

@@ -20,11 +20,11 @@ pub struct Input<'a> {
     pub errors: Vec<Value>,
     pub local_machine: Option<&'a str>,
     /// 本机请求，没有记录时为 None。
-    pub turns: Option<Value>,
+    pub turns: Option<&'a Value>,
     pub titles: Value,
-    pub cards: Vec<Value>,
+    pub cards: &'a [Value],
     /// 各台机器上报的请求和会话名单。
-    pub reported: Option<Value>,
+    pub reported: Option<&'a Value>,
     pub machines: &'a [Value],
     pub machine_names: BTreeMap<&'a str, &'a Value>,
     pub shared: Option<&'a str>,
@@ -55,6 +55,9 @@ pub fn measure(
             continue;
         };
         let key = (main.to_owned(), shared.to_owned());
+        if now.contains_key(&key) {
+            continue;
+        }
         let value = known.remove(&key).filter(|v| !v.is_null());
         let value = value.unwrap_or_else(|| distance(git, main, shared).unwrap_or(Value::Null));
         now.insert(key, value);
@@ -71,4 +74,24 @@ fn distance(git: &Git, main: &str, shared: &str) -> Option<Value> {
     let mut counts = text.split_whitespace().map(|n| n.parse::<u64>().ok());
     let (ahead, behind) = (counts.next()??, counts.next()??);
     Some(json!({"ahead": ahead, "behind": behind}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_machines_at_the_same_commit_keep_the_cached_distance() {
+        let git = Git {
+            common_dir: std::path::PathBuf::new(),
+            data_dir: std::path::PathBuf::new(),
+            config_error: None,
+        };
+        let machines = [json!({"main":"local"}), json!({"main":"local"})];
+        let key = ("local".to_owned(), "shared".to_owned());
+        let distance = json!({"ahead":1,"behind":2});
+        let mut known = HashMap::from([(key.clone(), distance.clone())]);
+        measure(&git, &machines, Some("shared"), &mut known);
+        assert_eq!(known[&key], distance);
+    }
 }

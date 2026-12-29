@@ -1,4 +1,4 @@
-use crate::common::{Lab, Sse};
+use crate::common::{Lab, Sse, get_json};
 use aigit_plugin_kit::{now, snapshot};
 use serde_json::{Value, json};
 use std::fs;
@@ -101,4 +101,54 @@ fn snapshot_poll_refreshes_only_the_changed_plugin_before_the_full_refresh() {
         || count(&legacy_calls) == 2,
     );
     assert_eq!(count(&crosscheck_calls), 0);
+}
+
+#[test]
+fn dispatch_gets_the_same_card_status_and_bigfile_receives_summary() {
+    let lab = Lab::new("shared-status");
+    lab.config("aigit-web.refresh", "0");
+    let calls = lab.root.join("card-calls");
+    lab.write_exec(
+        lab.bin_dir.join("aigit-card"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  status)
+    if [ "$2" = "--all-machines" ]; then echo call >> '{}'; fi
+    echo '{{"ok":true,"installed":true,"sent":[{{"id":"card1"}}]}}' ;;
+  ls) echo '{{"ok":true,"cards":[]}}' ;;
+esac
+"#,
+            calls.display()
+        ),
+    );
+    let input = lab.root.join("dispatch-input");
+    lab.write_exec(
+        lab.bin_dir.join("aigit-dispatch"),
+        &format!(
+            r#"#!/bin/sh
+[ "$*" = "status --from-card --json" ] || exit 1
+cat > '{}'
+echo '{{"ok":true,"installed":true,"running":[{{"id":"card1"}}]}}'
+"#,
+            input.display()
+        ),
+    );
+    lab.write_exec(
+        lab.bin_dir.join("aigit-bigfile"),
+        r#"#!/bin/sh
+[ "$*" = "status --summary --json" ] || exit 1
+echo '{"ok":true,"installed":true,"alarms":[{"kind":"large"}]}'
+"#,
+    );
+    for plugin in ["card", "dispatch"] {
+        lab.aigit(&lab.repo(), &["plugin", "add", plugin, "--status"]);
+    }
+    let state = get_json(lab.start(), "/api/state");
+    assert_eq!(state["errors"], json!([]), "{state}");
+    assert_eq!(count(&calls), 1);
+    let sent: Value = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    assert_eq!(sent["sent"], state["cards"]);
+    assert_eq!(state["dispatch_running"][0]["id"], "card1");
+    assert_eq!(state["alarms"][0]["plugin"], "bigfile");
 }

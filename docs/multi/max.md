@@ -53,7 +53,7 @@ aigit board delete task
 ```sh
 aigit multi machines
 aigit message sessions
-aigit message turns [--json]
+aigit message turns [--skip-local-turns] [--if-revision <版本号>] [--json]
 aigit message sessions --machine <机器名或完整机器号> --agent codex --search review
 aigit message send <完整机器号> "请看一下共享板里的方案" --to-agent codex
 aigit message send <机器名> "请跑一遍安装测试" --to-agent claude
@@ -83,6 +83,8 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions --refresh` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
 
 刷新会话名单时一并上报最近 7 天、最多 500 条[请求记录](../plus/agent/turns.md)，带上宿主、会话号、起止时间、状态、原话、回复、工作目录和最近活动时间。沿用本机记录的 `text_cut` 和 `reply_cut` 标记。旧版报告可只含时间和状态。标题随已有会话名单走。读取请求失败时沿用上次上报的数据，内容相同则保留原上报时间。`aigit message turns [--json]` 只读本机已保存的各机器概况，尚未上报的机器在 JSON 中以 `turns: null` 和 `turns_at: null` 表示。
+
+`--skip-local-turns` 省略本机的请求正文和列表，保留本机上报时间和会话名单。用 `--if-revision` 带回上一轮相同选项的 `revision`，若本机号、选项和消息状态文件均未改变，回答 `unchanged: true` 并省略 `machines`。读取过程中状态文件发生变化时，本次回答的版本号为空。
 
 `message recent` 读取对方刷新时从活跃会话收集的近期对话和工具调用，`snapshot_at` 给出快照时间。两次刷新之间就结束的任务也能从请求记录查看原话和回复。`--last` 从现有记录里分别取最近几条对话和工具调用。
 

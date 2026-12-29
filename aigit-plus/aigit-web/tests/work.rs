@@ -132,6 +132,7 @@ if [ "$1" = "status" ]; then
   echo '{{"ok":true,"installed":true,"sent":[],"alarms":[],"held":[]}}'
   exit 0
 fi
+[ "$1 $2 $3" = "ls --all --summary" ] || exit 1
 if [ -f '{}' ]; then
   echo '{{"ok":false,"message":"暂时读不到"}}'
   exit 1
@@ -179,6 +180,50 @@ cat '{}'
         p.event == "work" && goal(&get_json(addr, "/api/work")) == "已更新"
     });
     assert!(changed.1.is_some());
+}
+
+#[test]
+fn work_reuses_unchanged_turns_and_replaces_full_text_even_when_preview_matches() {
+    let lab = Lab::new("work-turn-revision");
+    let now = aigit_web::now();
+    let response = |revision: &str| {
+        let text = format!("{}{revision}", "文".repeat(1200));
+        json!({"ok":true, "revision":revision, "turns":[turn(now, Value::Null, "running", &text)]})
+    };
+    let file = lab.root.join("turns.json");
+    let called = lab.root.join("conditional-turns");
+    fs::write(&file, response("first").to_string()).unwrap();
+    lab.write_exec(
+        lab.bin_dir.join("aigit-agent"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  status) echo '{{"ok":true,"installed":true,"dirs":[]}}' ;;
+  turns)
+    if [ "$4 $5" = "--if-revision first" ] && grep -q '"revision":"first"' '{}'; then
+      touch '{}'
+      echo '{{"ok":true,"revision":"first","unchanged":true}}'
+    else
+      cat '{}'
+    fi ;;
+  *) echo '{{"ok":true,"sessions":[]}}' ;;
+esac
+"#,
+            file.display(),
+            called.display(),
+            file.display()
+        ),
+    );
+    let addr = lab.start();
+    let _stream = Sse::open(addr, None);
+    let path = format!("/api/turn?agent=codex&session=s1&start={now}");
+    let text = || get_json(addr, &path)["turn"]["text"].clone();
+    aigit_plugin_kit::testing::wait_for("网页按请求记录的版本查询", || called.exists());
+    assert_eq!(text(), response("first")["turns"][0]["text"]);
+    fs::write(&file, response("second").to_string()).unwrap();
+    aigit_plugin_kit::testing::wait_for("重新读到新全文", || {
+        text() == response("second")["turns"][0]["text"]
+    });
 }
 
 #[test]

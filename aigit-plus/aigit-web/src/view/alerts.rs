@@ -152,11 +152,9 @@ fn decisions(ctx: &Ctx, alarms: &[Value], main: &Value) -> Vec<Value> {
         ));
     }
     // 改动还开着，交上它的目录已经没了。
-    let open = ctx.changes.and_then(|c| c["changes"].as_array());
-    for c in open.into_iter().flatten().filter(|c| c["state"] == "open") {
+    for c in ctx.open {
         let id = c["id"].as_str().unwrap_or("");
-        let Some(show) = ctx.show(id) else { continue };
-        if show["dir"]["gone"] != true {
+        if c["dir"]["gone"] != true {
             continue;
         }
         out.push(decision(
@@ -165,8 +163,8 @@ fn decisions(ctx: &Ctx, alarms: &[Value], main: &Value) -> Vec<Value> {
                 "改动 {} 的目录没了",
                 c["title"].as_str().unwrap_or(crate::short_id(id))
             ),
-            show["dir"]["path"].clone(),
-            &show["version"]["created"],
+            c["dir"]["path"].clone(),
+            &c["latest"]["created"],
             vec![
                 option("关掉（aigit close）", "不再和别人算冲突，记过的版本还在"),
                 option("落地它最新的一版", "在一个目录里取回这一版再 aigit land"),

@@ -64,7 +64,10 @@ pub fn run_aigit(
     timeout: Duration,
 ) -> Result<Ran, String> {
     let mut cmd = aigit_command(cwd);
-    if matches!(args, [_, "status"] | ["card", "status", "--all-machines"]) {
+    // 单独问派工状态时需要 running，汇总模式只给警报。
+    if args == ["dispatch", "status"] {
+        cmd.env_remove("AIGIT_IN_PLUGIN_STATUS");
+    } else if matches!(args, [_, "status", ..]) {
         cmd.env("AIGIT_IN_PLUGIN_STATUS", "1");
     }
     cmd.args(args).arg("--json");

@@ -109,7 +109,7 @@ pub(super) fn build(lanes: &Lanes, input: &Input, local: &str) -> Vec<Value> {
 fn collect_cards<'a>(lanes: &Lanes, input: &'a Input, local: &str) -> Vec<CardItem<'a>> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    for card in &input.cards {
+    for card in input.cards {
         let id = text(&card["id"]);
         if id.is_empty() {
             continue;
@@ -562,7 +562,7 @@ mod tests {
             local_machine: Some("m1"),
             turns: None,
             titles: Value::Null,
-            cards: vec![json!({
+            cards: &[json!({
                 "id": "c81f03aa",
                 "auto": false,
                 "goal": "等额度续做",

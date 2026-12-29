@@ -12,6 +12,7 @@ use aigit_web_kit::work::{Commits, Input, build, measure, unshared};
 use log::Log;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 看多少天以内的。
@@ -25,10 +26,40 @@ pub struct Cache {
     log: Log,
     commits: Commits,
     titles: Option<(Instant, Value)>,
-    cards: Vec<Value>,
-    card_revision: Option<String>,
+    cards: Rows,
+    turns: Rows,
+    reported: Rows,
+    since: i64,
     /// （机器的主干，共有主干）→ 落后几次、领先几次。
     distance: HashMap<(String, String), Value>,
+}
+
+/// 用上次的版本号查列表。不带版本号的回答只用这一轮。
+#[derive(Default)]
+struct Rows {
+    revision: Option<String>,
+    value: Option<Arc<Value>>,
+}
+
+impl Rows {
+    fn query(&self, source: &Source, args: &[&str]) -> Fetched {
+        let mut args = args.to_vec();
+        if let Some(revision) = self.revision.as_deref() {
+            args.extend(["--if-revision", revision]);
+        }
+        aigit_json(&source.cwd, &args, source.timeout)
+    }
+
+    fn update(&mut self, key: &str, reply: Option<Value>) {
+        let Some(mut reply) = reply else {
+            *self = Self::default();
+            return;
+        };
+        if reply["unchanged"] != true {
+            self.revision = reply["revision"].as_str().map(str::to_owned);
+            self.value = Some(Arc::new(reply[key].take()));
+        }
+    }
 }
 
 /// 一次整理的结果。
@@ -36,13 +67,22 @@ pub struct Work {
     /// 页面要的总表，原话和回复只带开头。
     pub view: Value,
     /// 本机请求的全文，`GET /api/turn` 从这里找。
-    pub turns: Value,
+    pub turns: Arc<Value>,
 }
 
-/// 拿一遍再整理。`state` 是同一轮的总览，报警和要人决定的事从它拿。
-pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, now: i64) -> Work {
-    // 按整天取，不然每一秒都算变了。
-    let since = (now / 86400 - DAYS) * 86400;
+/// 同时核对本机请求、各机报告与任务卡。
+fn refresh(
+    source: &Source,
+    cache: &mut Cache,
+    raw: &Raw,
+    since: i64,
+    from: i64,
+    events: &[Value],
+) -> Vec<Value> {
+    if cache.since != since {
+        cache.turns.revision = None;
+        cache.since = since;
+    }
     let mut errors = vec![];
     let mut take = |what: &str, got: Option<Fetched>| match got? {
         Ok(v) => Some(v),
@@ -59,12 +99,25 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     let since_arg = since.to_string();
     let ask = |args: &[&str]| aigit_json(&source.cwd, args, source.timeout);
     let (turns, reported, cards, titles, read) = std::thread::scope(|s| {
-        let turns = s.spawn(|| has_agent.then(|| ask(&["agent", "turns", "--since", &since_arg])));
-        let reported = s.spawn(|| has_message.then(|| ask(&["message", "turns"])));
+        let turns = s.spawn(|| {
+            has_agent.then(|| {
+                cache
+                    .turns
+                    .query(source, &["agent", "turns", "--since", &since_arg])
+            })
+        });
+        let reported = s.spawn(|| {
+            has_message.then(|| {
+                cache
+                    .reported
+                    .query(source, &["message", "turns", "--skip-local-turns"])
+            })
+        });
         let cards = s.spawn(|| {
-            has_card.then(|| match cache.card_revision.as_deref() {
-                Some(revision) => ask(&["card", "ls", "--all", "--if-revision", revision]),
-                None => ask(&["card", "ls", "--all"]),
+            has_card.then(|| {
+                cache
+                    .cards
+                    .query(source, &["card", "ls", "--all", "--summary"])
             })
         });
         let titles = s.spawn(|| match old_titles {
@@ -75,7 +128,7 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
             },
             _ => None,
         });
-        let read = cache.log.read_new(source);
+        let read = cache.log.read_new(source, from, events);
         (
             turns.join().ok().flatten(),
             reported.join().ok().flatten(),
@@ -84,30 +137,44 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
             read,
         )
     });
-    let turns = take("agent turns", turns);
-    let reported = take("message turns", reported);
-    match take("card ls", cards) {
-        Some(mut reply) if reply["unchanged"] != true => {
-            cache.card_revision = reply["revision"].as_str().map(str::to_owned);
-            cache.cards = match reply["cards"].take() {
-                Value::Array(cards) => cards,
-                _ => Vec::new(),
-            };
-        }
-        Some(_) => {}
-        None => {
-            cache.card_revision = None;
-            if !has_card {
-                cache.cards.clear();
-            }
-        }
+    cache.turns.update("turns", take("agent turns", turns));
+    cache
+        .reported
+        .update("machines", take("message turns", reported));
+    let reply = take("card ls", cards);
+    if reply.is_none() && has_card {
+        // 卡片临时查不到时保留上轮结果，下次重新取全量。
+        cache.cards.revision = None;
+    } else {
+        cache.cards.update("cards", reply);
     }
     if let Err(e) = read {
         errors.push(json!({"what": "events", "message": e}));
     }
     cache.titles = titles;
+    errors
+}
+
+pub fn snapshot(
+    source: &Source,
+    cache: &mut Cache,
+    raw: &Raw,
+    state: &Value,
+    now: i64,
+    from: i64,
+    events: &[Value],
+) -> Work {
+    // 按整天取，不然每一秒都算变了。
+    let since = (now / 86400 - DAYS) * 86400;
+    let mut errors = refresh(source, cache, raw, since, from, events);
     cache.log.changes.forget_before(since);
-    let card_commits = cache.cards.iter().flat_map(|c| {
+    let cards = cache
+        .cards
+        .value
+        .as_deref()
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let card_commits = cards.iter().flat_map(|c| {
         c["landed"]
             .as_array()
             .into_iter()
@@ -137,7 +204,7 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     errors.extend(state["errors"].as_array().into_iter().flatten().cloned());
     let input = Input {
         now,
-        cards: cache.cards.clone(),
+        cards,
         since,
         repo: &state["repo"],
         decisions: &state["decisions"],
@@ -145,8 +212,8 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
         machines,
         machine_names,
         shared,
-        turns: turns.map(|v| v["turns"].clone()),
-        reported: reported.map(|v| v["machines"].clone()),
+        turns: cache.turns.value.as_deref(),
+        reported: cache.reported.value.as_deref(),
         titles: cache.titles.as_ref().map_or(Value::Null, |t| t.1.clone()),
         changes: &cache.log.changes,
         commits: &cache.commits,
@@ -156,6 +223,6 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     };
     Work {
         view: build(&input),
-        turns: input.turns.unwrap_or(Value::Null),
+        turns: cache.turns.value.clone().unwrap_or_default(),
     }
 }

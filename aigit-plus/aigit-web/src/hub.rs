@@ -281,16 +281,8 @@ impl Hub {
         let (events, error) = read_events(&self.source, from, None);
         let mut seq = from;
         for e in &events {
-            for key in [&e["change"], &e["data"]["with"]] {
-                if let Some(c) = key.as_str() {
-                    cache.forget(c);
-                }
-            }
             seq = e["seq"].as_i64().unwrap_or(seq);
             self.broadcast(Msg::Event(seq, Arc::new(e.to_string())), Some(seq));
-        }
-        if error.is_some() {
-            cache.clear_shows();
         }
         let raw = self.source.fetch(cache, plugins);
         let now = crate::now();
@@ -308,17 +300,31 @@ impl Hub {
             self.lock().state = text.clone();
             self.broadcast(Msg::State(text), None);
         }
-        let work = work::snapshot(&self.source, &mut cache.work, &raw, &state, now);
+        let work = work::snapshot(
+            &self.source,
+            &mut cache.work,
+            &raw,
+            &state,
+            now,
+            from,
+            &events,
+        );
         let next_work = strip_time(&work.view);
-        if cache.work_comparable.as_ref() != Some(&next_work) {
+        let update = (cache.work_comparable.as_ref() != Some(&next_work)).then(|| {
             cache.work_comparable = Some(next_work);
-            let rev = {
-                let mut inner = self.lock();
-                inner.work = Arc::new(work.view.to_string());
-                inner.turns = Arc::new(work.turns);
+            Arc::new(work.view.to_string())
+        });
+        let rev = {
+            let mut inner = self.lock();
+            // 请求全文变了时，总表里的开头可能仍然一样。
+            inner.turns = work.turns;
+            update.map(|text| {
+                inner.work = text;
                 inner.work_rev += 1;
                 inner.work_rev
-            };
+            })
+        };
+        if let Some(rev) = rev {
             self.broadcast(Msg::Work(rev), None);
         }
     }
@@ -424,30 +430,43 @@ fn write_event(stream: &mut TcpStream, seq: i64, text: &str) -> io::Result<()> {
 /// 读序号在 `since` 之后（到 `upto` 为止）的事件，一页页读完。读到一半出错，给出已经读到的
 /// 和那句话。
 fn read_events(source: &Source, since: i64, upto: Option<i64>) -> (Vec<Value>, Option<String>) {
-    let mut out = vec![];
+    let mut events = Vec::new();
+    let error = visit_events(source, since, upto, |e| events.push(e));
+    (events, error)
+}
+
+pub(crate) fn visit_events(
+    source: &Source,
+    since: i64,
+    upto: Option<i64>,
+    mut visit: impl FnMut(Value),
+) -> Option<String> {
     let mut from = since;
     loop {
         if upto.is_some_and(|u| from >= u) {
-            return (out, None);
+            return None;
         }
-        let (s, limit) = (from.to_string(), PAGE.to_string());
+        let size = upto.map_or(PAGE, |last| PAGE.min((last - from) as usize));
+        let (s, limit) = (from.to_string(), size.to_string());
         let args = ["events", "--since", &s, "--limit", &limit];
-        let page = match aigit_json(&source.cwd, &args, source.timeout) {
+        let mut page = match aigit_json(&source.cwd, &args, source.timeout) {
             Ok(page) => page,
-            Err(e) => return (out, Some(e)),
+            Err(e) => return Some(e),
         };
-        let list = page["events"].as_array().cloned().unwrap_or_default();
+        let Value::Array(list) = page["events"].take() else {
+            return None;
+        };
         let n = list.len();
         for e in list {
             let seq = e["seq"].as_i64().unwrap_or(from);
             if upto.is_some_and(|u| seq > u) {
-                return (out, None);
+                return None;
             }
             from = from.max(seq);
-            out.push(e);
+            visit(e);
         }
-        if n < PAGE {
-            return (out, None);
+        if n < size {
+            return None;
         }
     }
 }

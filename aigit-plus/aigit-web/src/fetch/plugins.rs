@@ -1,12 +1,13 @@
 //! 页面连接时核对插件快照。依据变化或到了常规刷新时间，
 //! 快照用不上才运行插件命令。
 
-use super::{Fetched, KNOWN_PLUGINS, PluginState, Ran, Source};
+use super::{Fetched, KNOWN_PLUGINS, PluginState, Ran, Source, run_aigit};
 use aigit_plugin_kit::aigit::PluginLocator;
 use aigit_plugin_kit::snapshot::{self, Inspection};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[derive(Default)]
 pub(super) struct PluginCache(BTreeMap<String, CachedPlugin>);
@@ -79,6 +80,9 @@ impl Source {
             return changed;
         }
         let locator = PluginLocator::load(&self.git);
+        // 两个并行查询只取一次任务卡。派工只需等这份回答，无需等其他插件。
+        let cards = OnceLock::new();
+        let share = full && names.contains("card") && locator.find("card").is_some();
         std::thread::scope(|scope| {
             let mut pending = Vec::new();
             for name in names {
@@ -122,8 +126,9 @@ impl Source {
                         },
                     );
                 } else {
+                    let cards = share.then_some(&cards);
                     pending.push(scope.spawn(move || {
-                        let state = self.plugin_command(&name);
+                        let state = self.plugin_command(&name, cards);
                         (
                             name,
                             CachedPlugin {
@@ -144,17 +149,31 @@ impl Source {
         changed
     }
 
-    fn plugin_command(&self, name: &str) -> PluginState {
+    fn plugin_command(&self, name: &str, cards: Option<&OnceLock<Fetched>>) -> PluginState {
+        let query = || self.json(&["card", "status", "--all-machines"]);
         let status = match name {
-            "agent" => self.json(&["agent", "status", "--summary"]),
-            "card" => self.json(&["card", "status", "--all-machines"]),
+            "agent" | "bigfile" => self.json(&[name, "status", "--summary"]),
+            "card" => cards.map_or_else(query, |c| c.get_or_init(query).clone()),
+            "dispatch" => match cards.and_then(|c| c.get_or_init(query).as_ref().ok()) {
+                Some(answer) if answer["installed"] != false && answer["sent"].is_array() => {
+                    let input = answer.to_string();
+                    run_aigit(
+                        &self.cwd,
+                        &["dispatch", "status", "--from-card"],
+                        Some(input.as_bytes()),
+                        self.timeout,
+                    )
+                    .and_then(Ran::into_json)
+                }
+                _ => self.json(&["dispatch", "status"]),
+            },
             _ => self.json(&[name, "status"]),
         };
         plugin_state(status)
     }
 }
 
-/// 这两条命令有额外参数，普通 status 的回答不适用。
+/// 这两条命令有额外字段，普通 status 的回答不适用。
 fn accepts_snapshot(name: &str) -> bool {
     !matches!(name, "agent" | "card")
 }

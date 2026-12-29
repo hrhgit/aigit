@@ -31,20 +31,15 @@ pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
         machines.entry(MachineKey::Local).or_default().push(row);
     }
     // 别的进行中的改动：别的机器上的，或者目录已经不在了的。
-    let open = ctx.changes.and_then(|c| c["changes"].as_array());
-    for c in open.into_iter().flatten() {
+    for c in ctx.open {
         let Some(id) = c["id"].as_str() else { continue };
         if seen.contains(id) || c["state"] != "open" {
             continue;
         }
-        let dir = ctx.show(id).map(|s| &s["dir"]);
-        let machine = dir.and_then(|d| d["machine"].as_str()).map(str::to_string);
-        let mut row = dir_row(
-            ctx,
-            Some(id),
-            dir.map_or(Value::Null, |d| d["path"].clone()),
-        );
-        row["gone"] = dir.map_or(Value::Null, |d| d["gone"].clone());
+        let dir = &c["dir"];
+        let machine = dir["machine"].as_str().map(str::to_string);
+        let mut row = dir_row(ctx, Some(id), dir["path"].clone());
+        row["gone"] = dir["gone"].clone();
         let here = machine.is_some() && machine == local_machine;
         if here {
             row["agent"] = agent_of(agent, row["dir"].as_str());
@@ -116,15 +111,13 @@ fn dir_row(ctx: &Ctx, change: Option<&str>, dir: Value) -> Value {
     row["who_text"] = json!(text);
     row["title"] = ctx.title(id);
     if let Some(c) = ctx.change(id) {
-        for k in ["conflicts", "versions", "landed"] {
-            row[k] = c[k].clone();
-        }
-    }
-    if let Some(show) = ctx.show(id) {
-        row["updated"] = show["version"]["created"].clone();
-        row["version"] = show["version"]["commit"].clone();
-        row["version_seq"] = show["version"]["seq"].clone();
-        let commit = show["version"]["commit"].as_str().unwrap_or("");
+        row["conflicts"] = c["conflict_count"].clone();
+        row["versions"] = c["version_count"].clone();
+        row["landed"] = c["landing_count"].clone();
+        row["updated"] = c["latest"]["created"].clone();
+        row["version"] = c["latest"]["commit"].clone();
+        row["version_seq"] = c["latest"]["seq"].clone();
+        let commit = c["latest"]["commit"].as_str().unwrap_or("");
         if let Some((files, total)) = ctx.raw.files.get(commit) {
             row["files"] = json!(files);
             row["files_total"] = json!(total);
@@ -188,14 +181,13 @@ fn state_of(agent: Option<&Value>, a: &Value) -> Value {
 fn conflicts(ctx: &Ctx) -> Value {
     let mut seen = BTreeSet::new();
     let mut list = vec![];
-    for (id, show) in &ctx.raw.shows {
-        let Ok(show) = show else { continue };
-        for c in show["conflicts"].as_array().into_iter().flatten() {
+    for (&id, change) in &ctx.changes {
+        for c in change["conflicts"].as_array().into_iter().flatten() {
             let with = c["with"].as_str();
             let key = match with {
-                Some(w) if w < id.as_str() => (w.to_string(), id.clone()),
-                Some(w) => (id.clone(), w.to_string()),
-                None => (id.clone(), String::new()),
+                Some(w) if w < id => (w.to_string(), id.to_string()),
+                Some(w) => (id.to_string(), w.to_string()),
+                None => (id.to_string(), String::new()),
             };
             if !seen.insert(key) {
                 continue;

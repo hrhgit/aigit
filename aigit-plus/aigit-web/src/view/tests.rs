@@ -6,12 +6,21 @@ const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const R: &str = "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr";
 
-fn show(id: &str, machine: &str, path: &str, gone: Value, commit: &str, conflicts: Value) -> Value {
+fn change(
+    id: &str,
+    machine: &str,
+    path: &str,
+    gone: Value,
+    commit: &str,
+    versions: i64,
+    conflicts: Value,
+) -> Value {
     json!({
-        "change": {"id": id, "name": "aigit", "title": format!("t-{}", &id[..1]), "state": "open"},
+        "id": id, "name": "aigit", "title": format!("t-{}", &id[..1]), "state": "open",
         "dir": {"machine": machine, "path": path, "gone": gone},
-        "version": {"base": "base", "commit": commit, "created": 100},
-        "conflicts": conflicts,
+        "latest": {"base": "base", "commit": commit, "created": 100},
+        "conflict_count": conflicts.as_array().unwrap().len(), "conflicts": conflicts,
+        "version_count": versions, "landing_count": 0,
     })
 }
 
@@ -21,8 +30,12 @@ fn raw() -> Raw {
         machine: Some("m-local".into()),
         ..Default::default()
     };
-    let ch = |id: &str, n: i64| json!({"id": id, "name": "aigit", "title": format!("t-{}", &id[..1]), "state": "open", "versions": n, "conflicts": 1, "landed": 0});
-    raw.changes = Some(Ok(json!({"changes": [ch(A, 2), ch(B, 3), ch(R, 1)]})));
+    let conflict = |with: &str| json!([{"with": with, "paths": ["f.txt"], "since": 5}]);
+    raw.changes = Some(Ok(json!({"changes":[
+        change(A, "m-local", "/w/a", json!(false), "va", 2, conflict(B)),
+        change(B, "m-local", "/w/b", json!(false), "vb", 3, conflict(A)),
+        change(R, "m-far", "/far/r", Value::Null, "vr", 1, json!([])),
+    ]})));
     raw.dirs = Some(Ok(json!({"dirs": [
         {"dir": "/w/a", "branch": "aigit/a", "change": A},
         {"dir": "/w/b", "branch": "aigit/b", "change": B},
@@ -33,19 +46,6 @@ fn raw() -> Raw {
         {"commit": "m2", "time": 9, "author": "x", "subject": "s2", "change": A, "version": "v", "note": null},
         {"commit": "m1", "time": 8, "author": "x", "subject": "s1", "change": null, "version": null, "note": "tests: fail\n- all"},
     ])));
-    let conflict = |with: &str| json!([{"with": with, "paths": ["f.txt"], "since": 5}]);
-    raw.shows.insert(
-        A.into(),
-        Ok(show(A, "m-local", "/w/a", json!(false), "va", conflict(B))),
-    );
-    raw.shows.insert(
-        B.into(),
-        Ok(show(B, "m-local", "/w/b", json!(false), "vb", conflict(A))),
-    );
-    raw.shows.insert(
-        R.into(),
-        Ok(show(R, "m-far", "/far/r", Value::Null, "vr", json!([]))),
-    );
     raw.files.insert("va".into(), (vec!["f.txt".into()], 1));
     raw.plugins
         .insert("crosscheck".into(), PluginState::Missing);
@@ -60,6 +60,8 @@ fn dirs_are_grouped_by_machine_with_files_and_one_row_per_conflict() {
     let local = machines.iter().find(|m| m["local"] == true).unwrap();
     assert_eq!(local["dirs"].as_array().unwrap().len(), 3);
     assert_eq!(local["dirs"][0]["files"], json!(["f.txt"]));
+    assert_eq!(local["dirs"][0]["versions"], 2);
+    assert_eq!(local["dirs"][0]["version"], "va");
     assert_eq!(local["dirs"][2]["change"], Value::Null);
     let far = machines.iter().find(|m| m["machine"] == "m-far").unwrap();
     assert_eq!(far["dirs"][0]["dir"], "/far/r");
@@ -132,7 +134,8 @@ fn agent_status_gives_busy_idle_stuck_and_alarms_are_collected() {
 fn agent_idle_field_and_unknown_machine_is_not_local() {
     let mut raw = Raw {
         changes: Some(Ok(json!({"changes": [
-            {"id": R, "name": "ghost", "title": "no-dir", "state": "open", "versions": 1, "conflicts": 0, "landed": 0},
+            {"id": R, "name": "ghost", "title": "no-dir", "state": "open", "version_count": 1, "conflict_count": 0, "landing_count": 0,
+              "dir":null, "latest":{"base":"base","commit":"vr","created":100}, "conflicts":[]},
         ]}))),
         dirs: Some(Ok(json!({"dirs": [
             {"dir": "/w/explicit-busy", "branch": "aigit/c", "change": null},
@@ -142,16 +145,6 @@ fn agent_idle_field_and_unknown_machine_is_not_local() {
         landings: Some(Ok(json!([]))),
         ..Default::default()
     };
-    // 未知机器改动：dir 为 null（没有 machine）。
-    raw.shows.insert(
-        R.into(),
-        Ok(json!({
-            "change": {"id": R, "name": "ghost", "title": "no-dir", "state": "open"},
-            "dir": null,
-            "version": {"base": "base", "commit": "vr", "created": 100},
-            "conflicts": [],
-        })),
-    );
     raw.plugins.insert(
         "agent".into(),
         PluginState::Ok(json!({

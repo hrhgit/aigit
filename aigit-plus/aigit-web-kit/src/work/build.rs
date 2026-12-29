@@ -23,11 +23,11 @@ pub(super) type Lanes = BTreeMap<(String, String), Lane>;
 pub fn build(input: &Input) -> Value {
     let local = input.local_machine.unwrap_or_default();
     let mut lanes = Lanes::new();
-    for t in list(&input.turns) {
+    for t in list(input.turns) {
         add_turn(&mut lanes, local, t);
     }
     let mut reporting = BTreeSet::new();
-    for m in list(&input.reported) {
+    for m in list(input.reported) {
         let id = text(&m["machine"]);
         if input
             .local_machine
@@ -82,7 +82,7 @@ pub fn build(input: &Input) -> Value {
 }
 
 fn add_cards(lanes: &mut Lanes, input: &Input, local: &str) {
-    for card in &input.cards {
+    for card in input.cards {
         if card["auto"] != false || !card["start"].is_i64() {
             continue;
         }
@@ -135,8 +135,8 @@ pub(super) fn clip_card(value: &mut Value) {
     }
 }
 
-fn list(v: &Option<Value>) -> impl Iterator<Item = &Value> {
-    v.as_ref().and_then(Value::as_array).into_iter().flatten()
+fn list(v: Option<&Value>) -> impl Iterator<Item = &Value> {
+    v.and_then(Value::as_array).into_iter().flatten()
 }
 
 pub(super) fn text(v: &Value) -> &str {
@@ -226,7 +226,7 @@ fn name_lanes(lanes: &mut Lanes, input: &Input, local: &str) {
         }
     };
     name(local, &input.titles);
-    for m in list(&input.reported) {
+    for m in list(input.reported) {
         name(text(&m["machine"]), &m["sessions"]);
     }
 }
@@ -279,7 +279,7 @@ fn machines(input: &Input, local: &str, reporting: &BTreeSet<String>) -> Vec<Val
         }
     }
     let sessions = |id: &Value| {
-        let found = list(&input.reported).find(|m| m["machine"] == *id)?;
+        let found = list(input.reported).find(|m| m["machine"] == *id)?;
         Some(json!({"at": found["sessions_at"], "count": found["sessions"].as_array()?.len()}))
     };
     for m in &mut rows {

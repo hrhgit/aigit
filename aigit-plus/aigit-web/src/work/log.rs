@@ -1,11 +1,8 @@
 //! 从中心事件里记下每个改动的经过。
 
-use crate::cmd::aigit_json;
 use crate::fetch::Source;
 use aigit_web_kit::work::{Change, Changes, Landing};
 use serde_json::Value;
-
-const PAGE: usize = 1000;
 
 #[derive(Default)]
 pub(super) struct Log {
@@ -14,30 +11,23 @@ pub(super) struct Log {
 }
 
 impl Log {
-    /// 只读上次以后的事件。读不出来就从头再来，不留半截。
-    pub fn read_new(&mut self, source: &Source) -> Result<(), String> {
-        loop {
-            let (since, limit) = (self.seq.to_string(), PAGE.to_string());
-            let args = ["events", "--since", &since, "--limit", &limit];
-            let got = match aigit_json(&source.cwd, &args, source.timeout) {
-                Ok(v) => v,
-                Err(e) => {
-                    *self = Self::default();
-                    return Err(e);
-                }
-            };
-            let events = got["events"].as_array().cloned().unwrap_or_default();
-            for e in &events {
-                self.seq = e["seq"].as_i64().unwrap_or(self.seq).max(self.seq);
-                self.apply(e);
-            }
-            if events.len() < PAGE {
-                return Ok(());
-            }
+    /// 首轮补齐服务启动之前的历史，之后直接用总览本轮已经拿到的事件。
+    pub fn read_new(&mut self, source: &Source, from: i64, events: &[Value]) -> Result<(), String> {
+        if self.seq < from
+            && let Some(error) =
+                crate::hub::visit_events(source, self.seq, Some(from), |e| self.apply(&e))
+        {
+            *self = Self::default();
+            return Err(error);
         }
+        for event in events {
+            self.apply(event);
+        }
+        Ok(())
     }
 
     pub(super) fn apply(&mut self, e: &Value) {
+        self.seq = e["seq"].as_i64().unwrap_or(self.seq).max(self.seq);
         let (Some(id), Some(kind)) = (e["change"].as_str(), e["kind"].as_str()) else {
             return;
         };

@@ -42,6 +42,7 @@ fn state_lists_each_dir_its_files_and_who_collides() {
     lab.write(&a, "f.txt", "from a\n");
     lab.write(&b, "f.txt", "from b\n");
     lab.write(&c, "g.txt", "from c\n");
+    lab.write(&c, "space and tab", "more\n");
     for d in [&a, &b, &c] {
         lab.publish(d);
     }
@@ -57,7 +58,11 @@ fn state_lists_each_dir_its_files_and_who_collides() {
     assert_eq!(state["ok"], true);
     let list = dirs(&state);
     assert_eq!(dir_of(&list, &a)["files"], json!(["f.txt"]), "{state}");
-    assert_eq!(dir_of(&list, &c)["files"], json!(["g.txt"]));
+    assert_eq!(
+        dir_of(&list, &c)["files"],
+        json!(["g.txt", "space and tab"])
+    );
+    assert_eq!(dir_of(&list, &c)["files_total"], 2);
     assert_eq!(dir_of(&list, &a)["conflicts"], 1);
     let conflicts = state["conflicts"].as_array().unwrap();
     assert_eq!(conflicts.len(), 1, "a 和 b 撞了，只列一次：{state}");

@@ -9,13 +9,14 @@ mod main_line;
 
 use crate::fetch::{Fetched, PluginState, Raw};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// 整理一遍。`now` 是现在的 Unix 秒。
-pub fn build(raw: &Raw, now: i64) -> Value {
+pub fn build<'a>(raw: &'a Raw, now: i64) -> Value {
     let mut errors = vec![];
-    let mut take = |what: &str, f: &Option<Fetched>| -> Option<Value> {
+    let mut take = |what: &str, f: &'a Option<Fetched>| -> Option<&'a Value> {
         match f {
-            Some(Ok(v)) => Some(v.clone()),
+            Some(Ok(v)) => Some(v),
             Some(Err(e)) => {
                 errors.push(json!({"what": what, "message": e}));
                 None
@@ -23,15 +24,13 @@ pub fn build(raw: &Raw, now: i64) -> Value {
             None => None,
         }
     };
-    let changes = take("ls", &raw.changes);
+    let changes = take("changes", &raw.changes);
+    let open = changes
+        .and_then(|v| v["changes"].as_array())
+        .map_or(&[][..], Vec::as_slice);
     let dirs = take("dirs", &raw.dirs);
     let queue = take("queue", &raw.queue);
     let landings = take("landings", &raw.landings);
-    for (id, show) in &raw.shows {
-        if let Err(e) = show {
-            errors.push(json!({"what": format!("show {}", crate::short_id(id)), "message": e}));
-        }
-    }
     let mut plugins = vec![];
     for (name, state) in &raw.plugins {
         let (state, error) = match state {
@@ -47,12 +46,16 @@ pub fn build(raw: &Raw, now: i64) -> Value {
 
     let ctx = Ctx {
         raw,
-        changes: changes.as_ref(),
-        landings: landings.as_ref(),
+        open,
+        changes: open
+            .iter()
+            .filter_map(|c| Some((c["id"].as_str()?, c)))
+            .collect(),
+        landings,
     };
-    let (machines, conflicts) = dirs::build(&ctx, dirs.as_ref());
-    let main = main_line::build(&ctx, queue.as_ref(), landings.as_ref());
-    let alerts = alerts::build(&ctx, queue.as_ref(), &main);
+    let (machines, conflicts) = dirs::build(&ctx, dirs);
+    let main = main_line::build(&ctx, queue, landings);
+    let alerts = alerts::build(&ctx, queue, &main);
     json!({
         "ok": true,
         "time": now,
@@ -77,7 +80,8 @@ pub fn build(raw: &Raw, now: i64) -> Value {
 /// 整理时大家都要看的东西。
 pub(crate) struct Ctx<'a> {
     pub raw: &'a Raw,
-    pub changes: Option<&'a Value>,
+    pub open: &'a [Value],
+    changes: BTreeMap<&'a str, &'a Value>,
     pub landings: Option<&'a Value>,
 }
 
@@ -90,21 +94,13 @@ impl Ctx<'_> {
         }
     }
 
-    /// 一个改动的 `show`。
-    pub fn show(&self, change: &str) -> Option<&Value> {
-        self.raw.shows.get(change).and_then(|s| s.as_ref().ok())
-    }
-
-    /// `ls` 里的一个改动。
     pub fn change(&self, change: &str) -> Option<&Value> {
-        let list = self.changes?["changes"].as_array()?;
-        list.iter().find(|c| c["id"] == change)
+        self.changes.get(change).copied()
     }
 
-    /// 一个改动是谁：有三段名字就用 `who`，没有退回 `name`。
+    /// 一个改动是谁：有三段名字就用 who，没有退回 name。
     pub fn who(&self, change: &str) -> (Value, String) {
-        let from_show = self.show(change).map(|s| &s["change"]);
-        let c = from_show.or_else(|| self.change(change));
+        let c = self.change(change);
         let who = c.map(|c| c["who"].clone()).unwrap_or(Value::Null);
         let name = c.and_then(|c| c["name"].as_str()).unwrap_or("");
         let text = who_text(&who, name);
@@ -113,16 +109,13 @@ impl Ctx<'_> {
 
     /// 一个改动的标题。
     pub fn title(&self, change: &str) -> Value {
-        let c = self
-            .show(change)
-            .map(|s| &s["change"])
-            .or_else(|| self.change(change));
+        let c = self.change(change);
         c.map(|c| c["title"].clone()).unwrap_or(Value::Null)
     }
 
     /// 一个改动是从哪个目录交上来的。
     pub fn dir_of(&self, change: &str) -> Value {
-        self.show(change)
+        self.change(change)
             .map(|s| s["dir"]["path"].clone())
             .unwrap_or(Value::Null)
     }

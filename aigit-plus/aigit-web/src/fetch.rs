@@ -7,7 +7,7 @@ use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit, run_aigit_raw};
 
@@ -17,8 +17,6 @@ pub const KNOWN_PLUGINS: [&str; 5] = ["agent", "test", "crosscheck", "bigfile", 
 
 /// 一个改动最多列多少个文件。
 const MAX_FILES: usize = 200;
-/// `Cache.shows` 单条最长留多久：即使无新事件且 `ls` 字段未变，到期也会重拉，防止 `dir.gone` 等漂移。
-const SHOW_TTL: Duration = Duration::from_secs(60);
 /// `Cache.culprits` 上限，超出时按当前在用集裁剪。
 const MAX_CULPRITS: usize = 256;
 /// 单个合并步展开的侧边提交上限（避免异常巨大的外部合并撑爆总览）。
@@ -42,8 +40,6 @@ pub struct Raw {
     pub changes: Option<Fetched>,
     pub dirs: Option<Fetched>,
     pub queue: Option<Fetched>,
-    /// 改动号 → `aigit show` 的结果（去掉了 `all_versions`）。
-    pub shows: BTreeMap<String, Fetched>,
     /// 版本提交 → 它改了的文件（最多 `MAX_FILES` 个）和总数。
     pub files: BTreeMap<String, (Vec<String>, usize)>,
     /// 主干最近的提交：`commit`、`time`、`subject`、`author`、`change`、`version`、`who`、`note`。
@@ -66,11 +62,10 @@ pub struct Source {
     pub landings: usize,
 }
 
-/// 跨几次拿数据留着的：本机机器号、改动的 `show`、版本的文件、旧 culprit 提交，没变就不重拿。
+/// 跨几次拿数据留着的：本机机器号、版本的文件、旧 culprit 提交，没变就不重拿。
 #[derive(Default)]
 pub struct Cache {
     machine: Option<String>,
-    shows: HashMap<String, (String, Value, Instant)>,
     files: HashMap<String, (Vec<String>, usize)>,
     culprits: HashMap<String, Value>,
     plugins: PluginCache,
@@ -80,21 +75,13 @@ pub struct Cache {
     pub(crate) work_comparable: Option<Value>,
 }
 
-impl Cache {
-    /// 这个改动有了新的事件：下次重拿它的 `show`。
-    pub fn forget(&mut self, change: &str) {
-        self.shows.remove(change);
-    }
-
-    /// 读事件出错时清掉 `shows` 缓存，避免漏掉事件后长期读到陈旧状态。
-    pub fn clear_shows(&mut self) {
-        self.shows.clear();
-    }
-}
-
 impl Source {
     fn json(&self, args: &[&str]) -> Fetched {
         aigit_json(&self.cwd, args, self.timeout)
+    }
+
+    fn request(&self, request: &[u8]) -> Fetched {
+        run_aigit(&self.cwd, &["request"], Some(request), self.timeout)?.into_json()
     }
 
     /// 主干上记着的问题和还没记的候选（`aigit-issue`）。
@@ -114,14 +101,8 @@ impl Source {
     /// 拿一遍。各条命令的错误留在各自的位置上，不让一条坏了全都没有。
     pub fn fetch(&self, cache: &mut Cache, plugins: Option<BTreeMap<String, PluginState>>) -> Raw {
         if cache.machine.is_none()
-            && let Ok(ran) = run_aigit(
-                &self.cwd,
-                &["request"],
-                Some(br#"{"protocol":2,"op":"main"}"#),
-                self.timeout,
-            )
-            && ran.ok
-            && let Some(id) = ran.value["machine"].as_str().filter(|s| !s.is_empty())
+            && let Ok(main) = self.request(br#"{"protocol":2,"op":"main"}"#)
+            && let Some(id) = main["machine"].as_str().filter(|s| !s.is_empty())
         {
             cache.machine = Some(id.to_string());
         }
@@ -129,21 +110,22 @@ impl Source {
             machine: cache.machine.clone(),
             ..Raw::default()
         };
-        let plugins = std::thread::scope(|s| {
+        raw.plugins = std::thread::scope(|s| {
             let plugins = s.spawn(|| {
                 plugins.unwrap_or_else(|| {
                     self.refresh_plugins(&mut cache.plugins, true);
                     cache.plugins.states()
                 })
             });
-            raw.changes = Some(self.json(&["ls"]));
+            raw.changes = Some(self.request(
+                br#"{"protocol":2,"op":"changes","open":true,"with":["dir","conflicts"]}"#,
+            ));
             raw.dirs = Some(self.json(&["dirs"]));
             raw.queue = Some(self.json(&["queue", "ls"]));
             raw.landings = Some(self.landings());
             plugins.join().unwrap_or_default()
         });
-        raw.plugins = plugins;
-        self.fetch_changes(&mut raw, cache);
+        self.fetch_files(&mut raw, cache);
         self.fetch_culprits(&mut raw, cache);
         raw
     }
@@ -160,11 +142,20 @@ impl Source {
             .flatten()
             .filter_map(|c| c["commit"].as_str().map(str::to_string))
             .collect();
-        let mut needed: Vec<String> = vec![];
+        let open: BTreeSet<_> = raw
+            .changes
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|v| v["changes"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        let mut needed = BTreeSet::new();
         if let Some(PluginState::Ok(test)) = raw.plugins.get("test") {
             for f in test["failures"].as_array().into_iter().flatten() {
                 if let Some(commit) = f["culprit"]["commit"].as_str() {
-                    needed.push(commit.to_string());
+                    needed.insert(commit.to_string());
                 }
             }
         }
@@ -173,17 +164,14 @@ impl Source {
                 if h["active"] != true {
                     continue;
                 }
-                let closed = h["other"]
-                    .as_str()
-                    .is_some_and(|id| !raw.shows.contains_key(id));
+                let closed = h["other"].as_str().is_some_and(|id| !open.contains(id));
                 if closed && let Some(commit) = h["other_landing"].as_str() {
-                    needed.push(commit.to_string());
+                    needed.insert(commit.to_string());
                 }
             }
         }
         for commit in needed {
             if recent.contains(&commit)
-                || raw.culprit_landings.contains_key(&commit)
                 || !(4..=64).contains(&commit.len())
                 || !commit.bytes().all(|b| b.is_ascii_hexdigit())
             {
@@ -202,93 +190,51 @@ impl Source {
         prune_culprits(&mut cache.culprits, &raw.culprit_landings);
     }
 
-    /// 每个进行中的改动的 `show` 和最新一版改了的文件。`ls` 里的字段未变、本地目录列表未变化、
-    /// 缓存未过期且无新事件提到它时复用上次结果。
-    fn fetch_changes(&self, raw: &mut Raw, cache: &mut Cache) {
-        let Some(Ok(changes)) = &raw.changes else {
+    /// 只为还没见过的版本查文件，所有版本的提交和基线一次交给 Git。
+    fn fetch_files(&self, raw: &mut Raw, cache: &mut Cache) {
+        let Some(Ok(answer)) = &raw.changes else {
             return;
         };
-        let list = changes["changes"].as_array().cloned().unwrap_or_default();
-        let open: BTreeSet<String> = list
-            .iter()
-            .filter_map(|c| c["id"].as_str().map(str::to_string))
-            .collect();
-        let local_dirs: Option<BTreeSet<&str>> = raw.dirs.as_ref().and_then(|r| {
-            r.as_ref().ok().map(|v| {
-                v["dirs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| d["dir"].as_str())
-                    .collect()
+        let open: BTreeMap<_, _> = answer["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let version = &c["latest"];
+                Some((version["commit"].as_str()?, version["base"].as_str()?))
             })
-        });
-        cache.shows.retain(|id, _| open.contains(id));
-        for c in &list {
-            let Some(id) = c["id"].as_str() else { continue };
-            let key = format!(
-                "{}/{}/{}/{}/{}",
-                c["versions"], c["conflicts"], c["landed"], c["state"], c["title"]
-            );
-            let cached = cache
-                .shows
-                .get(id)
-                .filter(|(k, v, at)| show_cache_valid(k, &key, v, *at, local_dirs.as_ref()));
-            let show = match cached {
-                Some((_, v, _)) => Ok(v.clone()),
-                None => self.json(&["show", id]).map(|mut v| {
-                    if let Some(obj) = v.as_object_mut() {
-                        obj.remove("all_versions");
-                    }
-                    cache
-                        .shows
-                        .insert(id.to_string(), (key, v.clone(), Instant::now()));
-                    v
-                }),
-            };
-            if let Ok(show) = &show {
-                let (base, commit) = (&show["version"]["base"], &show["version"]["commit"]);
-                if let (Some(base), Some(commit)) = (base.as_str(), commit.as_str()) {
-                    let files = match cache.files.get(commit) {
-                        Some(f) => f.clone(),
-                        None => {
-                            let f = self.files(base, commit);
-                            cache.files.insert(commit.to_string(), f.clone());
-                            f
-                        }
-                    };
-                    raw.files.insert(commit.to_string(), files);
-                }
+            .collect();
+        let mut input = String::new();
+        for (commit, base) in &open {
+            if !cache.files.contains_key(*commit) {
+                input.push_str(&format!("{commit} {base}\n"));
             }
-            raw.shows.insert(id.to_string(), show);
+        }
+        if !input.is_empty()
+            && let Ok(out) = self.git.run_input(
+                &[
+                    "diff-tree",
+                    "--stdin",
+                    "--always",
+                    "--format=%x00%H",
+                    "-r",
+                    "--name-only",
+                    "-z",
+                ],
+                Some(input.as_bytes()),
+            )
+            && out.code == 0
+        {
+            read_file_batches(&out.stdout, &mut cache.files);
+        }
+        for commit in open.keys() {
+            if let Some(files) = cache.files.get(*commit) {
+                raw.files.insert((*commit).to_owned(), files.clone());
+            }
         }
         if cache.files.len() > 4 * open.len().max(16) {
-            let keep: BTreeSet<&String> = raw.files.keys().collect();
-            cache.files.retain(|k, _| keep.contains(k));
+            cache.files.retain(|k, _| open.contains_key(k.as_str()));
         }
-    }
-
-    /// 一个版本比它的基线改了哪些文件。读不出来是空的。
-    fn files(&self, base: &str, commit: &str) -> (Vec<String>, usize) {
-        let args = [
-            "diff-tree",
-            "-r",
-            "-z",
-            "--name-only",
-            "--no-commit-id",
-            base,
-            commit,
-        ];
-        let Ok(out) = self.git.run(&args) else {
-            return (vec![], 0);
-        };
-        if out.code != 0 {
-            return (vec![], 0);
-        }
-        let mut all = out.records();
-        let total = all.len();
-        all.truncate(MAX_FILES);
-        (all, total)
     }
 
     /// 主干最近几步的提交：按第一父提交线的步排先后，同一步里由合并提交带进来的
@@ -412,26 +358,30 @@ fn parse_landings_with_parents(text: &str) -> Vec<(Value, Vec<String>)> {
     list
 }
 
-fn show_cache_valid(
-    cached_key: &str,
-    want_key: &str,
-    cached_show: &Value,
-    fetched_at: Instant,
-    local_dirs: Option<&BTreeSet<&str>>,
-) -> bool {
-    if cached_key != want_key || fetched_at.elapsed() >= SHOW_TTL {
-        return false;
-    }
-    if let Some(dirs) = local_dirs
-        && let Some(gone) = cached_show["dir"]["gone"].as_bool()
-        && let Some(path) = cached_show["dir"]["path"].as_str()
-    {
-        let present = dirs.contains(path);
-        if (!gone && !present) || (gone && present) {
-            return false;
+/// 每条提交记录以额外的 NUL 开始，文件名不会和提交号混淆。
+/// Git 在首个文件名之前另写一个换行，去掉这一个，文件名本身的换行照留。
+fn read_file_batches(data: &[u8], cache: &mut HashMap<String, (Vec<String>, usize)>) {
+    let text = String::from_utf8_lossy(data);
+    for record in text.trim_start_matches('\0').split("\0\0") {
+        let mut fields = record.split_terminator('\0');
+        let Some(commit) = fields.next() else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut total = 0;
+        for file in fields {
+            if total < MAX_FILES {
+                let name = if total == 0 {
+                    file.strip_prefix('\n').unwrap_or(file)
+                } else {
+                    file
+                };
+                files.push(name.to_owned());
+            }
+            total += 1;
         }
+        cache.insert(commit.to_owned(), (files, total));
     }
-    true
 }
 
 fn prune_culprits(cache: &mut HashMap<String, Value>, active: &BTreeMap<String, Value>) {
@@ -445,25 +395,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn show_cache_invalidates_when_local_dir_flips_or_ttl_expires() {
-        let show_live = json!({"dir": {"path": "/w/a", "gone": false}});
-        let show_gone = json!({"dir": {"path": "/w/a", "gone": true}});
-        let with_a: BTreeSet<&str> = ["/w/a"].into_iter().collect();
-        let empty: BTreeSet<&str> = BTreeSet::new();
-        let now = Instant::now();
-        assert!(show_cache_valid("k", "k", &show_live, now, Some(&with_a)));
-        assert!(
-            !show_cache_valid("k", "k", &show_live, now, Some(&empty)),
-            "本地目录消失后应立即失效"
+    fn batch_uses_nul_boundaries_even_for_oid_and_newline_filenames() {
+        let mut files = HashMap::new();
+        read_file_batches(b"\0one\0\n\nfile\0two\0\0two\0\0three\0\ng\0", &mut files);
+        assert_eq!(
+            files["one"],
+            (vec!["\nfile".to_owned(), "two".to_owned()], 2)
         );
-        assert!(
-            !show_cache_valid("k", "k", &show_gone, now, Some(&with_a)),
-            "已消失目录重新出现后应立即失效"
-        );
-        let expired = now.checked_sub(SHOW_TTL + Duration::from_secs(1));
-        if let Some(old) = expired {
-            assert!(!show_cache_valid("k", "k", &show_live, old, Some(&with_a)));
-        }
+        assert_eq!(files["two"], (Vec::new(), 0));
+        assert_eq!(files["three"], (vec!["g".to_owned()], 1));
     }
 
     #[test]

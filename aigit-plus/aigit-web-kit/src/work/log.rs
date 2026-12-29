@@ -2,7 +2,7 @@
 
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 一次落地最多列多少个文件。
 const MAX_FILES: usize = 200;
@@ -61,17 +61,15 @@ impl Changes {
 pub struct Commits(HashMap<String, Value>);
 
 impl Commits {
+    /// 同一提交可能同时来自落地历史和多张卡。先去重，再留下本轮仍需要的缓存。
+    fn missing<'a>(&mut self, wanted: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut needed: HashSet<&str> = wanted.collect();
+        self.0.retain(|id, _| needed.remove(id.as_str()));
+        needed.into_iter().collect()
+    }
+
     pub fn load<'a>(&mut self, git: &Git, wanted: impl Iterator<Item = &'a str>) {
-        let mut old = std::mem::take(&mut self.0);
-        let mut missing = vec![];
-        for commit in wanted {
-            match old.remove(commit) {
-                Some(v) => {
-                    self.0.insert(commit.to_owned(), v);
-                }
-                None => missing.push(commit),
-            }
-        }
+        let missing = self.missing(wanted);
         for batch in missing.chunks(BATCH) {
             let mut args = vec![
                 "log",
@@ -117,6 +115,19 @@ impl Commits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_landing_from_events_and_cards_needs_only_one_read() {
+        let mut commits = Commits::default();
+        let wanted = ["known", "new", "known", "new"];
+        commits.0.insert("known".into(), json!({"subject":"已存"}));
+        commits
+            .0
+            .insert("expired".into(), json!({"subject":"旧记录"}));
+        assert_eq!(commits.missing(wanted.into_iter()), ["new"]);
+        assert_eq!(commits.get("known")["subject"], "已存");
+        assert!(commits.get("expired").is_null());
+    }
 
     #[test]
     fn commit_records_split_subject_and_files() {
