@@ -1,4 +1,5 @@
 use aigit_plugin_kit::center::{Client, checked};
+use aigit_plugin_kit::diagnostics::review::Test;
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Error, Result, aigit};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,16 @@ pub struct Check {
     pub key: String,
     pub name: String,
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<Test>,
+}
+
+pub fn failure_label(checks: &[Check]) -> &'static str {
+    if checks.iter().any(|check| check.test.is_some()) {
+        "测试失败"
+    } else {
+        "编译失败"
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -49,10 +60,10 @@ impl Facts {
         Ok(serde_json::from_value(client.json(&["test", "status"])?)?)
     }
 
-    pub fn compile_origins(&self) -> BTreeMap<&str, BTreeSet<Check>> {
+    pub fn origins(&self) -> BTreeMap<&str, BTreeSet<Check>> {
         let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
         for item in self.failures.iter().flat_map(|block| &block.items) {
-            if item.kind == "compile"
+            if (item.kind == "compile" || item.kind == "test" && item.check.test.is_some())
                 && item.state == "failing"
                 && let Some(origin) = &item.culprit
             {
@@ -90,13 +101,26 @@ enum Verdict {
 #[derive(Deserialize, Serialize)]
 struct Judge {
     complete: bool,
+    reproduced: BTreeSet<String>,
     verdicts: BTreeMap<String, Verdict>,
     new: Vec<Value>,
 }
 
-fn judge(git: &Git, commit: &str, block: &str, keys: &[&str]) -> Result<Judge> {
+fn judge(
+    git: &Git,
+    commit: &str,
+    seen: &str,
+    base: &str,
+    block: &str,
+    checks: &[&Check],
+) -> Result<Judge> {
+    let keys: Vec<_> = checks.iter().map(|check| &check.key).collect();
+    let tests: Vec<_> = checks
+        .iter()
+        .filter_map(|check| check.test.as_ref())
+        .collect();
     let data = serde_json::to_vec(&json!({
-        "version": 1, "commit": commit, "block":block, "keys":keys,
+        "version": 1, "commit": commit, "seen":seen, "base":base, "block":block, "keys":keys, "tests":tests,
     }))?;
     let command = ["test", "judge", "--json"];
     let out = aigit::run(&git.common_dir, &command, Some(&data))
@@ -109,13 +133,10 @@ fn judge(git: &Git, commit: &str, block: &str, keys: &[&str]) -> Result<Judge> {
     )?)?)
 }
 
-fn by_block(checks: &[Check]) -> BTreeMap<&str, Vec<&str>> {
+fn by_block(checks: &[Check]) -> BTreeMap<&str, Vec<&Check>> {
     let mut blocks = BTreeMap::<_, Vec<_>>::new();
     for check in checks {
-        blocks
-            .entry(check.block.as_str())
-            .or_default()
-            .push(check.key.as_str());
+        blocks.entry(check.block.as_str()).or_default().push(check);
     }
     blocks
 }
@@ -126,36 +147,36 @@ pub struct Probes<'a> {
 }
 
 impl Probes<'_> {
-    fn judge(&self, commit: &str, block: &str, keys: &[&str]) -> Result<Judge> {
-        let run = || judge(self.git, commit, block, keys);
+    fn judge(
+        &self,
+        commit: &str,
+        seen: &str,
+        base: &str,
+        block: &str,
+        checks: &[&Check],
+    ) -> Result<Judge> {
+        let run = || judge(self.git, commit, seen, base, block, checks);
         match self.leases {
             Some(store) => crate::work::while_judging(store, run),
             None => run(),
         }
     }
 
-    pub fn still_broken(&self, main: &str, checks: &[Check]) -> Result<bool> {
-        for (block, keys) in by_block(checks) {
-            let result = self.judge(main, block, &keys)?;
-            if !result.complete
-                || !keys
-                    .iter()
-                    .all(|key| result.verdicts.get(*key) == Some(&Verdict::Bad))
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    pub fn rejects(&self, candidate: &str, checks: &[Check]) -> Result<Option<Value>> {
-        for (block, keys) in by_block(checks) {
-            let result = self.judge(candidate, block, &keys)?;
+    pub fn rejects(
+        &self,
+        candidate: &str,
+        seen: &str,
+        base: &str,
+        checks: &[Check],
+    ) -> Result<Option<Value>> {
+        for (block, group) in by_block(checks) {
+            let result = self.judge(candidate, seen, base, block, &group)?;
             if !result.complete
                 || !result.new.is_empty()
-                || !keys
-                    .iter()
-                    .all(|key| result.verdicts.get(*key) == Some(&Verdict::Good))
+                || !group.iter().all(|check| {
+                    result.reproduced.contains(&check.key)
+                        && result.verdicts.get(&check.key) == Some(&Verdict::Good)
+                })
             {
                 return Ok(Some(json!({"block":block, "judge":result})));
             }
@@ -163,21 +184,28 @@ impl Probes<'_> {
         Ok(None)
     }
 
-    pub fn needs_hold(&self, candidate: &str, checks: &[Check]) -> Result<bool> {
-        for (block, keys) in by_block(checks) {
-            let result = self.judge(candidate, block, &keys)?;
+    pub fn needs_hold(
+        &self,
+        candidate: &str,
+        seen: &str,
+        base: &str,
+        checks: &[Check],
+    ) -> Result<bool> {
+        for (block, group) in by_block(checks) {
+            let result = self.judge(candidate, seen, base, block, &group)?;
             if !result.complete {
                 return aigit_plugin_kit::err(
                     "judge_incomplete",
-                    format!("{block} 没能编译核对工作目录版本"),
+                    format!("{block} 没能核对工作目录版本"),
                 );
             }
             if !result.new.is_empty() || result.verdicts.values().any(|v| *v == Verdict::Bad) {
                 return Ok(true);
             }
-            if !keys
+            if !result
+                .reproduced
                 .iter()
-                .all(|key| result.verdicts.get(*key) == Some(&Verdict::Good))
+                .all(|key| result.verdicts.get(key) == Some(&Verdict::Good))
             {
                 return aigit_plugin_kit::err(
                     "judge_unknown",

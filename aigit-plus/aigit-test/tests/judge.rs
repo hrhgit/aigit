@@ -52,10 +52,11 @@ done
             Some(&request.to_string()),
         )
     };
-    let request = json!({"version":1, "commit":candidate, "block":"@all", "keys":[key, key]});
+    let request = json!({"version":1, "commit":candidate, "seen":bad, "base":bad, "block":"@all", "keys":[key, key]});
     let report = judge(request.clone());
     assert_eq!(report.code, 0, "{report:?}");
     assert_eq!(report.json["complete"], true);
+    assert_eq!(report.json["reproduced"], json!([key]));
     assert_eq!(report.json["verdicts"][key], "unknown");
     assert_eq!(report.json["new"][0]["path"], "b/file.txt");
     assert_eq!(judge(request).json, report.json);
@@ -68,12 +69,16 @@ done
         1
     );
     let good = lab.git(&repo, &["rev-parse", &format!("{bad}^")]);
-    let report = judge(json!({"version":1, "commit":good, "block":"@all", "keys":[key]}));
+    let report = judge(
+        json!({"version":1, "commit":good, "seen":bad, "base":candidate, "block":"@all", "keys":[key]}),
+    );
     assert_eq!(report.json["verdicts"][key], "good", "{report:?}");
     assert_eq!(report.json["new"], json!([]));
     assert_eq!(lab.test_status()["failures"], before["failures"]);
     assert_eq!(lab.main(), bad);
-    let bad_version = judge(json!({"version":2, "commit":good, "block":"@all", "keys":[key]}));
+    let bad_version = judge(
+        json!({"version":2, "commit":good, "seen":bad, "base":good, "block":"@all", "keys":[key]}),
+    );
     assert_eq!(bad_version.json["error"], "protocol", "{bad_version:?}");
 }
 

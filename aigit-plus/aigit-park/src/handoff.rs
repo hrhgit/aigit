@@ -21,10 +21,11 @@ pub fn open(git: &Git, park: &Park, journal: &Journal) -> Result<BTreeSet<String
             upgrade.alters.join("、")
         )
     } else {
+        let failure = crate::checks::failure_label(&park.checks);
         format!(
-            "编译失败 {names}。来源提交 {origin} 已停放（{id}）。\n\
+            "{failure} {names}。来源提交 {origin} 已停放（{id}）。\n\
          目录里已有停下内容的作者可以直接修。其他接手人先运行 `aigit park join {id}`，把停下的内容合进自己的目录。\n\
-         修好后提交或运行 `aigit publish` 记下版本。停放插件会复编并自动放回，用 `aigit park status` 看判定。放回后再结束修复任务。"
+         修好后提交或运行 `aigit publish` 记下版本。停放插件会重新检查，过了就自动放回。用 `aigit park status` 看判定。放回后再结束修复任务。"
         )
     };
     if let Some(attempt) = &journal.attempt {

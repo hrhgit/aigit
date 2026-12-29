@@ -1,4 +1,4 @@
-//! Local compile-failure parking. The center only sees ordinary advance requests.
+//! Park failing landings using ordinary advance requests.
 
 mod checks;
 mod handoff;
@@ -32,7 +32,7 @@ const CHANGED: &str = "aigit-test.changed.park";
 const RETRIES: usize = 5;
 
 #[derive(Parser)]
-#[command(name = "aigit park", about = "临时停下导致主干编译失败的落地")]
+#[command(name = "aigit park", about = "临时停下导致主干编译或测试失败的落地")]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -439,7 +439,7 @@ fn render(answer: &Value) -> String {
     }
     if answer["will_park"] == true {
         return format!(
-            "编译判定通过，拟停下 {}",
+            "检查通过，拟停下 {}",
             answer["id"].as_str().unwrap_or_default()
         );
     }

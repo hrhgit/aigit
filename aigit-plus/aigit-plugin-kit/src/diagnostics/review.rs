@@ -18,7 +18,7 @@ pub struct Request {
 }
 
 /// JUnit identity. `file` is only an argument for the configured rerun.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Test {
     pub class: String,
     pub name: String,

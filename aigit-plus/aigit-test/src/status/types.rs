@@ -1,7 +1,9 @@
 //! JSON output types for `aigit test status --json`.
 
+use crate::item::Item;
 use crate::state::{FailureRow, RunningInfo};
 use aigit_plugin_kit::aigit::RegistrationReport;
+use aigit_plugin_kit::diagnostics::review::Test;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -25,6 +27,8 @@ pub struct FailureItemInfo {
     pub kind: String,
     pub name: String,
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<Test>,
     pub state: String,
     pub culprit: Option<String>,
     pub dir: Option<String>,
@@ -41,6 +45,14 @@ impl FailureItemInfo {
             kind: row.item.kind_str().to_string(),
             name: row.item.display_name(block_display_name),
             path: row.item.path().map(str::to_string),
+            test: match &row.item {
+                Item::Test { class, name, file } => Some(Test {
+                    class: class.clone(),
+                    name: name.clone(),
+                    file: file.clone(),
+                }),
+                _ => None,
+            },
             state: row.state.clone(),
             culprit: row.culprit_commit.clone(),
             dir: row.culprit_dir.clone(),

@@ -1,4 +1,4 @@
-use crate::checks::{Check, Probes};
+use crate::checks::Probes;
 use crate::handoff;
 use crate::history::{Landing, Park};
 use crate::state::{Journal, Store};
@@ -103,7 +103,7 @@ pub fn touched(git: &Git, versions: &[(String, Version)], journal: &mut Journal)
 pub fn dependents(
     probes: &Probes<'_>,
     candidate: &str,
-    checks: &[Check],
+    park: &Park,
     versions: &[(String, Version)],
     journal: &mut Journal,
 ) -> Result<()> {
@@ -115,7 +115,7 @@ pub fn dependents(
         let merged = trees::transfer(git, &version.base, candidate, &version.commit, false)?;
         let holds = if merged.conflicts.is_empty() {
             let trial = trees::commit(git, candidate, &merged.tree, "aigit-park: 核对目录版本")?;
-            probes.needs_hold(&trial, checks)?
+            probes.needs_hold(&trial, &park.parent, candidate, &park.checks)?
         } else {
             true
         };

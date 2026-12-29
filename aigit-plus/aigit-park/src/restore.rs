@@ -29,7 +29,7 @@ pub fn reconcile(
             let mut journal = work::reconstruct(git, client, park)?;
             let versions = work::versions(client)?;
             work::touched(git, &versions, &mut journal)?;
-            work::dependents(probes, main, &park.checks, &versions, &mut journal)?;
+            work::dependents(probes, main, park, &versions, &mut journal)?;
             journal
         }
     };
@@ -177,9 +177,9 @@ fn candidate(
     }
     let message = format!("放回已修好的落地\n\nAigit-Unpark: {}\n", park.id);
     let candidate = trees::commit(git, main, &tree, &message)?;
-    match probes.rejects(&candidate, &park.checks) {
+    match probes.rejects(&candidate, &park.parent, main, &park.checks) {
         Ok(None) => Ok(Ok(candidate)),
-        Ok(Some(judge)) => Ok(Err(Problem::judge("放回以后编译仍没有通过判定", judge))),
+        Ok(Some(judge)) => Ok(Err(Problem::judge("放回以后仍没有通过判定", judge))),
         Err(err) => Ok(Err(Problem::new(&err.code, err.message, Value::Null))),
     }
 }

@@ -46,13 +46,20 @@ pub fn plan(
     history: &History,
 ) -> Result<Decision> {
     let git = probes.git;
-    let mut origins = facts.compile_origins();
+    let mut origins = facts.origins();
     origins.retain(|origin, _| {
         !history
             .parks
             .values()
             .any(|park| park.parked.iter().any(|oid| oid == origin))
     });
+    // Restore compilation before asking any test case to run.
+    if origins.values().flatten().any(|check| check.test.is_none()) {
+        origins.retain(|_, checks| {
+            checks.retain(|check| check.test.is_none());
+            !checks.is_empty()
+        });
+    }
     let Some(mut origin) = origins.keys().next().copied() else {
         return Ok(Decision::Idle);
     };
@@ -112,17 +119,6 @@ pub fn plan(
         };
         return decline(reason, text, json!(blocked.oid));
     }
-    match probes.still_broken(&facts.main, &checks) {
-        Ok(true) => {}
-        Ok(false) => {
-            return decline(
-                "not_confirmed",
-                "最新主干上未确认原来的编译失败",
-                json!(origin),
-            );
-        }
-        Err(err) => return Ok(Decision::Declined(Problem::from_error(err))),
-    }
 
     let mut current = facts.main.clone();
     let mut tree = git.tree_of(&current)?;
@@ -138,7 +134,8 @@ pub fn plan(
         current = trees::commit(git, &facts.main, &tree, "aigit-park: 计算停下内容")?;
     }
     let upgrade = upgrade::declared(git, client, origin, &facts.main, &checks)?;
-    let mut message = format!("停下编译失败的落地\n\nAigit-Park: {id}\n");
+    let failure = crate::checks::failure_label(&checks);
+    let mut message = format!("停下{failure}的落地\n\nAigit-Park: {id}\n");
     if let Some(upgrade) = &upgrade {
         message.push_str(&format!(
             "Aigit-Park-Upgrade: {}\n",
@@ -155,7 +152,7 @@ pub fn plan(
         ));
     }
     let candidate = trees::commit(git, &facts.main, &tree, &message)?;
-    match probes.rejects(&candidate, &checks) {
+    match probes.rejects(&candidate, &facts.main, &facts.main, &checks) {
         Ok(None) => Ok(Decision::Ready(Plan {
             park: Park {
                 id,
@@ -169,7 +166,7 @@ pub fn plan(
             landings,
         })),
         Ok(Some(judge)) => Ok(Decision::Declined(Problem::judge(
-            "停下以后编译仍没有通过判定",
+            "停下以后仍没有通过判定",
             judge,
         ))),
         Err(err) => Ok(Decision::Declined(Problem::from_error(err))),
@@ -200,7 +197,7 @@ pub fn apply(
         journal.dirs.extend(dirs);
         work::occupy(store, id, &mut journal)?;
         let before = journal.dirs.len();
-        work::dependents(probes, &park.commit, &park.checks, &versions, &mut journal)?;
+        work::dependents(probes, &park.commit, park, &versions, &mut journal)?;
         if journal.dirs.len() != before {
             work::occupy(store, id, &mut journal)?;
         }
