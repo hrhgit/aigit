@@ -677,7 +677,11 @@ fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
     );
     assert_eq!(code, 0, "{told}");
     let conns = fake.take();
-    assert_eq!(conns.len(), 1, "expected wake after SubagentStop: {conns:?}");
+    assert_eq!(
+        conns.len(),
+        1,
+        "expected wake after SubagentStop: {conns:?}"
+    );
     assert_eq!(conns[0][0], json!({"type": "auth", "token": token}));
     assert_eq!(
         conns[0][1]["message"]["content"],

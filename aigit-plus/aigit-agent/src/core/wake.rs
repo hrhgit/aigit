@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn live_subagent_blocks_unchecked_host_wake_until_ended_without_affecting_checked_or_other_slots()
-    {
+     {
         use crate::contract::{HostBinding, WakeCapabilities};
 
         struct StubAdapter(bool);
