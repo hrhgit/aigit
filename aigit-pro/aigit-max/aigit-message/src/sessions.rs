@@ -39,6 +39,7 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         }
         _ => BTreeMap::new(),
     };
+    let activity = crate::recent::collect(start, git, machine, &live, turns.as_deref())?;
     let default_agent = match git.config("aigit-message.defaultAgent")? {
         Some(agent) if !valid_agent_type(&agent) => {
             errors.push(
@@ -53,7 +54,19 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         let seen_at = now();
         state.update_default_agent(machine, seen_at, default_agent.clone());
         if let Some(turns) = &turns {
-            state.update_turns(machine, seen_at, turns.clone());
+            state.update_history(machine, seen_at, turns.clone());
+        }
+        if !activity.is_empty() {
+            state.update_entries("activity", machine, seen_at, |entries| {
+                for (address, snapshot) in &activity {
+                    if entries
+                        .get(address)
+                        .is_none_or(|old| old["seen_at"].as_i64() <= snapshot["seen_at"].as_i64())
+                    {
+                        entries.insert(address.clone(), snapshot.clone());
+                    }
+                }
+            });
         }
         state.update_capabilities(machine, seen_at, |previous| {
             if unavailable {

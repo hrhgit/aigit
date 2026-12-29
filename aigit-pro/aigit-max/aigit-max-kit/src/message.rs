@@ -20,7 +20,27 @@ pub struct Message {
     pub extensions: BTreeMap<String, Value>,
 }
 
+/// 老收件机将按带前缀的会话号查找，避免错把文件提醒当成立即插话。
+const NOTE_SESSION: &str = "@note:v1:";
+
 impl Message {
+    pub fn note(&self) -> Option<&Value> {
+        self.to_session.as_deref()?.strip_prefix(NOTE_SESSION)?;
+        self.extensions.get("note_v1")
+    }
+
+    pub fn attach_note(&mut self, paths: &[String], todo: bool) {
+        let session = self.target_session().expect("notes require a session");
+        self.to_session = Some(format!("{NOTE_SESSION}{session}"));
+        if let Some(address) = self.to_agent.as_deref() {
+            self.to_agent = Some(split_address(address).0.to_owned());
+        }
+        self.extensions.insert(
+            "note_v1".into(),
+            serde_json::json!({"paths":paths,"todo":todo}),
+        );
+    }
+
     pub fn same_message(&self, other: &Self) -> bool {
         self.id == other.id
             && self.clock == other.clock
@@ -30,9 +50,13 @@ impl Message {
             && self.to_agent == other.to_agent
             && self.to_session == other.to_session
             && self.body == other.body
+            && self.note() == other.note()
     }
 
     pub fn target_session(&self) -> Option<&str> {
+        if self.note().is_some() {
+            return self.to_session.as_deref()?.strip_prefix(NOTE_SESSION);
+        }
         self.to_session.as_deref().or_else(|| {
             self.to_agent
                 .as_deref()

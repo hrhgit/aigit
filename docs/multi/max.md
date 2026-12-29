@@ -13,9 +13,11 @@ aigit board setup
 aigit message setup
 ```
 
-两个命令分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。读黑板或收件箱前会尝试拉取最新内容，写入或发消息后会尝试推送。已有登录服务也会按自己的同步周期交换内容。若同步暂时失败，本机写入仍保留，JSON 结果会带同步错误，之后可以重试。
+两个命令分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。没有这个文件时，两个插件的 `setup` 只做本机登记。
 
-黑板读写和消息命令会调用 `aigit multi run --once`。即使已经用 `aigit multi stop` 暂停后台同步，单次同步仍会同时交换主干和已启用的草稿。没有这个文件时，两个插件的 `setup` 只做本机登记。
+默认直接读已同步的内容。看黑板、会话、收件箱或回执都不会启动同步或投递。发消息、写黑板保存后立即返回，JSON 的 `pending: true` 表示交给已有的后台服务交换。后台同步暂停时，记录保留在本机，恢复同步后继续交换。
+
+要现在同步，查看时加 `--refresh`，发送或写入时加 `--wait`。这时会运行 `aigit multi run --once`，同时交换主干和已启用的草稿。收件箱加 `--refresh` 还会尝试投递。只有本次查询确实完成同步才会返回 `fresh: true`。同步失败时本机记录保留，JSON 里有 `sync_error` 或 `sync_after`。
 
 可分别停止交换。
 
@@ -59,14 +61,17 @@ aigit message send <完整机器号> "请继续检查" --to-agent codex --to-ses
 aigit message send <机器名> "请继续检查" --to-agent codex --to-session "会话标题"
 aigit message send "会话标题" "请继续检查" --to-agent codex
 aigit message status <消息号>
+aigit message send <机器短号> "这里也需要检查" --to-agent codex/<会话号> --path src/main.rs
+aigit message send <机器名> "本轮结束后跑一下测试" --to-agent codex/<会话号> --todo
+aigit message recent codex <会话号> --on <机器短号> --last 5
 aigit message inbox
 ```
 
 从 `aigit multi status --json` 或 `aigit message sessions` 取得收件机器号。会话列表优先显示宿主保存的标题，没有标题时显示宿主和会话号。`--search` 忽略大小写，先列标题命中，再列会话号、宿主、机器号或工作目录命中。可以组合使用 `--machine` 和 `--agent` 缩小范围。JSON 的 `title` 可能为 `null`，`snapshot_at` 表示列表上次变化的时间。
 
-发送时也可以使用 `aigit multi status --json` 中的机器名。`--to-session` 接受精确会话号或该机器上的会话标题，标题解析后会写入准确的会话号。省略机器名时，第一个位置参数按全局会话标题查找，标题在所有机器上唯一才会发送。标题或机器名重名时命令会列出候选，并提示使用完整机器号、机器名加 `--to-session` 会话号以及必要的 `--to-agent`。找不到时命令会停止并给出查询命令，不会广播消息。
+发送和筛选时也可以使用机器名或唯一的机器号前缀。`--to-session` 接受精确会话号或该机器上的会话标题，标题解析后会写入准确的会话号。省略机器名时，第一个位置参数按全局会话标题查找，标题在所有机器上唯一才会发送。标题或机器名重名时命令会列出候选，并提示使用完整机器号、机器名加 `--to-session` 会话号以及必要的 `--to-agent`。找不到时命令会停止并给出查询命令，不会广播消息。
 
-`aigit agent sessions --json` 通过宿主适配器读取 Codex、Claude Code、Antigravity 和 DSH 保存的会话元数据，按当前仓库的工作树路径取出相关条目。历史会话和本机登记的活跃会话合在一份列表里，通过消息事实共享。会话正文留在宿主存储。适配器读取其运行环境可访问的宿主目录，例如 WSL 中的 Codex 和 Windows 桌面版 Codex 可以使用各自的存储。
+`aigit agent sessions --json` 通过宿主适配器读取 Codex、Claude Code、Antigravity 和 DSH 保存的会话元数据，按当前仓库的工作树路径取出相关条目。历史会话和本机登记的活跃会话合在一份列表里，通过消息事实共享。原始记录保留在宿主存储。适配器读取其运行环境可访问的宿主目录，例如 WSL 中的 Codex 和 Windows 桌面版 Codex 可以使用各自的存储。
 
 仓库迁到新路径后，可以用本仓库的 `aigit-agent.host.<宿主>.historyRoot` 登记旧工作目录的绝对路径。这个键可重复添加，默认只读取当前工作树的会话。额外目录只用于指定宿主的历史列表，记录保留宿主保存的原路径和标题。例如在 Windows 原生克隆内登记 Codex 曾经使用的 WSL 目录：
 
@@ -74,9 +79,13 @@ aigit message inbox
 git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubuntu-24.04\srv\aigit'
 ```
 
-升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
+升级后在各机重跑 `aigit message setup`，启用每 60 秒一次的后台刷新。`aigit message sessions --refresh` 也会立即刷新本机并尝试同步。某个宿主读取失败时保留此前收到的列表项，`history_errors` 会列出本机读取错误。
 
-刷新会话名单时一并上报最近 7 天、最多 500 条[请求记录](../plus/agent/turns.md)，只含宿主、会话号、起止时间和状态。原话和回复留在本机，标题随已有的会话名单走。读取请求失败时沿用上次上报的数据，内容相同则保留原上报时间。`aigit message turns [--json]` 只读本机已保存的各机器概况，尚未上报的机器在 JSON 中以 `turns: null` 和 `turns_at: null` 表示。
+刷新会话名单时一并上报最近 7 天、最多 500 条[请求记录](../plus/agent/turns.md)，带上宿主、会话号、起止时间、状态、原话、回复、工作目录和最近活动时间。沿用本机记录的 `text_cut` 和 `reply_cut` 标记。旧版报告可只含时间和状态。标题随已有会话名单走。读取请求失败时沿用上次上报的数据，内容相同则保留原上报时间。`aigit message turns [--json]` 只读本机已保存的各机器概况，尚未上报的机器在 JSON 中以 `turns: null` 和 `turns_at: null` 表示。
+
+`message recent` 读取对方刷新时从活跃会话收集的近期对话和工具调用，`snapshot_at` 给出快照时间。两次刷新之间就结束的任务也能从请求记录查看原话和回复。`--last` 从现有记录里分别取最近几条对话和工具调用。
+
+发给已有会话时，`--path` 可多次填写，收件机将留言挂到这些文件上，目标会话下次处理文件时提醒。`--todo` 按本机待办规则投递。这两种操作都使用现有会话，离线时等待它重新活跃。文件留言使用 `@note:v1:` 前缀的会话地址和 `note_v1`，旧程序会等待匹配地址，升级后由新版处理。
 
 发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。发件身份依次取 `--from-agent`、非空的 `AIGIT_AGENT`、[当前会话](../plus/agent/identity.md)。Codex 会话里直接运行 `aigit message send <机器> <正文> --to-agent codex` 就会附带当前会话号。普通终端、身份未能确定或显式传入 `--from-agent ""` 时只记录发件机器。收到的消息带有 `from_machine` 和可选的 `from_agent`，有会话地址时可用 `aigit message send <from_machine> <正文> --to-agent <from_agent>` 回复。
 
@@ -87,7 +96,7 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 | `--to-session session-id` | 要求收件机已公布默认 Agent，投到该 Agent 的指定会话 |
 | `--to-agent codex --to-session session-id` 或 `--to-agent codex/session-id` | 该机器上的指定 Codex 会话 |
 
-**默认收件人。** `--to-agent` 通常必填，显式填写的值优先。只有收件机设置并同步了默认 Agent 时才可以省略。这个规则也适用于唯一标题和会话号。省略时，发送命令先同步，读取收件机自己发布的默认值。同步失败或缺少默认值时，命令在保存消息前返回 `to_agent_required`。发件机上的设置只用于它自己收信。
+**默认收件人。** `--to-agent` 通常必填，显式填写的值优先。只有收件机设置并同步了默认 Agent 时才可以省略。这个规则也适用于唯一标题和会话号。省略时，从收件机上次发布的记录读默认值。加 `--wait` 时先同步。缺少默认值或主动同步失败时，命令在保存消息前返回 `to_agent_required`。发件机上的设置只用于它自己收信。
 
 在**收件机**的仓库中执行以下命令，其他机器同步后就可以用 `aigit message send <机器名> "检查编译"` 新开 Codex 会话。
 
@@ -96,11 +105,11 @@ git config --local aigit-message.defaultAgent codex
 aigit message sessions
 ```
 
-改用 `--global` 可为收件机上该用户的所有仓库设置默认值。用 `git config --local --unset aigit-message.defaultAgent` 清除仓库设置后，若还有全局设置则采用全局值。改动后运行 `aigit message sessions` 立即刷新并尝试同步，或等待后台刷新。`aigit message sessions --json` 的 `default_agents` 按机器号列出已知设置，`agent: null` 表示已清除。
+改用 `--global` 可为收件机上该用户的所有仓库设置默认值。用 `git config --local --unset aigit-message.defaultAgent` 清除仓库设置后，若还有全局设置则采用全局值。改动后运行 `aigit message sessions --refresh` 立即刷新并尝试同步，或等待后台刷新。`aigit message sessions --json` 的 `default_agents` 按机器号列出已知设置，`agent: null` 表示已清除。
 
 **新开会话。** 收件机需启用[派工](../plus/dispatch.md)（`aigit dispatch install`）。同步收到后，每条消息按编号建一张卡，找空闲工作目录启动独立的后台会话。模型和思考强度用收件机上该宿主的默认值。派工沿用无人值守权限。重复同步和重读收件箱沿用同一张卡。`aigit message inbox --json` 的 `outcome.card` 给出卡号，用 `aigit card show <卡号>` 查看进度和结果。未启用派工时，收件回执显示 `no_dispatcher`，启用后下次同步或刷新再投递。
 
-**发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 尝试同步一次，按收件机器号读取它自己上报的消息记录，核对编号、序号、收发双方、目标会话和正文。附加说明有差异不影响确认。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。这个命令不能证明目标会话已读。
+**发送方核对收件机器。** `send` 的 `ok` 表示本机已保存消息。`aigit message status <消息号> --json` 按收件机器号读取它自己上报的消息记录，核对编号、序号、收发双方、目标会话和正文。附加说明有差异不影响确认。其他机器转存的副本不算。结果 `machine_received` 表示已确认收件机有这条消息，`unconfirmed` 表示缺少确认。同步失败时 `fresh` 为假，结果来自此前的记录。发件人可直接看 `deliveries[].outcome` 了解插话、排队、待转交、派卡编号或失败原因。只有在目标会话的记录里找到消息编号，才会标上 `evidence: "session_record"`。上报可能晚于接收，旧程序只提供机器接收确认。
 
 **指定会话时，收件机在同步时自动投递。** 收件机根据本机记录核对仓库、宿主和会话号，已登记的旧目录也能匹配。插件共用 `SessionDelivery`，按宿主声明的能力选择方式，无需定位窗口。
 
@@ -109,7 +118,7 @@ aigit message sessions
 - 仅支持 `session_queue` 时直接排队。两项都支持时，没有活动回合、回合切换，或控制服务不可用且找不到可接收的活动会话时排队。收到结果未知的回执时，收件机等到下次核对。
 - 其他仍在本机登记的活跃会话通过 `aigit agent tell --to <会话号>` 接收待办，闲置时能否主动唤醒取决于[宿主支持](../plus/agent/wake.md)。
 
-双向通信时，两端都要更新消息、任务卡和派工插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。新开会话的收件地址由发件机写成 `to_agent` 宿主名和 `to_session: "@new:v1"`，参与收件确认。旧收件机只会按该地址寻找会话，升级后才会派工。旧消息里省略会话的记录仍由 `inbox` 交给匹配的活跃会话，升级不会把它们重新派工。
+双向通信时，两端都要更新消息、任务卡和派工插件并启用消息同步。未找到匹配会话的消息保留到后续同步或刷新。新开会话的收件地址由发件机写成 `to_agent` 宿主名和 `to_session: "@new:v1"`，参与收件确认。旧收件机只会按该地址寻找会话，升级后才会派工。旧消息里省略会话的记录仍由 `inbox --refresh` 交给匹配的活跃会话，升级不会把它们重新派工。
 
 收件机用 `aigit message inbox --json` 查看 `deliveries[].attempts[]`。其中 `outcome.status` 记录这次投递的结果。
 
@@ -118,13 +127,13 @@ aigit message sessions
 - `queued` 表示宿主已接收排队消息，何时处理由宿主决定。转回调或排队时，`steer_error` 保留插话失败的原因。
 - `dispatched` 表示派工卡已接下，`outcome.card` 给出卡号。投递失败时可查看 `answer.error`。
 
-收件机按消息号和目标宿主保存本地回执，交给会话的正文中有一行 `[aigit-message:<消息号>]`。同步、定期刷新和手动打开收件箱共用同一份回执，同一时间由一个进程核对和投递。已插话、已交回调、已排队、已交待办或已派工时沿用已有回执。
+收件机按消息号和目标宿主保存本地回执，交给会话的正文中有一行 `[aigit-message:<消息号>]`。同步、定期刷新和手动刷新收件箱共用同一份回执，同一时间由一个进程核对和投递。已插话、已交回调、已排队、已交待办或已派工时沿用已有回执。
 
 投递开始前先把 `uncertain` 回执写盘。响应丢失时，收件机在后续同步时用 `aigit agent recent --find` 把消息号与目标会话的原始记录核对。找到编号就记为 `delivered`，其中 `outcome.evidence` 为 `session_record`。补发须同时满足三件事。目标会话仍在原目录，已确认空闲。本地没有该编号的待办。宿主保存的回合记录覆盖本次投递，能确认这一轮没有收到。补发走原会话的待办入口，使用同一编号。
 
 会话忙、已离线或记录缺失时继续等待。Codex 原生队列中的消息会在消费后才写入会话记录，排队回执丢失且还搜不到编号时保留 `uncertain`。升级前的未知回执也保留，旧正文里没有可比对的编号。
 
-消息通过现状单和 Git 对象传递。发送命令会在保存后尝试同步，收件箱也会先尝试同步。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
+消息通过现状单和 Git 对象传递。收件方机器不在线时，发送方保留消息，收件方下一次同步后可以读到。消息按编号去重，重复打开收件箱不会创建新的消息记录。
 
 ## 消息的基础协议与可选信息
 
@@ -138,7 +147,7 @@ aigit message sessions
 
 - `from_agent`、`to_agent`、`to_session` 可以省略，但有值时决定发件身份和收件范围。转发不能去掉或改变这些限制。基础格式不支持、必填字段缺失或同一编号指向不同内容时，拒绝本批并保留原记录。
 - 会话目录 `sessions`、模型及推理强度目录 `capabilities` 都可独立省略。标题、路径、闲置时间也随目录走。某台机器的某份目录读不懂时，保留并转发原数据，只跳过这份目录的查询。`aigit message sessions --json` 的 `extension_errors` 列出目录名和机器号，整项目录无法识别时机器号为 `null`。仍可按完整机器号和会话号发信。
-- 新增的单条消息附加字段按字段名保留，不参与消息去重或收件确认。新增的顶层信息按「扩展名 → 机器号 → 整份报告」组织，报告带 `seen_at`。同一机器的同一项只取较新的整份报告，时间相同时按 JSON 的稳定顺序取较大者。单条消息同名附加字段冲突时也按此顺序取舍。
+- 文件留言的内容和地址共同参与身份核对。其他新增的单条消息附加字段按字段名保留，不参与消息去重或收件确认。新增的顶层信息按「扩展名 → 机器号 → 整份报告」组织，报告带 `seen_at`。同一机器的同一项只取较新的整份报告，时间相同时按 JSON 的稳定顺序取较大者。单条消息同名附加字段冲突时也按此顺序取舍。
 - 省略表示没有提供更新。撤回目录内容时，发布 `seen_at` 更大的空列表或空表。含义或结构不兼容的改动使用新的扩展名。会改变收件范围、执行方式等必须由双方理解的变更需要升级相应协议，不能作为可忽略的说明。
 
 ## 共享范围

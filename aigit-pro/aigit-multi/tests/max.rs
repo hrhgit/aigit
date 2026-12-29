@@ -69,6 +69,12 @@ fn link_plugins(machine: &Machine) {
 fn run(machine: &Machine, name: &str, command: &[&str]) -> Out {
     let mut args = vec![name];
     args.extend_from_slice(command);
+    // 这些用例在没有常驻同步服务的临时仓库里验证一次完整的交换。
+    match command.first().copied() {
+        Some("send" | "write" | "restore" | "delete") => args.push("--wait"),
+        Some("sessions" | "status" | "inbox" | "read" | "log" | "list") => args.push("--refresh"),
+        _ => {}
+    }
     args.push("--json");
     machine
         .inner
@@ -742,6 +748,96 @@ fn message_inbox_uses_the_common_agent_tell_entrypoint() {
     assert_eq!(
         inbox["deliveries"][0]["attempts"][0]["outcome"]["status"],
         "delivered"
+    );
+    cluster.stop_and_assert_clean();
+}
+
+#[test]
+fn async_file_note_reaches_only_the_named_session_and_reports_back() {
+    let cluster = Cluster::new("max-file-note", &["sender", "receiver"]);
+    let [sender, receiver] = cluster.machines.as_slice() else {
+        unreachable!()
+    };
+    for machine in [sender, receiver] {
+        link_plugins(machine);
+        machine.install_origin();
+        assert_ok(&run(machine, "message", &["setup"]));
+    }
+    let status = serde_json::json!({"ok":true,"dirs":[{"dir":receiver.repo(),"agent":"demo","session":"s1"}]});
+    receiver.inner.write_exec(receiver.inner.bin_dir.join("aigit-agent"),&format!(r#"#!/bin/sh
+case "$1" in
+status) echo '{status}' ;;
+tell)
+    test "$4 $5 $6 $7" = "--to s1 --paths-from -" || exit 42
+    cat >> received-paths
+    echo '{{"ok":true,"confirmed":false}}'
+    ;;
+recent)
+    if test "$4" = --find; then
+        echo '{{"ok":true,"agent":"demo","session":"s1","marker_match":"found"}}'
+    else
+        echo '{{"ok":true,"agent":"demo","session":"s1","recent":[{{"at":54,"who":"tool","text":"check"}}]}}'
+    fi
+    ;;
+esac
+"#));
+    let cached = |machine: &Machine, args: &[&str]| {
+        assert_ok(&machine.inner.aigit_plain(
+            machine.repo(),
+            args,
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        ))
+    };
+    assert_ok(&run(receiver, "message", &["sessions"]));
+    sender.run_once_ok();
+    let recipient = receiver.machine_id();
+    let short = &recipient[..12];
+    let recent = cached(
+        sender,
+        &["message", "recent", "demo", "s1", "--on", short, "--json"],
+    );
+    assert_eq!(recent["recent"][0]["text"], "check");
+    let sent = cached(
+        sender,
+        &[
+            "message",
+            "send",
+            short,
+            "look here",
+            "--to-agent",
+            "demo/s1",
+            "--path",
+            "file with spaces.rs",
+            "--json",
+        ],
+    );
+    assert_eq!(sent["pending"], true);
+    let id = sent["message"]["id"].as_str().unwrap();
+    let inbox = || {
+        cached(
+            receiver,
+            &["message", "inbox", "--agent", "demo/s1", "--json"],
+        )
+    };
+    assert_eq!(inbox()["messages"], serde_json::json!([]));
+    sender.run_once_ok();
+    assert_eq!(inbox()["messages"], serde_json::json!([]));
+    receiver.run_once_ok();
+    assert_eq!(inbox()["messages"][0]["id"], id);
+    assert_ok(&run(receiver, "message", &["inbox", "--agent", "demo/s1"]));
+    receiver.run_once_ok();
+    sender.run_once_ok();
+    let receipt = cached(sender, &["message", "status", id, "--json"]);
+    assert_eq!(receipt["fresh"], false);
+    assert_eq!(receipt["status"], "machine_received");
+    assert_eq!(
+        receipt["deliveries"][0]["outcome"]["evidence"], "session_record",
+        "{receipt}"
+    );
+    assert_eq!(
+        receiver.inner.read(receiver.repo(), "received-paths"),
+        "file with spaces.rs\n"
     );
     cluster.stop_and_assert_clean();
 }

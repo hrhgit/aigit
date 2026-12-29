@@ -2,6 +2,8 @@
 //! same local receipt, even when the session has since changed directories.
 mod receipts;
 mod recovery;
+mod report;
+pub use report::{cached, describe};
 
 use crate::{sessions, target::NEW_SESSION};
 use aigit_max_kit::{AgentSession, Message, MessageState, split_address};
@@ -58,10 +60,12 @@ pub fn deliver(
             continue;
         }
         let directed = message.target_session().is_some();
+        let note = message.note().is_some();
         let mut attempts = saved.attempts(&message.id, filter);
         recover(start, message, &mut saved, &mut attempts)?;
         if attempts.is_empty()
             && directed
+            && !note
             && dispatch_enabled
             && let Some((agent, session)) = message.to_agent.as_deref().map(split_address)
             && let Some(session) = session.or_else(|| message.target_session())
@@ -87,7 +91,7 @@ pub fn deliver(
                     (recipient, None, recipient.idle_since.is_none()),
                 );
             }
-            if directed {
+            if directed && !note {
                 for (recipient, delivery) in history
                     .get_or_insert_with(|| sessions::direct(start))
                     .iter()
@@ -111,6 +115,7 @@ pub fn deliver(
                     continue;
                 }
                 if directed
+                    && !note
                     && dispatch_enabled
                     && message.to_agent.is_none()
                     && let Some(card) = aigit_plugin_kit::card::follow_up(
@@ -132,6 +137,9 @@ pub fn deliver(
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
     }
+    if let Some(first) = messages.first() {
+        report::publish(git, &first.to_machine, &results)?;
+    }
     Ok(results)
 }
 
@@ -142,22 +150,28 @@ fn recover(
     attempts: &mut [Value],
 ) -> Result<()> {
     for receipt in attempts {
-        if receipt["outcome"]["status"] != "uncertain" {
+        let uncertain = receipt["outcome"]["status"] == "uncertain";
+        if receipt["outcome"]["evidence"] == "session_record"
+            || receipt["outcome"]["status"] == "dispatched"
+        {
             continue;
         }
         match recovery::check(start, message, receipt) {
             Recovery::Delivered => {
                 let agent = receipt["agent"].as_str().unwrap().to_owned();
-                receipt["outcome"] =
-                    json!({"status":"delivered","confirmed":true,"evidence":"session_record"});
+                if uncertain {
+                    receipt["outcome"]["status"] = json!("delivered");
+                }
+                receipt["outcome"]["confirmed"] = json!(true);
+                receipt["outcome"]["evidence"] = json!("session_record");
                 saved.record(&message.id, &agent, receipt)?;
             }
-            Recovery::Retry(recipient) => {
+            Recovery::Retry(recipient) if uncertain => {
                 // The addressed note waits for the next valid handoff, even
                 // if a new turn starts as the retry is submitted.
                 *receipt = dispatch(start, message, &recipient, None, false, saved)?;
             }
-            Recovery::Wait => {}
+            Recovery::Wait | Recovery::Retry(_) => {}
         }
     }
     Ok(())
@@ -230,14 +244,21 @@ fn dispatch(
     }
     let text = format_message(message);
     let key = format!("aigit-message:{}", message.id);
+    let note = message.note();
+    let paths = note
+        .and_then(|value| value.get("paths"))
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    let todo = note.is_none_or(|value| value["todo"] == true);
     let request = |to| TellReq {
         target: TellTarget::LocalDir(dir),
         key: &key,
         action: TellAction::Say {
             to,
             text: &text,
-            todo: true,
-            paths: &[],
+            todo,
+            paths: &paths,
             version: None,
             main: None,
         },

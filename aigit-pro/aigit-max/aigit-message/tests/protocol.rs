@@ -284,22 +284,19 @@ esac
     let reported = report["turns"].as_array().unwrap();
     assert_eq!(reported.len(), 500);
     assert_eq!(reported[0], turn(start + 1, "s"));
-    assert_eq!(reported[499], turn(start + 500, "s"));
-    let bytes = fs::read_to_string(&state_path).unwrap();
-    for word in [
-        "private original prompt",
-        "private assistant response",
-        "/private/path",
-        "last_seen",
-    ] {
-        assert!(!bytes.contains(word), "leaked {word}");
-    }
-
-    // Changes to local-only wording leave the whole report, including seen_at, intact.
-    let mut changed_text = first_reply;
-    changed_text["turns"][0]["text"] = json!("different private wording");
-    repo.write(&repo.repo, "turn-reply.json", &changed_text.to_string());
+    assert_eq!(reported[499]["text"], "private original prompt");
+    assert_eq!(reported[499]["reply"], "private assistant response");
+    assert_eq!(reported[499]["dir"], "/private/path");
+    assert_eq!(reported[499]["last_seen"], start + 501);
     assert_eq!(&refresh()["turns"]["b"], report);
+
+    let mut changed_text = first_reply;
+    changed_text["turns"][0]["text"] = json!("updated wording");
+    repo.write(&repo.repo, "turn-reply.json", &changed_text.to_string());
+    let updated = refresh();
+    let report = &updated["turns"]["b"];
+    assert_eq!(report["turns"][499]["text"], "updated wording");
+    assert!(report["seen_at"].as_i64().unwrap() > 17);
 
     repo.write(&repo.repo, "broken", "");
     repo.write(&repo.repo, "turn-reply.json", r#"{"ok":true,"turns":[]}"#);

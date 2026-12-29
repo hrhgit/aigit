@@ -29,7 +29,9 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
     // A native command could outlive a killed receiver. A tell can be repeated
     // in the original directory because its key identifies the same note.
     let route = receipt["route"].as_str();
-    let ready = if route == Some(SessionRoute::Tell.as_str()) || receipt["returned"] == true {
+    let ready = if receipt["outcome"]["status"] == "uncertain"
+        && (route == Some(SessionRoute::Tell.as_str()) || receipt["returned"] == true)
+    {
         idle()
     } else {
         None

@@ -35,6 +35,7 @@ fn native_sender_is_saved_and_received_with_a_reply_address() {
             &[
                 "message",
                 "send",
+                "--wait",
                 &recipient,
                 "check",
                 "--to-agent",

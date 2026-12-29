@@ -1,7 +1,7 @@
 //! 按需解读会话、能力和请求目录。原始快照始终保存在消息状态中。
 use crate::MessageState;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// 一条已发现的会话元数据。
@@ -49,7 +49,7 @@ pub struct CapabilitySnapshot {
     pub agents: BTreeMap<String, AgentCapabilities>,
 }
 
-/// The five request fields the message plugin shares with other machines.
+/// 请求的基本信息。旧的发布方仍可只提供这些字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTurn {
     pub agent: String,
@@ -70,9 +70,27 @@ pub enum TurnState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedTurn {
+    #[serde(flatten)]
+    pub turn: AgentTurn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_cut: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_cut: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnSnapshot {
     pub seen_at: i64,
-    pub turns: Vec<AgentTurn>,
+    pub turns: Vec<SharedTurn>,
 }
 
 #[derive(Debug, Default)]
@@ -128,7 +146,7 @@ impl MessageState {
                 && snapshot
                     .turns
                     .iter()
-                    .all(|entry| !entry.agent.is_empty() && !entry.session.is_empty())
+                    .all(|entry| !entry.turn.agent.is_empty() && !entry.turn.session.is_empty())
         });
         Directory {
             sessions,
@@ -187,6 +205,43 @@ impl MessageState {
 
     pub fn update_turns(&mut self, machine: &str, now: i64, turns: Vec<AgentTurn>) {
         self.update_report(TURNS, "turns", machine, now, |_| turns);
+    }
+
+    pub fn update_history(&mut self, machine: &str, now: i64, turns: Vec<SharedTurn>) {
+        self.update_report(TURNS, "turns", machine, now, |_| turns);
+    }
+
+    /// 宿主会话或消息号对应的记录。保留其他条目和机器的原始值。
+    pub fn update_entries(
+        &mut self,
+        extension: &str,
+        machine: &str,
+        now: i64,
+        update: impl FnOnce(&mut BTreeMap<String, Value>),
+    ) {
+        self.update_report::<BTreeMap<String, Value>>(
+            extension,
+            "entries",
+            machine,
+            now,
+            |previous| {
+                let mut entries = previous.clone();
+                update(&mut entries);
+                entries
+            },
+        );
+    }
+
+    pub fn entries(
+        &self,
+        extension: &str,
+        machine: &str,
+    ) -> Option<&serde_json::Map<String, Value>> {
+        self.extensions
+            .get(extension)?
+            .get(machine)?
+            .get("entries")?
+            .as_object()
     }
 
     pub fn update_capabilities(

@@ -1,6 +1,7 @@
 //! 跨机器消息插件。
 mod delivery;
 mod provider;
+mod recent;
 mod sessions;
 mod store;
 mod target;
@@ -36,31 +37,24 @@ enum Command {
         remove: bool,
     },
     /// 给机器发消息，默认新开会话。指定已有会话时优先插话。
-    Send {
-        /// 机器名、完整机器号，或全局唯一的会话标题。
-        to_machine: String,
-        /// 消息正文。
-        body: String,
-        /// 收件 Agent 类型或 类型/会话号。仅当收件机公布了默认类型时可省略。
-        #[arg(long)]
-        to_agent: Option<String>,
-        /// 投给已有会话，写会话号或标题。省略时新开会话。
-        #[arg(long)]
-        to_session: Option<String>,
-        /// 发件身份，默认识别当前会话，传空值时只标机器。
-        #[arg(long)]
-        from_agent: Option<String>,
-    },
-    /// 查看消息与投递结果
+    Send(SendArgs),
+    /// 从已收到的记录中查看消息与投递结果
     Inbox {
         #[arg(long)]
         agent: Option<String>,
+        /// 同步并尝试投递。
+        #[arg(long)]
+        refresh: bool,
     },
-    /// 核对收件机器上报的记录中是否已有这条消息
-    Status { id: String },
+    /// 核对收件机器上报的消息与会话投递结果
+    Status {
+        id: String,
+        #[arg(long)]
+        refresh: bool,
+    },
     /// 列出各机器上报的会话，优先按标题查找。
     Sessions {
-        /// 机器名或完整机器号。
+        /// 机器名、机器号或短号。
         #[arg(long)]
         machine: Option<String>,
         #[arg(long)]
@@ -68,13 +62,44 @@ enum Command {
         /// 搜索标题、会话号、宿主、机器号或工作目录。
         #[arg(long)]
         search: Option<String>,
+        /// 重新读取本机会话并同步。
+        #[arg(long)]
+        refresh: bool,
     },
-    /// 查看已保存在本机的各机器请求概况。
+    /// 查看已保存在本机的各机器请求记录。
     Turns,
-    /// 列出可以设置的项（供 `aigit settings` 调用）
+    /// 查看另一台机器上报的最近对话和工具活动。
+    Recent(recent::Args),
+    /// 列出可以设置的项（供 aigit settings 调用）
     Settings,
     #[command(hide = true)]
     MultiFacts,
+}
+
+#[derive(clap::Args)]
+struct SendArgs {
+    /// 机器名、机器号或短号，也可写全局唯一的会话标题。
+    to_machine: String,
+    /// 消息正文。
+    body: String,
+    /// 收件 Agent 类型或 类型/会话号。仅当收件机公布了默认类型时可省略。
+    #[arg(long)]
+    to_agent: Option<String>,
+    /// 投给已有会话，写会话号或标题。省略时新开会话。
+    #[arg(long)]
+    to_session: Option<String>,
+    /// 发件身份，默认识别当前会话，传空值时只标机器。
+    #[arg(long)]
+    from_agent: Option<String>,
+    /// 交给目标会话下次处理这些仓库文件时再提醒。可以重复。
+    #[arg(long = "path")]
+    paths: Vec<String>,
+    /// 交给会话作为待办。
+    #[arg(long)]
+    todo: bool,
+    /// 等待本机执行同步。
+    #[arg(long)]
+    wait: bool,
 }
 
 fn main() {
@@ -111,34 +136,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let git = Git::discover(Path::new(&start), false)?;
     match &cli.command {
         Command::Setup { dry_run, remove } => setup(cli, &git, *dry_run, *remove),
-        Command::Send {
-            to_machine,
-            body,
-            to_agent,
-            to_session,
-            from_agent,
-        } => send(
-            cli,
-            &git,
-            to_machine,
-            body,
-            to_agent.as_deref(),
-            to_session.as_deref(),
-            from_agent.as_deref(),
-        ),
-        Command::Inbox { agent } => inbox(cli, &git, agent.as_deref()),
-        Command::Status { id } => status(cli, &git, id),
+        Command::Send(args) => send(cli, &git, args),
+        Command::Inbox { agent, refresh } => inbox(cli, &git, agent.as_deref(), *refresh),
+        Command::Status { id, refresh } => status(cli, &git, id, *refresh),
         Command::Sessions {
             machine,
             agent,
             search,
+            refresh,
         } => sessions(
             cli,
             &git,
             machine.as_deref(),
             agent.as_deref(),
             search.as_deref(),
+            *refresh,
         ),
+        Command::Recent(args) => recent::command(&cli.global, &git, &start, args),
         Command::Turns => turns::command(&cli.global, &git, &start),
         Command::MultiFacts | Command::Settings => unreachable!(),
     }
@@ -188,13 +202,17 @@ fn setup(cli: &Cli, git: &Git, dry_run: bool, remove: bool) -> Result<()> {
 }
 
 fn machine_id(start: &Path) -> Result<String> {
-    let (_, status) = aigit_plugin_kit::aigit::json(start, &["status", "--no-plugins", "--json"])
-        .ok_or_else(|| aigit_plugin_kit::Error::new("aigit", "无法读取本机机器号"))?;
-    status["machine"]
+    let info = aigit_plugin_kit::center::Stream::open_with(
+        start,
+        None,
+        &[("AIGIT_NO_RUNNER", std::ffi::OsStr::new("1"))],
+    )?
+    .ask(&json!({"op":"main","on_disk":true}))?;
+    info["machine"]
         .as_str()
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| aigit_plugin_kit::Error::new("aigit", "aigit status 未返回机器号"))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| aigit_plugin_kit::Error::new("aigit", "中心未返回机器号"))
 }
 
 fn sync_once(start: &Path) -> std::result::Result<(), String> {
@@ -210,17 +228,13 @@ fn sync_once(start: &Path) -> std::result::Result<(), String> {
     }
 }
 
-fn send(
-    cli: &Cli,
-    git: &Git,
-    to_machine: &str,
-    body: &str,
-    to_agent: Option<&str>,
-    to_session: Option<&str>,
-    from_agent: Option<&str>,
-) -> Result<()> {
+fn send(cli: &Cli, git: &Git, args: &SendArgs) -> Result<()> {
     let start = cli.global.start()?;
-    let from_agent = aigit_plugin_kit::aigit::identity::current_agent(&start, from_agent);
+    let to_agent = args.to_agent.as_deref();
+    let to_session = args.to_session.as_deref();
+    let to_machine = args.to_machine.as_str();
+    let from_agent =
+        aigit_plugin_kit::aigit::identity::current_agent(&start, args.from_agent.as_deref());
     if let Some(agent) = to_agent {
         let (host, id) = split_address(agent);
         if !valid_agent_type(host) || id == Some("") || (id.is_some() && to_session.is_some()) {
@@ -233,14 +247,14 @@ fn send(
     if to_session.is_some_and(|query| query.trim().is_empty()) {
         return err("argument", "收件会话号不能为空");
     }
-    if to_agent.is_none() {
+    if args.wait && to_agent.is_none() {
         if let Err(error) = sync_once(&start) {
             return err(
                 "to_agent_required",
                 format!("无法同步收件机默认值，请填写 --to-agent 类型：{error}"),
             );
         }
-    } else if !target::is_machine_id(to_machine) || to_session.is_some() {
+    } else if args.wait && (!target::is_machine_id(to_machine) || to_session.is_some()) {
         let _ = sync_once(&start);
     }
     let state = sessions::directory(git)?;
@@ -256,21 +270,40 @@ fn send(
     if !target::is_machine_id(&target.machine) {
         return err("target_lookup", "收件机器没有有效的 32 位机器号");
     }
+    let note = args.todo || !args.paths.is_empty();
+    if note && target.to_session.as_deref() == Some(target::NEW_SESSION) {
+        return err("argument", "按文件留言或交待办时请指定已有会话");
+    }
+    if args.paths.iter().any(|path| path.trim().is_empty()) {
+        return err("argument", "文件路径不能为空");
+    }
     let local_machine = machine_id(&start)?;
     let sent = store::update(git, &mut |state| {
-        Ok(state.send(
+        let sent = state.send(
             &local_machine,
             from_agent.clone(),
             target.machine.clone(),
             Some(target.to_agent.clone()),
             target.to_session.clone(),
-            body.to_string(),
-        ))
+            args.body.clone(),
+        );
+        if note {
+            let item = state.messages.get_mut(&sent.id).unwrap();
+            item.attach_note(&args.paths, args.todo);
+            return Ok(item.clone());
+        }
+        Ok(sent)
     })?;
-    let sync_after = sync_once(&start).err();
-    let report = json!({"ok":true,"message":sent,"sync_after":sync_after.clone()});
+    let sync_after = args.wait.then(|| sync_once(&start).err()).flatten();
+    let report = json!({"ok":true,"message":sent,"pending":!args.wait || sync_after.is_some(),"sync_after":sync_after.clone()});
     let text = sync_after.map_or_else(
         || {
+            if !args.wait {
+                return format!(
+                    "消息 {} 已保存，等待后台同步。用 aigit message status {} 查看投递结果",
+                    sent.id, sent.id
+                );
+            }
             format!(
                 "消息 {} 已保存，同步命令已完成。用 aigit message status {} 核对收件机器",
                 sent.id, sent.id
@@ -282,50 +315,66 @@ fn send(
     Ok(())
 }
 
-fn status(cli: &Cli, git: &Git, id: &str) -> Result<()> {
+fn status(cli: &Cli, git: &Git, id: &str, refresh: bool) -> Result<()> {
     let start = cli.global.start()?;
-    let sync_error = sync_once(&start).err();
+    let sync_error = refresh.then(|| sync_once(&start).err()).flatten();
     let state = store::read(git)?;
     let Some(message) = state.messages.get(id) else {
         return err("message_not_found", format!("本机没有消息 {id}"));
     };
     let oid = target::message_oid(&start, &message.to_machine)?;
-    let observed = match &oid {
-        Some(oid) => store::published(git, oid)?
+    let published = oid
+        .as_deref()
+        .map(|oid| store::published(git, oid))
+        .transpose()?;
+    let observed = published.as_ref().filter(|snapshot| {
+        snapshot
             .messages
             .get(id)
-            .is_some_and(|published| published.same_message(message)),
-        None => false,
-    };
-    let mut text = if observed {
-        format!("收件机器已上报消息 {id}，会话是否读到仍需对方确认")
+            .is_some_and(|published| published.same_message(message))
+    });
+    let deliveries = observed
+        .and_then(|state| state.entries("deliveries", &message.to_machine))
+        .and_then(|entries| entries.get(id))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut text = if observed.is_some() {
+        format!("收件机器已上报消息 {id}")
     } else {
         format!("尚未从收件机器的记录确认消息 {id}")
     };
+    for entry in &deliveries {
+        text.push_str(&format!("\n{}", delivery::describe(&entry["outcome"])));
+    }
     if let Some(error) = &sync_error {
         text.push_str(&format!("，当前结果可能不是最新的：{error}"));
     }
     cli.global.say(
         json!({
             "ok":true,"id":id,"to_machine":message.to_machine,"to_session":message.target_session(),
-            "status":if observed {"machine_received"} else {"unconfirmed"},
-            "target_fact":oid,"fresh":sync_error.is_none(),"sync_error":sync_error
+            "deliveries":deliveries,"status":if observed.is_some() {"machine_received"} else {"unconfirmed"},
+            "target_fact":oid,"fresh":refresh && sync_error.is_none(),"sync_error":sync_error
         }),
         text,
     );
     Ok(())
 }
 
-fn inbox(cli: &Cli, git: &Git, agent: Option<&str>) -> Result<()> {
+fn inbox(cli: &Cli, git: &Git, agent: Option<&str>, refresh: bool) -> Result<()> {
     let start = cli.global.start()?;
     let local_machine = machine_id(&start)?;
-    let sync_error = sync_once(&start).err();
+    let sync_error = refresh.then(|| sync_once(&start).err()).flatten();
     let env_agent = std::env::var("AIGIT_AGENT").ok();
     let current_agent = agent.or(env_agent.as_deref());
     let state: MessageState = store::read(git)?;
     let messages = state.inbox(&local_machine, current_agent);
-    let deliveries = delivery::deliver(git, &start, &messages, current_agent)?;
-    let report = json!({"ok":true,"messages":messages,"deliveries":deliveries,"fresh":sync_error.is_none(),"sync_error":sync_error.clone()});
+    let deliveries = if refresh {
+        delivery::deliver(git, &start, &messages, current_agent)?
+    } else {
+        delivery::cached(git, &state, &messages, current_agent)?
+    };
+    let report = json!({"ok":true,"messages":messages,"deliveries":deliveries,"fresh":refresh && sync_error.is_none(),"sync_error":sync_error.clone()});
     let mut text = format!("收件箱有 {} 条消息", messages.len());
     if let Some(error) = sync_error {
         text.push_str(&format!("，当前结果可能不是最新的：{error}"));
@@ -340,11 +389,16 @@ fn sessions(
     machine: Option<&str>,
     agent: Option<&str>,
     search: Option<&str>,
+    refresh: bool,
 ) -> Result<()> {
     let start = cli.global.start()?;
     let local_machine = machine_id(&start)?;
-    let history_errors = sessions::refresh(git, &start, &local_machine)?;
-    let sync_error = sync_once(&start).err();
+    let history_errors = if refresh {
+        sessions::refresh(git, &start, &local_machine)?
+    } else {
+        Vec::new()
+    };
+    let sync_error = refresh.then(|| sync_once(&start).err()).flatten();
     let state = sessions::directory(git)?;
     let machine = match machine.map(str::trim) {
         Some(name) => {
@@ -392,7 +446,7 @@ fn sessions(
         "sessions": &entries,
         "default_agents": &state.default_agents,
         "capabilities": &state.capabilities,
-        "fresh": sync_error.is_none(),
+        "fresh": refresh && sync_error.is_none(),
         "sync_error": sync_error.clone(),
         "history_errors": &history_errors,
         "extension_errors": &state.errors,

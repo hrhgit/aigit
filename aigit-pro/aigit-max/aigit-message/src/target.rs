@@ -6,12 +6,6 @@ use aigit_plugin_kit::{Error, Result, aigit, err, git::Git};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Machine {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub machine: String,
     pub to_agent: String,
@@ -98,25 +92,11 @@ pub fn find_machine(start: &Path, destination: &str) -> Result<Option<String>> {
     if is_machine_id(destination) {
         return Ok(Some(destination.to_owned()));
     }
-    let machines = machine_list(start)?;
-    let named: Vec<_> = machines
-        .iter()
-        .filter(|machine| machine.name == destination)
-        .collect();
-    if named.len() > 1 {
-        return Err(Error::new(
-            "ambiguous_target",
-            format!(
-                "机器名 {destination} 对应多个机器：{}；请改用完整机器号",
-                named
-                    .iter()
-                    .map(|machine| format!("{} ({})", machine.name, machine.id))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ),
-        ));
+    match aigit_plugin_kit::machines::resolve(&machine_entries(start)?, destination) {
+        Ok(entry) => Ok(entry["machine"].as_str().map(str::to_owned)),
+        Err(error) if error.code == "target_not_found" => Ok(None),
+        Err(error) => Err(error),
     }
-    Ok(named.first().map(|machine| machine.id.clone()))
 }
 
 pub fn unknown_machine(destination: &str) -> Error {
@@ -165,20 +145,6 @@ pub fn message_oid(start: &Path, id: &str) -> Result<Option<String>> {
         ));
     }
     Ok(oid.map(str::to_owned))
-}
-
-fn machine_list(start: &Path) -> Result<Vec<Machine>> {
-    let machines = machine_entries(start)?
-        .iter()
-        .filter_map(|entry| {
-            Some(Machine {
-                id: entry["machine"].as_str()?.to_owned(),
-                name: entry["name"].as_str()?.trim().to_owned(),
-            })
-        })
-        .filter(|machine| !machine.id.is_empty() && !machine.name.is_empty())
-        .collect();
-    Ok(machines)
 }
 
 fn default_mismatch() -> Error {

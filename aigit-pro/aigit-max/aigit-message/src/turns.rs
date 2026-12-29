@@ -1,23 +1,23 @@
 //! Read reported requests and project local request history onto the shared format.
 
 use crate::sessions;
-use aigit_max_kit::AgentTurn;
-use aigit_plugin_kit::{Error, Global, Result, aigit, center::Stream, git::Git};
+use aigit_max_kit::SharedTurn;
+use aigit_plugin_kit::{Global, Result, aigit, git::Git};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, ffi::OsStr, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
 const DAYS: i64 = 7;
 const LIMIT: usize = 500;
 
-pub fn recent(start: &Path, now: i64) -> Option<Vec<AgentTurn>> {
+pub fn recent(start: &Path, now: i64) -> Option<Vec<SharedTurn>> {
     let since = (now - DAYS * 24 * 60 * 60).max(0).to_string();
     let (success, reply) = aigit::json(start, &["agent", "turns", "--since", &since, "--json"])?;
     if !success || reply["ok"] != true {
         return None;
     }
-    let mut turns = serde_json::from_value::<Vec<AgentTurn>>(reply["turns"].clone()).ok()?;
-    turns.sort_by_key(|turn| turn.start);
+    let mut turns = serde_json::from_value::<Vec<SharedTurn>>(reply["turns"].clone()).ok()?;
+    turns.sort_by_key(|turn| turn.turn.start);
     if turns.len() > LIMIT {
         turns.drain(..turns.len() - LIMIT);
     }
@@ -29,18 +29,14 @@ struct Machine<'a> {
     machine: &'a str,
     local: bool,
     turns_at: Option<i64>,
-    turns: Option<&'a [AgentTurn]>,
+    turns: Option<&'a [SharedTurn]>,
     sessions_at: Option<i64>,
     sessions: Option<Vec<Value>>,
 }
 
 pub fn command(global: &Global, git: &Git, start: &Path) -> Result<()> {
-    let info = Stream::open_with(start, None, &[("AIGIT_NO_RUNNER", OsStr::new("1"))])?
-        .ask(&json!({"op":"main","on_disk":true}))?;
-    let local = info["machine"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Error::new("aigit", "中心未返回机器号"))?;
+    let local_id = crate::machine_id(start)?;
+    let local = local_id.as_str();
     let state = sessions::directory(git)?;
     let machines: BTreeSet<_> = state
         .sessions
