@@ -1,6 +1,8 @@
-mod changes;
+pub(crate) mod changes;
 mod owners;
-mod turns;
+mod trunk;
+pub use trunk::{LandingState, TrunkState};
+pub(crate) mod turns;
 
 use crate::card::{Card, Cards, Plan};
 use crate::delivery::Delivery;
@@ -13,126 +15,7 @@ use aigit_plugin_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    path::Path,
-    rc::Rc,
-};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LandingState {
-    Live,
-    Missing,
-    Reverted,
-    Parked,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub struct TrunkState {
-    main: Option<String>,
-    reverted: HashSet<String>,
-    parked: HashSet<String>,
-}
-
-impl TrunkState {
-    pub fn read(git: &Git) -> Result<Self> {
-        let Some(main) = git.commit(git::MAIN_REF)? else {
-            return Ok(Self::default());
-        };
-        Self::at(git, &main)
-    }
-
-    fn at(git: &Git, main: &str) -> Result<Self> {
-        if let Some(state) = changes::cached::<Self>(git, "trunk")
-            && state.main.as_deref() == Some(main)
-        {
-            return Ok(state);
-        }
-        let out = git.checked(&[
-            "log",
-            "--topo-order",
-            "--reverse",
-            "-z",
-            "--format=%B",
-            "--extended-regexp",
-            "--grep=^Aigit-(Park|Unpark|Revert): ",
-            main,
-        ])?;
-        let mut reverted = HashSet::new();
-        let mut active_parks: HashMap<String, Vec<String>> = HashMap::new();
-        for msg in out.records() {
-            for oid in git::trailers(&msg, "Aigit-Revert") {
-                reverted.insert(oid);
-            }
-            if let Some(id) = git::trailers(&msg, "Aigit-Park").pop() {
-                let oids = git::trailers(&msg, "Aigit-Parked");
-                if !oids.is_empty() {
-                    active_parks.insert(id, oids);
-                }
-            }
-            if let Some(id) = git::trailers(&msg, "Aigit-Unpark").pop() {
-                active_parks.remove(&id);
-            }
-        }
-        let parked = active_parks.into_values().flatten().collect();
-        let state = Self {
-            main: Some(main.to_owned()),
-            reverted,
-            parked,
-        };
-        changes::save(git, "trunk", &state);
-        Ok(state)
-    }
-
-    pub fn is_parked(&self, commit: &str) -> bool {
-        self.parked.contains(commit)
-    }
-
-    pub fn status(&self, git: &Git, commit: &str) -> Result<LandingState> {
-        let Some(main) = self.main.as_deref() else {
-            return Ok(LandingState::Missing);
-        };
-        if !git.is_reachable_ancestor(commit, main)? {
-            return Ok(LandingState::Missing);
-        }
-        if self.reverted.contains(commit) {
-            return Ok(LandingState::Reverted);
-        }
-        if self.parked.contains(commit) {
-            return Ok(LandingState::Parked);
-        }
-        Ok(LandingState::Live)
-    }
-
-    /// 换机后原始落地仍是交付记录。只有主干上同一版本的新落地才能替代它。
-    pub fn has_relanding(&self, git: &Git, version: &str) -> Result<bool> {
-        let Some(main) = self.main.as_deref() else {
-            return Ok(false);
-        };
-        let pattern = format!("Aigit-Version: {version}");
-        let out = git.checked(&[
-            "log",
-            "-z",
-            "--format=%H%n%B",
-            "--fixed-strings",
-            "--grep",
-            &pattern,
-            main,
-        ])?;
-        Ok(out.records().iter().any(|entry| {
-            entry.split_once('\n').is_some_and(|(oid, message)| {
-                !self.reverted.contains(oid)
-                    && !self.parked.contains(oid)
-                    && !git::trailers(message, "Aigit-Change").is_empty()
-                    && git::trailers(message, "Aigit-Version").as_slice() == [version]
-                    && ["Aigit-Revert", "Aigit-Rollback", "Aigit-Rollback-Upto"]
-                        .into_iter()
-                        .all(|key| git::trailers(message, key).is_empty())
-            })
-        }))
-    }
-}
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc};
 
 enum Scope {
     Full,
@@ -176,6 +59,8 @@ pub struct History {
     pub turns: Vec<Turn>,
     pub available: bool,
     pub revision: String,
+    pub sources: std::collections::BTreeMap<String, String>,
+    pub probe: RefCell<Option<changes::Probe>>,
     by_session: HashMap<String, Vec<usize>>,
     by_dir: HashMap<String, Vec<usize>>,
     snapshot: RefCell<Option<Rc<changes::Snapshot>>>,

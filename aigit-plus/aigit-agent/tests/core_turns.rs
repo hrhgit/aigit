@@ -354,6 +354,10 @@ fn delta_only_replaces_changed_sessions_and_removes_missing_logs() {
     let same = delta(&first["sources"]);
     assert_eq!(same["revision"], first["revision"]);
     assert_eq!(same["updates"], json!({}));
+    let cache = scene.data().join("agent/turn-activity");
+    assert!(cache.is_file());
+    fs::write(&cache, b"truncated").unwrap();
+    assert_eq!(delta(&first["sources"]), same);
     let mut state = scene.state("a");
     state["session"]["last_hook"] = json!(now() + 60);
     fs::write(scene.state_file("a"), state.to_string()).unwrap();
@@ -387,6 +391,18 @@ fn since_filters_each_request_and_skips_old_log_files() {
     let recent = turns(&scene, &["--since", "21"]);
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0]["start"], 30);
+    let selected = turns(
+        &scene,
+        &[
+            "--agent",
+            "claude/session-1",
+            "--last",
+            "1",
+            "--since",
+            "21",
+        ],
+    );
+    assert_eq!(selected, recent);
     fs::File::options()
         .write(true)
         .open(path)

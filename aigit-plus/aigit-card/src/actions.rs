@@ -122,6 +122,7 @@ pub fn details(
             // 只发布请求，下一轮同步提供答复。发布时在锁内重读，避免覆盖期间发生的写入。
             let mut fresh = Cards::load(&root)?;
             facts::load(&root, &mut fresh)?;
+            history.invalidate_changes();
             history.collect(git, work, &mut fresh)?;
             facts::publish(git, &fresh, history)?;
             row["details_pending"] = json!(true);
@@ -203,15 +204,8 @@ pub fn route(
         return err("closed", "任务卡已关闭");
     }
     let root = git.data_dir.join("card");
-    if let Operation::Move { on } = &operation {
-        if worker.plan.to.is_none() {
-            return err("not_dispatched", "只能移交派工卡");
-        }
-        if remote == Some(on)
-            || (remote.is_none() && on == &center::request(work, &json!({"op":"main"}))?["machine"])
-        {
-            return err("same_machine", "已经在这台机器上");
-        }
+    if matches!(operation, Operation::Move { .. }) && worker.plan.to.is_none() {
+        return err("not_dispatched", "只能移交派工卡");
     }
     let local = remote.is_none();
     let me = if local {
@@ -225,6 +219,11 @@ pub fn route(
         None
     };
     let machine = remote.or(me.as_ref()).unwrap();
+    if let Operation::Move { on } = &operation
+        && machine == on
+    {
+        return err("same_machine", "已经在这台机器上");
+    }
     let key = relay::queue(&root, worker, machine, operation)?;
     let mut reply = json!({"ok":true,"card":card.public(),"machine":machine,"request":key});
     let mut refreshed = Cards::load(&root)?;

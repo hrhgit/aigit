@@ -1,5 +1,9 @@
 use super::{Attribution, Card, Cards, History};
-use std::collections::HashMap;
+use aigit_plugin_kit::{Result, git::Git};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 /// Index only stored local cards. Automatic cards created while walking versions
 /// must never compete with the stored cards for subsequent versions.
@@ -111,5 +115,40 @@ fn unique(mut candidates: impl Iterator<Item = usize>) -> Attribution {
         (Some(index), None) => Attribution::Card(index),
         (None, _) => Attribution::Unclaimed,
         _ => Attribution::Ambiguous,
+    }
+}
+
+impl History {
+    /// 说明一批提交的来源只要认领它们的版本，省去核对交付、待办和其他落地。
+    pub fn origins(
+        &self,
+        git: &Git,
+        dir: &Path,
+        cards: &mut Cards,
+        commits: &[String],
+    ) -> Result<()> {
+        let wanted: HashSet<_> = commits.iter().map(String::as_str).collect();
+        let owners = Owners::new(cards, self);
+        let snapshot = self.snapshot(git, dir)?;
+        for change in &snapshot.changes {
+            let path = change
+                .dir
+                .as_ref()
+                .and_then(|d| d.path.as_deref())
+                .unwrap_or("");
+            for landing in change
+                .landings
+                .iter()
+                .filter(|l| wanted.contains(l.main_commit.as_str()))
+            {
+                if let Some(version) = change.versions.iter().find(|v| v.commit == landing.version)
+                    && let Attribution::Card(index) =
+                        owners.attribute(cards, version.who.agent.as_deref(), path, version.created)
+                {
+                    cards.items[index].landed.push(landing.main_commit.clone());
+                }
+            }
+        }
+        Ok(())
     }
 }

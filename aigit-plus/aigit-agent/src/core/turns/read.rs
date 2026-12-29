@@ -1,4 +1,4 @@
-use super::{Row, json_log, root, store};
+use super::{Row, activity::last_hooks, json_log, root, store};
 use crate::contract::TurnOutcome;
 use aigit_plugin_kit::aigit::identity::host_agent;
 use aigit_plugin_kit::{hash::sha256_hex, platform};
@@ -104,12 +104,7 @@ pub(crate) fn command(cwd: &Path, args: &[String]) -> Value {
 fn logs(data: &Path, agent: Option<&str>) -> io::Result<Vec<PathBuf>> {
     let root = root(data);
     if let Some(agent) = agent {
-        let path = root.join(store::key(agent));
-        return Ok(if path.try_exists()? {
-            vec![path]
-        } else {
-            Vec::new()
-        });
+        return Ok(vec![root.join(store::key(agent))]);
     }
     let files = match fs::read_dir(root) {
         Ok(files) => files,
@@ -119,42 +114,12 @@ fn logs(data: &Path, agent: Option<&str>) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in files {
         let entry = entry?;
-        if entry.metadata()?.is_file() {
+        if entry.file_type()?.is_file() {
             paths.push(entry.path());
         }
     }
     paths.sort();
     Ok(paths)
-}
-
-// Use the log name to invalidate just that file, but the full identity when
-// assigning activity to a turn. Directory-scoped reads only need its state.
-type Hooks = BTreeMap<String, BTreeMap<String, u64>>;
-fn last_hooks(data: &Path, dir: Option<&str>) -> Hooks {
-    let mut hooks = Hooks::new();
-    let mut visit = |state| {
-        if let Ok(store::ReadResult::Ok(state)) = state {
-            for root in state.session.roots() {
-                if let (Some(host), Some(id)) = (&root.host, &root.id) {
-                    let identity = format!("{host}/{id}");
-                    let last = hooks
-                        .entry(store::key(&identity))
-                        .or_default()
-                        .entry(identity)
-                        .or_default();
-                    *last = (*last).max(root.last_hook);
-                }
-            }
-        }
-    };
-    if let Some(dir) = dir {
-        visit(store::read(data, dir));
-    } else {
-        for entry in store::scan_all(data) {
-            visit(entry.result);
-        }
-    }
-    hooks
 }
 
 // The cursor includes the selection and the latest activity per session. An
@@ -174,7 +139,11 @@ fn read(data: &Path, query: &Query<'_>) -> io::Result<Value> {
     let mut sources = BTreeMap::new();
     let mut pending = Vec::new();
     for path in logs {
-        let meta = fs::metadata(&path)?;
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         let modified = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
@@ -292,21 +261,36 @@ fn read_session(path: &Path, query: &Query<'_>, turns: &mut Vec<Turn>) -> io::Re
             }
         }
     };
-    if let Some(mut left) = query
-        .last
-        .filter(|_| query.since == 0 && query.agent.is_some())
-    {
+    if let Some(mut left) = query.last.filter(|_| query.agent.is_some()) {
         let mut rows = Vec::new();
+        // Walking backwards, a later start or a close bounds the request before
+        // it. Only the final End before that boundary determines the outcome.
+        let mut boundary = None;
+        let mut end = None;
         json_log::backwards(path, |row| {
-            if let Row::Start {
-                agent,
-                session,
-                dir,
-                ..
-            } = &row
-                && query.matches(agent, session, dir)
-            {
-                left -= 1;
+            match &row {
+                Row::Start {
+                    agent,
+                    session,
+                    dir,
+                    at,
+                    ..
+                } => {
+                    if end.or(boundary).is_none_or(|at| at >= query.since)
+                        && query.matches(agent, session, dir)
+                    {
+                        left -= 1;
+                    }
+                    boundary = Some(*at);
+                    end = None;
+                }
+                Row::Closed { at } => {
+                    boundary = Some(*at);
+                    end = None;
+                }
+                Row::End { at, .. } => {
+                    end.get_or_insert(*at);
+                }
             }
             rows.push(row);
             left > 0

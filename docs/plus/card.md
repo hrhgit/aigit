@@ -26,7 +26,7 @@ aigit card install / uninstall / status [--all-machines]
 
 新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
 
-`aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录和中心事件位置都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。有变化时返回完整列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
+`aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录、主干和有关改动都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。仅有排队等无关事件时推进查询位置。有变化时返回所选列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
 写了 `--to` 就是派给别的 agent 做，见[派出去的卡](#派出去的卡)。
 

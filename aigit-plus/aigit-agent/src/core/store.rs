@@ -360,9 +360,7 @@ pub(super) fn format_label(format: Option<u64>) -> String {
     format.map_or_else(|| "未知（格式号缺失或无效）".into(), |n| n.to_string())
 }
 
-/// Scan every `<hash>.json` state file under `<data>/agent/dirs/` using the
-/// single [`read_path`] reader.
-pub fn scan_all(data: &Path) -> Vec<ScannedEntry> {
+pub(super) fn state_files(data: &Path) -> Vec<(String, PathBuf)> {
     let dirs = home(data).join("dirs");
     let Ok(entries) = fs::read_dir(&dirs) else {
         return Vec::new();
@@ -373,6 +371,15 @@ pub fn scan_all(data: &Path) -> Vec<ScannedEntry> {
         let Some(key) = state_json_key(&path) else {
             continue;
         };
+        out.push((key, path));
+    }
+    out
+}
+
+/// Scan every directory state with the single read_path reader.
+pub fn scan_all(data: &Path) -> Vec<ScannedEntry> {
+    let mut out = Vec::new();
+    for (key, path) in state_files(data) {
         let result = read_path(&path, None);
         if matches!(result, Ok(ReadResult::Missing)) {
             continue;

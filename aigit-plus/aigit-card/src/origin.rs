@@ -19,7 +19,9 @@ pub fn run(git: &Git, root: &Path, work: &Path) -> Result<()> {
     }
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
-    History::read(git, work).collect_landings(git, work, &mut cards)?;
+    if !request.commits.is_empty() && cards.items.iter().any(|c| !c.auto && c.machine.is_none()) {
+        History::read(git, work).origins(git, work, &mut cards, &request.commits)?;
+    }
     let mut by_commit = HashMap::new();
     // 自动卡的目标只是当时的原话，留给提交标题。与原查询一样优先取排在前面的卡。
     for card in cards.items.iter().filter(|c| !c.auto) {

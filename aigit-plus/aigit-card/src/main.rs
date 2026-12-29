@@ -287,6 +287,23 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if matches!(action, Action::AgentOrigin) {
         return origin::run(&git, &root, work);
     }
+    if let Action::Ls {
+        all,
+        summary,
+        related: None,
+        if_revision,
+    } = &action
+    {
+        return listing::run(
+            global,
+            &git,
+            work,
+            &root,
+            *all,
+            *summary,
+            if_revision.as_deref(),
+        );
+    }
     let history = History::read(&git, work);
     let writing = matches!(
         action,
@@ -382,24 +399,6 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     {
         return Ok(());
     }
-    if let Action::Ls {
-        all,
-        summary,
-        related: None,
-        if_revision,
-    } = &action
-    {
-        return listing::run(
-            global,
-            &git,
-            work,
-            &mut cards,
-            &history,
-            *all,
-            *summary,
-            if_revision.as_deref(),
-        );
-    }
     let mut answer = json!({"ok":true,"errors":cards.errors,"turns_available":history.available});
     let mut lines = Vec::new();
     let created = matches!(action, Action::New { .. });
@@ -459,7 +458,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         if done {
             cards.finish_manual(&root, work, &history)?;
         }
-        cards.settle(&root)?;
+        cards.settle(&root, Some(&history))?;
         if ending {
             let card = &mut cards.items[index];
             if card.agent.is_none()
@@ -893,7 +892,17 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
                 card.save(root)?;
             }
         }
-        let history = History::read(git, work);
+        facts::load(root, &mut cards)?;
+        // 没有别的活跃任务时只需本卡标题，省去整次会话与版本查询。
+        let has_other = cards
+            .items
+            .iter()
+            .any(|card| card.fresh() && !card.owns(Some(&agent), &start.dir));
+        let history = if has_other {
+            History::read(git, work)
+        } else {
+            History::default()
+        };
         let mut turns = history
             .turns
             .iter()
@@ -906,13 +915,14 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
             latest
         };
         let since = previous.map_or(start.start, |t| t.start);
-        facts::load(root, &mut cards)?;
-        if cards.items.iter().any(|card| {
-            card.machine.is_none()
-                && card.fresh()
-                && card.start > since
-                && !card.owns(Some(&agent), &start.dir)
-        }) {
+        if has_other
+            && cards.items.iter().any(|card| {
+                card.machine.is_none()
+                    && card.fresh()
+                    && card.start > since
+                    && !card.owns(Some(&agent), &start.dir)
+            })
+        {
             history.changes(git, work, &mut cards, Some((index, since)))?;
         }
         related::opening(&cards, index, since)

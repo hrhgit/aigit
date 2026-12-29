@@ -299,7 +299,12 @@ fn all_cards_revision_tracks_turns_card_text_and_recorded_versions() {
     };
     let first = list(None);
     let revision = first["revision"].as_str().unwrap();
+    // 相同版本应从文件标记和开放改动确认，连本地完整索引也不重读重建。
+    let index = lab.repo.data_dir().join("card/cache/changes");
+    assert!(index.is_file());
+    fs::remove_file(&index).unwrap();
     let same = list(Some(revision));
+    assert!(!index.exists(), "未变的列表重建了整个改动索引");
     assert_eq!(same["unchanged"], true, "{same}");
     assert!(same.get("cards").is_none(), "{same}");
 
@@ -323,6 +328,7 @@ fn all_cards_revision_tracks_turns_card_text_and_recorded_versions() {
         expected.as_object_mut().unwrap().remove(key);
     }
     assert_eq!(summary["cards"][0], expected);
+    assert!(index.is_file(), "有变化时应能按需重建缺失索引");
 
     lab.card("codex/a", &["edit", id, "--goal", "甲更新"]);
     let edited = list(with_reply["revision"].as_str());

@@ -192,6 +192,7 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
         let (dropped, relay_changed) = crate::relay::receive(git, work, root, &mut cards, me, &h)?;
         dirty |= relay_changed;
         if relay_changed && adopt(git, root, &mut cards, me)? {
+            h.invalidate_changes();
             h.collect(git, work, &mut cards)?;
         }
         history = Some(h);
@@ -201,7 +202,7 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
         vec![]
     };
     dirty |= follow(root, &mut cards)?;
-    dirty |= cards.settle(root)?;
+    dirty |= cards.settle(root, history.as_ref())?;
     if dirty {
         let h = match history {
             Some(h) => h,

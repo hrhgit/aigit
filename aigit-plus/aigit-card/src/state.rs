@@ -43,7 +43,7 @@ pub enum Close {
 }
 
 impl Card {
-    fn awaiting_landing(&self) -> bool {
+    pub(crate) fn awaiting_landing(&self) -> bool {
         self.machine.is_none() && self.plan.to.is_none() && self.active() && self.result.is_some()
     }
     pub fn active(&self) -> bool {
@@ -203,10 +203,11 @@ impl Cards {
                 &loaded
             };
             let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+            history.invalidate_changes();
             let mut working = Self::load(root)?;
             crate::facts::load(root, &mut working)?;
             working.finish_manual(root, work, history)?;
-            working.settle(root)?;
+            working.settle(root, Some(history))?;
             cards = Self::load(root)?;
         }
         Ok(cards)
@@ -405,10 +406,10 @@ impl Cards {
         work: &Path,
         history: Option<&History>,
     ) -> Result<bool> {
-        if let Some(git) = Self::git_from_root(root) {
-            self.prepare_prerequisites(&git, work, history)?;
-        }
         let git = Self::git_from_root(root);
+        if let Some(git) = &git {
+            self.prepare_prerequisites(git, work, history)?;
+        }
         for card in &self.items {
             if card.machine.is_some() || card.plan.on.is_some() || !card.waiting() {
                 continue;
@@ -437,7 +438,7 @@ impl Cards {
     }
 
     /// 在写卡和收卡的写锁内更新。派出去的卡由 start 认领，自己做的卡直接恢复。
-    pub fn settle(&mut self, root: &Path) -> Result<bool> {
+    pub fn settle(&mut self, root: &Path, history: Option<&History>) -> Result<bool> {
         if !self
             .items
             .iter()
@@ -447,7 +448,7 @@ impl Cards {
         }
         let git = Self::git_from_root(root);
         if let Some(git) = git.as_ref() {
-            self.prepare_prerequisites(git, &git.common_dir, None)?;
+            self.prepare_prerequisites(git, &git.common_dir, history)?;
         }
         let mut changed = false;
         for i in 0..self.items.len() {

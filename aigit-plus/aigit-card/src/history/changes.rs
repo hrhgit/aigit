@@ -6,7 +6,7 @@ use aigit_plugin_kit::{Result, center::Stream, fsutil, git::Git, hash::sha256_he
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     rc::Rc,
@@ -22,12 +22,12 @@ const EVENTS: &[&str] = &[
     "main_advanced",
 ];
 
-pub(super) fn cached<T: DeserializeOwned>(git: &Git, name: &str) -> Option<T> {
+pub(crate) fn cached<T: DeserializeOwned>(git: &Git, name: &str) -> Option<T> {
     let bytes = fs::read(git.data_dir.join("card/cache").join(name)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(super) fn save(git: &Git, name: &str, data: &impl Serialize) {
+pub(crate) fn save(git: &Git, name: &str, data: &impl Serialize) {
     let root = git.data_dir.join("card/cache");
     if let Ok(bytes) = serde_json::to_vec(data)
         && fs::create_dir_all(&root).is_ok()
@@ -40,7 +40,58 @@ pub(super) fn save(git: &Git, name: &str, data: &impl Serialize) {
 pub(super) struct Snapshot {
     pub(super) main: Option<String>,
     pub(super) last_event: i64,
+    // 排队、提醒等无关事件只推进读取位置，不能让网页把所有卡再取一次。
+    #[serde(default)]
+    relevant_event: Option<i64>,
     pub(super) changes: Vec<Change>,
+}
+
+pub(crate) struct Probe {
+    since: i64,
+    head: Value,
+    stream: Stream,
+}
+
+fn request(since: i64) -> Value {
+    json!({"op":"changes", "open":true, "with":["dir"], "events":{"since":since, "kinds":EVENTS}})
+}
+
+fn open_paths(head: &Value) -> Result<BTreeMap<String, Option<Directory>>> {
+    let mut paths = BTreeMap::new();
+    for row in head["changes"]
+        .as_array()
+        .ok_or_else(|| aigit_plugin_kit::Error::new("protocol", "中心未返回开放改动"))?
+    {
+        paths.insert(
+            serde_json::from_value(row["id"].clone())?,
+            serde_json::from_value(row["dir"].clone())?,
+        );
+    }
+    Ok(paths)
+}
+
+impl Probe {
+    pub fn read(dir: &Path, since: i64) -> Result<Self> {
+        let mut stream = Stream::open(dir)?;
+        let head = stream.ask(&request(since))?;
+        Ok(Self {
+            since,
+            head,
+            stream,
+        })
+    }
+
+    pub fn unchanged_through(&self, revision: &str) -> Result<Option<i64>> {
+        let end = serde_json::from_value::<i64>(self.head["last_event"].clone())?;
+        if end < self.since
+            || (end > self.since && (self.head["next"] != end || self.head["events"] != json!([])))
+        {
+            return Ok(None);
+        }
+        let paths = open_paths(&self.head)?;
+        let digest = sha256_hex(&serde_json::to_vec(&(&self.head["main"], paths))?);
+        Ok((digest == revision).then_some(end))
+    }
 }
 
 impl History {
@@ -48,31 +99,44 @@ impl History {
         if let Some(snapshot) = self.snapshot.borrow().as_ref() {
             return Ok(Rc::clone(snapshot));
         }
-        let mut stream = Stream::open(dir)?;
-        let snapshot = Snapshot::read(git, |req| stream.ask(&req))?;
+        let snapshot = if let Some(mut probe) = self.probe.take() {
+            Snapshot::read(git, |req| {
+                if req["open"] == true
+                    && req["events"]["since"] == probe.since
+                    && !probe.head.is_null()
+                {
+                    return Ok(probe.head.take());
+                }
+                probe.stream.ask(&req)
+            })?
+        } else {
+            let mut stream = Stream::open(dir)?;
+            Snapshot::read(git, |req| stream.ask(&req))?
+        };
         let snapshot = Rc::new(snapshot);
         self.snapshot.replace(Some(Rc::clone(&snapshot)));
         Ok(snapshot)
     }
 
-    pub fn changes_revision(&self, git: &Git, dir: &Path) -> Result<String> {
+    pub fn changes_revision(&self, git: &Git, dir: &Path) -> Result<(i64, i64, String)> {
         let snapshot = self.snapshot(git, dir)?;
         let open = snapshot
             .changes
             .iter()
             .filter(|c| c.state == "open")
             .map(|c| (&c.id, &c.dir))
-            .collect::<Vec<_>>();
-        Ok(sha256_hex(&serde_json::to_vec(&(
-            &snapshot.main,
+            .collect::<BTreeMap<_, _>>();
+        Ok((
             snapshot.last_event,
-            open,
-        ))?))
+            snapshot.relevant_event.unwrap_or(snapshot.last_event),
+            sha256_hex(&serde_json::to_vec(&(&snapshot.main, open))?),
+        ))
     }
 
     /// A record check or a write can itself publish a new version.
     pub fn invalidate_changes(&self) {
         self.snapshot.take();
+        self.probe.take();
     }
 }
 
@@ -96,20 +160,13 @@ impl Snapshot {
     }
 
     fn update(&mut self, ask: &mut impl FnMut(Value) -> Result<Value>) -> Result<Option<bool>> {
-        let mut head = ask(json!({"op":"changes", "open":true, "with":["dir"],
-            "events":{"since":self.last_event, "kinds":EVENTS}}))?;
+        let mut head = ask(request(self.last_event))?;
         let end = serde_json::from_value::<i64>(head["last_event"].take())?;
         let main: Option<String> = serde_json::from_value(head["main"].take())?;
         if end < self.last_event {
             return Ok(None);
         }
-        let mut paths: HashMap<String, Option<Directory>> = HashMap::new();
-        for mut row in serde_json::from_value::<Vec<Value>>(head["changes"].take())? {
-            paths.insert(
-                serde_json::from_value(row["id"].take())?,
-                serde_json::from_value(row["dir"].take())?,
-            );
-        }
+        let mut paths = open_paths(&head)?;
         let mut ids = BTreeSet::new();
         let mut changed = false;
         for change in self.changes.iter_mut().filter(|c| c.state == "open") {
@@ -124,8 +181,10 @@ impl Snapshot {
         }
         ids.extend(paths.into_keys());
         let mut cursor = self.last_event;
+        let mut relevant = self.relevant_event.unwrap_or(cursor);
         while cursor < end {
             for event in serde_json::from_value::<Vec<Value>>(head["events"].take())? {
+                relevant = event["seq"].as_i64().unwrap_or(end);
                 if event["kind"] == "main_advanced" {
                     if event["data"]["rewritten"] == true
                         || event["data"]["from"] != json!(self.main)
@@ -150,6 +209,7 @@ impl Snapshot {
             return Ok(None);
         }
         self.last_event = end;
+        self.relevant_event = Some(relevant);
         if ids.is_empty() {
             return Ok(Some(changed));
         }
@@ -207,6 +267,20 @@ mod tests {
             snapshot.changes[1].dir.as_ref().unwrap().path.as_deref(),
             Some("new")
         );
+    }
+
+    #[test]
+    fn queue_events_advance_the_cursor_without_expiring_card_data() {
+        let mut snapshot = snapshot();
+        let changed = snapshot
+            .update(&mut |_| {
+                Ok(json!({"main":"base","last_event":19,"next":19,
+            "events":[],"changes":[{"id":"active","dir":{"path":"old"}}]}))
+            })
+            .unwrap();
+        assert_eq!(changed, Some(false));
+        assert_eq!(snapshot.last_event, 19);
+        assert_eq!(snapshot.relevant_event, Some(12));
     }
 
     #[test]

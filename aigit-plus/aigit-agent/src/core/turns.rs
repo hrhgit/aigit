@@ -5,6 +5,7 @@ use crate::contract::{HookEvent, Moment, Reply, TurnOutcome};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod activity;
 mod read;
 pub(super) use read::{USAGE, command, text};
 

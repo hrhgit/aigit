@@ -50,7 +50,7 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
                 vec![]
             };
             assign::follow(root, &mut cards)?;
-            cards.settle(root)?;
+            cards.settle(root, Some(&history))?;
             let result = publish(git, &cards, &history)?;
             drop(lock);
             assign::notify(git, work, &cards, &dropped)?;
@@ -134,7 +134,9 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mail = relay::Outbox::read(&git.data_dir.join("card"))?.snapshot();
-    let mut snapshot = json!({"format":FORMAT,"cards":rows,"relay":mail});
+    let count = rows.len();
+    let mut snapshot = json!({"format":FORMAT,"relay":mail});
+    snapshot["cards"] = Value::Array(rows);
     let sequence_file = git.data_dir.join("card/published-revision");
     let reserved: u64 = match fs::read(&sequence_file) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -152,7 +154,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
             .unwrap_or_default();
         revision = revision.max(previous_revision);
         if previous_revision > 0 && previous_revision == revision && old == snapshot {
-            return Ok(json!({"oid":previous,"changed":false,"count":rows.len()}));
+            return Ok(json!({"oid":previous,"changed":false,"count":count}));
         }
     }
     let revision = revision
@@ -172,7 +174,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
         false,
     )?;
     git.update_ref(REF, &oid)?;
-    Ok(json!({"oid":oid,"changed":true,"count":rows.len()}))
+    Ok(json!({"oid":oid,"changed":true,"count":count}))
 }
 
 #[derive(Deserialize)]

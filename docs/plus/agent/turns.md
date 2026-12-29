@@ -47,9 +47,9 @@
 
 ## 怎么读
 
-`aigit agent turns [--since <Unix 秒>] [--agent <宿主/会话>] [--dir <目录>] [--last <条数>] [--json]`，按开始时间排序。`--agent` 指定会话，`--dir` 精确匹配记录中的工作目录，`--last` 只留过滤后最后几条。指定会话和条数且未设起始时间时，从文件尾部倒读到够数。`--since` 只给在那以后还没结束的请求，文件最后修改早于它的不打开。
+`aigit agent turns [--since <Unix 秒>] [--agent <宿主/会话>] [--dir <目录>] [--last <条数>] [--json]`，按开始时间排序。`--agent` 指定会话，`--dir` 精确匹配记录中的工作目录，`--last` 只留过滤后最后几条。指定会话和条数时，从文件尾部倒读到够数。`--since` 只给在那以后还没结束的请求，文件最后修改早于它的不打开。
 
-重复查询可以用 `--if-revision <上次的 revision>`。筛选条件、记录文件和会话活动时间都一致时返回 `unchanged: true`，省去 `turns`。
+重复查询可以用 `--if-revision <上次的 revision>`。按目录查只读该目录的活动状态。跨目录查按状态文件标记复用会话和最后活动时间，`agent/turn-activity` 删除后自动重建。筛选条件、记录文件和会话活动时间都一致时返回 `unchanged: true`，省去 `turns`。
 
 需要维护多会话历史的插件用 `--delta --json`，标准输入为上次回答的 `sources`，首次传 `{}`。回答里的 `sources` 列出本次范围内的全部记录文件标识和各自版本，`updates` 按标识给出有变化的会话记录，按组替换。已有标识若从 `sources` 消失，就删除这一组。`--delta` 与 `--last`、`--if-revision` 互斥。
 
