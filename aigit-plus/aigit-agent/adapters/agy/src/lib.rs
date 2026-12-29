@@ -17,8 +17,8 @@ use self::bg::{
     HOLD_SPEC, detect_background, determine_tool_ok, has_non_empty_error, parse_manage_task_update,
 };
 use aigit_host_kit::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Output, ReadRange, Reply, Tool, ToolHoldSpec,
-    TurnEnd, WakeCall, WakeOutcome, WakeWitness,
+    HookEvent, Host, HostCapabilities, Moment, Output, ReadRange, Reply, ShellAction, Tool,
+    ToolHoldSpec, TurnEnd, WakeCall, WakeOutcome, WakeWitness,
 };
 use aigit_host_kit::fields::{
     self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty,
@@ -150,9 +150,21 @@ impl Host for Agy {
         }
     }
 
+    fn shell_input<'a>(&self, event: &'a HookEvent) -> Option<(ShellAction, &'a str)> {
+        if event.tool.as_ref()?.name != "run_command" || cfg!(windows) {
+            return None;
+        }
+        let input = &event.raw["toolCall"]["args"];
+        if input["IsDaemon"] == true {
+            return None;
+        }
+        let command = input.get("CommandLine").or_else(|| input.get("command"))?;
+        fields::shell_input(event, input, command, ShellAction::Retry)
+    }
+
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
         match reply.non_empty() {
-            Reply::Nothing => None,
+            Reply::Nothing | Reply::Rewrite { .. } => None,
             Reply::Context { text } => Some(json!({
                 "injectSteps": [{"systemMessage": {"systemMessage": text}}]
             })),

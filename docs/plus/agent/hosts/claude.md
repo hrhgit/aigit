@@ -33,6 +33,7 @@
 - **未登记事件**：`SubagentStart`（按需读旁文件）、`PreCompact`/`PostCompact`（压缩后会
   发 `SessionStart(source: "compact")`）及其他无关事件均不登记。
 - **渲染格式**：
+  - `PreToolUse` 的 `Bash` 命中[直接测试和编译](README.md#直接测试和编译)时，`hookSpecificOutput.updatedInput` 复制原输入，只替换 `command`，保留描述和其他工具参数。需要支持独立 `updatedInput` 的 Claude Code。PowerShell 的语法不同，直接放行。
   - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure`
     带回 `Reply::Context` 时输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`；
     `PreToolUse` 拦下未读整文件覆写（`Reply::Deny`）时输出

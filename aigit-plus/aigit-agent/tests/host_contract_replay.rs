@@ -56,6 +56,7 @@ impl Host for ToggleDenyHost {
     fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
         match reply {
             Reply::Nothing => true,
+            Reply::Rewrite { .. } => false,
             Reply::Context { .. } => self.capabilities().can_context(&event.moment),
             Reply::Deny { .. } => self.can_deny && event.moment == Moment::BeforeTool,
             Reply::Continue { .. } => {

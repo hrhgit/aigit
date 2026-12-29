@@ -38,6 +38,72 @@ fn run(on_pass: &[&str], on_fail: Option<&str>) -> Option<Kinds> {
 }
 
 #[test]
+fn queue_preserves_shell_source_and_existing_scope() {
+    let checks = ["lake build".to_owned()];
+    for (prefix, body) in [
+        ("", "cargo test -p a -- --nocapture"),
+        ("  AIGIT_NO_LIB=1\t", "cargo nextest run -E 'test(foo | bar)'"),
+        ("RUSTFLAGS=\"-D warnings\" ", "cargo build --release"),
+        ("env FOO='two words' ", "cargo check --workspace"),
+        ("", "cargo clippy -- -D warnings"),
+        ("", "pytest -k 'a && b'"),
+        ("", "python -m pytest -q"),
+        ("", "python3 -m pytest 'tests/a b.py'"),
+        ("", "npm test -- --runInBand"),
+        ("", "npm run build -- --mode=dev"),
+        ("", "go test -run '^TestFoo$' ./..."),
+        ("", "lake build Foo"),
+        ("", "pnpm test foo\\ "),
+    ] {
+        let original = format!("{prefix}{body}");
+        let queued = queued_command(&original).unwrap();
+        assert_eq!(queued, format!("{prefix}aigit test exec -- {body}"));
+        assert_eq!(queued_command(&queued), None);
+        let check = analyze_lazy(&original, || &checks).unwrap();
+        assert_eq!(analyze_lazy(&queued, || &checks), Some(check));
+    }
+    assert!(analyze_lazy("aigit test exec -- lake build", || &[]).is_none());
+}
+
+#[test]
+fn queue_leaves_other_or_ambiguous_commands_alone() {
+    for command in [
+        "echo 'cargo test'",
+        "git status",
+        "cargo fmt",
+        "cargo nextest list",
+        "cargo test --help",
+        "npm test:unit",
+        "python app.py",
+        "go testdata",
+        "lake env cargo test",
+        "aigit test local",
+        "aigit-test exec -- cargo build",
+        "sh -c 'cargo test'",
+        "timeout 60 cargo check",
+        "time cargo test",
+        "cd sub && cargo test",
+        "cargo build && cargo test",
+        "cargo test; pwd",
+        "cargo test\nwhoami",
+        "cargo test | tail",
+        "cargo test > log",
+        "cargo test &",
+        "cargo test -- \"$(echo hi)\"",
+        "cargo check 'oops",
+        "pytest # comment",
+        "env -C sub go test",
+        "env -i cargo build",
+        "env VAR=$words cargo check",
+        "PATH=/other cargo test",
+        "TMPDIR=/tmp cargo test",
+        "AIGIT_TEST_PARENT_JOB=x cargo test",
+    ] {
+        assert_eq!(queued_command(command), None, "{command}");
+    }
+}
+
+#[test]
 fn check_scopes_respect_args_locations_and_exec() {
     let scopes = |cmd| analyze_lazy(cmd, || &[]).unwrap().scopes;
     let a = scopes("cargo test -p a");

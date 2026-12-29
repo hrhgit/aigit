@@ -15,8 +15,8 @@ pub use wake::wake;
 pub mod session_history;
 
 use aigit_host_kit::contract::{
-    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
-    WakeCall, WakeOutcome,
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, ShellAction, Tool, ToolHoldSpec,
+    TurnEnd, WakeCall, WakeOutcome,
 };
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use aigit_host_kit::files::read_json;
@@ -158,7 +158,22 @@ impl Host for Claude {
         }
     }
 
+    fn shell_input<'a>(&self, event: &'a HookEvent) -> Option<(ShellAction, &'a str)> {
+        if event.tool.as_ref()?.name != "Bash" {
+            return None;
+        }
+        let input = &event.raw["tool_input"];
+        fields::shell_input(event, input, &input["command"], ShellAction::Rewrite)
+    }
+
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
+        if let Reply::Rewrite { command } = reply {
+            let mut input = event.raw["tool_input"].clone();
+            input["command"] = Value::String(command.clone());
+            return Some(serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "updatedInput": input
+            }}));
+        }
         let failure = event.hook_name == "PostToolUseFailure";
         fields::hook_output(&event.moment, reply, failure)
     }

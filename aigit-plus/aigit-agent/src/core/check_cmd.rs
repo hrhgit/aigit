@@ -6,13 +6,17 @@
 //! grouping/substitutions, conditionals, heredocs, and unclosed quotes.
 
 /// Command-line prefixes that verify: build, test, type check.
-const CHECKS: &str = "
-    cargo test, cargo check, cargo build, cargo clippy, cargo nextest,
-    pytest, python -m pytest, python3 -m pytest, tox,
+const QUEUED_CHECKS: &str = "
+    cargo test, cargo check, cargo build, cargo clippy,
+    pytest, python -m pytest, python3 -m pytest,
     npm test, npm run test, npm run build, npm run typecheck, npm run check,
     yarn test, yarn build, pnpm test, pnpm build, bun test,
+    go test, go build, go vet";
+
+const CHECKS: &str = "
+    cargo nextest, tox,
     tsc, npx tsc, jest, npx jest, vitest, npx vitest,
-    go test, go build, go vet, make test, make check,
+    make test, make check,
     mvn test, mvn verify, gradle test, ./gradlew test, ./gradlew build,
     dotnet test, dotnet build, mypy, pyright, ctest";
 
@@ -21,7 +25,9 @@ const KEYWORDS: &[&str] = &[
     "select", "function", "[[", "]]", "{", "}",
 ];
 
+mod queue;
 mod scope;
+pub(super) use queue::queued_command;
 pub(super) use scope::{covers, is_local, is_public_check, local_scope};
 
 /// Target scopes proved by a passing check. If the whole command failed,
@@ -99,7 +105,11 @@ fn match_segment<'a>(
     if words.is_empty() || scope::public_check(words) {
         return None;
     }
-    if let Some(m) = match_prefix_list(words, CHECKS.split(',').map(str::trim)) {
+    let builtins = QUEUED_CHECKS
+        .split(',')
+        .chain(CHECKS.split(','))
+        .map(str::trim);
+    if let Some(m) = match_prefix_list(words, builtins) {
         return Some(m);
     }
     let cfg = *extra_slice.get_or_insert_with(|| extra_fn.take().map_or(&[], |f| f()));

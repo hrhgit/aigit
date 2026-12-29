@@ -7,6 +7,30 @@
 各家协议细节见分篇：[claude.md](claude.md)、[codex.md](codex.md)、
 [agy.md](agy.md)、[dsh/README.md](dsh/README.md)、[dsh/wake.md](dsh/wake.md)。
 
+## 直接测试和编译
+
+宿主在工具执行前把一条能确认的命令交给本机队列。例如 `RUSTFLAGS="-D warnings" cargo check -p api` 变成 `RUSTFLAGS="-D warnings" aigit test exec -- cargo check -p api`。命令仍在原目录执行，排队和执行结果由 [aigit-test](../../test.md) 提供。用 `aigit test jobs` 查看，`aigit test jobs --limit N` 调整本机本账号并发数，`0` 表示不限。
+
+| 宿主 | 接入工具 | 命中时 |
+|---|---|---|
+| Claude Code | `Bash` | 通过 `updatedInput` 改命令，权限判断交给宿主 |
+| Codex（非 Windows 原生） | `Bash`、`bash`、`exec_command`、`shell_command`、`shell`、`local_shell` 的字符串命令 | 拒绝，给一条可复制的重跑命令 |
+| agy（非 Windows 原生） | `run_command` | 拒绝，给重跑命令 |
+| dsh | `bash` | 拒绝，给重跑命令 |
+
+仓库已接入，`aigit test install` 的 `onEvent` 和 `status` 登记齐全，宿主环境能找到 `aigit` 和仓库选中的 `aigit-test` 时默认启用。用 `git config aigit-agent.testQueue false` 关闭这项引导，设回 `true` 恢复。`aigit-setup.test.enabled=false`、`aigit-test.mode=off`、缺登记或缺程序时放行。无需设置主干测试命令。
+
+识别以下命令开头，参数按原样保留。
+
+- `cargo test`、`cargo nextest run`、`cargo build`、`cargo check`、`cargo clippy`
+- `pytest`、`python -m pytest`、`python3 -m pytest`
+- `npm test`、`npm run test`、`npm run build`、`npm run typecheck`、`npm run check`、`yarn test`、`yarn build`、`pnpm test`、`pnpm build`、`bun test`
+- `go test`、`go build`、`go vet`、`lake build`
+
+允许前置环境赋值及 `env 名=值`。影响程序查找、仓库、队列或临时目录的赋值放行。已包装命令、带 `AIGIT_TEST_PARENT_JOB` 的子任务、显式后台、另指定工作目录、参数数组、帮助和版本选项、重定向、管道、命令替换、脚本和多条命令也放行。普通终端和未上报这些工具事件的宿主需主动使用 `aigit test exec -- <程序> <参数…>`。
+
+拒绝时不占用工作目录。实际执行沿用原来的检查范围、版本和结果判断。`aigit-agent.check` 只扩充检查识别，例如可以把 `lake build` 设成落地检查。排队本身不授予落地资格。
+
 ## 统一约定
 
 - **`Moment::SessionEnd`**：Claude Code、Codex、dsh 报告会话退出或释放；`agy` 无原生 hook。

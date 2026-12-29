@@ -47,6 +47,11 @@ pub(super) fn before_tool(
 ) -> Result<Reply, String> {
     let place = &call.place;
     let event = call.event;
+    let queued = if visitor {
+        None
+    } else {
+        super::test_queue::before(place, input.replies, tool)
+    };
     let needs_hold = tool.background != Some(false) || input.foreground_hold;
     let preview = !visitor && input.replies.context && tool.has_write_paths();
     let write_paths = if !visitor && event.subagent.is_none() {
@@ -60,7 +65,7 @@ pub(super) fn before_tool(
     } else {
         Vec::new()
     };
-    if !needs_hold && existing.is_empty() && !preview && !run_on_write {
+    if !needs_hold && existing.is_empty() && !preview && !run_on_write && queued.is_none() {
         return Ok(Reply::Nothing);
     }
     let at = now();
@@ -85,6 +90,11 @@ pub(super) fn before_tool(
     else {
         return Ok(Reply::Nothing);
     };
+    // Refused calls may never have an AfterTool. Only the accepted invocation
+    // gets a hold and a verification-start snapshot.
+    if let Some(reply @ Reply::Deny { .. }) = queued {
+        return Ok(reply);
+    }
     let agent = locked.state.session.actor(event);
     if !existing.is_empty() {
         locked.ensure_seen_loaded()?;
@@ -152,7 +162,7 @@ pub(super) fn before_tool(
         locked.save(false)?;
     }
     drop(locked);
-    let reply = context.reply(place);
+    let reply = queued.unwrap_or_else(|| context.reply(place));
     if run_on_write {
         let notes = super::turn_start::on_write(place, event, at, "before", &write_paths);
         if !notes.is_empty() && input.replies.context {

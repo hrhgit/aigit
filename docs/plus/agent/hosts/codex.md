@@ -38,6 +38,7 @@
 - **未登记事件**：`PreModelRequest`（仅观测，不登记以免白起子进程）、`PostModelRequest`、
   `PermissionRequest`、`PreCompact`/`PostCompact`、`SubagentStart` 及未知事件返回 `Ok(None)`。
 - **渲染格式**：
+  - `PreToolUse` 的字符串命令（含实际由 `exec_command` 上报的 `Bash`）命中[直接测试和编译](README.md#直接测试和编译)时，使用已接入的 `deny` 和 `permissionDecisionReason` 给出同目录重跑命令。当前接口没有已确认可用的命令改写回路。原生 Windows 默认 shell 语法、非 sh/bash/zsh 的显式 shell、命令数组及同时含 `cmd` 和 `command` 的输入无法可靠还原，放行。
   - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` 回 `Reply::Context`
     输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`；`PreToolUse`
     拦下未读整文件覆写（`Reply::Deny`）输出

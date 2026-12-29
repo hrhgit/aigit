@@ -72,6 +72,7 @@
   计入 `reads`，无标准头则按是否带范围参数判；其余读/列/搜索工具记入 `looks`。
 - **`command`、`background`、`task_id` 与 `ok`**：
   - `run_command` 从 `CommandLine`（回退 `command`）取 `command`。
+  - 命中[直接测试和编译](README.md#直接测试和编译)时，现有 `decision` 接口用 `deny` 和 `reason` 给出同目录重跑命令。原生 Windows 的 shell 语法无法确认，另设 `Cwd` 指向其他目录或 `IsDaemon=true` 也放行。
   - `PreToolUse` 中可异步工具（`run_command`、`schedule`、`invoke_subagent`、`run_workflow`、
     `swarm(action == "add")`）报 `background = None`，跨过 `PreInvocation` 未闭合即升格为
     后台占位；`run_command` 与 `schedule` 填 `task_id = <conversationId>/task-<stepIdx>`，

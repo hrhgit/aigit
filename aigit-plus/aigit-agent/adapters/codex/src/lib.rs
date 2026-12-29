@@ -13,8 +13,8 @@ mod turn_launch;
 mod wake;
 
 use aigit_host_kit::contract::{
-    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, SteerOutcome, Tool, ToolHoldSpec,
-    TurnEnd, WakeCall, WakeOutcome,
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, ShellAction, SteerOutcome, Tool,
+    ToolHoldSpec, TurnEnd, WakeCall, WakeOutcome,
 };
 use aigit_host_kit::fields::{
     self, Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty,
@@ -157,6 +157,26 @@ impl Host for Codex {
             context_after_tool: true,
             ..HostCapabilities::default()
         }
+    }
+
+    fn shell_input<'a>(&self, event: &'a HookEvent) -> Option<(ShellAction, &'a str)> {
+        let tool = event.tool.as_ref()?;
+        if !listed(SHELL_TOOLS, &tool.name) || cfg!(windows) {
+            return None;
+        }
+        let input = &event.raw["tool_input"];
+        if let Some(shell) = input.get("shell") {
+            let name = std::path::Path::new(shell.as_str()?).file_name()?.to_str()?;
+            if !matches!(name, "bash" | "sh" | "zsh") {
+                return None;
+            }
+        }
+        let command = match (input.get("command"), input.get("cmd")) {
+            (Some(value), None) | (None, Some(value)) => value,
+            (None, None) => input,
+            _ => return None,
+        };
+        fields::shell_input(event, input, command, ShellAction::Retry)
     }
 
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {

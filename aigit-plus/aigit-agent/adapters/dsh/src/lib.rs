@@ -7,8 +7,8 @@
 //! applies the JSON action printed on stdout.
 
 use aigit_host_kit::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Reply, Subagent, SubagentMoment, ToolHoldSpec,
-    TurnEnd, WakeCall, WakeOutcome,
+    HookEvent, Host, HostCapabilities, Moment, Reply, ShellAction, Subagent, SubagentMoment,
+    ToolHoldSpec, TurnEnd, WakeCall, WakeOutcome,
 };
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
@@ -143,9 +143,17 @@ impl Host for Dsh {
         }
     }
 
+    fn shell_input<'a>(&self, event: &'a HookEvent) -> Option<(ShellAction, &'a str)> {
+        if event.tool.as_ref()?.name != "bash" {
+            return None;
+        }
+        let input = &event.raw["tool_input"];
+        fields::shell_input(event, input, &input["command"], ShellAction::Retry)
+    }
+
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
         match reply.non_empty() {
-            Reply::Nothing => None,
+            Reply::Nothing | Reply::Rewrite { .. } => None,
             Reply::Context { text } => Some(json!({"action": "context", "text": text})),
             Reply::Deny { reason } => Some(json!({"action": "deny", "reason": reason})),
             Reply::Continue { reason } => Some(json!({"action": "continue", "reason": reason})),

@@ -13,7 +13,7 @@ pub use event::{
 };
 
 // Forward hook input, replies and capabilities.
-pub use forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
+pub use forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities, ShellAction};
 
 // Reverse-wake contract.
 pub use wake::{SteerOutcome, WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};

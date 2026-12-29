@@ -10,6 +10,7 @@
 use super::config_cache::{cache_slot_key, disk_cache_dir, read_disk_cache, write_warmed_caches};
 use super::delivery::premise::Wait;
 use super::place::Place;
+use super::test_queue::TestQueue;
 use aigit_plugin_kit::git::{self as kit_git, ConfigOriginEntry, RepoDirs};
 use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 use std::collections::HashMap;
@@ -48,6 +49,7 @@ pub struct Config {
     /// More verification commands, each a command-line prefix
     /// (`aigit-agent.check`, may be given several times or as multiple lines).
     pub checks: Vec<String>,
+    pub(super) test_queue: TestQueue,
     /// How long the end of a turn waits for its landing
     /// (`aigit-agent.turnEndWait`, integer seconds, default 4, max 600).
     pub turn_end_wait: Duration,
@@ -83,6 +85,7 @@ impl Default for Config {
             on_write: Default::default(),
             origin: Default::default(),
             checks: Vec::new(),
+            test_queue: TestQueue::default(),
             turn_end_wait: Duration::from_secs(4),
             idle_steps: 10,
             alarm_after: 1800,
@@ -108,6 +111,13 @@ pub fn settings() -> Vec<Setting> {
     };
     vec![
         Setting::enabled("agent", true, "按时机记版本、送话、落地和叫醒"),
+        of(
+            Scope::Repo,
+            Kind::Switch,
+            "testQueue",
+            "把宿主中直接运行的常见测试和编译命令交给本机测试队列",
+        )
+        .default("true"),
         of(
             Scope::Repo,
             Kind::Switch,
@@ -234,13 +244,16 @@ impl Config {
             if entry.file_path().is_none() {
                 all_file_origins = false;
             }
-            if entry.key.starts_with("aigit-agent.") {
+            if entry.key.starts_with("aigit-agent.") || TestQueue::uses_key(&entry.key) {
                 pairs.push((entry.key.clone(), Some(entry.value.clone())));
             }
         }
         // 空值表示同一个键前面写的都不算，仓库设置靠它盖过本机写的多条。
-        let kept = kit_git::drop_cleared(pairs).into_iter();
-        let config = Self::from_pairs(kept.filter_map(|(k, v)| Some((k, v?))).collect())?;
+        let kept = kit_git::drop_cleared(pairs);
+        let test_queue = TestQueue::from_pairs(&kept);
+        let pairs = kept.into_iter().filter_map(|(k, v)| Some((k, v?))).collect();
+        let mut config = Self::from_pairs(pairs)?;
+        config.test_queue = test_queue;
         Ok((config, all_file_origins))
     }
 

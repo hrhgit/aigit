@@ -115,6 +115,8 @@ mod state_files;
 mod state_sidecar;
 mod status;
 mod subagent_turn;
+#[cfg(unix)]
+mod test_queue;
 mod turn_holds;
 #[cfg(unix)]
 mod turn_start;

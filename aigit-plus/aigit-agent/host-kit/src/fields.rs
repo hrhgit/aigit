@@ -1,10 +1,36 @@
 //! Field parsing and rendering rules shared by native adapters.
 
-use crate::contract::{Moment, Reply, Subagent, SubagentMoment, TurnEnd, TurnOutcome};
+use crate::contract::{
+    HookEvent, Moment, Reply, ShellAction, Subagent, SubagentMoment, TurnEnd, TurnOutcome,
+};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
 pub type Obj = Map<String, Value>;
+
+/// Only offer literal shell text. A tool running in another directory may
+/// belong to a different repository with different plugin settings.
+pub fn shell_input<'a>(
+    event: &HookEvent,
+    input: &'a Value,
+    command: &'a Value,
+    action: ShellAction,
+) -> Option<(ShellAction, &'a str)> {
+    let tool = event.tool.as_ref()?;
+    if event.moment != Moment::BeforeTool || tool.background == Some(true) {
+        return None;
+    }
+    for key in ["cwd", "Cwd", "workdir", "working_directory"] {
+        if let Some(dir) = input.get(key).filter(|v| !v.is_null()) {
+            let dir = std::path::Path::new(dir.as_str()?);
+            if dir != std::path::Path::new(".") && Some(dir) != event.cwd.as_deref() {
+                return None;
+            }
+        }
+    }
+    let source = command.as_str()?;
+    (source.trim() == tool.command.as_deref()?).then_some((action, source))
+}
 
 /// The payload as a JSON object.
 pub fn object(payload: &Value) -> Result<&Obj, String> {
@@ -219,7 +245,7 @@ pub fn agent_field(obj: &Obj, require_id: bool, end: bool) -> Result<Option<Suba
 /// or a request to go on at the end of a turn.
 pub fn hook_output(moment: &Moment, reply: &Reply, failure: bool) -> Option<Value> {
     let text = match reply.non_empty() {
-        Reply::Nothing => return None,
+        Reply::Nothing | Reply::Rewrite { .. } => return None,
         Reply::Deny { reason } => {
             return Some(json!({
                 "hookSpecificOutput": {

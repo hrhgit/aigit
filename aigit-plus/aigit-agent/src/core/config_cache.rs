@@ -7,6 +7,7 @@
 use super::config::{Config, has_ephemeral_config_env, parse_bool};
 use super::delivery::premise::Wait;
 use super::state;
+use super::test_queue::TestQueue;
 use crate::platform;
 use aigit_host_kit::Registry;
 use aigit_plugin_kit::fsutil;
@@ -18,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-const CACHE_FORMAT: u32 = 5;
+const CACHE_FORMAT: u32 = 6;
 const MAX_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,7 @@ struct StoredConfig {
     on_write: BTreeMap<String, String>,
     origin: BTreeMap<String, String>,
     checks: Vec<String>,
+    test_queue: TestQueue,
     turn_end_wait_secs: u64,
     idle_steps: u32,
     alarm_after: u64,
@@ -54,6 +56,7 @@ impl From<&Config> for StoredConfig {
             on_write: c.on_write.clone(),
             origin: c.origin.clone(),
             checks: c.checks.clone(),
+            test_queue: c.test_queue.clone(),
             turn_end_wait_secs: c.turn_end_wait.as_secs(),
             idle_steps: c.idle_steps,
             alarm_after: c.alarm_after,
@@ -73,6 +76,7 @@ impl From<StoredConfig> for Config {
             on_write: s.on_write,
             origin: s.origin,
             checks: s.checks,
+            test_queue: s.test_queue,
             turn_end_wait: Duration::from_secs(s.turn_end_wait_secs),
             idle_steps: s.idle_steps,
             alarm_after: s.alarm_after,

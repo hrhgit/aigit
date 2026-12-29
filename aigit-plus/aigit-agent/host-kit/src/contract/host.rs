@@ -1,7 +1,7 @@
 //! Native adapter trait and rendering output.
 
 use super::event::{HookEvent, Moment, Tool};
-use super::forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
+use super::forward::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities, ShellAction};
 use super::wake::{SteerOutcome, WakeCall, WakeCapabilities, WakeOutcome, WakeWitness};
 use serde_json::Value;
 
@@ -222,9 +222,15 @@ pub trait Host {
     /// Lifecycle and per-moment reply capabilities declared by this host.
     fn capabilities(&self) -> HostCapabilities;
 
+    /// Exact POSIX command in the hook directory, never a reconstructed argv.
+    fn shell_input<'a>(&self, _event: &'a HookEvent) -> Option<(ShellAction, &'a str)> {
+        None
+    }
+
     /// Explicit reply variants available for this specific hook call.
     fn reply_capabilities(&self, event: &HookEvent) -> ReplyCapabilities {
         ReplyCapabilities {
+            shell: self.shell_input(event).map(|(action, _)| action),
             context: self.can_reply(
                 event,
                 &Reply::Context {
@@ -253,6 +259,9 @@ pub trait Host {
             Reply::Nothing => true,
             Reply::Context { .. } => self.capabilities().can_context(&event.moment),
             Reply::Deny { .. } => event.moment == Moment::BeforeTool,
+            Reply::Rewrite { .. } => {
+                matches!(self.shell_input(event), Some((ShellAction::Rewrite, _)))
+            }
             Reply::Continue { .. } => {
                 event.moment == Moment::TurnEnd
                     && event.turn_end.as_ref().is_some_and(|t| t.can_continue)
@@ -285,6 +294,13 @@ pub trait Host {
     /// explicit capabilities and without leaking `raw` into the core.
     fn normalize(&self, event: &HookEvent) -> HookInput {
         let mut clean = event.without_raw();
+        if let Some(tool) = &mut clean.tool
+            && let Some((_, source)) = self.shell_input(event)
+        {
+            // Check recognition can trim whitespace. A reissued command must
+            // preserve even an escaped trailing space.
+            tool.command = Some(source.to_owned());
+        }
         if event.subagent.is_some()
             && let Some(root) = self.root_session(event)
         {

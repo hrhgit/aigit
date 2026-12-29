@@ -20,6 +20,7 @@ use std::path::PathBuf;
 const CTX: ReplyCapabilities = ReplyCapabilities {
     context: true,
     deny: false,
+    shell: None,
     continue_turn: false,
 };
 
@@ -74,6 +75,7 @@ fn text(reply: &Reply) -> String {
         Reply::Continue { reason } => reason.clone(),
         Reply::Deny { reason } => reason.clone(),
         Reply::Nothing => String::new(),
+        Reply::Rewrite { .. } => panic!("unexpected command rewrite"),
     }
 }
 

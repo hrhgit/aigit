@@ -44,7 +44,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `version` | `u32` | **必填** | 须为 `1` |
 | `event` | object | **必填** | 见下表；`event.host` 须等于 `<id>`，`event.raw` 须省略或 `null` |
 | `wake` | object | `{can_wake:false,checks_idle:false}` | 本会话反向叫醒能力，写入 `session.binding` |
-| `replies` | object | `{context:false,deny:false,continue:false}` | 本次 hook 能承接的回复种类（`nothing` 恒允许） |
+| `replies` | object | `{context:false,deny:false,continue:false,shell:null}` | 本次 hook 能承接的回复种类（`nothing` 恒允许） |
 | `before_model` | `bool` | `false` | 宿主是否在工具批间发 `before_model`（影响占位回收/升格） |
 | `foreground_hold` | `bool` | `false` | `before_tool` 是否占前台 `hold`（shell/多文件工具置 `true`） |
 | `session_source` | `string\|null` | `null` | `session_start` 来源（如 `"startup"`/`"resume"`/`"compact"`） |
@@ -103,13 +103,16 @@ aigit-agent host hook <id> <已登记的绝对路径>
 
 ### 响应与原生回话（`aigit-agent` → 适配器）
 
-最终响应为 `{"version":1,"ok":true,"reply":<Reply>,"ack":<bool>}`，`reply` 四选一，由适配器译成原生输出：
+仅在 `before_tool` 能提供当前目录的完整 POSIX shell 原文时，适配器可声明 `replies.shell`。可替换命令填 `"rewrite"`，只能拒绝并提示重跑填 `"retry"` 并声明 `deny:true`。此时 `tool.command` 须保留首尾空白，不能从参数数组拼接。省略时跳过[直接测试和编译](hosts/README.md#直接测试和编译)引导。
+
+最终响应为 `{"version":1,"ok":true,"reply":<Reply>,"ack":<bool>}`，由适配器把 `reply` 译成原生输出。
 
 | `reply` | 含义 | 触发前提 |
 |---|---|---|
 | `{"kind":"nothing"}` | 无话，输出宿主空回复并退出 `0` | 总是允许 |
 | `{"kind":"context","text":"..."}` | 本次 hook 注入上下文 | 请求 `replies.context:true` |
-| `{"kind":"deny","reason":"..."}` | `before_tool` 阻止整文件覆写 | 请求 `replies.deny:true` |
+| `{"kind":"deny","reason":"..."}` | `before_tool` 阻止整文件覆写或提示重跑命令 | 请求 `replies.deny:true` |
+| `{"kind":"rewrite","command":"..."}` | `before_tool` 只替换命令原文，沿用宿主权限判断 | 请求 `replies.shell:"rewrite"` |
 | `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/非续行（主会话有后台任务也可以，子 agent 有后台时不续行） |
 
 ## 3. 最小可执行例子

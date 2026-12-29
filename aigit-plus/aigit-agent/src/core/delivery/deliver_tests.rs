@@ -37,6 +37,7 @@ fn text(reply: Reply) -> String {
     match reply {
         Reply::Context { text } => text,
         Reply::Nothing => String::new(),
+        Reply::Rewrite { .. } => panic!("unexpected command rewrite"),
         Reply::Deny { reason } | Reply::Continue { reason } => reason,
     }
 }

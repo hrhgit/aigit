@@ -122,7 +122,7 @@ impl Host for StubHost {
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
         self.body_calls.fetch_add(1, Ordering::SeqCst);
         match reply {
-            Reply::Nothing => None,
+            Reply::Nothing | Reply::Rewrite { .. } => None,
             Reply::Context { text } => Some(json!({"ctx": text})),
             Reply::Deny { reason } => Some(json!({"deny": reason})),
             Reply::Continue { reason } => Some(json!({"cont": reason})),
@@ -195,6 +195,7 @@ fn hook_input_reply_and_witness_wire_serde_compatibility() {
         ReplyCapabilities {
             context: true,
             deny: false,
+            shell: None,
             continue_turn: true,
         }
     );
@@ -401,19 +402,28 @@ fn reply_capabilities_and_blank_reply_normalization_match_hosts() {
     assert!(none.allows(&Reply::Nothing));
     assert!(!none.allows(&Reply::Context { text: "a".into() }));
     assert!(!none.allows(&Reply::Deny { reason: "a".into() }));
+    let rewrite = Reply::Rewrite {
+        command: "ls".into(),
+    };
+    assert!(!none.allows(&rewrite));
     assert!(!none.allows(&Reply::Continue { reason: "a".into() }));
 
     let all = ReplyCapabilities {
         context: true,
         deny: true,
+        shell: Some(super::ShellAction::Rewrite),
         continue_turn: true,
     };
+    assert!(all.allows(&rewrite));
     assert!(all.allows(&Reply::Context { text: "a".into() }));
     assert!(all.allows(&Reply::Deny { reason: "a".into() }));
     assert!(all.allows(&Reply::Continue { reason: "a".into() }));
 
     for blank in [
         Reply::Nothing,
+        Reply::Rewrite {
+            command: String::new(),
+        },
         Reply::Context {
             text: " \t\n".into(),
         },
