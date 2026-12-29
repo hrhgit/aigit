@@ -1,4 +1,4 @@
-use crate::checks::{Facts, Probes};
+use crate::checks::{Facts, Judgment, Probes};
 use crate::history::{self, History, Landing, Park};
 use crate::state::{Journal, Problem, Store};
 use crate::{Advance, advance, handoff, trees, upgrade, work};
@@ -79,15 +79,11 @@ pub fn plan(
         .collect();
     let center = client.request(&json!({"op":"main","on_disk":true}))?;
     let machine = center["machine"].as_str().unwrap_or_default();
-    if facts
+    if !facts
         .shared
         .as_ref()
-        .is_some_and(|runner| runner.state != "publishing")
-        || git.config("aigit-multi.remote")?.is_some()
-            && facts
-                .shared
-                .as_ref()
-                .is_none_or(|runner| runner.runner != machine)
+        .is_some_and(|runner| runner.state == "publishing")
+        && (facts.shared.is_some() || git.config("aigit-multi.remote")?.is_some())
     {
         return decline(
             "remote_runner",
@@ -113,11 +109,18 @@ pub fn plan(
     if let Some(blocked) = landings.iter().find(|landing| landing.refusal.is_some()) {
         let reason = blocked.refusal.unwrap_or_default();
         let text = match reason {
-            "remote_landing" => "集合里有别的机器的落地",
             "merge_resolution" => "集合碰到了手工合并的文件",
+            "remote_merge_origin" => "错误来自跨机合并，无法确定哪台作者机负责放回",
             _ => "集合里有撤回、停下或放回提交",
         };
         return decline(reason, text, json!(blocked.oid));
+    }
+    if let Some(blocked) = crate::multi::unsupported(git, &landings)? {
+        return decline(
+            "remote_landing",
+            "落地所在机器没有提供停放能力",
+            json!(blocked.oid),
+        );
     }
 
     let mut current = facts.main.clone();
@@ -152,8 +155,8 @@ pub fn plan(
         ));
     }
     let candidate = trees::commit(git, &facts.main, &tree, &message)?;
-    match probes.rejects(&candidate, &facts.main, &facts.main, &checks) {
-        Ok(None) => Ok(Decision::Ready(Plan {
+    match probes.evaluate(&candidate, &facts.main, &facts.main, &checks) {
+        Ok(Judgment::Accepted) => Ok(Decision::Ready(Plan {
             park: Park {
                 id,
                 commit: candidate,
@@ -165,10 +168,13 @@ pub fn plan(
             },
             landings,
         })),
-        Ok(Some(judge)) => Ok(Decision::Declined(Problem::judge(
+        Ok(Judgment::Rejected(judge)) => Ok(Decision::Declined(Problem::judge(
             "停下以后仍没有通过判定",
             judge,
         ))),
+        Ok(Judgment::NotReproduced(_)) => {
+            decline("not_confirmed", "最新主干上未确认原来的失败", json!(origin))
+        }
         Err(err) => Ok(Decision::Declined(Problem::from_error(err))),
     }
 }
@@ -190,6 +196,7 @@ pub fn apply(
     let mut journal = Journal::new(park);
     work::authors(client, &plan.landings, &mut journal)?;
     let versions = work::versions(client)?;
+    work::remember_author(&mut journal, &versions);
     work::touched(git, &versions, &mut journal)?;
     let result = (|| {
         store.save(&name, &journal)?;

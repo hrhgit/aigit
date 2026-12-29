@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn open(git: &Git, park: &Park, journal: &Journal) -> Result<BTreeSet<String>> {
+    if journal.remote_origin {
+        return Ok(BTreeSet::new());
+    }
     let id = &park.id;
     let origin = &park.parked[0];
     let names = park

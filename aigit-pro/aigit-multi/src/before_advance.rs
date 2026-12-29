@@ -14,6 +14,12 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u8 = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    Optional,
+    Required,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeAdvance {
     remote: String,
@@ -25,13 +31,15 @@ struct Failure {
     attempts: u8,
     detail: String,
     skipped_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked_since: Option<i64>,
 }
 
 pub(crate) fn retain_registered(ctx: &RoundCtx<'_>, state: &mut State) {
     if let Some(progress) = &mut state.before_advance {
         progress
             .failures
-            .retain(|name, _| ctx.cfg.before_advance.contains(name));
+            .retain(|name, _| ctx.cfg.before_advance.contains_key(name));
         if progress.remote != ctx.remote_name || progress.failures.is_empty() {
             state.before_advance = None;
         }
@@ -48,7 +56,7 @@ pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &st
         failures: BTreeMap::new(),
     });
     let mut ready = true;
-    for name in &ctx.cfg.before_advance {
+    for (name, policy) in &ctx.cfg.before_advance {
         match invoke(ctx.repo, name, &input) {
             Ok(()) => {
                 progress.failures.remove(name);
@@ -56,10 +64,19 @@ pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &st
             Err(e) => {
                 let failure = progress.failures.entry(name.clone()).or_default();
                 failure.attempts = failure.attempts.saturating_add(1).min(MAX_ATTEMPTS);
-                if failure.skipped_since.is_none() && failure.attempts == MAX_ATTEMPTS {
-                    failure.detail = e.message;
+                let required = *policy == Policy::Required;
+                if required {
+                    failure.skipped_since = None;
+                } else {
+                    failure.blocked_since = None;
                 }
-                ready &= failure.attempts >= MAX_ATTEMPTS;
+                if failure.attempts == MAX_ATTEMPTS && failure.skipped_since.is_none() {
+                    failure.detail = e.message;
+                    if required {
+                        failure.blocked_since.get_or_insert(ctx.started_at);
+                    }
+                }
+                ready &= !required && failure.attempts == MAX_ATTEMPTS;
             }
         }
     }
@@ -104,13 +121,26 @@ pub(crate) fn proceeded(ctx: &RoundCtx<'_>, state: &mut State) {
 impl BeforeAdvance {
     pub(crate) fn alarms<'a>(&'a self, remote: &'a str) -> impl Iterator<Item = Alarm> + 'a {
         self.failures.iter().filter_map(move |(plugin, failure)| {
-            let since = failure.skipped_since.filter(|_| self.remote == remote)?;
+            if self.remote != remote {
+                return None;
+            }
+            let (since, text) = if let Some(since) = failure.blocked_since {
+                (
+                    since,
+                    format!("本机主干等 aigit-{plugin} 确认后继续。{}", failure.detail),
+                )
+            } else {
+                (
+                    failure.skipped_since?,
+                    format!(
+                        "多机同步已继续，aigit-{plugin} 连续三轮未确认本机主干更新前的处理。{}",
+                        failure.detail
+                    ),
+                )
+            };
             Some(Alarm {
                 kind: "before_advance",
-                text: format!(
-                    "多机同步已继续，aigit-{plugin} 连续三轮未确认本机主干更新前的处理。{}",
-                    failure.detail
-                ),
+                text,
                 since,
             })
         })

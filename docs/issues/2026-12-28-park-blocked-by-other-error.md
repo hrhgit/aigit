@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-28 windows-wsl bc8dca1ad
 ---
@@ -15,3 +15,5 @@ seen: 2026-12-28 windows-wsl bc8dca1ad
 **已知原因：** `aigit test judge` 从本机失败清单里认键对应哪条错。停下以后主干上没有这条错了，清单里就没有它。整个编译又因为别处的错没通过，只能回答 `unknown`。
 
 **改法：** 见[判定只比提交](../plan-native/park.md#判定只比提交)，由任务卡 `a81d0d98` 做。
+
+**处理：** 从停下提交的父提交认原来的错误，以当前主干比较新增失败。用真实中心验证另一目标在撤回后仍失败时，已编好的原目标能放回。

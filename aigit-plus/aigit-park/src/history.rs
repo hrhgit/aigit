@@ -43,12 +43,27 @@ impl History {
         if !self.main.is_empty() && !git.is_ancestor(&self.main, main)? {
             *self = Self::default();
         }
+        self.scan(git, main)?;
+        self.main = main.to_owned();
+        Ok(true)
+    }
+
+    pub fn introduced(git: &Git, from: &str, to: &str) -> Result<Self> {
+        let mut history = Self {
+            main: from.to_owned(),
+            ..Self::default()
+        };
+        history.scan(git, to)?;
+        Ok(history)
+    }
+
+    fn scan(&mut self, git: &Git, main: &str) -> Result<()> {
         let mut args = vec!["--extended-regexp", "--grep=^Aigit-(Park|Unpark): ", main];
         let exclude = format!("^{}", self.main);
         if !self.main.is_empty() {
             args.push(&exclude);
         }
-        for step in log(git, &args)? {
+        for step in log(git, &args, false)? {
             if let Some(id) = trailers(&step.message, "Aigit-Park").pop() {
                 let parked = trailers(&step.message, "Aigit-Parked");
                 let checks = trailers(&step.message, "Aigit-Park-Check")
@@ -85,8 +100,7 @@ impl History {
                 self.parks.remove(&id);
             }
         }
-        self.main = main.to_owned();
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -101,14 +115,17 @@ pub struct Step {
     pub message: String,
 }
 
-fn log(git: &Git, args: &[&str]) -> Result<Vec<Step>> {
+fn log(git: &Git, args: &[&str], first_parent: bool) -> Result<Vec<Step>> {
     let mut command = vec![
         "log",
-        "--first-parent",
+        "--topo-order",
         "--reverse",
         "-z",
         "--format=%H%x00%P%x00%ct%x00%B",
     ];
+    if first_parent {
+        command.push("--first-parent");
+    }
     command.extend_from_slice(args);
     let out = git.checked(&command)?;
     let mut steps = Vec::new();
@@ -146,6 +163,7 @@ pub struct Landing {
     pub parent: String,
     pub paths: Paths,
     pub change: Option<String>,
+    pub remote: Option<String>,
     pub refusal: Option<&'static str>,
 }
 
@@ -159,12 +177,15 @@ impl Landing {
 }
 
 fn landing(oid: String, parent: String, paths: Paths, message: &str, machine: &str) -> Landing {
-    let remote = trailers(message, "Aigit-Machine").iter().any(|value| {
-        value
-            .split_whitespace()
-            .next()
-            .is_some_and(|id| id != machine)
-    });
+    let remote = trailers(message, "Aigit-Machine")
+        .into_iter()
+        .find_map(|value| {
+            value
+                .split_whitespace()
+                .next()
+                .filter(|id| *id != machine)
+                .map(str::to_owned)
+        });
     let special = [
         "Aigit-Revert",
         "Aigit-Rollback",
@@ -173,18 +194,13 @@ fn landing(oid: String, parent: String, paths: Paths, message: &str, machine: &s
     ]
     .iter()
     .any(|key| !trailers(message, key).is_empty());
-    let refusal = if remote {
-        Some("remote_landing")
-    } else if special {
-        Some("special_landing")
-    } else {
-        None
-    };
+    let refusal = special.then_some("special_landing");
     Landing {
         oid,
         parent,
         paths,
         change: trailers(message, "Aigit-Change").pop(),
+        remote,
         refusal,
     }
 }
@@ -201,7 +217,7 @@ fn expand(
     out: &mut Vec<Landing>,
 ) -> Result<()> {
     let exclude = format!("^{low}");
-    for step in log(git, &[high, &exclude])? {
+    for step in log(git, &[high, &exclude], true)? {
         let Some(parent) = step.parents.first() else {
             continue;
         };
@@ -215,7 +231,11 @@ fn expand(
             resolution.extend(auto.conflicts);
             let resolution = scope.relevant(resolution)?;
             if step.oid == origin {
-                extra = out[before..].iter().find_map(|landing| landing.refusal);
+                extra = out[before..].iter().find_map(|landing| {
+                    landing
+                        .refusal
+                        .or(landing.remote.as_ref().map(|_| "remote_merge_origin"))
+                });
             } else {
                 paths = resolution.clone();
             }

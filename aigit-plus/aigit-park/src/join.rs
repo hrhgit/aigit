@@ -39,6 +39,9 @@ pub fn run(git: &Git, store: &Store, client: &Client, start: &Path, id: &str) ->
         Some(journal) => journal,
         None => work::reconstruct(git, client, park)?,
     };
+    if journal.remote_origin {
+        return err("park_remote_origin", "请在来源落地的机器上接手这次停放");
+    }
     if !journal.joined.contains(dir_name) {
         let added = journal.dirs.insert(dir_name.to_owned());
         // Stop automatic worktree updates before reading the local version.

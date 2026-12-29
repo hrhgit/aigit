@@ -4,6 +4,7 @@ mod checks;
 mod handoff;
 mod history;
 mod join;
+mod multi;
 mod restore;
 mod state;
 mod stop;
@@ -59,6 +60,10 @@ enum Command {
     #[command(hide = true)]
     FailuresChanged,
     #[command(hide = true)]
+    BeforeAdvance,
+    #[command(hide = true)]
+    MultiFacts,
+    #[command(hide = true)]
     OnEvent,
     #[command(name = "_reconcile", hide = true)]
     Reconcile,
@@ -80,6 +85,17 @@ fn run(cli: &Cli) -> Result<Value> {
     match &cli.command {
         Command::Install => install(&git, &client, &store, true),
         Command::Uninstall => install(&git, &client, &store, false),
+        Command::BeforeAdvance => multi::prepare(
+            &git,
+            &client,
+            &store,
+            serde_json::from_reader(std::io::stdin().lock())?,
+        ),
+        Command::MultiFacts => multi::receive(
+            &git,
+            &store,
+            serde_json::from_reader(std::io::stdin().lock())?,
+        ),
         Command::Status => {
             let mut answer = state::status(&git, &store, &client)?;
             let registration = check_registration(
@@ -96,6 +112,14 @@ fn run(cli: &Cli) -> Result<Value> {
                         RegistrationItem::ConfigEquals {
                             key: CHANGED,
                             value: "v1",
+                        },
+                        RegistrationItem::ConfigEquals {
+                            key: multi::FACT,
+                            value: "v1:both",
+                        },
+                        RegistrationItem::ConfigEquals {
+                            key: multi::BEFORE,
+                            value: multi::BEFORE_VERSION,
                         },
                     ],
                     fix: "aigit park install",
@@ -171,6 +195,7 @@ fn install(git: &Git, client: &Client, store: &Store, enabled: bool) -> Result<V
     let mut report =
         aigit::set_registered_points_with_events(&git.common_dir, NAME, POINTS, EVENTS, enabled)?;
     let mut changed = daemon::register(git, NAME, enabled)?;
+    changed |= multi::register(git, &store, enabled)?;
     if enabled {
         if git.config_local(CHANGED)?.as_deref() != Some("v1") {
             git.set_local_config(CHANGED, "v1")?;
@@ -279,6 +304,11 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
                 let mut landed = false;
                 if let Some(stop) = journal.stop.clone() {
                     landed = git.is_ancestor(&stop, main)?;
+                    if journal.incoming && !landed {
+                        // A later multi round can renew the preliminary hold.
+                        // Only an adopted park is renewed by the worker.
+                        continue;
+                    }
                     if !landed
                         && git.commit(&format!("{stop}^1"))?.as_deref() == Some(main.as_str())
                     {

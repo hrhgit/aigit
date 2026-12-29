@@ -9,7 +9,7 @@
 | `aigit-multi.drafts` | `v1:<名字>`，默认 `v1:versions`，`off` 停用 | `offer` 和 `receive`，各一家 |
 | `aigit-multi.fact.<名字>` | `v1:publish`、`v1:receive` 或 `v1:both` | 发方写本机引用，收方处理 `receive`。多家可并存 |
 | `aigit-multi.check` | `v1:<名字>` 或 `off`，默认关闭 | `check`，一家汇总本机要求的全部检查 |
-| `aigit-multi.beforeAdvance.<名字>` | `v1` | `before-advance`，由本机插件登记，多家可并存 |
+| `aigit-multi.beforeAdvance.<名字>` | `v1` 或 `v1:required` | `before-advance`，由本机插件登记，多家可并存 |
 
 版本、事实和检查由仓库统一定。本机还登记 `aigit-multi.fact.test` 和 `aigit-multi.fact.settings`。`fact.<名字>` 写 `off` 等于没登记。[统一设置](../plus/settings.md)
 
@@ -80,4 +80,9 @@
 {"version":1,"from":"本轮看到的本机主干完整提交号","to":"本轮准备接入的共有主干完整提交号"}
 ```
 
-程序完成本机处理后退出 0，标准输出写 `{"ok":true}`。每家限时 10 秒。同步轮可能再次交接同一段提交历史，处理应当可重跑。任一家头两轮未确认时先等下一轮，版本与现状单照常同步。连续三轮未确认的插件允许跳过，同步继续后在 `aigit multi status` 报 `before_advance` 警报。后续确认成功或撤掉登记后清除该警报。
+程序完成本机处理后退出 0，标准输出写 `{"ok":true}`。每家限时 10 秒。同步轮可能再次交接同一段提交历史，处理应当可重跑。未确认的轮次里，版本与现状单照常同步。
+
+- 登记 `v1` 时，头两轮未确认先等下一轮。连续三轮未确认后允许推进，并在 `aigit multi status` 报 `before_advance` 警报。
+- 登记 `v1:required` 时，收到确认才推进本机主干或将让路退回入队。连续三轮未确认时也报 `before_advance` 警报，说明本机主干仍在等确认。
+
+后续确认成功或撤掉登记后清除警报。两种登记使用相同的输入和回答。

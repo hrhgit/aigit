@@ -1,10 +1,11 @@
 //! 配置：全部存在 git 配置里（`aigit-multi.*`），每项都有默认值；写错的值显式报 `config` 错。
 
+use crate::before_advance::Policy;
 use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, short_id};
 use aigit_plugin_kit::git::{drop_cleared, parse_bool};
 use aigit_plugin_kit::platform;
 use aigit_plugin_kit::settings::{Kind, Scope, Setting};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// 默认没有通知时隔几秒问一次远端。
@@ -35,7 +36,7 @@ pub struct Config {
     /// 具备 offer 和 receive 两种能力的版本提供方。off 时仍可收发其余事实。
     pub drafts: Option<String>,
     pub check: Option<String>,
-    pub before_advance: BTreeSet<String>,
+    pub before_advance: BTreeMap<String, Policy>,
     pub notify: bool,
     pub wait_command: Option<String>,
     pub paused: bool,
@@ -62,7 +63,7 @@ impl Default for Config {
             fact_refresh: BTreeMap::new(),
             drafts: Some("versions".into()),
             check: None,
-            before_advance: BTreeSet::new(),
+            before_advance: BTreeMap::new(),
             notify: false,
             wait_command: None,
             paused: false,
@@ -217,10 +218,12 @@ impl Config {
     fn apply_pair(&mut self, key: &str, val: Option<&str>) -> Result<()> {
         if let Some(name) = key.strip_prefix("aigit-multi.beforeadvance.") {
             validate_plugin_name(name)?;
-            if val != Some("v1") {
-                return crate::err("protocol", format!("{key} 只支持 v1"));
-            }
-            self.before_advance.insert(name.to_string());
+            let policy = match val {
+                Some("v1") => Policy::Optional,
+                Some("v1:required") => Policy::Required,
+                _ => return crate::err("protocol", format!("{key} 只支持 v1 或 v1:required")),
+            };
+            self.before_advance.insert(name.to_string(), policy);
             return Ok(());
         }
         if let Some(name) = key.strip_prefix("aigit-multi.factrefresh.") {
@@ -456,7 +459,9 @@ mod tests {
     fn before_advance_registration_only_accepts_the_supported_protocol() {
         let key = "aigit-multi.beforeAdvance.example";
         let cfg = Config::from_pairs(&pairs(&[(key, Some("v1"))])).unwrap();
-        assert!(cfg.before_advance.contains("example"));
+        assert_eq!(cfg.before_advance["example"], Policy::Optional);
+        let cfg = Config::from_pairs(&pairs(&[(key, Some("v1:required"))])).unwrap();
+        assert_eq!(cfg.before_advance["example"], Policy::Required);
         let error = Config::from_pairs(&pairs(&[(key, Some("v2"))])).unwrap_err();
         assert_eq!(error.code, "protocol");
     }

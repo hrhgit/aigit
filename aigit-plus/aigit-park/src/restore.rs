@@ -1,11 +1,11 @@
-use crate::checks::{Facts, Probes};
+use crate::checks::{Facts, Judgment, Probes};
 use crate::history::Park;
 use crate::state::{Attempt, Journal, Problem, Repair, Store};
 use crate::{Advance, advance, handoff, trees, upgrade, work};
 use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Result, now};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub enum Restore {
     Wait,
@@ -34,6 +34,9 @@ pub fn reconcile(
         }
     };
     upgrade::notify(git, store, park, &mut journal)?;
+    if journal.incoming {
+        crate::multi::settle(probes, client, store, park, main, &mut journal)?;
+    }
     let dirs = handoff::open(git, park, &journal)?;
     let before = journal.dirs.len();
     journal.dirs.extend(dirs);
@@ -49,6 +52,9 @@ pub fn reconcile(
     if tests != journal.tests && (facts.last_tested.as_deref() == Some(main) || !tests.is_empty()) {
         journal.tests = tests;
         store.save(&name, &journal)?;
+    }
+    if journal.remote_origin {
+        return Ok(Restore::Wait);
     }
     let mut versions = work::versions(client)?;
     versions
@@ -68,6 +74,10 @@ pub fn reconcile(
         return Ok(Restore::Wait);
     }
     let previous_waiting = journal.waiting.clone();
+    let author_updated = versions.iter().any(|(dir, version)| {
+        journal.author.as_ref() == Some(dir)
+            && journal.author_version.as_ref() != Some(&version.commit)
+    });
     let result = match prepare(git, park, &mut journal, &mut versions)? {
         Some(problem) => Err(problem),
         None if !journal.waiting.is_empty() => {
@@ -76,7 +86,7 @@ pub fn reconcile(
             }
             return Ok(Restore::Wait);
         }
-        None => candidate(probes, main, park, &versions)?,
+        None => candidate(probes, main, park, &versions, author_updated)?,
     };
     match result {
         Ok(candidate) => {
@@ -154,6 +164,7 @@ fn candidate(
     main: &str,
     park: &Park,
     versions: &[(String, work::Version)],
+    author_updated: bool,
 ) -> Result<std::result::Result<String, Problem>> {
     let git = probes.git;
     let restored = trees::restored(git, park, main)?;
@@ -175,11 +186,29 @@ fn candidate(
         }
         tree = merged.tree;
     }
-    let message = format!("放回已修好的落地\n\nAigit-Unpark: {}\n", park.id);
-    let candidate = trees::commit(git, main, &tree, &message)?;
-    match probes.rejects(&candidate, &park.parent, main, &park.checks) {
-        Ok(None) => Ok(Ok(candidate)),
-        Ok(Some(judge)) => Ok(Err(Problem::judge("放回以后仍没有通过判定", judge))),
+    let make_candidate = |note: &str| {
+        let message = format!("放回已修好的落地{note}\n\nAigit-Unpark: {}\n", park.id);
+        trees::commit(git, main, &tree, &message)
+    };
+    let judge = |commit: &str| probes.evaluate(commit, &park.parent, main, &park.checks);
+    let mut candidate = make_candidate("")?;
+    let mut result = judge(&candidate);
+    if let Ok(Judgment::NotReproduced(keys)) = &result {
+        if !author_updated {
+            return Ok(Err(Problem::new(
+                "author_version_required",
+                "本机没能复现原来的失败，等作者记下新版本后再试",
+                json!(keys),
+            )));
+        }
+        // The explanatory message changes the commit ID. Judge the exact
+        // commit that will be handed to advance, even for the same tree.
+        candidate = make_candidate(&format!("，本机没能复现 {}", keys.join("、")))?;
+        result = judge(&candidate);
+    }
+    match result {
+        Ok(Judgment::Accepted | Judgment::NotReproduced(_)) => Ok(Ok(candidate)),
+        Ok(Judgment::Rejected(judge)) => Ok(Err(Problem::judge("放回以后仍没有通过判定", judge))),
         Err(err) => Ok(Err(Problem::new(&err.code, err.message, Value::Null))),
     }
 }

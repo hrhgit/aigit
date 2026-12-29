@@ -14,11 +14,15 @@ pub const AFTER_B: &str = "value=broken\n\napi=new\n\nbeta=landed\n";
 pub fn plugin(name: &str) -> &'static Path {
     static TEST: OnceLock<PathBuf> = OnceLock::new();
     static DAEMON: OnceLock<PathBuf> = OnceLock::new();
+    static MULTI: OnceLock<PathBuf> = OnceLock::new();
+    static VERSIONS: OnceLock<PathBuf> = OnceLock::new();
     static CARD: OnceLock<PathBuf> = OnceLock::new();
     static DISPATCH: OnceLock<PathBuf> = OnceLock::new();
     let bin = match name {
         "aigit-test" => &TEST,
         "aigit-daemon" => &DAEMON,
+        "aigit-multi" => &MULTI,
+        "aigit-versions" => &VERSIONS,
         "aigit-card" => &CARD,
         "aigit-dispatch" => &DISPATCH,
         _ => panic!("unknown plugin {name}"),
@@ -37,19 +41,25 @@ impl Deref for Lab {
 
 impl Lab {
     pub fn new(name: &str) -> Self {
-        let mut lab = TestRepo::new("aigit-park-it", name, PARK);
-        lab.link_bin(PARK, "aigit-park");
-        lab.link_bin(plugin("aigit-test"), "aigit-test");
-        lab.add_extra_lock(lab.data_dir().join("park/worker.lock"));
-        lab.add_extra_lock(lab.data_dir().join("test/worker.lock"));
-        lab.add_extra_lock(lab.data_dir().join("test/fast/worker.lock"));
-        lab.add_extra_lock(lab.data_dir().join("test/repair/worker.lock"));
+        let lab = TestRepo::new("aigit-park-it", name, PARK);
         let repo = &lab.repo;
         lab.write(repo, "api.txt", OLD);
         lab.write(repo, "caller.txt", "call=none\n");
         lab.write(repo, "progress.txt", "initial\n");
         lab.git(repo, &["add", "-A"]);
         lab.git(repo, &["commit", "-qm", "initial"]);
+        let lab = Self::setup(lab);
+        lab.fast();
+        lab
+    }
+
+    pub fn setup(mut lab: TestRepo) -> Self {
+        lab.link_bin(PARK, "aigit-park");
+        lab.link_bin(plugin("aigit-test"), "aigit-test");
+        lab.add_extra_lock(lab.data_dir().join("park/worker.lock"));
+        lab.add_extra_lock(lab.data_dir().join("test/worker.lock"));
+        lab.add_extra_lock(lab.data_dir().join("test/fast/worker.lock"));
+        lab.add_extra_lock(lab.data_dir().join("test/repair/worker.lock"));
         lab.init_aigit();
         let compile = lab.root.join("compile");
         let script = r#"#!/bin/sh
@@ -76,9 +86,7 @@ if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.
                 lab.root.join("tells").display()
             ),
         );
-        let lab = Self(lab);
-        lab.fast();
-        lab
+        Self(lab)
     }
 
     pub fn park(&self, args: &[&str]) -> Value {

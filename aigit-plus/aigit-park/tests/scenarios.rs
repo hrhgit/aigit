@@ -200,6 +200,65 @@ fn published_dependency_is_held_even_without_a_shared_path() {
 }
 
 #[test]
+fn restores_a_fixed_target_while_an_independent_baseline_error_remains() {
+    let lab = Lab::new("independent-error");
+    let support = lab.connect("support");
+    let added = lab.land(&support, &[("support.txt", "needed by another target\n")]);
+    let compile = lab.root.join("compile-independent");
+    lab.write_exec(
+        &compile,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+'{}'
+echo '{{"reason":"compiler-artifact","target":{{"name":"app"}}}}'
+if ! test -f support.txt; then
+    echo '{{"reason":"compiler-message","target":{{"name":"other"}},"message":{{"level":"error","message":"missing support","code":{{"code":"E0308"}},"spans":[{{"is_primary":true,"file_name":"support.txt","line_start":1,"column_start":1}}]}}}}'
+    echo '{{"reason":"build-finished","success":false}}'
+    exit 1
+fi
+"#,
+            lab.root.join("compile").display()
+        ),
+    );
+    lab.config("aigit-test.fastCmd", compile.to_str().unwrap());
+    lab.fast();
+    let author = lab.connect("author");
+    lab.land(&author, &[("api.txt", BAD)]);
+    lab.fast();
+    lab.enable();
+    assert!(lab.reconcile()["stopped"].is_string());
+
+    lab.aigit(&lab.repo, &["revert", &added]);
+    lab.settle();
+    let baseline = lab.main_commit();
+    lab.fast();
+    let failures = lab.aigit(&lab.repo, &["test", "status"]);
+    assert_eq!(
+        failures["failures"][0]["items"][0]["path"], "support.txt",
+        "{failures}"
+    );
+
+    lab.repair(&author);
+    let returned = lab.reconcile();
+    assert!(returned["unparked"].is_string(), "{returned}");
+    assert_eq!(
+        lab.git(&lab.repo, &["rev-parse", "refs/aigit/main^"]),
+        baseline
+    );
+    assert_eq!(lab.on_main("api.txt"), FIXED.trim_end());
+    assert!(!lab.hold(&author));
+    assert_ne!(
+        lab.git_try(
+            &lab.repo,
+            &["cat-file", "-e", "refs/aigit/main:support.txt"]
+        )
+        .code,
+        0
+    );
+}
+
+#[test]
 fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
     let lab = Lab::new("lost-state");
     let a = lab.connect("a");

@@ -51,7 +51,6 @@ pub struct Facts {
 
 #[derive(Deserialize)]
 pub struct Runner {
-    pub runner: String,
     pub state: String,
 }
 
@@ -106,6 +105,12 @@ struct Judge {
     new: Vec<Value>,
 }
 
+pub enum Judgment {
+    Accepted,
+    NotReproduced(Vec<String>),
+    Rejected(Value),
+}
+
 fn judge(
     git: &Git,
     commit: &str,
@@ -157,31 +162,39 @@ impl Probes<'_> {
     ) -> Result<Judge> {
         let run = || judge(self.git, commit, seen, base, block, checks);
         match self.leases {
-            Some(store) => crate::work::while_judging(store, run),
+            Some(store) => crate::work::while_judging(self.git, store, run),
             None => run(),
         }
     }
 
-    pub fn rejects(
+    pub fn evaluate(
         &self,
         candidate: &str,
         seen: &str,
         base: &str,
         checks: &[Check],
-    ) -> Result<Option<Value>> {
+    ) -> Result<Judgment> {
+        let mut missing = Vec::new();
         for (block, group) in by_block(checks) {
             let result = self.judge(candidate, seen, base, block, &group)?;
-            if !result.complete
-                || !result.new.is_empty()
-                || !group.iter().all(|check| {
-                    result.reproduced.contains(&check.key)
-                        && result.verdicts.get(&check.key) == Some(&Verdict::Good)
-                })
-            {
-                return Ok(Some(json!({"block":block, "judge":result})));
+            let rejected = || Judgment::Rejected(json!({"block":block, "judge":result}));
+            if !result.complete || !result.new.is_empty() {
+                return Ok(rejected());
+            }
+            for check in group {
+                let key = &check.key;
+                match (result.reproduced.contains(key), result.verdicts.get(key)) {
+                    (true, Some(Verdict::Good)) => {}
+                    (false, Some(Verdict::Good | Verdict::Unknown)) => missing.push(key.clone()),
+                    _ => return Ok(rejected()),
+                }
             }
         }
-        Ok(None)
+        Ok(if missing.is_empty() {
+            Judgment::Accepted
+        } else {
+            Judgment::NotReproduced(missing)
+        })
     }
 
     pub fn needs_hold(

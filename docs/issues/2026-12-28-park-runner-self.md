@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-28 windows-wsl 3ac0a3d2
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-28 windows-wsl 3ac0a3d2
 **影响：** 指定的运行机在核对停放集合之前就退出，跨机停放仍无法开始。
 
 **已知原因：** `aigit-test` 把本机运行机规范为 `self` 后通过 `status` 返回。`aigit-park` 除了检查 `publishing`，还把同一字段和中心的完整机器号比较。已有的 `publishing` 状态足以识别本机运行机。
+
+**处理：** 停下只用共享测试状态 publishing 识别运行机。双中心用 --runner self 验证甲机能停下乙机的落地。

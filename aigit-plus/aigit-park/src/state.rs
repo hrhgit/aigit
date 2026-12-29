@@ -139,6 +139,12 @@ pub struct Repair {
 #[derive(Default, Deserialize, Serialize)]
 pub struct Journal {
     pub author: Option<String>,
+    #[serde(default)]
+    pub remote_origin: bool,
+    #[serde(default)]
+    pub author_version: Option<String>,
+    #[serde(default)]
+    pub incoming: bool,
     pub dirs: BTreeSet<String>,
     #[serde(default)]
     pub joined: BTreeSet<String>,

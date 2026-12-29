@@ -42,6 +42,10 @@ pub fn versions(client: &Client) -> Result<Vec<(String, Version)>> {
 pub fn authors(client: &Client, landings: &[Landing], journal: &mut Journal) -> Result<()> {
     for (index, landing) in landings.iter().enumerate() {
         journal.paths.extend(landing.paths.iter().cloned());
+        if landing.remote.is_some() {
+            journal.remote_origin |= index == 0;
+            continue;
+        }
         if let Some(change) = &landing.change {
             let answer = client.json(&["show", change])?;
             if let Ok(dir) = parse_change_dir(&answer["dir"]) {
@@ -55,7 +59,14 @@ pub fn authors(client: &Client, landings: &[Landing], journal: &mut Journal) -> 
     Ok(())
 }
 
-pub fn reconstruct(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
+pub fn remember_author(journal: &mut Journal, versions: &[(String, Version)]) {
+    journal.author_version = versions
+        .iter()
+        .find(|(dir, _)| journal.author.as_ref() == Some(dir))
+        .map(|(_, version)| version.commit.clone());
+}
+
+pub fn local_authors(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
     let mut scope = Scope::new(git)?;
     let machine = client.request(&json!({"op":"main"}))?;
     let machine = machine["machine"].as_str().unwrap_or_default();
@@ -67,6 +78,11 @@ pub fn reconstruct(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
     let mut journal = Journal::new(park);
     journal.stop = Some(park.commit.clone());
     authors(client, &landings, &mut journal)?;
+    Ok(journal)
+}
+
+pub fn reconstruct(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
+    let mut journal = local_authors(git, client, park)?;
     let dirs = client.json(&["dirs"])?;
     for dir in dirs["dirs"]
         .as_array()
@@ -149,7 +165,7 @@ pub fn occupy(store: &Store, id: &str, journal: &mut Journal) -> Result<()> {
 
 /// A slow compile can outlive a lease. Renew on the same worker's behalf
 /// until this probe returns, then join before the worker can release a hold.
-pub fn while_judging<T>(store: &Store, run: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn while_judging<T>(git: &Git, store: &Store, run: impl FnOnce() -> Result<T>) -> Result<T> {
     let names = store.journal_names()?;
     if names.is_empty() {
         return run();
@@ -159,6 +175,13 @@ pub fn while_judging<T>(store: &Store, run: impl FnOnce() -> Result<T>) -> Resul
             if let Some(mut journal) = store.read::<Journal>(name)?
                 && now() - journal.renewed >= 60
             {
+                if journal.incoming
+                    && let Some(stop) = &journal.stop
+                    && let Some(main) = git.main_commit()?
+                    && !git.is_ancestor(stop, &main)?
+                {
+                    continue;
+                }
                 occupy(store, name.trim_end_matches(".json"), &mut journal)?;
             }
         }
@@ -184,6 +207,11 @@ pub fn while_judging<T>(store: &Store, run: impl FnOnce() -> Result<T>) -> Resul
 pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
     let closed = handoff::close(git, id);
     crate::upgrade::clear(git, id, &journal.notified)?;
+    release_dirs(git, id, journal, catch_up)?;
+    closed
+}
+
+pub fn release_dirs(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
     let incorporated = if catch_up
         && let Some(repair) = &journal.repair
         && let Some(main) = git.main_commit()?
@@ -220,5 +248,5 @@ pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result
             }
         }
     }
-    closed
+    Ok(())
 }

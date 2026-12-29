@@ -80,6 +80,19 @@ done
         json!({"version":2, "commit":good, "seen":bad, "base":good, "block":"@all", "keys":[key]}),
     );
     assert_eq!(bad_version.json["error"], "protocol", "{bad_version:?}");
+    let old = judge(json!({"version":1, "commit":good, "block":"@all", "keys":[key]}));
+    assert_ne!(old.code, 0, "{old:?}");
+    for field in ["seen", "base", "commit"] {
+        let mut input = json!({"version":1, "commit":good, "seen":bad, "base":good, "block":"@all", "keys":[key]});
+        input[field] = json!("HEAD");
+        assert_eq!(judge(input).json["error"], "bad_commit");
+    }
+    let report = judge(
+        json!({"version":1, "commit":candidate, "seen":good, "base":candidate, "block":"@all", "keys":[key]}),
+    );
+    assert_eq!(report.json["reproduced"], json!([]));
+    assert_eq!(report.json["new"], json!([]));
+    assert_eq!(report.json["verdicts"][key], "unknown");
 }
 
 #[test]
