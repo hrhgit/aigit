@@ -17,6 +17,7 @@ pub mod git;
 pub mod glob;
 pub mod hash;
 pub mod junit;
+pub mod machines;
 pub mod notes;
 pub mod out;
 pub mod owned;
