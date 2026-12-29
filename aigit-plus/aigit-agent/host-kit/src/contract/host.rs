@@ -227,10 +227,17 @@ pub trait Host {
         None
     }
 
+    fn shell_action(&self, event: &HookEvent) -> Option<ShellAction> {
+        if event.moment != Moment::BeforeTool {
+            return None;
+        }
+        self.shell_input(event).map(|(action, _)| action)
+    }
+
     /// Explicit reply variants available for this specific hook call.
     fn reply_capabilities(&self, event: &HookEvent) -> ReplyCapabilities {
         ReplyCapabilities {
-            shell: self.shell_input(event).map(|(action, _)| action),
+            shell: self.shell_action(event),
             context: self.can_reply(
                 event,
                 &Reply::Context {
@@ -259,9 +266,7 @@ pub trait Host {
             Reply::Nothing => true,
             Reply::Context { .. } => self.capabilities().can_context(&event.moment),
             Reply::Deny { .. } => event.moment == Moment::BeforeTool,
-            Reply::Rewrite { .. } => {
-                matches!(self.shell_input(event), Some((ShellAction::Rewrite, _)))
-            }
+            Reply::Rewrite { .. } => self.shell_action(event) == Some(ShellAction::Rewrite),
             Reply::Continue { .. } => {
                 event.moment == Moment::TurnEnd
                     && event.turn_end.as_ref().is_some_and(|t| t.can_continue)
@@ -297,8 +302,8 @@ pub trait Host {
         if let Some(tool) = &mut clean.tool
             && let Some((_, source)) = self.shell_input(event)
         {
-            // Check recognition can trim whitespace. A reissued command must
-            // preserve even an escaped trailing space.
+            // Both the retry and its result need the same literal arguments,
+            // including an escaped trailing space.
             tool.command = Some(source.to_owned());
         }
         if event.subagent.is_some()

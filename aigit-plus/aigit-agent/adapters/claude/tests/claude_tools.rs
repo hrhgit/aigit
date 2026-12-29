@@ -2,7 +2,7 @@
 //! for the Claude Code host adapter.
 
 use aigit_host_claude::Claude;
-use aigit_host_kit::contract::{Host, Moment};
+use aigit_host_kit::contract::{Host, Moment, Reply};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -340,6 +340,30 @@ fn parse_post_tool_use_failure() {
     assert_eq!(t.command.as_deref(), Some("npm test"));
     assert_eq!(t.ok, Some(false));
     assert_eq!(t.background, Some(false));
+}
+
+#[test]
+fn failed_queued_command_keeps_escaped_space_without_allowing_a_rewrite() {
+    let command = r"aigit test exec -- cargo test -- foo\ ";
+    let event = Claude
+        .parse(
+            None,
+            &json!({
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "error": "Exit code 1"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let input = Claude.normalize(&event);
+    assert_eq!(input.event.tool.unwrap().command.as_deref(), Some(command));
+    assert!(input.replies.shell.is_none());
+    let rewrite = Reply::Rewrite {
+        command: command.to_owned(),
+    };
+    assert!(!Claude.can_reply(&event, &rewrite));
 }
 
 #[test]

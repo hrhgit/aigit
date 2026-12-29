@@ -22,7 +22,7 @@
 
 识别以下命令开头，参数按原样保留。
 
-- `cargo test`、`cargo nextest run`、`cargo build`、`cargo check`、`cargo clippy`
+- `cargo test`、`cargo nextest run`、`cargo-nextest nextest run`、`cargo build`、`cargo check`、`cargo clippy`
 - `pytest`、`python -m pytest`、`python3 -m pytest`
 - `npm test`、`npm run test`、`npm run build`、`npm run typecheck`、`npm run check`、`yarn test`、`yarn build`、`pnpm test`、`pnpm build`、`bun test`
 - `go test`、`go build`、`go vet`、`lake build`

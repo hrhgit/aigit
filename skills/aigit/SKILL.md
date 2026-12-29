@@ -50,11 +50,11 @@ aigit connect <目录路径> [--name <名字>]
 aigit test exec -- cargo check -p api
 aigit test exec -- cargo test -p api --test orders create -- --exact
 RUST_BACKTRACE=1 aigit test exec -- cargo test -p api --lib
-aigit test exec -C backend -- pytest -k 'create or update'
+aigit -C backend test exec -- pytest -k 'create or update'
 ```
 
 - 第一个 `--` 后写原程序和参数。环境变量放在 `aigit` 前，保留引号、原命令自己的 `--` 和外层输出重定向。`cargo build`、`cargo clippy`、`go test`、`npm test`、`lake build` 等也用同一写法。一次只提交一条，避免在同一个脚本里并发启动多条重任务。
-- 宿主拦截直调命令时，若提示重试，按提示在原目录运行给出的完整命令。若已自动改写，等这次结果即可。普通终端和复杂脚本也要主动使用 `exec`。
+- 已接入且启用测试插件的仓库默认拦截常见前台命令，包括 `cargo test`、`cargo nextest run`、`cargo-nextest nextest run` 和 `pytest`。Claude Code 的 Bash 自动改写，等这次结果即可。Codex、agy 和 dsh 提示重试时，在原目录运行提示给出的完整命令。普通终端、管道、重定向和多条命令需主动使用 `exec`。仓库可用 `git config aigit-agent.testQueue false` 关闭拦截，设回 `true` 恢复。
 - 仓库已按路径划分测试时，可用 `aigit test local --plan` 预览范围，再用 `aigit test local` 执行。范围无法缩小时用 `exec` 指定相关用例。`local` 和后台快检会自行排队。
 - 等候时用 `aigit test jobs` 看本机当前账号跨仓库的运行和排队情况，程序读取加 `--json`。已有同一版本、同一环境的检查覆盖本次需求时，等它完成。只在需要调整整台机器上本账号的并发数时用 `aigit test jobs --limit 2` 设置两路，`--limit 0` 恢复默认不限。
 

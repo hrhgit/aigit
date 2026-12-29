@@ -17,7 +17,7 @@ pub fn shell_input<'a>(
     action: ShellAction,
 ) -> Option<(ShellAction, &'a str)> {
     let tool = event.tool.as_ref()?;
-    if event.moment != Moment::BeforeTool || tool.background == Some(true) {
+    if tool.background == Some(true) {
         return None;
     }
     for key in ["cwd", "Cwd", "workdir", "working_directory"] {

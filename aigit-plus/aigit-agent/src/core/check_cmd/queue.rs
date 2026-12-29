@@ -15,12 +15,11 @@ pub(in crate::core) fn queued_command(source: &str) -> Option<String> {
     let mut start = None;
     let mut env = false;
     let mut words = Vec::new();
-    // Keep cargo nextest's existing family and don't promote lake build
-    // to a landing trigger in repositories that haven't configured it.
+    // Scheduling a command does not make it a landing trigger.
     let prefixes = QUEUED_CHECKS
         .split(',')
         .map(str::trim)
-        .chain(["cargo nextest run", "lake build"]);
+        .chain(["cargo nextest run", "cargo-nextest nextest run", "lake build"]);
     while scanner.skip_ws(false) {
         let offset = scanner.i;
         if source.as_bytes()[offset] == b'#' {

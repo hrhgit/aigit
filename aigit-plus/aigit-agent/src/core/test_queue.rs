@@ -79,16 +79,15 @@ impl TestQueue {
 
 pub(super) fn before(place: &Place, replies: ReplyCapabilities, tool: &Tool) -> Option<Reply> {
     let action = replies.shell?;
-    let queue = &Config::load_for(place).test_queue;
-    if !queue.enabled
-        || tool.background == Some(true)
+    if tool.background == Some(true)
         || tool.has_write_paths()
         || std::env::var_os("AIGIT_TEST_PARENT_JOB").is_some_and(|v| !v.is_empty())
     {
         return None;
     }
     let command = check_cmd::queued_command(tool.command.as_deref()?)?;
-    if !queue.available() {
+    let queue = &Config::load_for(place).test_queue;
+    if !queue.enabled || !queue.available() {
         return None;
     }
     match action {

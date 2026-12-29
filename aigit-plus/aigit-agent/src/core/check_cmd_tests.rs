@@ -39,10 +39,11 @@ fn run(on_pass: &[&str], on_fail: Option<&str>) -> Option<Kinds> {
 
 #[test]
 fn queue_preserves_shell_source_and_existing_scope() {
-    let checks = ["lake build".to_owned()];
+    let checks = ["lake build".to_owned(), "cargo-nextest nextest run".to_owned()];
     for (prefix, body) in [
         ("", "cargo test -p a -- --nocapture"),
         ("  AIGIT_NO_LIB=1\t", "cargo nextest run -E 'test(foo | bar)'"),
+        ("", "cargo-nextest nextest run --workspace --profile ci"),
         ("RUSTFLAGS=\"-D warnings\" ", "cargo build --release"),
         ("env FOO='two words' ", "cargo check --workspace"),
         ("", "cargo clippy -- -D warnings"),
@@ -63,6 +64,7 @@ fn queue_preserves_shell_source_and_existing_scope() {
         assert_eq!(analyze_lazy(&queued, || &checks), Some(check));
     }
     assert!(analyze_lazy("aigit test exec -- lake build", || &[]).is_none());
+    assert!(analyze_lazy("aigit test exec -- cargo-nextest nextest run", || &[]).is_none());
 }
 
 #[test]
@@ -72,6 +74,7 @@ fn queue_leaves_other_or_ambiguous_commands_alone() {
         "git status",
         "cargo fmt",
         "cargo nextest list",
+        "cargo-nextest nextest list",
         "cargo test --help",
         "npm test:unit",
         "python app.py",
