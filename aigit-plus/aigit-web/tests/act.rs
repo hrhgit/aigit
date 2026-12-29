@@ -365,7 +365,15 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
         (200, json!(true), json!("landed")),
         "{out}"
     );
-    let state = get_json(addr, "/api/state");
+    let mut state = Value::Null;
+    aigit_plugin_kit::testing::wait_for("落地警报刷新到网页", || {
+        state = get_json(addr, "/api/state");
+        state["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["plugin"] == "gate")
+    });
     let alarms = state["alarms"].as_array().unwrap();
     let alarm = alarms
         .iter()
@@ -423,7 +431,15 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
         "多值 aigit.pluginPath 应找到 aigit-agent：{tell_out}"
     );
 
-    let state = get_json(addr, "/api/state");
+    let mut state = Value::Null;
+    aigit_plugin_kit::testing::wait_for("补好插件路径后刷新到网页", || {
+        state = get_json(addr, "/api/state");
+        state["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "gate" && p["state"] == "ok")
+    });
     let gate_row = state["plugins"]
         .as_array()
         .unwrap()

@@ -382,13 +382,14 @@ fn zero_clients_skips_polling_and_refreshes_on_demand() {
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(calls(), initial, "0 客户端期间不得周期轮询");
 
-    // 改插件状态后查 /api/state：按需刷新立刻看到新状态。
+    // 改插件状态后查 /api/state：按需刷新，读请求可以先返回上次的状态。
     let mut passing = failing.clone();
     passing["last_passed"] = json!("m1");
     passing["failures"] = json!([]);
     std::fs::write(&status_file, passing.to_string()).unwrap();
-    let state = get_json(addr, "/api/state");
-    assert_eq!(state["main"]["tests"]["state"], "pass", "{state}");
+    aigit_plugin_kit::testing::wait_until("查总览后后台更新测试状态", SOON, || {
+        get_json(addr, "/api/state")["main"]["tests"]["state"] == "pass"
+    });
     let after_demand = calls();
     assert!(after_demand > initial, "按需刷新应触发拉取");
 
@@ -408,6 +409,56 @@ fn zero_clients_skips_polling_and_refreshes_on_demand() {
     let after_close = calls();
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(calls(), after_close, "所有客户端断开后应再次暂停周期轮询");
+}
+
+#[test]
+fn slow_plugin_leaves_http_and_live_stream_readable_from_start_and_during_refresh() {
+    let lab = Lab::new("slow-plugin");
+    let entered = lab.root.join("entered");
+    let release = lab.root.join("release");
+    let plugin = lab.bin_dir.join("aigit-test");
+    lab.write_exec(
+        &plugin,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\necho '{{\"ok\":false,\"message\":\"test plugin unavailable\"}}'\nexit 1\n",
+            entered.display(),
+            release.display(),
+        ),
+    );
+    let addr = lab.start_http();
+    aigit_plugin_kit::testing::wait_until("等慢插件收到请求", SOON, || entered.exists());
+    assert_eq!(get(addr, "/").0, 200);
+    assert_eq!(get_json(addr, "/api/work")["loading"], true);
+    let mut stream = Sse::open(addr, None);
+    let (_, loading) = stream.until(SOON, |p| p.event == "state");
+    assert_eq!(loading.unwrap().data["loading"], true);
+    std::fs::write(&release, "").unwrap();
+    let (_, state) = stream.until(SOON, |p| {
+        p.event == "state" && p.data["errors"].as_array().is_some_and(|e| !e.is_empty())
+    });
+    let state = state.expect("插件错误应单独显示");
+    assert!(
+        state.data["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["what"] == "test status"),
+        "{state:?}"
+    );
+    let first_work = stream.until(SOON, |p| {
+        p.event == "work" && get_json(addr, "/api/work")["loading"] != true
+    });
+    assert!(first_work.1.is_some(), "工作记录也应继续更新");
+
+    std::fs::remove_file(&entered).unwrap();
+    std::fs::remove_file(&release).unwrap();
+    aigit_plugin_kit::testing::wait_until("等慢插件下一次刷新", SOON, || entered.exists());
+    assert_eq!(get_json(addr, "/api/state"), state.data);
+    assert_ne!(get_json(addr, "/api/work")["loading"], true);
+    let mut another = Sse::open(addr, None);
+    let (_, cached) = another.until(SOON, |p| p.event == "state");
+    assert_eq!(cached.unwrap().data, state.data);
+    std::fs::write(&release, "").unwrap();
 }
 
 /// 从可删除的附属 worktree 里启动 `aigit web start`，删掉该 worktree 后服务仍正常运行。
@@ -437,7 +488,11 @@ fn started_from_removable_worktree_survives_worktree_removal() {
     let b = lab.connect("survivor");
     lab.write(&b, "f.txt", "alive\n");
     lab.publish(&b);
-    let state = get_json(addr, "/api/state");
+    let mut state = Value::Null;
+    aigit_plugin_kit::testing::wait_until("启动目录移除后仍能刷新", SOON, || {
+        state = get_json(addr, "/api/state");
+        dir_of(&dirs(&state), &b)["files"] == json!(["f.txt"])
+    });
     assert_eq!(state["ok"], true, "{state}");
     assert_eq!(
         state["errors"],

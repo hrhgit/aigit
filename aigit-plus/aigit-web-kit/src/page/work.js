@@ -370,7 +370,17 @@ let busy = false, again = false;
 async function refresh() {
   if (busy) { again = true; return; }
   busy = true;
-  try { const r = await fetch("/api/work"); load(await r.json()); draw(); } catch { live(false, "没取到，等下次变化"); }
+  try {
+    const r = await fetch("/api/work");
+    const data = await r.json();
+    if (data.loading) {
+      live(false, "正在读取工作记录…");
+    } else {
+      load(data);
+      draw();
+      live(true, "");
+    }
+  } catch { live(false, "没取到，等下次变化"); }
   busy = false; if (again) { again = false; refresh(); }
 }
 function live(on, text) { $("live").textContent = text; $("live").className = on ? "" : "off"; }
@@ -382,5 +392,6 @@ function connect() {
 }
 // 只让“做了多久”往前走，不取数据。
 setInterval(() => { if (D && !document.hidden) { const was = D.time; NOW = Math.floor(Date.now() / 1000); if (NOW - was > 20) { load({ ...D, time: NOW }); draw(); } } }, 30000);
+refresh();
 connect();
 }

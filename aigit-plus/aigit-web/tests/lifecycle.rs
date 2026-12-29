@@ -32,7 +32,14 @@ fn slow_test_plugin(lab: &Lab, delay_secs: &str) {
 #[test]
 fn restart_window_with_stale_server_json_status_and_stop_do_not_use_dead_pid() {
     let lab = Lab::new("restart-window");
-    slow_test_plugin(&lab, "2");
+    let center = lab.root.join("slow-center.sh");
+    lab.write_exec(
+        &center,
+        &format!(
+            "#!/bin/sh\nsleep 2\nexec '{}' \"$@\"\n",
+            common::aigit_bin().display()
+        ),
+    );
     let web_dir = lab.repo().join(".git").join("aigit").join("web");
     fs::create_dir_all(&web_dir).unwrap();
     let stale_pid: u64 = 999_999_999;
@@ -53,7 +60,7 @@ fn restart_window_with_stale_server_json_status_and_stop_do_not_use_dead_pid() {
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("AIGIT_EXE", common::aigit_bin())
+        .env("AIGIT_EXE", &center)
         .env("PATH", {
             let mut p = vec![lab.root.join("bin")];
             if let Some(old) = std::env::var_os("PATH") {
@@ -316,15 +323,15 @@ fn deleted_worktree_refreshes_stale_show_cache_and_emits_dir_gone_decision() {
 
     // 等超过 refresh=1s 后查 /api/state（触发一次按需刷新）。
     std::thread::sleep(Duration::from_millis(1200));
-    let after = get_json(addr, "/api/state");
-    assert!(
+    let mut after = Value::Null;
+    aigit_plugin_kit::testing::wait_for("后台更新发现目录已删", || {
+        after = get_json(addr, "/api/state");
         after["decisions"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["kind"] == "dir_gone"),
-        "删掉目录后刷新应发现 dir.gone == true 并生成 dir_gone 决策卡：{after}"
-    );
+            .any(|d| d["kind"] == "dir_gone")
+    });
     let gone_dir: Option<&Value> = after["machines"]
         .as_array()
         .into_iter()

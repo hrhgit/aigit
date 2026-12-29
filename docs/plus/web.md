@@ -58,7 +58,7 @@
 |---|---|
 | `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit web uninstall` | 服务在跑时先停掉，再从 `aigit.status` 撤掉登记（加 `--json` 输出 `ok`、`installed`、`changed`、`stopped`） |
-| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。登记 `aigit.daemon.web`，由[定时核对](../plugins/daemon.md)在服务被杀后拉起 |
+| `aigit web start` | 没在跑就在后台起一个服务，等它能接收 HTTP 请求并写好 `server.json` 后给出地址。总览和工作记录由后台收集。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。登记 `aigit.daemon.web`，由[定时核对](../plugins/daemon.md)在服务被杀后拉起 |
 
 | `aigit web stop` | 撤掉启动登记，带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉 |
 | `aigit web status` | 是否已登记（`installed`）、在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
@@ -79,7 +79,7 @@
 
 ### 拿数据和推送
 
-- 后台监听线程直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就叫醒拿数据的线程；停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推；一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，有事件只记脏，等有页面连上来或查 `/api/state` 时按需补刷一次（同时核对一次最新事件序号，不等监听轮询间隔）。
+- 后台监听线程直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就叫醒拿数据的线程；停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件，逐个推出去，再整理总览和工作记录，变了才推。一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看。读总览和工作记录时先给最近一次整理好的内容，需要刷新就叫醒后台线程。服务启动后，第一次采集完成前，接口返回 `loading: true`。
 - 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在有页面打开时重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
 - 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里字段未变、本地目录列表未变化、未超过 60 秒且无新事件提到它（且读事件未出错）时用上次的，不重跑。补查旧落地的缓存也有上限（256 条）。
 - 网页并行查询登记在 `aigit.status` 的插件（网页自身除外），也会查 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`。其他插件要在网页显示状态，需用 `aigit plugin add <名字> --status` 登记。只登记落地检查或事件处理的程序可以只从标准输入读请求。网页经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.pluginPath`、`PATH` 找程序。找不到或插件说 `installed: false` 且没有警报和留存话，算没装。查询失败报在 `errors` 里。一条命令最多等 10 秒。

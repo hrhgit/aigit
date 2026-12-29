@@ -26,19 +26,17 @@ fn test_hub(refresh: Option<Duration>) -> Arc<Hub> {
             next_client: 1,
             dirty: false,
             demand: false,
-            round_gen: 0,
+            refreshing: false,
             refreshed_at: Instant::now(),
             stopped: false,
         }),
         wake: Condvar::new(),
-        done: Condvar::new(),
     })
 }
 
-/// 回归 #35：0 客户端时 `stream()` 刚过 `ensure_fresh()`、`poke()` 进来只记了脏，
-/// 随后客户端注册进来并唤醒拿数据线程；即使 `refresh = 0`（无周期轮询）也不能永久卡住。
+/// 回归 #35：0 客户端时收到 `poke()`，下一个客户端应唤醒拿数据线程。
 #[test]
-fn poke_between_ensure_fresh_and_stream_register_wakes_runner() {
+fn poke_before_stream_register_wakes_runner() {
     let hub = test_hub(None);
     let (done_tx, done_rx) = channel();
     let runner = {
@@ -48,9 +46,8 @@ fn poke_between_ensure_fresh_and_stream_register_wakes_runner() {
             let _ = done_tx.send(ran);
         })
     };
-    // 让拿数据线程先睡在 wait 上，再复现 ensure_fresh 返回 -> poke -> register_client 的交错。
+    // 让拿数据线程先睡在 wait 上，再复现 poke -> register_client。
     std::thread::sleep(Duration::from_millis(30));
-    hub.ensure_fresh();
     hub.poke();
     let _client = hub.register_client().expect("client registered");
     let woke = done_rx.recv_timeout(Duration::from_secs(2));
@@ -63,10 +60,9 @@ fn poke_between_ensure_fresh_and_stream_register_wakes_runner() {
     );
 }
 
-/// 有客户端时来了 `poke()`、最后一个客户端在刷新开始前断开，之后的 `ensure_fresh()`
-/// 仍须看到未刷的变化并按需刷新。
+/// 最后一个客户端在刷新开始前断开，之后的读请求仍应触发刷新。
 #[test]
-fn poke_before_last_client_leaves_triggers_ensure_fresh() {
+fn poke_before_last_client_leaves_triggers_background_refresh() {
     let hub = test_hub(None);
     {
         let _client = hub.register_client().expect("client registered");
@@ -83,13 +79,9 @@ fn poke_before_last_client_leaves_triggers_ensure_fresh() {
             let _ = done_tx.send(ran);
         })
     };
-    let fresh = {
-        let hub = hub.clone();
-        std::thread::spawn(move || hub.ensure_fresh())
-    };
+    assert_eq!(hub.state().as_str(), "{}");
     let woke = done_rx.recv_timeout(Duration::from_secs(2));
     hub.stop();
     runner.join().unwrap();
-    fresh.join().unwrap();
     assert_eq!(woke, Ok(true), "客户端断开后遗留的 poke 应触发按需刷新");
 }

@@ -315,7 +315,16 @@ function connect() {
     if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS);
     renderEvents();
   });
-  source.addEventListener("state", (m) => { state = JSON.parse(m.data); render(); });
+  source.addEventListener("state", (m) => {
+    const data = JSON.parse(m.data);
+    if (data.loading) {
+      live(false, "正在读取仓库状态…");
+      return;
+    }
+    state = data;
+    live(true, "");
+    render();
+  });
   source.addEventListener("gap", (m) => { const g = JSON.parse(m.data); live(true, `中间的事件没补全：${g.message}`); });
   source.onerror = () => {
     live(false, "断了，重连中…");

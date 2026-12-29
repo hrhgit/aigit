@@ -65,8 +65,17 @@ impl Lab {
         self.aigit(&self.repo(), &full)
     }
 
-    /// 起服务，给出它听的地址。
+    /// 起服务并等初始数据，供检查具体内容的用例使用。
     pub fn start(&self) -> SocketAddr {
+        let addr = self.start_http();
+        aigit_plugin_kit::testing::wait_for("初始网页数据", || {
+            get_json(addr, "/api/work")["loading"] != true
+        });
+        addr
+    }
+
+    /// 起 HTTP 服务，无需等待采集。
+    pub fn start_http(&self) -> SocketAddr {
         let r = self.web(&["start"]);
         assert_eq!(r["ok"], true, "{r}");
         let url = r["url"].as_str().unwrap();

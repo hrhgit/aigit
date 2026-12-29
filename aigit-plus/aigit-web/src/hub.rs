@@ -7,7 +7,7 @@
 
 use crate::fetch::{Cache, Source, aigit_json};
 use crate::view;
-use crate::work::{self, Work};
+use crate::work;
 use aigit_web_kit::sse::{KEEPALIVE, peer_closed, start, write_work};
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -44,9 +44,9 @@ struct Inner {
     /// 有事件敲门（`poke`）还没被拿数据线程刷掉：有页面连着时叫醒它刷，0 个页面连着时留给
     /// 下次页面连上来或查 `/api/state` 时补刷。
     dirty: bool,
-    /// 有 HTTP/SSE 请求在等一次按需刷新。
+    /// 有 HTTP/SSE 请求要求后台刷新。
     demand: bool,
-    round_gen: u64,
+    refreshing: bool,
     refreshed_at: Instant,
     stopped: bool,
 }
@@ -56,7 +56,6 @@ pub struct Hub {
     refresh: Option<Duration>,
     inner: Mutex<Inner>,
     wake: Condvar,
-    done: Condvar,
 }
 
 struct ClientGuard<'a> {
@@ -75,51 +74,37 @@ impl Drop for ClientGuard<'_> {
 }
 
 impl Hub {
-    /// 从中心现在的最后一个事件起看，先整理一遍总览。
+    /// 从中心现在的最后一个事件起看，首份总览由后台线程整理。
     pub fn new(source: Source, refresh: u64) -> crate::Result<(Arc<Self>, Cache)> {
         let seq = aigit_plugin_kit::center::last_event(&source.cwd)?;
-        let mut cache = Cache::default();
-        let (state, work) = Self::snapshot(&source, &mut cache, seq, vec![]);
-        cache.comparable = Some(strip_time(&state));
-        cache.work_comparable = Some(strip_time(&work.view));
+        let loading = Arc::new(
+            json!({"ok":true, "loading":true, "seq":seq, "repo":source.cwd.to_string_lossy()})
+                .to_string(),
+        );
         let hub = Arc::new(Self {
             source,
             refresh: (refresh > 0).then(|| Duration::from_secs(refresh)),
             inner: Mutex::new(Inner {
                 seq,
-                state: Arc::new(state.to_string()),
-                work: Arc::new(work.view.to_string()),
-                work_rev: 1,
-                turns: Arc::new(work.turns),
+                state: loading.clone(),
+                work: loading,
+                work_rev: 0,
+                turns: Arc::new(Value::Null),
                 clients: vec![],
                 next_client: 1,
                 dirty: false,
-                demand: false,
-                round_gen: 0,
+                demand: true,
+                refreshing: false,
                 refreshed_at: Instant::now(),
                 stopped: false,
             }),
             wake: Condvar::new(),
-            done: Condvar::new(),
         });
-        Ok((hub, cache))
+        Ok((hub, Cache::default()))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn snapshot(source: &Source, cache: &mut Cache, seq: i64, errors: Vec<Value>) -> (Value, Work) {
-        let raw = source.fetch(cache);
-        let now = crate::now();
-        let mut state = view::build(&raw, now);
-        state["seq"] = json!(seq);
-        state["repo"] = json!(source.cwd.to_string_lossy());
-        if let Some(list) = state["errors"].as_array_mut() {
-            list.extend(errors);
-        }
-        let work = work::snapshot(source, &mut cache.work, &raw, &state, now);
-        (state, work)
     }
 
     /// 在哪里、怎么跑命令：动手的接口也用它。
@@ -127,52 +112,31 @@ impl Hub {
         &self.source
     }
 
-    /// 如果 0 客户端期间跳过了事件或超过了刷新间隔，先按需刷一遍，再给调用者看。
-    fn ensure_fresh(&self) {
-        let mut checked_unseen = false;
-        let mut inner = self.lock();
-        loop {
-            if inner.stopped {
-                return;
-            }
-            let stale = inner.dirty
-                || (inner.clients.is_empty()
-                    && self
-                        .refresh
-                        .is_some_and(|d| inner.refreshed_at.elapsed() >= d));
-            if !stale {
-                if !checked_unseen && inner.clients.is_empty() {
-                    checked_unseen = true;
-                    let seq = inner.seq;
-                    drop(inner);
-                    let unseen = has_unseen_events(&self.source, seq);
-                    inner = self.lock();
-                    if unseen {
-                        inner.dirty = true;
-                        continue;
-                    }
-                }
-                return;
-            }
-            let target = inner.round_gen + 1;
+    /// 页面先读上次的结果。需要重看时叫醒后台线程。
+    fn request_refresh(&self, inner: &mut Inner) {
+        let expired = !inner.refreshing
+            && inner.clients.is_empty()
+            && self
+                .refresh
+                .is_some_and(|d| inner.refreshed_at.elapsed() >= d);
+        if !inner.stopped && (inner.dirty || expired) {
             inner.demand = true;
             self.wake.notify_all();
-            while !inner.stopped && inner.round_gen < target {
-                inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
-            }
         }
     }
 
-    /// 现在的总览（0 客户端期间有未刷变化时先按需刷一次）。
+    /// 最近一次整理好的总览。
     pub fn state(&self) -> Arc<String> {
-        self.ensure_fresh();
-        self.lock().state.clone()
+        let mut inner = self.lock();
+        self.request_refresh(&mut inner);
+        inner.state.clone()
     }
 
     /// 现在的工作记录。
     pub fn work(&self) -> Arc<String> {
-        self.ensure_fresh();
-        self.lock().work.clone()
+        let mut inner = self.lock();
+        self.request_refresh(&mut inner);
+        inner.work.clone()
     }
 
     /// 本机一次请求的全文。
@@ -209,7 +173,6 @@ impl Hub {
         inner.stopped = true;
         inner.clients.clear();
         self.wake.notify_all();
-        self.done.notify_all();
     }
 
     /// 拿数据的线程：一直跑到被叫停。
@@ -223,8 +186,7 @@ impl Hub {
     fn finish_round(&self) {
         let mut inner = self.lock();
         inner.refreshed_at = Instant::now();
-        inner.round_gen += 1;
-        self.done.notify_all();
+        inner.refreshing = false;
     }
 
     /// 等到该刷一轮时清掉标记并返回 `true`；服务被叫停时返回 `false`。
@@ -281,6 +243,7 @@ impl Hub {
         }
         inner.dirty = false;
         inner.demand = false;
+        inner.refreshing = true;
         true
     }
 
@@ -301,11 +264,14 @@ impl Hub {
         if error.is_some() {
             cache.clear_shows();
         }
-        let errors = error
-            .map(|e| json!({"what": "events", "message": e}))
-            .into_iter()
-            .collect();
-        let (state, work) = Self::snapshot(&self.source, cache, seq, errors);
+        let raw = self.source.fetch(cache);
+        let now = crate::now();
+        let mut state = view::build(&raw, now);
+        state["seq"] = json!(seq);
+        state["repo"] = json!(self.source.cwd.to_string_lossy());
+        if let Some(list) = state["errors"].as_array_mut() {
+            list.extend(error.map(|e| json!({"what": "events", "message": e})));
+        }
         let next_cmp = strip_time(&state);
         let changed = cache.comparable.as_ref() != Some(&next_cmp);
         if changed {
@@ -314,6 +280,7 @@ impl Hub {
             self.lock().state = text.clone();
             self.broadcast(Msg::State(text), None);
         }
+        let work = work::snapshot(&self.source, &mut cache.work, &raw, &state, now);
         let next_work = strip_time(&work.view);
         if cache.work_comparable.as_ref() != Some(&next_work) {
             cache.work_comparable = Some(next_work);
@@ -343,6 +310,7 @@ impl Hub {
             if inner.stopped {
                 return None;
             }
+            self.request_refresh(&mut inner);
             let id = inner.next_client;
             inner.next_client += 1;
             let was_empty = inner.clients.is_empty();
@@ -357,7 +325,6 @@ impl Hub {
 
     /// 一个页面连上来推送：先补上 `since` 之后的事件，再给现在的总览，然后有什么推什么。
     pub fn stream(&self, stream: &mut TcpStream, since: Option<i64>) -> io::Result<()> {
-        self.ensure_fresh();
         let Some((_guard, rx, seq, state, rev)) = self.register_client() else {
             return Ok(());
         };
@@ -455,24 +422,6 @@ fn read_events(source: &Source, since: i64, upto: Option<i64>) -> (Vec<Value>, O
             return (out, None);
         }
     }
-}
-
-/// 快速查一次中心有没有序号大于 `since` 的新事件（供 0 客户端按需刷新兜底，避免等 `events --wait` 轮询间隔）。
-fn has_unseen_events(source: &Source, since: i64) -> bool {
-    if source.cwd.as_os_str().is_empty() {
-        return false;
-    }
-    let s = since.to_string();
-    let Ok(page) = aigit_json(
-        &source.cwd,
-        &["events", "--since", &s, "--limit", "1"],
-        source.timeout,
-    ) else {
-        return false;
-    };
-    page["events"]
-        .as_array()
-        .is_some_and(|list| !list.is_empty())
 }
 
 /// 比较两份总览时不看生成的时间。
