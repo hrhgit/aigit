@@ -6,6 +6,64 @@ use crate::common::Lab;
 use serde_json::{Value, json};
 use std::fs;
 
+/// Observe the actual changes requests. Each round resolves all owners once
+/// while recording evidence, then refreshes the directories once at delivery.
+#[cfg(unix)]
+fn check_batched_lookups(lab: &Lab, changes: usize) {
+    use crate::common;
+    let wrapper = lab.root.join("lookup-log");
+    lab.write_exec(
+        &wrapper,
+        r#"#!/bin/sh
+if test "$1" = request; then
+    request=$(cat)
+    printf '%s\n' "$request" >> "$HOME/lookups.jsonl"
+    printf '%s' "$request" | "$LOOKUP_AIGIT" "$@"
+    exit $?
+fi
+exec "$LOOKUP_AIGIT" "$@"
+"#,
+    );
+    let result = lab.run_program(
+        std::path::Path::new(common::AIGIT_TEST),
+        &lab.repo(),
+        &["run", "--json"],
+        &[
+            ("AIGIT_EXE", wrapper.to_str().unwrap()),
+            ("LOOKUP_AIGIT", common::aigit_bin().to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(result.json["ok"], true, "{} {}", result.out, result.err);
+    assert_eq!(result.json["passed"], false, "{}", result.out);
+    assert_eq!(result.code, common::expected_run_code(&result.json));
+    let captured = fs::read_to_string(lab.root.join("lookups.jsonl")).unwrap();
+    let batches: Vec<Value> = captured
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|req| req["op"] == "changes" && req["ids"].is_array())
+        .map(|req| req["ids"].clone())
+        .collect();
+    assert_eq!(batches.len(), 2, "{batches:?}");
+    for batch in &batches {
+        let ids = batch.as_array().unwrap();
+        assert_eq!(ids.len(), changes, "{batches:?}");
+        assert_eq!(
+            ids.iter()
+                .filter_map(Value::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            changes,
+            "{batches:?}"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn check_batched_lookups(lab: &Lab, _changes: usize) {
+    assert_eq!(lab.test_run(false)["passed"], false);
+}
+
 /// Scenario 1: Author A breaks test_a; while still broken, Author B breaks
 /// test_b. Each test is attributed independently to its own landing and each
 /// author receives only their own todo. When A fixes test_a, A's todo is
@@ -66,7 +124,7 @@ exit "$fail"
 
     // While test_a is still broken, B breaks test_b.
     let c2 = lab.land_file(&wb, "b/file.txt", "bad\n");
-    assert_eq!(lab.test_run(false)["passed"], false);
+    check_batched_lookups(&lab, 2);
     let st2 = lab.test_status();
     let items2 = st2["failures"][0]["items"].as_array().unwrap();
     assert_eq!(items2.len(), 2, "{st2}");
@@ -394,7 +452,7 @@ exit "$fail"
     let c1 = lab.land_file(&wa, "a/file.txt", "bad\n");
 
     // Round 1: investigates 10 items, leaves 2 `pending`.
-    assert_eq!(lab.test_run(false)["passed"], false);
+    check_batched_lookups(&lab, 1);
     let st1 = lab.test_status();
     let items1 = st1["failures"][0]["items"].as_array().unwrap();
     assert_eq!(items1.len(), 12, "{st1}");

@@ -316,25 +316,23 @@ fn inspect_one_unit(
     let mut rows = Vec::with_capacity(items.len());
     let mut searched_this_round = 0usize;
 
+    let mut ancestry = BTreeMap::new();
     for item in items {
         let item_key = item.key();
         if let Some(prev) = existing_rows.get(&item_key)
             && prev.searched
             && matches!(prev.state.as_str(), "failing" | "unresolved")
-            && prev
-                .culprit_commit
-                .as_deref()
-                .is_none_or(|c| repo.is_ancestor(c, main).unwrap_or(false))
+            && prev.culprit_commit.as_deref().is_none_or(|c| {
+                *ancestry
+                    .entry(c.to_owned())
+                    .or_insert_with(|| repo.is_ancestor(c, main).unwrap_or(false))
+            })
         {
             let mut kept = prev.clone();
             kept.source = "fast".to_string();
             kept.item = item;
             kept.updated_at = now;
             if let Some(c) = kept.culprit_commit.as_deref() {
-                let owner = deliver::resolve_culprit_owner(repo, c);
-                kept.culprit_change = owner.change;
-                kept.culprit_dir = owner.dir;
-                kept.culprit_external = owner.external;
                 let origin = item_origin_path(ctx, unit, main, &item_key)?;
                 save_origin(&origin, Some(c))?;
             }
@@ -353,7 +351,6 @@ fn inspect_one_unit(
             }
         }
         if let Some(commit) = cached_origin {
-            let owner = deliver::resolve_culprit_owner(repo, &commit);
             let origin = item_origin_path(ctx, unit, main, &item_key)?;
             save_origin(&origin, Some(&commit))?;
             rows.push(FailureRow {
@@ -365,9 +362,9 @@ fn inspect_one_unit(
                 since_commit: commit.clone(),
                 last_good_commit: None,
                 culprit_commit: Some(commit),
-                culprit_change: owner.change,
-                culprit_dir: owner.dir,
-                culprit_external: owner.external,
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
                 candidates: Vec::new(),
                 searched: true,
                 updated_at: now,
@@ -424,7 +421,6 @@ fn inspect_one_unit(
             } => {
                 let origin = item_origin_path(ctx, unit, main, &item_key)?;
                 save_origin(&origin, Some(&commit))?;
-                let owner = deliver::resolve_culprit_owner(repo, &commit);
                 FailureRow {
                     source: "fast".to_string(),
                     block_key: unit.key.clone(),
@@ -434,9 +430,9 @@ fn inspect_one_unit(
                     since_commit: commit.clone(),
                     last_good_commit: Some(last_good),
                     culprit_commit: Some(commit),
-                    culprit_change: owner.change,
-                    culprit_dir: owner.dir,
-                    culprit_external: owner.external,
+                    culprit_change: None,
+                    culprit_dir: None,
+                    culprit_external: false,
                     candidates: Vec::new(),
                     searched: true,
                     updated_at: now,
@@ -494,6 +490,7 @@ fn inspect_one_unit(
         rows.push(row);
     }
 
+    deliver::Owners::assign(repo, &mut rows)?;
     if let Some(first) = earliest_culprit(Some(repo), &rows) {
         check.culprit = first.culprit_commit.clone();
         check.dir = first.culprit_dir.clone();

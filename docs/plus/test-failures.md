@@ -76,6 +76,7 @@ git config aigit-test.block.windows.cmd 'target=x86_64-pc-windows-gnu; libs=$(ru
 
 ## 状态、待办对账与多机接收
 
+- 整套测试、快速编译及接收共享结果时，将同批失败涉及的来源提交去重后一次读出提交说明，再按改动号批量查工作目录。对账送话时重新查当前目录，覆盖目录已迁移或改动已转交的情形。
 - **`failures` 表**（`test/state.db`，格式 `"4"`）：快速编译（`source="fast"`）和整套测试（`source="full"`）都写进这张表，记录块、条目、状态（`failing`/`flaky`/`unresolved`/`pending`）、首次失败、最后好提交、来源提交、候选列表与是否已查。`block_state` 不再存单条归因与失败测试，需要单值时从 `failures` 推导并取最早的来源提交。
 - **普通待办按“应有 vs 已送达”对账**（`tells` 与 `held_tells` 表）：未启用自动派修时，应有待办由 `failures` 里 `state="failing"` 且有来源提交的条目按 `(块, 来源提交)` 合并生成，快速编译和整套共用同一把键 `aigit-test:<块键>:<来源提交>`，用 `test/tells.lock` 串行化且不持数据库事务调外部命令。
   - 应有而未发或内容变化：发送；内容未变、主干前进：确认（`--main`）；已送达而不再应有：撤回（`--clear`）。

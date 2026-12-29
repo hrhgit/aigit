@@ -54,6 +54,76 @@ fn edit_lib(scene: &Scene) -> Value {
 }
 
 #[test]
+fn tell_batch_returns_ordered_independent_receipts_and_keeps_seen_notes() {
+    let scene = Scene::new("tell-batch", &["a"]);
+    let submit = |items: Value| {
+        let data = json!({"protocol":1,"items":items});
+        let (status, out) = tell_raw(
+            &scene,
+            &scene.dir("a"),
+            &["--batch", "--json"],
+            Some(&data.to_string()),
+        );
+        assert_eq!(status, 0, "{out}");
+        assert_eq!(out["protocol"], 1);
+        out["results"].clone()
+    };
+    let note = json!([
+        "--key", "one", "--path", "f.txt", "--to", "s1", "--text", "once"
+    ]);
+    let two = json!([
+        "--key",
+        "two",
+        "--path",
+        "src/lib.rs",
+        "--to",
+        "s1",
+        "--text",
+        "later"
+    ]);
+    let first = submit(json!([
+        note,
+        ["--key", "invalid", "--to", "s1", "--text", "oops"],
+        two
+    ]));
+    assert_eq!(first[0]["waiting"], true, "{first}");
+    assert_eq!(first[1]["error"], "no_paths", "{first}");
+    assert_eq!(first[2]["key"], "two", "{first}");
+    let state = scene.state_file("a");
+    fs::File::options()
+        .write(true)
+        .open(&state)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let before = fs::metadata(&state).unwrap().modified().unwrap();
+    let repeated = submit(json!([note, two]));
+    assert_eq!(repeated[1]["waiting"], true);
+    assert_eq!(fs::metadata(&state).unwrap().modified().unwrap(), before);
+    assert_eq!(
+        Scene::said(&scene.read_file("a", "s1", "f.txt")),
+        "（aigit 转交）once"
+    );
+    let second = submit(json!([
+        note,
+        ["--key", "two", "--checking"],
+        ["--key", "two", "--clear"]
+    ]));
+    assert_eq!(second[0]["waiting"], false, "{second}");
+    assert_eq!(second[1]["checking"], true, "{second}");
+    assert_eq!(second[2]["cleared"], true, "{second}");
+    assert_eq!(scene.agent_status("a")["held"], json!([]));
+    let (status, bad) = tell_raw(
+        &scene,
+        &scene.dir("a"),
+        &["--batch"],
+        Some(r#"{"protocol":2,"items":[]}"#),
+    );
+    assert_ne!(status, 0);
+    assert_eq!(bad["error"], "protocol");
+}
+
+#[test]
 fn note_and_tell_address_the_same_pending_item() {
     let scene = Scene::new("note-command", &["a"]);
     let reply = scene.aigit_quiet(

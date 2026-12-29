@@ -8,8 +8,10 @@ use std::{fs, path::Path, sync::OnceLock};
 
 const AGENT: &str = r#"#!/bin/sh
 case "$1" in
-  turns) cat "$0.turns" ;;
-  status) cat "$0.status" ;;
+  turns|status)
+    printf '%s\n' "$*" >> "$0.queries"
+    if [ -x "$0-real" ]; then exec "$0-real" "$@"; fi
+    cat "$0.$1" ;;
   tell)
     printf '%s\n' "$*" >> "$0.tells"
     printf '{"ok":true,"waiting":false}\n' ;;
@@ -199,6 +201,66 @@ fn an_idle_authors_exact_session_gets_one_todo() {
     let tells = fs::read_to_string(lab.agent_file("tells")).unwrap();
     assert_eq!(tells.matches("--to author").count(), 1, "{tells}");
     assert!(lab.show_cards().is_empty());
+}
+
+#[test]
+fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
+    let lab = RepairLab::new("repair-scoped-turns");
+    let author = lab.0.connect("author");
+    // Real hook, summary and scoped turns. Only the final host delivery is recorded.
+    let agent = build_bin(Path::new(AIGIT_TEST), "aigit-agent", "aigit-agent");
+    let adapter = build_bin(
+        Path::new(AIGIT_TEST),
+        "aigit-host-claude",
+        "aigit-agent-claude",
+    );
+    lab.0.link_bin(&agent, "aigit-agent-real");
+    lab.0
+        .config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
+    let hook = |name: &str| {
+        let body = json!({
+            "cwd":author, "session_id":"author", "hook_event_name":name,
+            "prompt":"edit", "background_tasks":[], "stop_hook_active":false,
+            "transcript_path":"/dev/null"
+        });
+        let result = lab.0.run_program(
+            &adapter,
+            &author,
+            &["hook", name],
+            &[],
+            Some(&body.to_string()),
+        );
+        assert_eq!(result.code, 0, "{result:?}");
+    };
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    hook("UserPromptSubmit");
+    let bad = lab.land(&author, "claude/author", &[("a/file.txt", "bad\n")]);
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.job(&bad);
+    assert!(!lab.agent_file("tells").exists());
+    hook("Stop");
+    lab.0
+        .wait_until("handoff", || lab.job(&bad)["tell_dir"].is_string());
+    lab.tick();
+    let tells = fs::read_to_string(lab.agent_file("tells")).unwrap();
+    assert_eq!(tells.matches("--to author").count(), 1, "{tells}");
+    let queries = fs::read_to_string(lab.agent_file("queries")).unwrap();
+    assert!(queries.contains("status --summary"), "{queries}");
+    assert!(
+        queries.contains(&format!(
+            "turns --agent claude/author --dir {} --last 1",
+            author.display()
+        )),
+        "{queries}"
+    );
+    // With real turns, card ls reconstructs the author's original work.
+    // The repair must not open an additional card for the idle author.
+    assert!(lab.job(&bad)["card"].is_null());
+    let cards = lab.show_cards();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["auto"], true, "{cards:?}");
+    assert_eq!(cards[0]["agent"], "claude/author", "{cards:?}");
+    assert_eq!(cards[0]["landed"], json!([bad]), "{cards:?}");
 }
 
 #[test]

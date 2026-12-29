@@ -589,8 +589,12 @@ impl DirState {
     /// An explicit address remains valid after session end. Only unaddressed
     /// plain notes are dropped or counted as delivered when the session is closed.
     /// Returns whether the note waits to be delivered.
-    pub fn put(&mut self, mut note: Note, carry: bool) -> bool {
-        let at = now();
+    pub fn put(&mut self, note: Note, carry: bool) -> bool {
+        self.put_with_change(note, carry).0
+    }
+
+    /// Returns (waiting, changed) so repeated tell operations can skip writes.
+    pub fn put_with_change(&mut self, mut note: Note, carry: bool) -> (bool, bool) {
         if note.slot.is_none()
             && let RecipientSpec::Ids { ids } = &note.to
             && let [id] = ids.as_slice()
@@ -599,12 +603,12 @@ impl DirState {
         }
         let old = self.find(&note.from, &note.key);
         if let Some(i) = old
-            && self.update_existing_premise(i, &note)
+            && let Some(changed) = self.update_existing_premise(i, &note)
         {
-            return !self.inbox.notes[i].finished();
+            return (!self.inbox.notes[i].finished(), changed);
         }
         let old = old.map(|i| self.inbox.notes.remove(i));
-        note.since = at;
+        note.since = now();
         if let Some(o) = &old {
             if carry && note.to == o.to && note.slot == o.slot {
                 note.since = o.since;
@@ -629,10 +633,10 @@ impl DirState {
         if !waits {
             self.trim_kept_done();
         }
-        waits
+        (waits, true)
     }
 
-    fn update_existing_premise(&mut self, i: usize, note: &Note) -> bool {
+    fn update_existing_premise(&mut self, i: usize, note: &Note) -> Option<bool> {
         let o = &mut self.inbox.notes[i];
         let same_template =
             o.per_file.as_ref().map(|p| &p.template) == note.per_file.as_ref().map(|p| &p.template);
@@ -646,24 +650,24 @@ impl DirState {
             && o.once == note.once
             && o.peer == note.peer)
         {
-            return false;
+            return None;
         }
         // The same note for another version or main: it still holds.
+        let moved = o.version() != note.version()
+            || o.version_tree() != note.version_tree()
+            || o.main() != note.main();
+        if !moved && o.next_tool == note.next_tool && o.checking().is_none() {
+            return Some(false);
+        }
         o.next_tool = note.next_tool;
-        let new_ver = note.version().map(str::to_string);
-        let new_tree = note.version_tree().map(str::to_string);
-        let new_main = note.main().map(str::to_string);
-        let moved = o.version() != new_ver.as_deref()
-            || o.version_tree() != new_tree.as_deref()
-            || o.main() != new_main.as_deref();
-        if new_ver.is_some() || new_tree.is_some() || new_main.is_some() || o.premise.is_some() {
+        if moved {
             let p = o.premise_mut();
-            p.version = new_ver;
-            p.version_tree = new_tree;
-            p.main = new_main;
+            p.version = note.version().map(str::to_owned);
+            p.version_tree = note.version_tree().map(str::to_owned);
+            p.main = note.main().map(str::to_owned);
         }
         self.settle(i, moved);
-        true
+        Some(true)
     }
 
     /// Queue an unattached one-shot core note for `agent` in `inbox.notes`,

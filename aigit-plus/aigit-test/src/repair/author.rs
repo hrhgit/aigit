@@ -1,8 +1,7 @@
 //! Address a landing's original session. A queue acceptance alone does not
 //! show that the host received the work.
 
-use super::{Repair, author_address, handoff};
-use crate::config::Config;
+use super::{Repair, handoff};
 use crate::git::{Repo, trailers};
 use crate::{Result, notify, now};
 use aigit_plugin_kit::center;
@@ -21,32 +20,29 @@ pub(super) enum Route {
     Unavailable,
 }
 
-pub(super) fn remote(repo: &Repo, config: &Config, commit: &str) -> bool {
-    change(repo, commit).is_some_and(|change| {
-        notify::dir_of(repo, &change).is_err_and(|miss| miss.belongs_elsewhere(config))
-    })
-}
-
-fn change(repo: &Repo, commit: &str) -> Option<String> {
-    trailers(&repo.commit_message(commit).ok()?, "Aigit-Change").pop()
-}
-
-pub(super) fn dir(repo: &Repo, commit: &str) -> Option<String> {
-    notify::dir_of(repo, &change(repo, commit)?).ok()
+pub(super) fn destination(repo: &Repo, commit: &str) -> Option<(String, Option<String>)> {
+    let message = repo.commit_message(commit).ok()?;
+    let change = trailers(&message, "Aigit-Change").pop()?;
+    let dir = notify::dir_of(repo, &change).ok()?;
+    Some((dir, trailers(&message, "Aigit-Agent").pop()))
 }
 
 pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str) -> Result<Route> {
-    let address = author_address(repo, &job.origin);
-    let Some((host, session)) = address.as_deref().and_then(|a| a.split_once('/')) else {
+    let Some((dir, Some(address))) = destination(repo, &job.origin) else {
         return Ok(Route::Unavailable);
     };
-    let Some(dir) = dir(repo, &job.origin) else {
+    let Some((host, session)) = address.split_once('/') else {
         return Ok(Route::Unavailable);
     };
     let path = Path::new(&dir);
-    let status = center::command_json(path, &["agent", "status"])?;
+    let status = center::command_json(path, &["agent", "status", "--summary"])?;
     let current = session_status(&status, &dir, host, session);
-    let turns = center::command_json(path, &["agent", "turns"])?;
+    let turns = center::command_json(
+        path,
+        &[
+            "agent", "turns", "--agent", &address, "--dir", &dir, "--last", "1",
+        ],
+    )?;
     let turn = turns["turns"]
         .as_array()
         .into_iter()
@@ -74,7 +70,7 @@ pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str
             });
         }
         withdraw(repo, job, key)?;
-        return Ok(Route::Resume(address.unwrap()));
+        return Ok(Route::Resume(address));
     };
     // When there is no turn evidence, an explicit idle observation also
     // suffices. A newly started or unobserved active session gets no note.
@@ -136,7 +132,7 @@ pub(super) fn route(repo: &Repo, job: &Repair, key: &str, main: &str, text: &str
         )?
     };
     if response["waiting"] == true {
-        let status = center::command_json(path, &["agent", "status"])?;
+        let status = center::command_json(path, &["agent", "status", "--summary"])?;
         let failed = session_status(&status, &dir, host, session).is_some_and(|s| {
             s["woken"]["ok"] == false
                 && s["woken"]["at"].as_i64().is_some_and(|time| time >= before)

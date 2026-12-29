@@ -1,17 +1,18 @@
 //! Commands for people and other plugins: `aigit agent tell`, `install`,
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
+mod batch;
+
 use super::delivery::note::{CORE, Note, RecipientSpec, TELL};
 use super::place::Place;
 use super::run::{MAIN_REF, now};
 use super::state;
-use super::wake;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> (--to <接收者>... | --to-writers | --to-responsible | --shared) [--todo [--next-tool <宿主>]] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
+pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> (--to <接收者>... | --to-writers | --to-responsible | --shared) [--todo [--next-tool <宿主>]] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear；同一工作目录批量处理用 agent tell --batch，经标准输入传 JSON";
 
 /// A failure, as aigit reports one.
 pub fn failure(code: &'static str, message: impl Into<String>) -> Value {
@@ -311,7 +312,31 @@ fn main_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
 /// them again; they wait (`premise.rs`). `--clear` takes back what has not
 /// been said (and forgets what has, so the same words would be said again).
 pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
-    let mut parsed = parse_tell_args(args)?;
+    if args.iter().any(|arg| arg == "--batch")
+        && args
+            .iter()
+            .all(|arg| matches!(arg.as_str(), "--json" | "--batch"))
+    {
+        return batch::read(cwd);
+    }
+    let request = parse_request(args, false)?;
+    let mut replies = batch::apply(cwd, vec![Ok(request)])?;
+    replies.pop().unwrap()
+}
+
+struct Request {
+    parsed: TellArgs,
+    paths: Vec<String>,
+}
+
+fn parse_request(args: &[String], batch: bool) -> Result<Request, Value> {
+    let parsed = parse_tell_args(args)?;
+    if batch && parsed.paths_from.iter().any(|source| source == "-") {
+        return Err(failure(
+            "usage",
+            "批量请求已占用标准输入，请用 --path 传路径",
+        ));
+    }
     let paths = collect_paths(&parsed.raw_paths, &parsed.paths_from)?;
     if parsed.next_tool.is_some()
         && (!parsed.todo
@@ -341,40 +366,39 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             "请用 --to 指定接收者，按文件找修改者用 --to-writers，共享附注用 --shared",
         ));
     }
-    let Some(place) = Place::locate(cwd) else {
-        return Err(failure(
-            "not_aigit",
-            format!("{} 不是用着 aigit 的仓库里的工作目录", cwd.display()),
-        ));
-    };
-    let root = place.root.to_string_lossy().into_owned();
-    let version = parsed.version.as_ref();
-    let version = version.map(|v| version_commit(&place, v)).transpose()?;
-    let main = parsed.main.as_ref();
-    let main = main.map(|m| main_commit(&place, m)).transpose()?;
-    let state_error = |e| failure("state", e);
-    let mut locked = state::lock_light(&place.data(), &root).map_err(state_error)?;
-    if (parsed.writers || parsed.responsible) && !paths.is_empty() {
-        locked.ensure_seen_loaded().map_err(state_error)?;
-    }
-    let state = &mut locked.state;
+    Ok(Request { parsed, paths })
+}
+
+/// Apply one item to the locked directory. Each refusal leaves the others intact.
+fn apply_item(
+    state: &mut state::DirState,
+    request: Request,
+    version: Option<(String, String)>,
+    main: Option<(String, String)>,
+) -> Result<batch::Receipt, Value> {
+    let Request { mut parsed, paths } = request;
+    let mut changed = false;
     // Recheck the directory owner under the same lock that accepts the note.
-    if let Some(host) = parsed.next_tool.as_deref()
-        && (!state.session.select_root(Some(host), Some(&parsed.to[0]))
-            || state.active_owner() != Some(parsed.to[0].as_str())
-            || state.session.idle.is_idle())
-    {
-        return Err(failure(
-            "not_active",
-            "该目录当前没有指定宿主和会话正在工作",
-        ));
-    }
-    // Main as it is now: the freshest this plugin can know.
-    if let Some((_, now_main)) = &main {
-        state.repo.main = Some(now_main.clone());
+    if let Some(host) = parsed.next_tool.as_deref() {
+        let session = parsed.to[0].as_str();
+        let active = state.session.roots().any(|root| {
+            root.host.as_deref() == Some(host)
+                && root.id.as_deref() == Some(session)
+                && root.ended.is_none()
+                && !root.idle.is_idle()
+        });
+        if !active {
+            return Err(failure(
+                "not_active",
+                "该目录当前没有指定宿主和会话正在工作",
+            ));
+        }
+        changed = state.session.host.as_deref() != Some(host)
+            || state.session.id.as_deref() != Some(session);
+        state.session.select_root(Some(host), Some(session));
     }
     let key = parsed.key;
-    let main = main.map(|(commit, _)| commit);
+    let (main, current_main) = main.unzip();
     let (mut todo, mut paths) = (parsed.todo, paths);
     let (mut waiting, mut cleared, mut confirmed, mut checking) = (false, false, false, false);
     let mut should_wake = false;
@@ -382,6 +406,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         Form::Clear => {
             cleared = state.withdraw(TELL, &key)
                 || (super::reverted::is_key(&key) && state.withdraw(CORE, &key));
+            changed |= cleared;
         }
         Form::Say(text) => {
             if parsed.writers || parsed.responsible {
@@ -416,7 +441,9 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             }
 
             // Explicit addresses stay eligible even after their session ends.
-            waiting = state.put(note, false);
+            let (waits, updated) = state.put_with_change(note, false);
+            waiting = waits;
+            changed |= updated;
             should_wake = todo && waiting;
         }
         Form::Confirm | Form::Checking => {
@@ -427,6 +454,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 state.checking(TELL, &key, at)
             };
             if let (Some(waits), Some(note)) = (done, state.note(TELL, &key)) {
+                changed = true;
                 (todo, paths) = (note.todo, note.paths.clone());
                 waiting = waits;
                 confirmed = parsed.form == Form::Confirm;
@@ -435,38 +463,13 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             }
         }
     }
-    // Wake snapshots seen files when stirred and takes a full lock on return.
-    // Surface read errors before committing the todo, while tell can still fail.
-    let should_wake = should_wake && wake::may_wake(state);
-    if should_wake {
-        locked.ensure_seen_loaded().map_err(state_error)?;
+    if let Some(current) = current_main {
+        changed |= state.repo.main.as_ref() != Some(&current);
+        state.repo.main = Some(current);
     }
-    // Told as done: on the disk first, before releasing the lock for wake I/O.
-    locked.save(true).map_err(state_error)?;
-    if waiting && todo && locked.state.session.ended.is_some() {
-        let state = locked.state.clone();
-        drop(locked);
-        if let Err(e) = wake::follow_up(&state) {
-            eprintln!("aigit-agent: {e}");
-        }
-    } else if should_wake {
-        match wake::wake(&place.data(), locked) {
-            Ok(relocked) => {
-                waiting = relocked
-                    .state
-                    .note(TELL, &key)
-                    .is_some_and(|w| !w.finished());
-            }
-            Err(e) => {
-                // Words are already durably saved; waking is best-effort and
-                // must never turn `tell` into a failure.
-                eprintln!("aigit-agent: {e}");
-            }
-        }
-    }
-    Ok(json!({
+    let answer = json!({
         "ok": true,
-        "dir": root,
+        "dir": state.dir,
         "key": key,
         "todo": todo,
         "next_tool": parsed.next_tool.is_some(),
@@ -478,7 +481,12 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         "cleared": cleared,
         "confirmed": confirmed,
         "checking": checking,
-    }))
+    });
+    Ok(batch::Receipt {
+        answer,
+        changed,
+        should_wake,
+    })
 }
 
 /// The plugin's name in `aigit plugin add|remove`.

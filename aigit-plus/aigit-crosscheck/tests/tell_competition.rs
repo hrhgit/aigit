@@ -178,21 +178,23 @@ fn stale_plan_skips_remaining_calls_and_late_failure_receipt_cannot_overwrite_ne
     lab.publish(&user);
     lab.settle();
 
-    // 仅阻塞旧 sender 的 src/a.rs 发送，放行后返回失败（exit 1），验证不发 src/b.rs 且不写回 held。
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-printf 'tag=%s args=%s\n' "${CALL_TAG:-new}" "$*" >> "$HOME/agent.log"
+    // 旧计划在发送后还要撤掉上次的键。批量发送阻塞时新计划接手，旧计划不可再撤。
+    let path = lab.data_dir().join("crosscheck/state.json");
+    let mut before = aigit_crosscheck::state::State::default();
+    before
+        .told_keys
+        .entry(wire_path(&user))
+        .or_default()
+        .insert("aigit-crosscheck:note:src/old.rs".into());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&before).unwrap()).unwrap();
+    lab.mock_agent_with_hook(
+        r#"printf 'tag=%s args=%s stdin=%s\n' "${CALL_TAG:-new}" "$*" "$stdin" >> "$HOME/agent.log"
 if test "$CALL_TAG" = old; then
-    case " $* " in
-        *" aigit-crosscheck:note:src/a.rs "*)
-            touch "$HOME/old_a.ready"
-            while test -d "$HOME" && ! test -e "$HOME/old_a.go"; do sleep 0.01; done
-            exit 1 ;;
-    esac
+    touch "$HOME/old_a.ready"
+    while test -d "$HOME" && ! test -e "$HOME/old_a.go"; do sleep 0.01; done
+    exit 1
 fi
-echo '{"ok":true}'
 "#,
     );
 
@@ -221,23 +223,17 @@ echo '{"ok":true}'
     assert_eq!(finish(fresh)["active"], 0);
 
     let log = lab.agent_log();
-    assert!(
-        !log.contains("tag=old args=tell --key aigit-crosscheck:note:src/b.rs"),
-        "旧计划失效后必须跳过余下外部调用：{log}"
-    );
-    assert!(
-        log.contains("tag=fresh args=tell --key aigit-crosscheck:note:src/a.rs --clear")
-            && log.contains("tag=fresh args=tell --key aigit-crosscheck:note:src/b.rs --clear"),
-        "{log}"
-    );
-    assert!(
-        log.find("tag=fresh args=tell --key aigit-crosscheck:note:src/a.rs --clear")
-            .unwrap()
-            > log
-                .find("tag=old args=tell --key aigit-crosscheck:note:src/a.rs")
-                .unwrap(),
-        "{log}"
-    );
+    let calls: Vec<_> = log.lines().collect();
+    assert_eq!(calls.len(), 2, "旧计划失效后必须跳过余下外部调用：{log}");
+    assert!(calls[0].contains("tag=old args=tell --batch"), "{log}");
+    assert_eq!(calls[0].matches("--text").count(), 2, "{log}");
+    assert!(calls[1].contains("tag=fresh args=tell --batch"), "{log}");
+    for path in ["a.rs", "b.rs", "old.rs"] {
+        assert!(
+            calls[1].contains(&format!(r#""aigit-crosscheck:note:src/{path}","--clear""#)),
+            "{log}"
+        );
+    }
     let final_st = state(&lab);
     assert_eq!(final_st["told_keys"], json!({}));
     assert_eq!(final_st["held"], json!([]));

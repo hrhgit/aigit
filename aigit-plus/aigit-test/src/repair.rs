@@ -151,7 +151,12 @@ fn collect(repo: &Repo, db: &StateDb, config: &Config) -> Result<Repairs> {
     if config.runner.is_some() {
         // The machine that owns the landing can reach its author. Its received
         // test facts still use the normal notification path.
-        groups.retain(|_, job| job.flaky || !author::remote(repo, config, &job.origin));
+        let origins = groups
+            .values()
+            .filter(|job| !job.flaky)
+            .map(|job| job.origin.as_str());
+        let owners = crate::deliver::Owners::load(repo, origins)?;
+        groups.retain(|_, job| job.flaky || !owners.is_remote(config, &job.origin));
     }
     Ok(groups)
 }

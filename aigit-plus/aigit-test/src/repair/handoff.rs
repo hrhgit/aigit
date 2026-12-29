@@ -97,7 +97,10 @@ pub fn open(repo: &Repo, request: Value) -> Result<Value> {
             return Ok(json!({"ok":true,"dirs":[]}));
         }
     }
-    let mut dirs: BTreeSet<_> = author::dir(repo, &job.origin).into_iter().collect();
+    let mut dirs: BTreeSet<_> = author::destination(repo, &job.origin)
+        .map(|(dir, _)| dir)
+        .into_iter()
+        .collect();
     dirs.extend(job.tell_dir.iter().cloned());
     if let Some(card) = &job.card
         && let Some(dir) = read_card(repo, card)?["dir"]
@@ -227,7 +230,11 @@ fn worker(repo: &Repo, card: &Value, dir: &str) -> Result<Option<(String, String
     {
         return Ok(Some((host.to_owned(), session.to_owned())));
     }
-    let turns = center::command_json(&repo.common_dir, &["agent", "turns"])?;
+    let since = card["start"].as_u64().unwrap_or_default().to_string();
+    let turns = center::command_json(
+        &repo.common_dir,
+        &["agent", "turns", "--dir", dir, "--since", &since],
+    )?;
     Ok(turns["turns"]
         .as_array()
         .into_iter()
@@ -250,7 +257,7 @@ pub(super) fn tell_author(repo: &Repo, job: &mut Repair, key: &str) -> Result<()
     if job.told_handoff.as_ref() == Some(&handoff.text) {
         return Ok(());
     }
-    let Some(dir) = author::dir(repo, &job.origin) else {
+    let Some((dir, address)) = author::destination(repo, &job.origin) else {
         return Ok(());
     };
     if let Some(db) = StateDb::open_if_exists(&repo.data_dir.join("test"))? {
@@ -263,7 +270,6 @@ pub(super) fn tell_author(repo: &Repo, job: &mut Repair, key: &str) -> Result<()
             author::clear(repo, &note.target_dir, &note.tell_key)?;
         }
     }
-    let address = super::author_address(repo, &job.origin);
     let recipient = address
         .as_deref()
         .and_then(|addr| addr.split_once('/'))

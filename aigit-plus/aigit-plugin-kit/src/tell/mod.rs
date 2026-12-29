@@ -144,11 +144,20 @@ pub fn send_tell_with<F>(cwd: &Path, req: &TellReq<'_>, mut run: F) -> TellRepor
 where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
-    let (tell_args, stdin_text) = match build_tell_args(req.key, req.action) {
-        Ok(built) => built,
-        Err(report) => return *report,
-    };
-
+    if let TellAction::Say {
+        todo: false,
+        paths: [],
+        ..
+    } = req.action
+    {
+        return simple_report(
+            TellOutcome::NoPaths,
+            json!({
+                "ok":false,"error":"no_paths","message":"知道就行的附注必须挂在文件上（paths）"
+            }),
+        );
+    }
+    let (tell_args, stdin_text) = build_tell_args(req.key, req.action, false);
     let dir = match resolve_target(cwd, req.target, &mut run) {
         Ok(dir) => dir,
         Err(report) => return *report,
@@ -157,10 +166,67 @@ where
     run_local(cwd, &dir, &tell_args, input, &mut run)
 }
 
+/// 同一目录的一组操作。回执按请求顺序一一对应，缺失或串键的回执不能当成成功。
+pub fn send_batch_with<F>(
+    cwd: &Path,
+    dir: &str,
+    items: &[(&str, TellAction<'_>)],
+    mut run: F,
+) -> Vec<TellOutcome>
+where
+    F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
+{
+    match items {
+        [] => return Vec::new(),
+        [(key, action)] => {
+            let req = TellReq {
+                target: TellTarget::LocalDir(dir),
+                key,
+                action: *action,
+            };
+            return vec![send_tell_with(cwd, &req, run).outcome];
+        }
+        _ => (),
+    }
+    let operations: Vec<_> = items
+        .iter()
+        .map(|(key, action)| {
+            // Paths in a batch already travel over stdin, with the other arguments.
+            build_tell_args(key, *action, true).0
+        })
+        .collect();
+    let payload = json!({"protocol":1, "items":operations}).to_string();
+    let report = run_local(cwd, dir, &["--batch"], Some(payload.as_bytes()), &mut run);
+    if !report.outcome.is_ok() {
+        return vec![report.outcome; items.len()];
+    }
+    let invalid = || TellOutcome::Failed {
+        code: "protocol".into(),
+        message: "agent tell 批量回执与请求不符".into(),
+    };
+    let Some(results) = report.answer["results"]
+        .as_array()
+        .filter(|results| report.answer["protocol"] == 1 && results.len() == items.len())
+    else {
+        return vec![invalid(); items.len()];
+    };
+    results
+        .iter()
+        .zip(items)
+        .map(|(answer, (key, _))| {
+            if answer["ok"] == true && answer["key"] != *key {
+                return invalid();
+            }
+            classify_local_response(true, answer, "")
+        })
+        .collect()
+}
+
 fn build_tell_args<'a>(
     key: &'a str,
     action: TellAction<'a>,
-) -> Result<(Vec<&'a str>, Option<String>), Box<TellReport>> {
+    batch: bool,
+) -> (Vec<&'a str>, Option<String>) {
     let mut args = vec!["--key", key];
     let mut stdin_text = None;
     match action {
@@ -172,17 +238,6 @@ fn build_tell_args<'a>(
             version,
             main,
         } => {
-            if !todo && paths.is_empty() {
-                return Err(Box::new(TellReport {
-                    outcome: TellOutcome::NoPaths,
-                    answer: json!({
-                        "ok": false,
-                        "error": "no_paths",
-                        "message": "知道就行的附注必须挂在文件上（paths）"
-                    }),
-                    command: None,
-                }));
-            }
             match to {
                 TellRecipient::Id(id) => args.extend(["--to", id]),
                 TellRecipient::NextTool { host, session } => {
@@ -195,7 +250,11 @@ fn build_tell_args<'a>(
             if todo {
                 args.push("--todo");
             }
-            if !paths.is_empty() {
+            if batch {
+                for path in paths {
+                    args.extend(["--path", path.as_str()]);
+                }
+            } else if !paths.is_empty() {
                 args.extend(["--paths-from", "-"]);
                 stdin_text = Some(paths.iter().map(|p| format!("{p}\n")).collect());
             }
@@ -218,7 +277,7 @@ fn build_tell_args<'a>(
         TellAction::Checking => args.push("--checking"),
         TellAction::Clear => args.push("--clear"),
     }
-    Ok((args, stdin_text))
+    (args, stdin_text)
 }
 
 fn resolve_target<F>(

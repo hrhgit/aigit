@@ -117,9 +117,8 @@ impl Draft {
                     .insert(key.clone());
             }
         }
-        for item in to_send {
-            let entry = pending_entry(&mut dirs, &item.dir);
-            entry.to_send.push(item);
+        for (dir, items) in to_send {
+            pending_entry(&mut dirs, &dir).to_send.extend(items);
         }
 
         Self {
@@ -235,9 +234,9 @@ fn build_desired(
     changes: &[OpenChange],
     prev_held: &HashMap<(String, String, String), i64>,
     now: i64,
-) -> (Vec<SendItem>, Vec<HeldNotice>) {
+) -> (BTreeMap<String, Vec<SendItem>>, Vec<HeldNotice>) {
     let all_dirs = collect_dirs(&st.hits, changes);
-    let mut to_send = Vec::new();
+    let mut to_send: BTreeMap<String, Vec<SendItem>> = BTreeMap::new();
     let mut held = Vec::new();
     for c in changes {
         let mut groups: BTreeMap<(String, bool), (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
@@ -286,7 +285,7 @@ fn build_desired(
                 text.push_str(&line);
             }
             match &c.dir {
-                Ok(dir) => to_send.push(SendItem {
+                Ok(dir) => to_send.entry(dir.clone()).or_default().push(SendItem {
                     change: c.id.clone(),
                     dir: dir.clone(),
                     key,

@@ -68,6 +68,11 @@ fn install_uninstall_mode_off_and_jobs_env() {
     assert_eq!(r2.json["changed"], false, "{}", r2.out);
     let entries = lab.git(&lab.repo(), &["config", "--get-all", "aigit.onEvent"]);
     assert_eq!(entries.lines().filter(|l| *l == "test").count(), 1);
+    let kinds = lab.git(&lab.repo(), &["config", "--get-all", "aigit.test.events"]);
+    assert_eq!(
+        kinds.lines().collect::<Vec<_>>(),
+        ["landed", "main_advanced", "reverted"]
+    );
 
     let jobs_out = lab.root.join("jobs.txt");
     lab.git(

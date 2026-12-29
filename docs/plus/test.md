@@ -113,7 +113,7 @@
 |---|---|
 | `aigit test local [--plan] [--json]` | 按工作目录实际基线选块，范围无法缩小时报告原因并停下 |
 | `aigit test exec [--json] -- <命令及参数>` | 在当前目录运行指定命令并收回该次测试资源 |
-| `aigit test install`（运行机选项见上文） | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test install`（运行机选项见上文） | 把 `test` 登记到 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.test`，只订阅 `landed`、`main_advanced` 和 `reverted`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
 | `aigit test history [提交] [--json]` | 查主干完整测试的逐轮记录，默认当前主干。见[共享记录与按需取日志](../multi/facts.md#查同一提交的每次测试) |

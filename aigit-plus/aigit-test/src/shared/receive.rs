@@ -11,7 +11,7 @@ use crate::round_commit::{self, RoundPlan};
 use crate::state::{BlockRecord, FailureRow, StateDb, derive_block_summary};
 use crate::status::FailureItemInfo;
 use crate::{Result, err, notify};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn plan_result(
     repo: &Repo,
@@ -40,6 +40,7 @@ pub(super) fn plan_result(
         .collect();
     let old = db.list_blocks()?;
     let now = crate::now();
+    let mut ancestry = BTreeSet::new();
     for p in result.problems {
         let Some(name) = units.get(&p.key) else {
             return err("format", "结论引用了未配置的测试块");
@@ -54,7 +55,7 @@ pub(super) fn plan_result(
         rec.last_tested_commit = Some(result.commit.clone());
         rec.subsequent_failures = p.count;
 
-        let rows = received_failure_rows(repo, &result.commit, &p, now)?;
+        let rows = received_failure_rows(repo, &result.commit, &p, now, &mut ancestry)?;
         let derived = derive_block_summary(Some(repo), &rows);
         round_commit::maybe_set_alarm(
             &mut rec,
@@ -64,6 +65,7 @@ pub(super) fn plan_result(
         plan.received_failures.insert(p.key.clone(), rows);
         plan.upserts.insert(p.key, rec);
     }
+    deliver::Owners::assign(repo, plan.received_failures.values_mut().flatten())?;
     plan.pruned_keys = old
         .into_iter()
         .map(|b| b.block_key)
@@ -83,27 +85,24 @@ fn received_failure_rows(
     main: &str,
     p: &Problem,
     now: i64,
+    ancestry: &mut BTreeSet<String>,
 ) -> Result<Vec<FailureRow>> {
     let mut rows = Vec::new();
     if !p.items.is_empty() {
         for item_info in &p.items {
             if let Some(c) = item_info.culprit.as_deref() {
                 validate_id(c)?;
-                if !repo.is_ancestor(c, main)? {
+                if ancestry.insert(c.to_owned()) && !repo.is_ancestor(c, main)? {
                     return err("format", "归因提交不属于该主干");
                 }
             }
             for cand in &item_info.candidates {
                 validate_id(cand)?;
-                if !repo.is_ancestor(cand, main)? {
+                if ancestry.insert(cand.clone()) && !repo.is_ancestor(cand, main)? {
                     return err("format", "候选提交不属于该主干");
                 }
             }
             let item = shared_info_to_item(item_info);
-            let owner = item_info
-                .culprit
-                .as_deref()
-                .map(|c| deliver::resolve_culprit_owner(repo, c));
             let source = if item_info.source == "fast" {
                 "fast".to_string()
             } else {
@@ -118,9 +117,9 @@ fn received_failure_rows(
                 since_commit: item_info.since_commit.clone(),
                 last_good_commit: p.last_good.clone(),
                 culprit_commit: item_info.culprit.clone(),
-                culprit_change: owner.as_ref().and_then(|o| o.change.clone()),
-                culprit_dir: owner.as_ref().and_then(|o| o.dir.clone()),
-                culprit_external: owner.as_ref().is_some_and(|o| o.external),
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
                 candidates: item_info.candidates.clone(),
                 searched: item_info.state != "pending",
                 updated_at: now,
@@ -130,14 +129,12 @@ fn received_failure_rows(
     }
     if let Some(culprit) = p.culprit.as_deref() {
         validate_id(culprit)?;
-        if p.state != "failing" || !repo.is_ancestor(culprit, main)? {
+        if p.state != "failing"
+            || (ancestry.insert(culprit.to_owned()) && !repo.is_ancestor(culprit, main)?)
+        {
             return err("format", "归因提交不属于该主干");
         }
     }
-    let owner = p
-        .culprit
-        .as_deref()
-        .map(|c| deliver::resolve_culprit_owner(repo, c));
     let since = p.since.clone().unwrap_or_else(|| main.to_string());
     if !p.tests.is_empty() {
         for (idx, test_name) in p.tests.iter().enumerate() {
@@ -156,9 +153,9 @@ fn received_failure_rows(
                 since_commit: since.clone(),
                 last_good_commit: p.last_good.clone(),
                 culprit_commit: p.culprit.clone(),
-                culprit_change: owner.as_ref().and_then(|o| o.change.clone()),
-                culprit_dir: owner.as_ref().and_then(|o| o.dir.clone()),
-                culprit_external: owner.as_ref().is_some_and(|o| o.external),
+                culprit_change: None,
+                culprit_dir: None,
+                culprit_external: false,
                 candidates: Vec::new(),
                 searched: true,
                 updated_at: now,
@@ -174,9 +171,9 @@ fn received_failure_rows(
             since_commit: since,
             last_good_commit: p.last_good.clone(),
             culprit_commit: p.culprit.clone(),
-            culprit_change: owner.as_ref().and_then(|o| o.change.clone()),
-            culprit_dir: owner.as_ref().and_then(|o| o.dir.clone()),
-            culprit_external: owner.as_ref().is_some_and(|o| o.external),
+            culprit_change: None,
+            culprit_dir: None,
+            culprit_external: false,
             candidates: Vec::new(),
             searched: true,
             updated_at: now,

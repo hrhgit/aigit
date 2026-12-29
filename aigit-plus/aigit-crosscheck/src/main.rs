@@ -79,7 +79,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = format!(
                 "aigit-crosscheck：已登记到 {keys}。有新版本、主干动了就检查一遍，命中记在 aigit crosscheck status 里并提醒 agent（aigit-crosscheck.tell 默认开）"
             );
-            let out = repo.set_registered_points(NAME, REGISTER_POINTS, true)?;
+            let out = aigit_plugin_kit::aigit::set_registered_points_with_events(
+                &repo.common_dir,
+                NAME,
+                REGISTER_POINTS,
+                check::TRIGGERS,
+                true,
+            )?;
             drop(_manage);
             g.say(out, text);
         }

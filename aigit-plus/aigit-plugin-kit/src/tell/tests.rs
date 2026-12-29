@@ -47,6 +47,58 @@ fn change_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
 }
 
 #[test]
+fn batch_maps_receipts_and_rejects_missing_or_mismatched_keys() {
+    let paths = ["src/a.rs".into()];
+    let items = [
+        ("demo", local_say_req(&paths).action),
+        ("old", TellAction::Clear),
+    ];
+    let mut calls = 0;
+    let results = send_batch_with(Path::new("."), "/work/a", &items, |_, args, input| {
+        calls += 1;
+        assert_eq!(
+            args,
+            &["-C", "/work/a", "agent", "tell", "--batch", "--json"]
+        );
+        let body: Value = serde_json::from_slice(input.unwrap()).unwrap();
+        assert_eq!(body["protocol"], 1);
+        assert_eq!(
+            body["items"][0],
+            json!([
+                "--key",
+                "demo",
+                "--to-responsible",
+                "--todo",
+                "--path",
+                "src/a.rs",
+                "--text",
+                "please fix",
+                "--version",
+                "v1",
+                "--main",
+                "m1"
+            ])
+        );
+        assert_eq!(body["items"][1], json!(["--key", "old", "--clear"]));
+        ok_json(
+            json!({"ok":true,"protocol":1,"results":[{"ok":true,"key":"demo"},{"ok":false,"error":"state"}]}),
+        )
+    });
+    assert_eq!(calls, 1);
+    assert!(results[0].is_ok());
+    assert_eq!(results[1].held_reason(), Some("tell_failed"));
+    for reply in [
+        json!({"ok":true}),
+        json!({"ok":true,"protocol":1,"results":[{"ok":true,"key":"old"},{"ok":true,"key":"demo"}]}),
+    ] {
+        let results = send_batch_with(Path::new("."), "/work/a", &items, |_, _, _| {
+            ok_json(reply.clone())
+        });
+        assert!(results.iter().all(|item| !item.is_ok()));
+    }
+}
+
+#[test]
 fn send_tell_local_passes_paths_via_stdin_and_records_json_command() {
     let mut seen_args: Vec<Vec<String>> = vec![];
     let mut seen_stdin: Vec<Option<String>> = vec![];

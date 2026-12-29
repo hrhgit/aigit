@@ -78,63 +78,33 @@ pub(crate) fn snapshot(repo: &Repo) -> Result<(Option<String>, Vec<OpenChange>)>
     Ok((main.as_str().map(str::to_owned), res))
 }
 
-/// 一句要交给目录里的 agent 的话：看的是哪一版（`--version`），是不是要办的事，挂在哪些文件上。
-pub struct Words<'a> {
-    pub text: &'a str,
-    pub version: &'a str,
-    pub todo: bool,
-    pub paths: &'a [String],
-}
-
-/// 经 `aigit -C <目录> agent tell --key <key>` 把话交给目录里的 agent（路径经 `--paths-from -`
-/// 标准输入传入）；`words` 是 `None` 时撤掉。失败时区分 `no_agent`、`no_paths` 与 `tell_failed`。
-/// 调用方通过 `held_locks` 显式传入当前实际持有的锁路径，经 `AIGIT_LOCKS` 传给子进程。
-pub fn tell(
+/// 同目录合并成一次调用，逐项区分未安装、缺路径、调用失败。
+/// 调用方传入当前实际持有的锁路径，经 AIGIT_LOCKS 传给子进程。
+pub fn tell_batch(
     repo: &Repo,
     held_locks: &[&Path],
     dir: &str,
-    key: &str,
-    words: Option<Words>,
-) -> std::result::Result<(), &'static str> {
+    items: &[(&str, aigit::TellAction<'_>)],
+) -> Vec<Option<&'static str>> {
     let Ok(child_locks) = locks::child_locks_env(held_locks) else {
-        return Err("tell_failed");
+        return vec![Some("tell_failed"); items.len()];
     };
-    let action = match words {
-        Some(w) => aigit::TellAction::Say {
-            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
-            text: w.text,
-            todo: w.todo,
-            paths: w.paths,
-            version: Some(w.version),
-            main: None,
-        },
-        None => aigit::TellAction::Clear,
-    };
-    let report = aigit::send_tell_with(
-        &repo.common_dir,
-        &aigit::TellReq {
-            target: aigit::TellTarget::LocalDir(dir),
-            key,
-            action,
-        },
-        |_, args, input| {
-            let mut cmd = aigit::command(&repo.common_dir);
-            if let Some(env) = &child_locks {
-                cmd.env("AIGIT_LOCKS", env);
-            }
-            let out =
-                aigit::output(cmd.args(args), input).ok_or_else(|| "没能运行 aigit".to_string())?;
-            Ok(aigit::TellExec {
-                ok: out.status.success(),
-                stdout: out.stdout,
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            })
-        },
-    );
-    match report.outcome.held_reason() {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
+    aigit_plugin_kit::tell::send_batch_with(&repo.common_dir, dir, items, |_, args, input| {
+        let mut cmd = aigit::command(&repo.common_dir);
+        if let Some(env) = &child_locks {
+            cmd.env("AIGIT_LOCKS", env);
+        }
+        let out =
+            aigit::output(cmd.args(args), input).ok_or_else(|| "没能运行 aigit".to_string())?;
+        Ok(aigit::TellExec {
+            ok: out.status.success(),
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    })
+    .iter()
+    .map(|outcome| outcome.held_reason())
+    .collect()
 }
 
 /// 查 `aigit agent status --json` 里仍挂着本插件键的 `(dir, key)` 列表，供状态文件损坏恢复时清理孤儿 `--todo`。
@@ -142,7 +112,7 @@ pub fn agent_held_keys(repo: &Repo, held_locks: &[&Path], prefix: &str) -> Vec<(
     let Ok(mut cmd) = locks::command_with_locks(repo, held_locks) else {
         return vec![];
     };
-    let Some(v) = aigit::output(cmd.args(["agent", "status", "--json"]), None)
+    let Some(v) = aigit::output(cmd.args(["agent", "status", "--summary", "--json"]), None)
         .filter(|out| out.status.success())
         .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
     else {

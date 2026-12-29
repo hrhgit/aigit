@@ -12,6 +12,8 @@ use crate::{Result, err, platform};
 use serde_json::Value;
 use std::io::Read;
 
+pub const SUBSCRIBED_EVENTS: &[&str] = &["landed", "main_advanced", "reverted"];
+
 /// Handle `aigit-test on-event`: read JSONL events from stdin, ensure a detached
 /// background worker is running on `landed` / `main_advanced` / `reverted`, and exit 0 promptly.
 pub fn handle_on_event(repo: &Repo) -> Result<()> {
@@ -19,10 +21,9 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     std::io::stdin().read_to_string(&mut input)?;
     let moved = input.lines().any(|line| {
         let event = serde_json::from_str::<Value>(line.trim()).unwrap_or_default();
-        matches!(
-            event["kind"].as_str(),
-            Some("landed" | "main_advanced" | "reverted")
-        )
+        event["kind"]
+            .as_str()
+            .is_some_and(|kind| SUBSCRIBED_EVENTS.contains(&kind))
     });
     if !moved {
         return Ok(());

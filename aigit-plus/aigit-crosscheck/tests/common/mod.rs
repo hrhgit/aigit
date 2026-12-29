@@ -167,13 +167,32 @@ impl Lab {
 
     /// 假的 `aigit-agent`：把每次的工作目录、参数和标准输入记一行到 `<root>/agent.log`。
     pub fn install_mock_agent(&self) {
-        let log = self.root.join("agent.log");
+        self.mock_agent_with_hook(
+            r#"printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin" >> "$HOME/agent.log""#,
+        );
+    }
+
+    /// 先让测试记录或阻塞调用，再按收到的请求顺序逐项确认。
+    pub fn mock_agent_with_hook(&self, hook: &str) {
+        let success = r#"
+if test "$2" != --batch; then
+    echo '{"ok":true}'
+    exit 0
+fi
+printf '{"ok":true,"protocol":1,"results":['
+sep=''
+marker='["--key","'
+while test "${stdin#*"$marker"}" != "$stdin"; do
+    stdin=${stdin#*"$marker"}
+    key=${stdin%%\"*}
+    printf '%s{"ok":true,"key":"%s"}' "$sep" "$key"
+    sep=,
+done
+echo ']}'
+"#;
         self.write_exec(
             self.bin_dir.join("aigit-agent"),
-            &format!(
-                "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nprintf '{{\"ok\":true}}\\n'\nexit 0\n",
-                log.display()
-            ),
+            &format!("#!/bin/sh\nstdin=$(tr '\\n' ',')\n{hook}\n{success}"),
         );
     }
 

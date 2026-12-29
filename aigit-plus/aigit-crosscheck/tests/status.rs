@@ -147,6 +147,14 @@ fn checks_on_events_after_install() {
     let lab = Lab::new("status-events");
     let r = lab.crosscheck(&["install"]);
     assert_eq!(r["installed"], true);
+    let kinds = lab.git(
+        &lab.repo(),
+        &["config", "--get-all", "aigit.crosscheck.events"],
+    );
+    assert_eq!(
+        kinds.lines().collect::<Vec<_>>(),
+        ["version", "landed", "main_advanced", "reverted", "closed"]
+    );
     assert_eq!(r["changed"], true);
     assert!(r.get("already").is_none(), "{r}");
     let r2 = lab.crosscheck(&["install"]);

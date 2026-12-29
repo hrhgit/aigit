@@ -214,12 +214,15 @@ impl DirMiss {
     }
 }
 
-/// Local working directory of `change` from `aigit show --json`.
+/// Local working directory of a change from the center.
 /// Returns `Err(DirMiss)` for `dir_gone`, `dir_remote`, or `dir_unknown`.
 pub fn dir_of(repo: &Repo, change: &str) -> Result<String, DirMiss> {
     let response =
         aigit_plugin_kit::center::changes(&repo.common_dir, &[change], false).unwrap_or_default();
-    let entry = &response["changes"][0];
+    parse_dir(&response["changes"][0])
+}
+
+pub(crate) fn parse_dir(entry: &serde_json::Value) -> Result<String, DirMiss> {
     let dir = &entry["dir"];
     match aigit::parse_change_dir(dir) {
         Ok(path) => Ok(path),

@@ -313,8 +313,13 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 None if install => aigit_test::shared::refresh(&repo)?,
                 None => aigit_test::shared::leave(&repo)?,
             };
-            let mut said =
-                repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
+            let mut said = aigit_plugin_kit::aigit::set_registered_points_with_events(
+                &repo.common_dir,
+                aigit_test::NAME,
+                REGISTER_POINTS,
+                worker::SUBSCRIBED_EVENTS,
+                install,
+            )?;
             if aigit_plugin_kit::daemon::register(&repo, aigit_test::NAME, install)? {
                 said["changed"] = serde_json::json!(true);
             }

@@ -48,25 +48,21 @@ fn uninstall_clears_before_unregister_and_blocks_mid_uninstall_checks() {
     let (lab, user) = two_key_conflict("uninstall-clear-first");
 
     // 分别阻塞 sender 的 src/a.rs 发送，以及 uninstall 的 src/a.rs --clear（验证清理中仍登记）。
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-printf 'tag=%s args=%s\n' "${CALL_TAG:-uninstall}" "$*" >> "$HOME/agent.log"
+    lab.mock_agent_with_hook(
+        r#"printf 'tag=%s args=%s stdin=%s\n' "${CALL_TAG:-uninstall}" "$*" "$stdin" >> "$HOME/agent.log"
 if test "$CALL_TAG" = sender; then
-    case " $* " in
-        *" aigit-crosscheck:note:src/a.rs "*)
+    case "$stdin" in
+        *"aigit-crosscheck:note:src/a.rs"*)
             touch "$HOME/send_a.ready"
             while test -d "$HOME" && ! test -e "$HOME/send_a.go"; do sleep 0.01; done ;;
     esac
 elif test "$CALL_TAG" = uninstall; then
-    case " $* " in
-        *" aigit-crosscheck:note:src/a.rs --clear"*)
+    case "$stdin" in
+        *'"aigit-crosscheck:note:src/a.rs","--clear"'*)
             touch "$HOME/clear_a.ready"
             while test -d "$HOME" && ! test -e "$HOME/clear_a.go"; do sleep 0.01; done ;;
     esac
 fi
-echo '{"ok":true}'
 "#,
     );
 
@@ -118,9 +114,15 @@ echo '{"ok":true}'
     assert_eq!(finish(removal)["installed"], false);
 
     let log = lab.agent_log();
-    assert!(
-        !log.contains("tag=sender args=tell --key aigit-crosscheck:note:src/b.rs"),
-        "卸载后迟到计划不得发送余下键：{log}"
+    assert_eq!(
+        log.matches("tag=sender args=tell --batch").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("tag=uninstall args=tell --batch").count(),
+        1,
+        "{log}"
     );
     assert!(
         !log.contains("tag=mid_uninstall") && !log.contains("tag=mid_event"),
@@ -130,8 +132,8 @@ echo '{"ok":true}'
     let first_clear = log.find("--clear").unwrap();
     assert!(first_clear > last_text, "清理必须排在所有发送之后：{log}");
     assert!(
-        log.contains("aigit-crosscheck:note:src/a.rs --clear")
-            && log.contains("aigit-crosscheck:note:src/b.rs --clear"),
+        log.contains(r#""aigit-crosscheck:note:src/a.rs","--clear""#)
+            && log.contains(r#""aigit-crosscheck:note:src/b.rs","--clear""#),
         "{log}"
     );
     assert_eq!(state(&lab)["told_keys"], json!({}));
@@ -144,7 +146,7 @@ echo '{"ok":true}'
     assert_eq!(lab.status()["installed"], false);
     assert!(
         lab.agent_log()
-            .contains("tag=post_uninstall args=tell --key aigit-crosscheck:note:src/a.rs")
+            .contains("tag=post_uninstall args=tell --batch")
     );
     assert_eq!(
         state(&lab)["told_keys"][wire_path(&user)],
@@ -161,21 +163,17 @@ fn reentrant_install_and_uninstall_during_concurrent_uninstall_fail_nested() {
 
     // 进程 A 的外部 tell 先停在屏障，等并发进程 U（uninstall）拿住 manage.lock 并等 A 后，
     // A 的回调再同步调用 install 与 uninstall，验证命中目录锁祖先立即报 nested 不死锁且 U 完成。
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-printf 'tag=%s args=%s\n' "${CALL_TAG:-uninstall}" "$*" >> "$HOME/agent.log"
+    lab.mock_agent_with_hook(
+        r#"printf 'tag=%s args=%s stdin=%s\n' "${CALL_TAG:-uninstall}" "$*" "$stdin" >> "$HOME/agent.log"
 if test "$CALL_TAG" = sender; then
-    case " $* " in
-        *" aigit-crosscheck:note:src/a.rs "*)
+    case "$stdin" in
+        *"aigit-crosscheck:note:src/a.rs"*)
             touch "$HOME/send_a.ready"
             while test -d "$HOME" && ! test -e "$HOME/send_a.go"; do sleep 0.01; done
             if "$AIGIT_EXE" --json crosscheck install > "$HOME/nested-install.json"; then exit 1; fi
             if "$AIGIT_EXE" --json crosscheck uninstall > "$HOME/nested-uninstall.json"; then exit 1; fi ;;
     esac
 fi
-echo '{"ok":true}'
 "#,
     );
 

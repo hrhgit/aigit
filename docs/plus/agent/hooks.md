@@ -84,8 +84,12 @@ aigit -C <工作目录> agent tell --key <键> --todo --to <会话号> --next-to
 aigit -C <工作目录> agent tell --key <键> [--version <版本提交>] [--main <主干提交>]
 aigit -C <工作目录> agent tell --key <键> --checking
 aigit -C <工作目录> agent tell --key <键> --clear
+aigit -C <工作目录> agent tell --batch --json
 ```
 
+- 同目录多条操作可用 `--batch`，从标准输入读 `{"protocol":1,"items":[["--key","a","--checking"],["--key","b","--clear"]]}`。
+  每一项沿用单条命令的参数，文件用 `--path` 传。Agent 按顺序处理、一起保存，按输入顺序返回 `results`。
+  顶层 `ok` 表示整批处理完成，逐项查看 `ok` 与 `key` 或 `error` 才能确认每次操作。重复交来相同内容保留已读记录。
 - 默认为附注，`--todo` 为要办的事。`--path` 支持文件或目录前缀（不认通配）；
   多路径可用 `--paths-from`（`-` 读标准输入）。多文件普通附注没有模板时也会列出完整文件组。
 - **`--to <接收者>`**（可重复，仅和 `--text` 一起用）：明确指定接收地址（有独立子 ID 用子 ID，

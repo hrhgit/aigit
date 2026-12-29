@@ -3,12 +3,13 @@
 //! 两轮调度：第一轮非阻塞试拿空闲目录锁使其立刻送达并落回执；第二轮对忙目录在无锁状态下
 //! 等待前一个外部调用结束，再回到短 `check.lock` 复核代数、登记与目录序号后继续。
 
-use super::{DeliveryPlan, DirPlan, key_file};
+use super::{DeliveryPlan, DirPlan, SendItem, key_file};
 use crate::Result;
 use crate::aigit;
 use crate::git::Repo;
 use crate::locks::{self, DirLock};
 use crate::state::{self, HeldNotice, Writer};
+use aigit_plugin_kit::tell::{TellAction, TellRecipient};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
@@ -108,11 +109,9 @@ fn step_dir(
         match op {
             NextOp::Send(idx) => {
                 run_send(repo, plan, state, idx, &held_locks);
-                state.send_idx += 1;
             }
             NextOp::Clear(idx) => {
                 run_clear(repo, state, idx, &held_locks);
-                state.clear_idx += 1;
             }
         }
         drop(dir_lock);
@@ -126,70 +125,95 @@ fn run_send(
     idx: usize,
     held_locks: &[&Path],
 ) {
-    let item = &state.plan.to_send[idx];
-    state.desired_keys.insert(item.key.clone());
-    let paths = if item.path.is_empty() {
-        vec![]
-    } else {
-        vec![item.path.clone()]
-    };
-    let words = aigit::Words {
-        text: &item.text,
-        version: &item.version,
-        todo: item.todo,
-        paths: &paths,
-    };
-    match aigit::tell(repo, held_locks, &item.dir, &item.key, Some(words)) {
-        Ok(()) => {
-            state
-                .next_told
-                .entry(item.dir.clone())
-                .or_default()
-                .insert(item.key.clone());
-        }
-        Err(reason) => {
-            state.failed_files.insert(item.path.clone());
-            let had_prior = state
-                .plan
-                .prev_told
-                .values()
-                .any(|keys| keys.contains(&item.key));
-            if had_prior {
-                state
-                    .next_told
-                    .entry(item.dir.clone())
-                    .or_default()
-                    .insert(item.key.clone());
-            }
-            let since = plan
-                .prev_held
-                .get(&(item.change.clone(), item.key.clone(), reason.to_string()))
-                .copied()
-                .unwrap_or(plan.now);
-            state.failed_held.push(HeldNotice {
-                change: item.change.clone(),
-                dir: Some(item.dir.clone()),
-                key: item.key.clone(),
+    let pending = &state.plan.to_send[idx..];
+    let dir = &pending[0].dir;
+    let items = &pending[..pending.iter().take_while(|item| item.dir == *dir).count()];
+    let operations: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let paths = if item.path.is_empty() {
+                &[][..]
+            } else {
+                std::slice::from_ref(&item.path)
+            };
+            let action = TellAction::Say {
+                to: TellRecipient::Responsible,
+                text: &item.text,
+                version: Some(&item.version),
+                main: None,
                 todo: item.todo,
                 paths,
-                text: item.text.clone(),
-                reason: reason.to_string(),
-                since,
-            });
-        }
+            };
+            (item.key.as_str(), action)
+        })
+        .collect();
+    let replies = aigit::tell_batch(repo, held_locks, dir, &operations);
+    for (item, error) in items.iter().zip(replies) {
+        record_send(plan, state, item, error);
     }
+    state.send_idx += items.len();
+}
+
+fn record_send(
+    plan: &DeliveryPlan,
+    state: &mut DirDelivery<'_>,
+    item: &SendItem,
+    error: Option<&'static str>,
+) {
+    state.desired_keys.insert(item.key.clone());
+    if error.is_none()
+        || state
+            .plan
+            .prev_told
+            .values()
+            .any(|keys| keys.contains(&item.key))
+    {
+        state
+            .next_told
+            .entry(item.dir.clone())
+            .or_default()
+            .insert(item.key.clone());
+    }
+    let Some(reason) = error else { return };
+    state.failed_files.insert(item.path.clone());
+    let since = plan
+        .prev_held
+        .get(&(item.change.clone(), item.key.clone(), reason.to_string()))
+        .copied()
+        .unwrap_or(plan.now);
+    state.failed_held.push(HeldNotice {
+        change: item.change.clone(),
+        dir: Some(item.dir.clone()),
+        key: item.key.clone(),
+        todo: item.todo,
+        paths: (!item.path.is_empty())
+            .then(|| item.path.clone())
+            .into_iter()
+            .collect(),
+        text: item.text.clone(),
+        reason: reason.to_string(),
+        since,
+    });
 }
 
 fn run_clear(repo: &Repo, state: &mut DirDelivery<'_>, idx: usize, held_locks: &[&Path]) {
-    let Some((dir, key)) = state.clears.as_ref().and_then(|c| c.get(idx)) else {
-        return;
-    };
-    if aigit::tell(repo, held_locks, dir, key, None).is_err() && Path::new(dir).exists() {
-        state
-            .next_told
-            .entry(dir.clone())
-            .or_default()
-            .insert(key.clone());
+    let pending = &state.clears.as_ref().unwrap()[idx..];
+    let dir = &pending[0].0;
+    let operations: Vec<_> = pending
+        .iter()
+        .take_while(|(path, _)| path == dir)
+        .map(|(_, key)| (key.as_str(), TellAction::Clear))
+        .collect();
+    let replies = aigit::tell_batch(repo, held_locks, dir, &operations);
+    state.clear_idx += operations.len();
+    for ((key, _), error) in operations.into_iter().zip(replies) {
+        if error.is_some() && Path::new(dir).exists() {
+            state
+                .next_told
+                .entry(dir.clone())
+                .or_default()
+                .insert(key.to_owned());
+        }
     }
 }
 
@@ -251,6 +275,19 @@ fn plan_still_valid(writer: &Writer, plan: &DeliveryPlan, dir_plan: &DirPlan) ->
 }
 
 fn commit_dir_receipt(repo: &Repo, plan: &DeliveryPlan, state: &DirDelivery<'_>) -> Result<()> {
+    // 提交段已写下旧键与本次拟发键的并集。全数送达、没有旧键要删、也没有失败记录要改时，
+    // 不必再次拿锁、读写整份状态。撤回是否成功仍逐键以本轮回执为准。
+    if state.failed_held.is_empty()
+        && plan.prev_held.is_empty()
+        && state.plan.prev_told.iter().all(|(dir, keys)| {
+            state
+                .next_told
+                .get(dir)
+                .is_some_and(|next| keys.is_subset(next))
+        })
+    {
+        return Ok(());
+    }
     let writer = state::lock(repo)?;
     if !plan_still_valid(&writer, plan, state.plan)? {
         return Ok(());

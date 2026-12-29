@@ -10,11 +10,11 @@
 
 use crate::Result;
 use crate::config::Config;
-use crate::git::{Repo, trailers};
+use crate::git::Repo;
 use crate::gone_store::{GoneHeld, mark_gone_alarm_held_tx};
 use crate::hash::{push_field, sha256_hex};
 use crate::item::Item;
-use crate::notify::{self, DirMiss};
+use crate::notify;
 use crate::state::{BlockRecord, FailureRow, HeldTellRow, StateDb, TellRow};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -42,37 +42,14 @@ pub struct PendingTell {
     pub payload: Option<String>,
 }
 
-/// Resolved local owner metadata for a culprit commit.
-#[derive(Debug, Clone)]
-pub(crate) struct CulpritOwner {
-    pub change: Option<String>,
-    pub dir: Option<String>,
-    pub external: bool,
-    pub local_dir: Option<String>,
-}
-
-/// Inspect `culprit`'s `Aigit-Change` trailer and look up its local worktree.
-pub(crate) fn resolve_culprit_owner(repo: &Repo, culprit: &str) -> CulpritOwner {
-    let msg = repo.commit_message(culprit).unwrap_or_default();
-    let change = trailers(&msg, "Aigit-Change").pop();
-    let external = change.is_none();
-    let (dir, local_dir) = match &change {
-        None => (None, None),
-        Some(ch) => match notify::dir_of(repo, ch) {
-            Ok(d) => (Some(d.clone()), Some(d)),
-            Err(miss) => (miss.path, None),
-        },
-    };
-    CulpritOwner {
-        change,
-        dir,
-        external,
-        local_dir,
-    }
-}
+mod owners;
+pub(crate) use owners::Owners;
 
 enum TellTarget {
-    Local(String),
+    Local {
+        dir: String,
+        change: String,
+    },
     Remote,
     Held {
         reason: &'static str,
@@ -120,7 +97,8 @@ pub(crate) fn reconcile_tells(
         BTreeMap::new()
     } else {
         let owned = crate::repair::owns_failure(repo, main)?;
-        let mut desired = compute_desired_tells(repo, config, &blocks, &failures, main, unverified);
+        let mut desired =
+            compute_desired_tells(repo, config, &blocks, &failures, main, unverified)?;
         desired.retain(|_, note| !owned.contains(&note.culprit_commit));
         desired
     };
@@ -152,7 +130,7 @@ pub(crate) fn reconcile_tells(
                     since: now,
                 });
             }
-            TellTarget::Local(dir) => {
+            TellTarget::Local { dir, change } => {
                 let map_key = (dir.clone(), want.tell_key.clone());
                 if let Some(existing) = delivered_map.remove(&map_key)
                     && existing.content_hash == want.content_hash
@@ -205,19 +183,12 @@ pub(crate) fn reconcile_tells(
                         })?;
                     }
                     Err(reason) => {
-                        let change = trailers(
-                            &repo
-                                .commit_message(&want.culprit_commit)
-                                .unwrap_or_default(),
-                            "Aigit-Change",
-                        )
-                        .pop();
                         next_held.push(HeldTellRow {
                             tell_key: want.tell_key,
                             block_key: want.block_key,
                             display_name: want.display_name,
                             culprit_commit: want.culprit_commit,
-                            culprit_change: change,
+                            culprit_change: Some(change),
                             dir: Some(dir),
                             paths: want.paths,
                             text: want.text,
@@ -256,7 +227,7 @@ fn compute_desired_tells(
     failures: &[FailureRow],
     main: &str,
     unverified: &BTreeSet<String>,
-) -> BTreeMap<String, DesiredTell> {
+) -> Result<BTreeMap<String, DesiredTell>> {
     let mut grouped: BTreeMap<(String, String), Vec<&FailureRow>> = BTreeMap::new();
     for row in failures {
         if !config.has_any_unit_key(&row.block_key) || row.state != "failing" {
@@ -271,6 +242,8 @@ fn compute_desired_tells(
             .push(row);
     }
 
+    let owners = Owners::load(repo, grouped.keys().map(|(_, commit)| commit.as_str()))?;
+    let mut changed_paths = BTreeMap::new();
     let mut desired = BTreeMap::new();
     for ((block_key, culprit), rows) in grouped {
         let tell_key = notify::failure_key(&block_key, &culprit);
@@ -289,7 +262,10 @@ fn compute_desired_tells(
             config.timeout_secs,
             output_tail,
         );
-        let paths = build_tell_paths(repo, config, &block_key, &culprit, &items);
+        let paths = changed_paths
+            .entry(culprit.clone())
+            .or_insert_with(|| repo.commit_paths(&culprit).unwrap_or_default());
+        let paths = build_tell_paths(config, &block_key, paths.clone(), &items);
         let content_hash = hash_tell_content(&text, &paths);
         let anchor_main = if unverified.contains(&block_key) {
             block
@@ -299,7 +275,7 @@ fn compute_desired_tells(
         } else {
             main.to_string()
         };
-        let target = resolve_tell_target(repo, config, &culprit);
+        let target = owners.target(config, &culprit);
         desired.insert(
             tell_key.clone(),
             DesiredTell {
@@ -315,7 +291,7 @@ fn compute_desired_tells(
             },
         );
     }
-    desired
+    Ok(desired)
 }
 
 fn block_display_name(block_key: &str) -> String {
@@ -330,13 +306,11 @@ fn block_display_name(block_key: &str) -> String {
 }
 
 fn build_tell_paths(
-    repo: &Repo,
     config: &Config,
     block_key: &str,
-    culprit: &str,
+    mut paths: Vec<String>,
     items: &[&Item],
 ) -> Vec<String> {
-    let mut paths = repo.commit_paths(culprit).unwrap_or_default();
     narrow_to_block(config, block_key, &mut paths);
     for item in items {
         if let Some(p) = item.path()
@@ -357,28 +331,6 @@ fn hash_tell_content(text: &str, paths: &[String]) -> String {
         push_field(&mut buf, path);
     }
     sha256_hex(&buf)
-}
-
-fn resolve_tell_target(repo: &Repo, config: &Config, culprit: &str) -> TellTarget {
-    let msg = repo.commit_message(culprit).unwrap_or_default();
-    let change = trailers(&msg, "Aigit-Change").pop();
-    let lookup = match &change {
-        None => Err(DirMiss {
-            reason: "external_commit",
-            unseen: false,
-            path: None,
-        }),
-        Some(ch) => notify::dir_of(repo, ch),
-    };
-    match lookup {
-        Ok(dir) => TellTarget::Local(dir),
-        Err(miss) if miss.belongs_elsewhere(config) => TellTarget::Remote,
-        Err(miss) => TellTarget::Held {
-            reason: miss.reason,
-            dir: miss.path,
-            change,
-        },
-    }
 }
 
 /// Whether `db` has stale delivered `tells` needing `--clear`, unconfirmed
@@ -442,20 +394,22 @@ pub(crate) fn release_checking_on_error(repo: &Repo, db: &StateDb, config: &Conf
         .map(|b| (b.block_key.clone(), b))
         .collect();
     let failures = db.list_failures()?;
-    let empty = BTreeSet::new();
+    let mut restore = None;
     for tell in db.list_tells()? {
         if notify::confirm_tell(repo, &tell.target_dir, &tell.tell_key, &tell.confirmed_main) {
             continue;
         }
-        let desired = compute_desired_tells(
-            repo,
-            config,
-            &blocks,
-            &failures,
-            &tell.confirmed_main,
-            &empty,
-        );
-        if let Some(want) = desired.get(&tell.tell_key) {
+        if restore.is_none() {
+            restore = Some(compute_desired_tells(
+                repo,
+                config,
+                &blocks,
+                &failures,
+                &tell.confirmed_main,
+                &BTreeSet::new(),
+            )?);
+        }
+        if let Some(want) = restore.as_ref().and_then(|notes| notes.get(&tell.tell_key)) {
             let _ = notify::send_tell(
                 repo,
                 &tell.target_dir,

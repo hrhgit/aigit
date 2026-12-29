@@ -75,12 +75,6 @@ pub(crate) fn eval_failed_unit(
             kept.source = "full".to_string();
             kept.item = item;
             kept.updated_at = now;
-            if let Some(c) = kept.culprit_commit.as_deref() {
-                let owner = deliver::resolve_culprit_owner(ctx.repo, c);
-                kept.culprit_change = owner.change;
-                kept.culprit_dir = owner.dir;
-                kept.culprit_external = owner.external;
-            }
             new_rows.push(kept);
             continue;
         }
@@ -159,7 +153,6 @@ pub(crate) fn eval_failed_unit(
                 {
                     primary_outcome = Some(*o);
                 }
-                let owner = deliver::resolve_culprit_owner(ctx.repo, &commit);
                 FailureRow {
                     source: "full".to_string(),
                     block_key: unit.key.clone(),
@@ -169,9 +162,9 @@ pub(crate) fn eval_failed_unit(
                     since_commit: commit.clone(),
                     last_good_commit: Some(last_good),
                     culprit_commit: Some(commit),
-                    culprit_change: owner.change,
-                    culprit_dir: owner.dir,
-                    culprit_external: owner.external,
+                    culprit_change: None,
+                    culprit_dir: None,
+                    culprit_external: false,
                     candidates: Vec::new(),
                     searched: true,
                     updated_at: now,
@@ -231,6 +224,7 @@ pub(crate) fn eval_failed_unit(
         new_rows.push(row);
     }
 
+    let owners = deliver::Owners::assign(ctx.repo, &mut new_rows)?;
     let derived = derive_block_summary(Some(ctx.repo), &new_rows);
     let all_flaky = !new_rows.is_empty() && new_rows.iter().all(|r| r.state == "flaky");
 
@@ -317,7 +311,7 @@ pub(crate) fn eval_failed_unit(
         (rec.alarm_text, rec.alarm_since) = (None, None);
     }
 
-    push_confirmed_compile_checks(ctx, unit, &outcome, &new_rows);
+    push_confirmed_compile_checks(ctx, unit, &outcome, &new_rows, &owners);
 
     let summary = summary_from(&rec, &derived, cached, report_error);
     Ok(FailedEval {
@@ -402,14 +396,12 @@ fn load_reusable_rows(
     main: &str,
 ) -> Result<BTreeMap<String, FailureRow>> {
     let mut map: BTreeMap<String, FailureRow> = BTreeMap::new();
+    let mut ancestry = BTreeMap::new();
     for row in ctx.db.list_block_failures(block_key)? {
-        let valid_ancestry = match row.culprit_commit.as_deref() {
-            Some(c) => ctx.repo.is_ancestor(c, main).unwrap_or(false),
-            None => ctx
-                .repo
-                .is_ancestor(&row.since_commit, main)
-                .unwrap_or(false),
-        };
+        let commit = row.culprit_commit.as_ref().unwrap_or(&row.since_commit);
+        let valid_ancestry = *ancestry
+            .entry(commit.clone())
+            .or_insert_with(|| ctx.repo.is_ancestor(commit, main).unwrap_or(false));
         if !valid_ancestry {
             continue;
         }
@@ -433,6 +425,7 @@ fn push_confirmed_compile_checks(
     unit: &TestUnit,
     outcome: &RunOutcome,
     rows: &[FailureRow],
+    owners: &deliver::Owners,
 ) {
     if outcome.diagnostics.is_empty() {
         return;
@@ -453,14 +446,13 @@ fn push_confirmed_compile_checks(
         }
     }
     for (commit, diagnostics) in by_culprit {
-        let owner = deliver::resolve_culprit_owner(ctx.repo, &commit);
-        if let Some(local_dir) = owner.local_dir {
+        if let Some(local_dir) = owners.local_dir(&commit) {
             ctx.confirmed.push(aigit_plugin_kit::diagnostics::Check {
                 block: unit.key.clone(),
                 command: unit.cmd.clone(),
                 diagnostics,
                 culprit: Some(commit),
-                dir: Some(local_dir),
+                dir: Some(local_dir.to_owned()),
                 ..Default::default()
             });
         }

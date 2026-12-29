@@ -98,12 +98,20 @@ fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
     lab.check();
 
     let entries = log_entries(&lab);
+    assert_eq!(entries.len(), 1, "同一目录只发一批：{entries:?}");
+    let (command, payload) = entries[0].split_once(" stdin=").unwrap();
+    assert!(command.contains("args=tell --batch"), "{command}");
+    let batch: Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(batch["protocol"], 1);
+    let items: Vec<Vec<String>> = serde_json::from_value(batch["items"].clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    let entries: Vec<_> = items.iter().map(|args| args.join(" ")).collect();
     let note_a = entries
         .iter()
         .find(|e| {
             e.contains(
-                "--key aigit-crosscheck:note:src/a.rs --to-responsible --paths-from - --text",
-            ) && e.contains("stdin=src/a.rs,")
+                "--key aigit-crosscheck:note:src/a.rs --to-responsible --path src/a.rs --text",
+            )
         })
         .unwrap_or_else(|| panic!("应为 src/a.rs 单独发 note 键：{entries:?}"));
     assert!(
@@ -117,10 +125,7 @@ fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
 
     let todo_b = entries
         .iter()
-        .find(|e| {
-            e.contains("--key aigit-crosscheck:todo:src/b.rs --to-responsible --todo --paths-from - --text")
-                && e.contains("stdin=src/b.rs,")
-        })
+        .find(|e| e.contains("--key aigit-crosscheck:todo:src/b.rs --to-responsible --todo --path src/b.rs --text"))
         .unwrap_or_else(|| panic!("应为 src/b.rs 单独发 todo 键：{entries:?}"));
     assert!(
         !todo_b.contains("src/a.rs"),
@@ -149,6 +154,18 @@ fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
             );
         }
     }
+    // 同一次调用中第一项已交出、第二项失败时，仅第二项留待重发。
+    lab.mock_agent_with_hook(r#"echo '{"ok":true,"protocol":1,"results":[{"ok":true,"key":"aigit-crosscheck:note:src/a.rs"},{"ok":false,"error":"state"}]}'
+exit 0"#);
+    lab.check();
+    let status = lab.status();
+    let held = status["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{status}");
+    assert_eq!(held[0]["key"], "aigit-crosscheck:todo:src/b.rs");
+    assert_eq!(held[0]["reason"], "tell_failed");
+    lab.install_mock_agent();
+    lab.check();
+    assert_eq!(lab.status()["held"], serde_json::json!([]));
 }
 
 #[test]

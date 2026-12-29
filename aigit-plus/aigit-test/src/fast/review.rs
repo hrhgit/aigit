@@ -317,7 +317,6 @@ fn record_and_reconcile_owner(
         return Ok(());
     }
     let main_db = StateDb::open(&repo.state_dir)?;
-    let owner = deliver::resolve_culprit_owner(repo, culprit);
     let now = crate::now();
     let mut rows = Vec::new();
     for diag in &check.diagnostics {
@@ -331,15 +330,16 @@ fn record_and_reconcile_owner(
             since_commit: culprit.to_string(),
             last_good_commit: None,
             culprit_commit: Some(culprit.to_string()),
-            culprit_change: owner.change.clone(),
-            culprit_dir: owner.dir.clone(),
-            culprit_external: owner.external,
+            culprit_change: None,
+            culprit_dir: None,
+            culprit_external: false,
             candidates: Vec::new(),
             searched: true,
             updated_at: now,
         });
     }
     if !rows.is_empty() {
+        deliver::Owners::assign(repo, &mut rows)?;
         main_db.replace_source_failures(repo, "fast", &unit.key, &rows)?;
     }
     let unverified = crate::evidence::unverified(&main_db)?;
