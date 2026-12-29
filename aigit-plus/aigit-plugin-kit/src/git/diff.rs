@@ -1,7 +1,7 @@
 //! 统一的 `git diff`（固定带 `--no-ext-diff --no-relative -c core.quotePath=false -z`，
 //! 按 `-z` 解析、零八进制转义解码）、批量读对象（`cat-file --batch`）以及带来源的配置读取。
 
-use super::{Out, RepoDirs, command, command_for, output};
+use super::{Git, Out, RepoDirs, command, command_for, output};
 use crate::{Result, err};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,6 +67,71 @@ pub fn diff_names_at(dirs: &RepoDirs, from: &str, to: &str) -> Result<Vec<String
     }
     let out = run_diff_z(command_for(dirs), &["--name-only"], from, to, &[])?;
     Ok(out.records())
+}
+
+impl Git {
+    /// 一次读取多对（版本提交号，基线提交号）的文件变化，均传完整提交号。
+    /// 结果按输入顺序返回，每项是（文件名列表，文件总数）。limit 只限制每项保留的名字数。
+    pub fn diff_names_batch(
+        &self,
+        versions: &[(&str, &str)],
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<String>, usize)>> {
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = String::new();
+        for (commit, base) in versions {
+            input.push_str(commit);
+            input.push(' ');
+            input.push_str(base);
+            input.push('\n');
+        }
+        let out = self
+            .run_input(
+                &[
+                    "diff-tree",
+                    "--stdin",
+                    "--always",
+                    "--format=%x00%H",
+                    "--name-only",
+                    "--no-ext-diff",
+                    "--no-relative",
+                    "--no-renames",
+                    "-r",
+                    "-z",
+                ],
+                Some(input.as_bytes()),
+            )?
+            .checked(|| "读取版本差异".into())?;
+
+        // --always 让空差异也有记录。提交头多写的 NUL 与前一项的结尾合成双 NUL，
+        // 和文件同名的提交也能按边界分开。首个文件名前只去掉 Git 添加的一个换行。
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut records = text.trim_start_matches('\0').split("\0\0");
+        let mut results = Vec::with_capacity(versions.len());
+        for &(commit, _) in versions {
+            let mut fields = records.next().unwrap_or_default().split_terminator('\0');
+            if fields.next() != Some(commit) {
+                return err("git", format!("版本 {commit} 的文件差异缺失或顺序错误"));
+            }
+            let mut names = Vec::new();
+            let mut total = 0;
+            for path in fields {
+                if limit.is_none_or(|n| total < n) {
+                    let path = if total == 0 {
+                        path.strip_prefix('\n').unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    names.push(path.to_owned());
+                }
+                total += 1;
+            }
+            results.push((names, total));
+        }
+        Ok(results)
+    }
 }
 
 /// 一次 `git diff --raw -p -U0 --no-abbrev --no-color --no-renames -z` 同时拿到：

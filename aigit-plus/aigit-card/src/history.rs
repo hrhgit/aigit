@@ -7,7 +7,7 @@ use crate::delivery::Delivery;
 use crate::handoff::Transfer;
 use crate::state::{Close, State};
 use aigit_plugin_kit::{
-    Error, Result,
+    Result,
     git::{self, Git},
     hash::sha256_hex,
 };
@@ -658,61 +658,34 @@ fn diff(git: &Git, batches: &HashMap<&str, (usize, &str)>, cards: &mut Cards) ->
     #[derive(Serialize, Deserialize)]
     struct Files {
         base: String,
-        paths: Vec<String>,
+        // 旧的 paths 可能把与提交号同名的文件记错，重新从 Git 读取。
+        names: Vec<String>,
     }
     let mut cache: HashMap<String, Files> = changes::cached(git, "files").unwrap_or_default();
-    // 版本和基线都相同，两个 Git 对象的文件差异就相同。
-    let mut input = String::new();
-    let mut missing = HashMap::new();
+    let mut missing = Vec::new();
     for (&commit, &(index, base)) in batches {
         if let Some(files) = cache.get(commit).filter(|f| f.base == base) {
             cards.items[index]
                 .actual
-                .extend(files.paths.iter().cloned());
+                .extend(files.names.iter().cloned());
         } else {
-            input.push_str(&format!("{commit} {base}\n"));
-            missing.insert(
-                commit,
-                Files {
-                    base: base.to_owned(),
-                    paths: Vec::new(),
-                },
-            );
+            missing.push((commit, base));
         }
     }
     if missing.is_empty() {
         return Ok(());
     }
-    // diff-tree --stdin 把每个版本的提交号放在它的文件列表前。
-    let out = git
-        .run_input(
-            &[
-                "diff-tree",
-                "--stdin",
-                "--name-only",
-                "--no-renames",
-                "-r",
-                "-z",
-            ],
-            Some(input.as_bytes()),
-        )?
-        .checked(|| "读取版本差异".into())?;
-    let mut current = None;
-    for part in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let name = String::from_utf8_lossy(part);
-        if let Some((&key, _)) = missing.get_key_value(name.as_ref()) {
-            current = Some(key);
-        } else {
-            let key = current.ok_or_else(|| Error::new("git", "版本差异缺少提交号"))?;
-            missing.get_mut(key).unwrap().paths.push(name.into_owned());
-        }
-    }
-    for (commit, files) in missing {
+    let files = git.diff_names_batch(&missing, None)?;
+    for ((commit, base), (names, _)) in missing.into_iter().zip(files) {
         let index = batches[commit].0;
-        cards.items[index]
-            .actual
-            .extend(files.paths.iter().cloned());
-        cache.insert(commit.to_owned(), files);
+        cards.items[index].actual.extend(names.iter().cloned());
+        cache.insert(
+            commit.to_owned(),
+            Files {
+                base: base.to_owned(),
+                names,
+            },
+        );
     }
     changes::save(git, "files", &cache);
     Ok(())

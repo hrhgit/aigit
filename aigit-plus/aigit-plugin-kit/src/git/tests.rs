@@ -406,6 +406,50 @@ fn diff_names_lists_changed_files_without_renames_or_quoting() {
 }
 
 #[test]
+fn diff_names_batch_separates_empty_versions_and_paths_named_after_another_commit() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let git = Git::discover(repo.path(), false).unwrap();
+    git.checked(&["config", "user.email", "test@example.com"])
+        .unwrap();
+    git.checked(&["config", "user.name", "Test"]).unwrap();
+    let blob = git
+        .run_input(&["hash-object", "-w", "--stdin"], Some(b"x"))
+        .unwrap()
+        .text();
+    // 直接建树，文件名可包含本机工作目录不接受的换行。
+    let commit = |paths: &[&str]| {
+        let entries: String = paths
+            .iter()
+            .map(|p| format!("100644 blob {blob}\t{p}\0"))
+            .collect();
+        let tree = git
+            .run_input(&["mktree", "-z"], Some(entries.as_bytes()))
+            .unwrap()
+            .text();
+        git.checked(&["commit-tree", &tree, "-m", "version"])
+            .unwrap()
+            .text()
+    };
+    let base = commit(&[]);
+    let first = commit(&["first"]);
+    let second = commit(&["\nleading\nnewline", &first, "tail"]);
+    let versions: &[(&str, &str)] = &[(&first, &base), (&base, &base), (&second, &base)];
+    let files = git.diff_names_batch(versions, None).unwrap();
+    assert_eq!(files[0], (vec!["first".to_owned()], 1));
+    assert_eq!(files[1], (Vec::new(), 0));
+    assert_eq!(
+        files[2],
+        (
+            vec!["\nleading\nnewline".into(), first.clone(), "tail".into()],
+            3
+        )
+    );
+    let limited = git.diff_names_batch(versions, Some(1)).unwrap();
+    assert_eq!(limited[2], (vec!["\nleading\nnewline".to_owned()], 3));
+}
+
+#[test]
 fn parse_worktrees_porcelain_z_skips_bare_and_prunable_and_keeps_special_paths() {
     use super::{WorktreeInfo, parse_worktrees_porcelain_z};
     let raw = concat!(

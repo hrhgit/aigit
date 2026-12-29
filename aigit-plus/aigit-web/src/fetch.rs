@@ -204,28 +204,15 @@ impl Source {
                 Some((version["commit"].as_str()?, version["base"].as_str()?))
             })
             .collect();
-        let mut input = String::new();
-        for (commit, base) in &open {
-            if !cache.files.contains_key(*commit) {
-                input.push_str(&format!("{commit} {base}\n"));
+        let missing: Vec<_> = open
+            .iter()
+            .map(|(&commit, &base)| (commit, base))
+            .filter(|(commit, _)| !cache.files.contains_key(*commit))
+            .collect();
+        if let Ok(batches) = self.git.diff_names_batch(&missing, Some(MAX_FILES)) {
+            for ((commit, _), files) in missing.into_iter().zip(batches) {
+                cache.files.insert(commit.to_owned(), files);
             }
-        }
-        if !input.is_empty()
-            && let Ok(out) = self.git.run_input(
-                &[
-                    "diff-tree",
-                    "--stdin",
-                    "--always",
-                    "--format=%x00%H",
-                    "-r",
-                    "--name-only",
-                    "-z",
-                ],
-                Some(input.as_bytes()),
-            )
-            && out.code == 0
-        {
-            read_file_batches(&out.stdout, &mut cache.files);
         }
         for commit in open.keys() {
             if let Some(files) = cache.files.get(*commit) {
@@ -358,32 +345,6 @@ fn parse_landings_with_parents(text: &str) -> Vec<(Value, Vec<String>)> {
     list
 }
 
-/// 每条提交记录以额外的 NUL 开始，文件名不会和提交号混淆。
-/// Git 在首个文件名之前另写一个换行，去掉这一个，文件名本身的换行照留。
-fn read_file_batches(data: &[u8], cache: &mut HashMap<String, (Vec<String>, usize)>) {
-    let text = String::from_utf8_lossy(data);
-    for record in text.trim_start_matches('\0').split("\0\0") {
-        let mut fields = record.split_terminator('\0');
-        let Some(commit) = fields.next() else {
-            continue;
-        };
-        let mut files = Vec::new();
-        let mut total = 0;
-        for file in fields {
-            if total < MAX_FILES {
-                let name = if total == 0 {
-                    file.strip_prefix('\n').unwrap_or(file)
-                } else {
-                    file
-                };
-                files.push(name.to_owned());
-            }
-            total += 1;
-        }
-        cache.insert(commit.to_owned(), (files, total));
-    }
-}
-
 fn prune_culprits(cache: &mut HashMap<String, Value>, active: &BTreeMap<String, Value>) {
     if cache.len() > MAX_CULPRITS {
         cache.retain(|k, _| active.contains_key(k));
@@ -393,18 +354,6 @@ fn prune_culprits(cache: &mut HashMap<String, Value>, active: &BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn batch_uses_nul_boundaries_even_for_oid_and_newline_filenames() {
-        let mut files = HashMap::new();
-        read_file_batches(b"\0one\0\n\nfile\0two\0\0two\0\0three\0\ng\0", &mut files);
-        assert_eq!(
-            files["one"],
-            (vec!["\nfile".to_owned(), "two".to_owned()], 2)
-        );
-        assert_eq!(files["two"], (Vec::new(), 0));
-        assert_eq!(files["three"], (vec!["g".to_owned()], 1));
-    }
 
     #[test]
     fn culprits_cache_is_pruned_above_limit() {
