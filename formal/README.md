@@ -6,7 +6,13 @@
 cd formal && ./check.sh
 ```
 
-`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v3-golden.jsonl` 与模型生成的一样，并运行 `verify_queue_v3_golden.py` 按内容模型独立复算每条 `QueueV3` 轨迹。多机部分另核对 `multi-golden.jsonl`，运行 `verify_exchange.py` 验证关键动作或条件改错后，相应定理的证明失败。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
+`check.sh` 先用 `lake build` 编译证明，再用 `Axioms.lean` 列出主要定理依赖的公理，有 `sorryAx` 就失败。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。构建产物放在 `.lake/`。
+
+脚本还会重新计算并核对七份对照文件。队列和多机交换用 `queue-v3-golden.jsonl` 和 `multi-golden.jsonl`。`verify_queue_v3_golden.py` 按内容模型独立复算队列轨迹，`verify_exchange.py` 验证改错多机关键动作或条件后相应证明会失败。其余五份由 [Scenarios.lean](Scenarios.lean) 统一核对。
+
+## 撤回、工作目录恢复、停放、存储和派工
+
+这五个模型的 37 组场景由默认级 Rust 测试重放，涵盖逐笔撤回与重开、同步中断后保护现场、放回修复与跨机占位、落盘和事件号、换机和待办回执。模型前提、反例、生成与重放命令见[五项验证](scenarios.md)。
 
 ## 旧版的（对的是旧版服务器）
 
@@ -86,6 +92,8 @@ cd formal && ./check.sh
 - `verify_exchange.py` 逐个替换动作、删除条件，检查 Lean 的结构化错误落在指定定理中。模型的适用范围、尚需真程序验证的部分见 [验证](../docs/multi/testing.md)。旧模型的补请与回目录假设见 [历史复审](../docs/multi/model-findings.md)。
 
 ## 多机历史模型（`AigitFormal/Multi/`，第二轮）
+
+这一轮对重开的判断保留作历史对照。一个改动有两笔生效的落地，只撤回其中一笔时，旧模型仍将它标作已落地。现行内核按 R-11 重开它。两套规则在同一段提交历史上的结果见 [Landing.Counter.partial_revert](AigitFormal/Landing/Counter.lean)，现行证明见 [Landing](AigitFormal/Landing/Model.lean)。
 
 照 2026-12-10 新多机方案与第二轮规则改法（抢输改退回、补请须主干已合上共有主干、撤回统一提交级、落地不关改动、现状单 `changes` + `landed` 与 `forgotten seq`、持久化 `acceptedSheets`、`site`+CAS 与 `pre-land` 挡退回）建模与证明（45 个模块文件 + `Multi.lean`，零 `sorry`、零自定义公理、零 `native_decide`，`Axioms.lean` 核验全部 117 条 `Multi.*` 声明；这一轮不生成对照轨迹）：
 
