@@ -130,6 +130,67 @@ fn blob(repo: &TestRepo, body: &str) -> String {
 }
 
 #[test]
+fn synced_change_without_a_path_leaves_local_and_queued_cards_alone() {
+    let repo = solo();
+    let local = new(&repo, "本机任务");
+    let queued = repo.aigit(
+        &repo.repo,
+        &[
+            "card",
+            "follow-up",
+            "--agent",
+            "codex",
+            "--key",
+            "peer:1",
+            "--text",
+            "排队任务",
+        ],
+    );
+    let id = queued["card"].as_str().unwrap();
+
+    // 模拟接收端记下另一台机器的无目录改动。
+    let change = "98f021d6";
+    repo.write(&repo.repo, "settings", "shared");
+    repo.git(&repo.repo, &["add", "settings"]);
+    let tree = repo.git(&repo.repo, &["write-tree"]);
+    let message = format!("设置\n\nAigit-Change: {change}");
+    let commit = repo.git(
+        &repo.repo,
+        &["commit-tree", &tree, "-p", "HEAD", "-m", &message],
+    );
+    let request = json!({
+        "protocol": 2, "op": "publish", "change": change, "commit": commit,
+        "dir": {"machine": "a".repeat(32)}
+    });
+    let published = repo.aigit_raw(
+        &repo.repo,
+        &["request"],
+        &[],
+        Some(request.to_string().as_bytes()),
+    );
+    assert_eq!(published.json["added"], true, "{published:?}");
+
+    let list = repo.aigit(&repo.repo, &["card", "ls"]);
+    let cards = list["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.contains(&local["card"]));
+    let shown = repo.aigit(&repo.repo, &["card", "show", id]);
+    let card = &shown["card"];
+    assert!(cards.contains(card));
+    assert_eq!(card["dir"], "");
+    assert_eq!(card["pending"], json!([]));
+    assert_eq!(card["actual"], json!([]));
+
+    let refresh = call(
+        &repo,
+        "multi-facts",
+        json!({"protocol":1,"op":"refresh","machine":"local"}),
+    );
+    assert_eq!(refresh.code, 0, "{refresh:?}");
+    assert_eq!(refresh.json["result"]["count"], 2);
+}
+
+#[test]
 fn unchanged_refresh_and_bad_sources_keep_previous_snapshot() {
     let repo = solo();
     new(&repo, "甲");

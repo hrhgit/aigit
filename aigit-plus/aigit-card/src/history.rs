@@ -108,9 +108,16 @@ impl History {
         let mut batches = HashMap::new();
         let mut auto = HashMap::new();
         for change in &changes {
+            let path = change
+                .dir
+                .as_ref()
+                .and_then(|dir| dir.path.as_deref())
+                .unwrap_or("");
             for version in &change.versions {
                 let agent = version.who.agent.as_deref();
-                let path = change.dir.as_ref().map_or("", |d| d.path.as_str());
+                if agent.is_none() && path.is_empty() {
+                    continue;
+                }
                 let at = version.created;
                 if opening
                     .is_some_and(|(current, since)| at < cards.items[current].start.min(since))
@@ -287,9 +294,8 @@ struct Change {
 }
 #[derive(Deserialize)]
 struct Directory {
-    // 同步来的设置等改动没有工作目录，沿用 dir 缺省时的空路径。
-    #[serde(default)]
-    path: String,
+    // 同步无目录改动时，dir 只记录来源机器。
+    path: Option<String>,
 }
 
 #[test]
@@ -299,7 +305,7 @@ fn synced_change_without_a_worktree_has_no_path() {
         "dir": {"attached": false, "gone": true, "machine": "other"}
     }))
     .unwrap();
-    assert!(change.dir.unwrap().path.is_empty());
+    assert!(change.dir.unwrap().path.is_none());
 }
 
 #[derive(Deserialize)]
