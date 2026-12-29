@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 fn run_agent_status(
     scene: &Scene,
     cwd: &Path,
+    args: &[&str],
     in_plugin_status: bool,
     trace_dir: Option<&Path>,
 ) -> (Value, Duration) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
     cmd.args(["status", "--json"])
+        .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -92,7 +94,7 @@ fn plugin_status_stays_fast_and_constant_work_across_15_stirred_workdirs() {
     // Under `AIGIT_IN_PLUGIN_STATUS=1` (as invoked by `aigit status`), `aigit-agent
     // status --json` must not spawn per-directory `aigit status` or `git diff` work.
     let trace = scene.root.join("trace-plugin-status");
-    let (val, elapsed) = run_agent_status(&scene, &scene.dir("w0"), true, Some(&trace));
+    let (val, elapsed) = run_agent_status(&scene, &scene.dir("w0"), &[], true, Some(&trace));
     assert!(val["dirs"].as_array().unwrap().len() >= 15, "{val}");
     let gits = git_commands(&trace);
     assert!(
@@ -112,9 +114,27 @@ fn agent_status_caches_wrote_diffs_across_calls() {
         scene.edit(name, name, file, &format!("content {name}\n"));
     }
 
+    // An explicit summary leaves the cold file-diff cache untouched.
+    let t0 = scene.root.join("trace-summary");
+    let (summary, _) = run_agent_status(&scene, &scene.dir("a"), &["--summary"], false, Some(&t0));
+    let rows = summary["dirs"].as_array().unwrap();
+    assert!(rows.iter().any(|d| d["session"] == "a"), "{summary}");
+    assert!(
+        summary["held"].is_array() && summary["alarms"].is_array(),
+        "{summary}"
+    );
+    assert!(
+        rows.iter()
+            .all(|d| ["read", "read_error", "wrote", "wrote_error"]
+                .iter()
+                .all(|key| d.get(key) == Some(&Value::Null))),
+        "{summary}"
+    );
+    assert!(!git_commands(&t0).iter().any(|git| git == "diff"));
+
     // First call populates the immutable `(base, commit)` diff cache.
     let t1 = scene.root.join("trace-cold");
-    let (first, _) = run_agent_status(&scene, &scene.dir("a"), false, Some(&t1));
+    let (first, _) = run_agent_status(&scene, &scene.dir("a"), &[], false, Some(&t1));
     let gits_cold = git_commands(&t1);
     assert!(
         gits_cold.iter().filter(|g| g.as_str() == "diff").count() == 3,
@@ -123,7 +143,7 @@ fn agent_status_caches_wrote_diffs_across_calls() {
 
     // Second call with unchanged versions must reuse the cache (zero `git diff`).
     let t2 = scene.root.join("trace-warm");
-    let (second, elapsed_warm) = run_agent_status(&scene, &scene.dir("a"), false, Some(&t2));
+    let (second, elapsed_warm) = run_agent_status(&scene, &scene.dir("a"), &[], false, Some(&t2));
     assert_eq!(first["dirs"], second["dirs"]);
     let gits_warm = git_commands(&t2);
     assert!(

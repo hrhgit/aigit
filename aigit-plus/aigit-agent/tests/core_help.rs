@@ -115,6 +115,7 @@ fn leading_json_and_human_error_contract() {
     for args in [
         &["--json", "agent", "install"][..],
         &["--json", "agent", "status"],
+        &["agent", "status", "--summary", "--json"],
         &["--json", "agent", "wake-token"],
         &[
             "--json", "agent", "tell", "--key", "k1", "--todo", "--to", "s1", "--text", "fix",
@@ -152,11 +153,16 @@ fn leading_json_and_human_error_contract() {
         assert!(!stderr.trim().is_empty() && !stderr.trim_start().starts_with('{'));
     }
 
-    let bad = run_aigit(&scene, &a, &["--json", "agent", "status", "--bogus"]);
-    assert!(!bad.status.success());
-    let val: Value = serde_json::from_slice(&bad.stdout).unwrap();
-    assert_eq!(val["ok"], false);
-    assert_eq!(val["error"], "usage");
+    for args in [
+        &["--json", "agent", "status", "--bogus"][..],
+        &["agent", "status", "--path", "f.txt", "--summary", "--json"],
+    ] {
+        let bad = run_aigit(&scene, &a, args);
+        assert!(!bad.status.success(), "{args:?}");
+        let val: Value = serde_json::from_slice(&bad.stdout).unwrap();
+        assert_eq!(val["ok"], false, "{args:?}");
+        assert_eq!(val["error"], "usage", "{args:?}");
+    }
 }
 
 #[test]

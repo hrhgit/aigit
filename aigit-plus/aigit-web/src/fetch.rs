@@ -53,7 +53,7 @@ pub struct Raw {
 
 /// 在哪里、怎么拿。
 pub struct Source {
-    /// aigit 命令在哪个目录里跑：`aigit web start` 时所在的工作目录（`aigit agent status`
+    /// aigit 命令在哪个目录里跑：`aigit web start` 时所在的工作目录（`aigit agent status --summary`
     /// 要在工作目录里跑），没有就是 git 公共目录。只跑看中心的命令；`aigit status`
     /// 看的是一个目录，不跑，主干和它的说明直接读 git。
     pub cwd: PathBuf,
@@ -373,7 +373,11 @@ impl Source {
         if locator.find(name).is_none() {
             return PluginState::Missing;
         }
-        match self.json(&[name, "status"]) {
+        let status = match name {
+            "agent" => self.json(&["agent", "status", "--summary"]),
+            _ => self.json(&[name, "status"]),
+        };
+        match status {
             Ok(v) if v["installed"] == false && !plugin_has_live_state(&v) => PluginState::Missing,
             Ok(v) => PluginState::Ok(v),
             Err(e) => PluginState::Failed(e),

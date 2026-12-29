@@ -2,8 +2,8 @@
 //! to its agent, the alarms, and how many landing moments a conflict with
 //! main has cost it. Alarms that depend on time or on the session are
 //! worked out when asked. Each directory also lists the paths its session
-//! read and its change wrote (`footprint.rs`); `--path` keeps only the
-//! directories that read or wrote the given paths.
+//! read and its change wrote (`footprint.rs`). `--summary` skips these
+//! lists. `--path` keeps only directories that read or wrote the given paths.
 
 use super::alarms;
 use super::caught_up;
@@ -23,18 +23,39 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Set by `aigit status` when collecting plugin alarms and held words
-/// (`crates/aigit/src/plugin_status.rs`); that caller never reads per-dir
-/// `read`/`wrote` footprints, so skipping `footprint::of_all` avoids spawning
-/// any `aigit` or `git diff` subprocesses.
+/// The generic `aigit status` hook needs the same report as `--summary`.
 const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
+
+fn status_args(place: &Place, args: &[String]) -> Result<(bool, Vec<String>), String> {
+    let mut summary = false;
+    let mut wanted = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let path = match arg.as_str() {
+            "--json" => continue,
+            "--summary" => {
+                summary = true;
+                continue;
+            }
+            "--path" => args.next().ok_or("--path 后面要给路径")?.as_str(),
+            arg => arg
+                .strip_prefix("--path=")
+                .ok_or_else(|| format!("不认识的参数：{arg}"))?,
+        };
+        wanted.push(footprint::relative_path(place, path)?);
+    }
+    if summary && !wanted.is_empty() {
+        return Err("--summary 和 --path 请选择一个".into());
+    }
+    Ok((summary, wanted))
+}
 
 pub fn status(cwd: &Path, args: &[String]) -> Value {
     let Some(place) = Place::locate_repo(cwd) else {
         return failure("not_aigit", "这里不是用着 aigit 的仓库");
     };
-    let wanted = match footprint::wanted(&place, args) {
-        Ok(wanted) => wanted,
+    let (summary, wanted) = match status_args(&place, args) {
+        Ok(args) => args,
         Err(e) => return failure("usage", e),
     };
     let registration = match aigit_plugin_kit::aigit::check_points_in_dirs(
@@ -51,13 +72,13 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let read_at = now();
     let scanned = scan_states(&data);
     let states = scanned.states;
-    let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
-    let views = fetch_kernel_views(&place, &states, fast_plugin, read_at);
+    let summary = summary || (wanted.is_empty() && std::env::var_os(IN_PLUGIN_STATUS).is_some());
+    let views = fetch_kernel_views(&place, &states, summary, read_at);
     let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
     let settled_of = |s: &DirState| {
         s.has_publish_failed() && refresh::probe_dir_publish_settled(Path::new(&s.dir))
     };
-    let entries: Vec<DirReport> = if fast_plugin {
+    let entries: Vec<DirReport> = if summary {
         states
             .iter()
             .map(|s| dir_json(&place, s, view_of(s), settled_of(s), None, read_at))
@@ -198,20 +219,20 @@ fn scan_states(data: &Path) -> ScannedStates {
 }
 
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
-/// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
+/// In summary mode, only queries the kernel when some
 /// directory with an open change is ended, idle, has an env-fault entry, has a
 /// dormant `caught-up` candidate, or has a pending landing-failure
 /// note so active worktrees stay O(0) git subprocesses.
 fn fetch_kernel_views(
     place: &Place,
     states: &[DirState],
-    fast_plugin: bool,
+    summary: bool,
     read_at: u64,
 ) -> Option<DirMap<LandingView>> {
     if states.is_empty() {
         return None;
     }
-    if fast_plugin {
+    if summary {
         let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
             if landing::needs_status_view(s) {

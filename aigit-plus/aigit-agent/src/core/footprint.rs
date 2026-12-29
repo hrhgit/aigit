@@ -38,28 +38,9 @@ impl Footprint {
     }
 }
 
-/// The `--path` values of `args`, relative to the work directory with `/`
-/// between parts; `""` stands for the whole work directory. `Err` for a
-/// `--path` without a value or a path outside the work directory.
-pub fn wanted(place: &Place, args: &[String]) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let given = if arg == "--json" {
-            continue;
-        } else if arg == "--path" {
-            it.next().ok_or("--path 后面要给路径")?.as_str()
-        } else if let Some(p) = arg.strip_prefix("--path=") {
-            p
-        } else {
-            return Err(format!("不认识的参数：{arg}"));
-        };
-        out.push(one(place, given)?);
-    }
-    Ok(out)
-}
-
-fn one(place: &Place, given: &str) -> Result<String, String> {
+/// Normalize a requested path relative to the work directory, using `/`
+/// between parts. An empty result stands for the whole work directory.
+pub(super) fn relative_path(place: &Place, given: &str) -> Result<String, String> {
     let path = Path::new(given);
     if let Some(rel) = place.relative(path) {
         return Ok(rel);

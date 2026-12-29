@@ -198,6 +198,33 @@ fn missing_plugin_hides_its_block_and_plugin_changes_reach_the_page() {
     assert!(st.is_some(), "主干测试修好推到了页面");
 }
 
+#[test]
+fn web_reads_the_agent_status_summary() {
+    let lab = Lab::new("agent-summary");
+    lab.write_exec(
+        lab.bin_dir.join("aigit-agent"),
+        r#"#!/bin/sh
+case "$1 $2" in
+  'status --summary')
+    echo '{"ok":true,"installed":true,"dirs":[],"alarms":[],"held":[]}' ;;
+  'status '*)
+    echo '{"ok":false,"error":"usage","message":"需要 --summary"}'
+    exit 1 ;;
+  *) echo '{"ok":true,"turns":[],"sessions":[]}' ;;
+esac
+"#,
+    );
+    let addr = lab.start();
+    let state = get_json(addr, "/api/state");
+    let agent = state["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "agent")
+        .unwrap();
+    assert_eq!(agent["state"], "ok", "{agent}");
+}
+
 /// 要测的 3：服务停掉再起来，页面带着最后的序号重连，补上中间的事件，不丢不重。
 #[test]
 fn after_restart_the_page_gets_the_missed_events_exactly_once() {

@@ -103,8 +103,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 ## `aigit agent status`、`install`、`uninstall`
 
-- `status` 只读状态文件，不逐目录起 `aigit status`（仅对仍挂着 `publish-failed` 的目录用 `delivery::refresh::probe_dir_publish_settled` 现查一次，人手修好且无事件时立即不再报出或触发 `session_ended`）；沉默时长统一按开始读状态那一刻的时间（`read_at`）计算，不把 `status` 自己跑的时间算进去。`AIGIT_IN_PLUGIN_STATUS=1` 下跳过
-  `read`/`wrote` 计算，仅在存在待核对目录时调一次 `aigit dirs --status --json`。
+- `status` 读取本机状态。对于仍挂着 `publish-failed` 的目录，读取时核对发布是否已恢复，人手修好且无事件时也能过滤已解决的警报。沉默时长按开始查询的时间（`read_at`）计算。
+- `aigit agent status --summary --json` 给网页等频繁查询方提供会话状态、待办和警报。每个目录的 `read`、`wrote` 及对应错误字段为 `null`，只在有待核对的目录时批量查询一次 `aigit dirs --status --json`。`aigit status` 通过已登记的插件状态入口取得同样的摘要。
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`、`held`（当前目录优先）。
   - JSON 字段 **`"held"`** 表示还没交出去的话（代码里叫 `undelivered`，与内核目录占锁
     `hold` 区分；字段名保持 `"held"` 不改）；列 `held` 前按对应工作目录核对非撤回的核心附注路径（`Note::prunes_missing_paths`），
@@ -121,7 +121,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     查询不会补发请求。传输故障不进入 `held`。
   - 目录警报带 `dir`，插件只给 `text` 正文，`aigit status` 在本目录优先展示，其他目录警报收成一行，`--all` 展开；仓库级 `unsupported_format` 与 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`，`idle_confirmed` 表示宿主已确认该回合结束（`IdleState::Idle { since, confirmed }`）。
-- `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
+- `--path <路径>` 只列读过或改过这些路径的目录。`--path` 和 `--summary` 二选一。`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`
   （`Point::OnEvent`、`Point::Status`，对应 `aigit.onEvent` 和 `aigit.status`），经
   `aigit plugin add|remove agent --on-event --events <9 种事件> --status` 登记或撤销
