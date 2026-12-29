@@ -20,6 +20,7 @@ struct Previous {
     revision: String,
     files: String,
     event: i64,
+    relevant: i64,
     changes: String,
     turns: String,
     sources: BTreeMap<String, String>,
@@ -34,7 +35,7 @@ impl Previous {
         };
         let mut probe = None;
         if answer.unchanged(&self.turns) {
-            let check = Probe::read(dir, self.event)?;
+            let check = Probe::read(dir, self.relevant, self.event)?;
             if let Some(end) = check.unchanged_through(&self.changes)? {
                 if end != self.event {
                     self.event = end;
@@ -125,6 +126,7 @@ pub fn run(
                 revision: current,
                 files,
                 event,
+                relevant,
                 changes,
                 turns: history.revision.clone(),
                 sources: history.sources.clone(),

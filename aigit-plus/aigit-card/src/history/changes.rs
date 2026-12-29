@@ -13,6 +13,7 @@ use std::{
 };
 
 const FIELDS: &[&str] = &["dir", "versions", "landings"];
+const EVENT_PAGE: usize = 1000;
 const EVENTS: &[&str] = &[
     "opened",
     "version",
@@ -47,13 +48,15 @@ pub(super) struct Snapshot {
 }
 
 pub(crate) struct Probe {
+    // 这段位置之间只有已核对过的无关事件，详单读到其中任一点都能接着用。
+    relevant: i64,
     since: i64,
     head: Value,
     stream: Stream,
 }
 
 fn request(since: i64) -> Value {
-    json!({"op":"changes", "open":true, "with":["dir"], "events":{"since":since, "kinds":EVENTS}})
+    json!({"op":"changes", "open":true, "with":["dir"], "events":{"since":since, "kinds":EVENTS, "limit":EVENT_PAGE}})
 }
 
 fn open_paths(head: &Value) -> Result<BTreeMap<String, Option<Directory>>> {
@@ -71,10 +74,11 @@ fn open_paths(head: &Value) -> Result<BTreeMap<String, Option<Directory>>> {
 }
 
 impl Probe {
-    pub fn read(dir: &Path, since: i64) -> Result<Self> {
+    pub fn read(dir: &Path, relevant: i64, since: i64) -> Result<Self> {
         let mut stream = Stream::open(dir)?;
         let head = stream.ask(&request(since))?;
         Ok(Self {
+            relevant,
             since,
             head,
             stream,
@@ -83,9 +87,7 @@ impl Probe {
 
     pub fn unchanged_through(&self, revision: &str) -> Result<Option<i64>> {
         let end = serde_json::from_value::<i64>(self.head["last_event"].clone())?;
-        if end < self.since
-            || (end > self.since && (self.head["next"] != end || self.head["events"] != json!([])))
-        {
+        if end < self.since || self.head["events"] != json!([]) {
             return Ok(None);
         }
         let paths = open_paths(&self.head)?;
@@ -102,7 +104,9 @@ impl History {
         let snapshot = if let Some(mut probe) = self.probe.take() {
             Snapshot::read(git, |req| {
                 if req["open"] == true
-                    && req["events"]["since"] == probe.since
+                    && req["events"]["since"]
+                        .as_i64()
+                        .is_some_and(|n| (probe.relevant..=probe.since).contains(&n))
                     && !probe.head.is_null()
                 {
                     return Ok(probe.head.take());
@@ -183,7 +187,9 @@ impl Snapshot {
         let mut cursor = self.last_event;
         let mut relevant = self.relevant_event.unwrap_or(cursor);
         while cursor < end {
-            for event in serde_json::from_value::<Vec<Value>>(head["events"].take())? {
+            let events = serde_json::from_value::<Vec<Value>>(head["events"].take())?;
+            let complete = events.len() < EVENT_PAGE;
+            for event in events {
                 relevant = event["seq"].as_i64().unwrap_or(end);
                 if event["kind"] == "main_advanced" {
                     if event["data"]["rewritten"] == true
@@ -197,12 +203,15 @@ impl Snapshot {
                 }
             }
             let next: i64 = serde_json::from_value(head["next"].take())?;
-            if next <= cursor || next > end {
+            if next > end || (!complete && next <= cursor) {
                 return Ok(None);
             }
-            cursor = next;
+            // 同一快照中未满一页已包含全部匹配项，next 可能只到上一次落盘的位置。
+            cursor = if complete { end } else { next };
             if cursor < end {
-                head = ask(json!({"op":"events", "since":cursor, "kinds":EVENTS}))?;
+                head = ask(
+                    json!({"op":"events", "since":cursor, "kinds":EVENTS, "limit":EVENT_PAGE}),
+                )?;
             }
         }
         if self.main != main {
@@ -274,7 +283,7 @@ mod tests {
         let mut snapshot = snapshot();
         let changed = snapshot
             .update(&mut |_| {
-                Ok(json!({"main":"base","last_event":19,"next":19,
+                Ok(json!({"main":"base","last_event":19,"next":12,
             "events":[],"changes":[{"id":"active","dir":{"path":"old"}}]}))
             })
             .unwrap();

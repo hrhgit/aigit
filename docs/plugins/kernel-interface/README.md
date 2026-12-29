@@ -48,7 +48,7 @@
 
 ## 配置（`aigit.*`）
 
-共 22 项，全部存在 git 配置里且各有默认值。其中**仅 5 项由内核读取**（`aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand`），其余 **17 项只由命令行读取**，内核不读：
+共 24 项，全部存在 git 配置里且各有默认值。其中**仅 5 项由内核读取**（`aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand`），其余 19 项在内核外使用。
 
 | 配置项 | 谁读 | 做什么 | 默认值 |
 |---|---|---|---|
@@ -65,6 +65,7 @@
 | `aigit.eventTimeout` | 命令行 | `on-event` 单次投递超时秒数 | `60` |
 | `aigit.eventRetry` | 命令行 | `on-event` 失败后首次退避重试秒数（指数加倍至一小时） | `60` |
 | `aigit.status` | 命令行 | `aigit status` 询问情况的插件名列表（多值） | 空 |
+| `aigit.daemon.<name>` | 命令行、后台服务 | 按仓库登记定期调用的插件，`v1` 表示启用 `_tick`，换版和卸载时一并核对 | 不设 |
 | `aigit.pluginStatusTimeout` | 命令行 | `aigit status` 询问单个插件的超时秒数 | `10` |
 | `aigit.pluginPath` | 命令行 | 查找插件程序 `aigit-<名字>` 时先于 `PATH` 搜索的绝对目录列表（多值；相对路径或不存在的目录忽略并在 `aigit status` 提示一次） | 空 |
 | `aigit.<name>.program` | 命令行 | 用户指定的完整程序路径，自动装卸不修改 | 不设（使用自动登记） |

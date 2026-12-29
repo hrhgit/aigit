@@ -131,6 +131,39 @@ esac
 }
 
 #[test]
+fn package_use_reads_every_registration_and_honors_the_effective_program() {
+    for (key, value) in [
+        ("aigit.preLand", "demo"),
+        ("aigit.onEvent", "demo"),
+        ("aigit.daemon.demo", "v1"),
+    ] {
+        let lab = Lab::new();
+        lab.install("1.0.0");
+        let set = |key: &str, value: &str| {
+            let out = Command::new("git")
+                .current_dir(&lab.repo)
+                .args(["config", "--local", key, value])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        set(key, value);
+        let remove = ["plugins", "remove", "demo", "--dry-run"];
+        let (code, refusal) = lab.run(&remove, &[]);
+        assert_eq!(code, 1, "{key}: {refusal}");
+        assert_eq!(refusal["error"], "plugin_in_use", "{key}: {refusal}");
+        fs::write(
+            lab.home.path().join("gitconfig"),
+            "[aigit \"demo\"]\nprogram = user-program\n",
+        )
+        .unwrap();
+        lab.ok(&remove);
+        set("aigit.demo.program", "");
+        assert_eq!(lab.run(&remove, &[]).1["error"], "plugin_in_use");
+    }
+}
+
+#[test]
 fn remove_and_batch_rollback_require_explicit_repo_uninstall() {
     for operation in [
         vec!["plugins", "remove", "demo"],

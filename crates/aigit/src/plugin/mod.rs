@@ -13,5 +13,6 @@ pub(crate) use events::{
     run_busy_before_prepare, run_text,
 };
 pub(crate) use manage::{
-    Points, add, add_text, external_commands, list, list_text, remove, remove_text, run_external,
+    Points, add, add_text, all_points, external_commands, list, list_text, remove, remove_text,
+    run_external,
 };

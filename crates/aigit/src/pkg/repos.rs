@@ -6,7 +6,7 @@ use aigit_core::error::{Error, Result};
 use aigit_core::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -210,30 +210,71 @@ struct Usage {
     running: bool,
 }
 
-// 整包可能包含几十个插件。每座仓库只读一次本地登记，避免按插件逐点派生 git。
+// 登记只看本仓库，用户指定的程序还要看全局等生效配置。各取一次，整包复用。
 struct Registrations {
-    git: Git,
     points: BTreeSet<String>,
     keys: BTreeSet<String>,
+    programs: BTreeSet<String>,
+}
+
+fn matching_config(git: &Git, args: &[&str]) -> Result<String> {
+    let out = git.exec(args, &[], None)?;
+    match out.code {
+        0 => Ok(out.stdout),
+        1 => Ok(String::new()),
+        _ => Err(Error::new(
+            "git",
+            format!("查询插件登记失败：{}", out.stderr.trim()),
+        )),
+    }
 }
 
 impl Registrations {
     fn read(common: &Path) -> Result<Self> {
         let git = Git::new(common);
-        let config = git.run(&["config", "--local", "--null", "--list"])?;
+        let points_by_key = crate::plugin::all_points().map(|(_, key)| key.to_ascii_lowercase());
+        let point_names = points_by_key
+            .iter()
+            .filter_map(|key| key.strip_prefix("aigit."))
+            .collect::<Vec<_>>();
+        let pattern = format!(
+            r"^aigit\.({}|daemon\..+|.+\.registered)$",
+            point_names.join("|")
+        );
+        let local = matching_config(
+            &git,
+            &["config", "--local", "--null", "--get-regexp", &pattern],
+        )?;
         let mut points = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        for record in config.split_terminator('\0') {
+        for record in local.split_terminator('\0') {
             let Some((key, value)) = record.split_once('\n') else {
                 continue;
             };
-            if matches!(key, "aigit.onevent" | "aigit.preland" | "aigit.status") {
+            if points_by_key.iter().any(|point| point == key) {
                 points.insert(value.to_owned());
-            } else if key.starts_with("aigit.") && !value.is_empty() {
+            } else if !value.is_empty() {
                 keys.insert(key.to_owned());
             }
         }
-        Ok(Self { git, points, keys })
+        let effective = matching_config(
+            &git,
+            &["config", "--null", "--get-regexp", r"^aigit\..+\.program$"],
+        )?;
+        let mut programs = BTreeSet::new();
+        for record in effective.split_terminator('\0') {
+            let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+            if value.trim().is_empty() {
+                programs.remove(key);
+            } else {
+                programs.insert(key.to_owned());
+            }
+        }
+        Ok(Self {
+            points,
+            keys,
+            programs,
+        })
     }
 
     fn usage(
@@ -251,11 +292,7 @@ impl Registrations {
         if !registered && !tick && !daemon {
             return Ok(None);
         }
-        if self
-            .git
-            .config(&format!("aigit.{id}.program"))?
-            .is_some_and(|v| !v.trim().is_empty())
-        {
+        if self.programs.contains(&format!("aigit.{id}.program")) {
             return Ok(None);
         }
         let mut running = false;
@@ -481,6 +518,7 @@ pub(super) fn uninstall(
     let installed = store.list()?;
     let mut users = Vec::new();
     let repos = list_repos(store.root())?;
+    let mut registrations = BTreeMap::new();
     for id in ids.iter().filter(|id| *id != "core") {
         let daemon = installed.iter().any(|unit| unit.id == *id && unit.daemon);
         if id == "daemon" {
@@ -505,10 +543,14 @@ pub(super) fn uninstall(
             continue;
         }
         for common in repos.iter().filter(|p| is_valid_aigit_common(p)) {
-            let repo = repo_workdir_from_common(common);
-            if let Some(user) =
-                Registrations::read(common)?.usage(store, common, &repo, id, daemon, false)?
-            {
+            let (repo, registered) = match registrations.entry(common) {
+                std::collections::btree_map::Entry::Vacant(slot) => slot.insert((
+                    repo_workdir_from_common(common),
+                    Registrations::read(common)?,
+                )),
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
+            if let Some(user) = registered.usage(store, common, repo, id, daemon, false)? {
                 users.push(user);
             }
         }

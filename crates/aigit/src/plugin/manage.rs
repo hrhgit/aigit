@@ -62,7 +62,7 @@ pub(crate) fn list_text(listed: &Value) -> String {
 
 /// The points a plugin can be registered at, and their keys: asked before a
 /// landing, told of events, asked how it stands for `aigit status`.
-fn all_points() -> [(&'static str, &'static str); 3] {
+pub(crate) fn all_points() -> [(&'static str, &'static str); 3] {
     [
         (pre_land::POINT, pre_land::KEY),
         (events::POINT, events::KEY),
