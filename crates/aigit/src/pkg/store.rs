@@ -65,6 +65,8 @@ pub struct InstalledUnit {
     pub daemon: bool,
     pub requires: BTreeMap<String, String>,
     pub entrypoints: Vec<String>,
+    #[serde(skip)]
+    pub kernel_request: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -220,6 +222,7 @@ impl PkgStore {
                     id: unit.id,
                     version: unit.version,
                     requires: unit.requires,
+                    kernel_request: unit.kernel_request,
                 },
             );
         }
@@ -263,7 +266,6 @@ impl PkgStore {
             let unit = staged
                 .get(id)
                 .ok_or_else(|| Error::new("not_found", format!("暂存源中缺少 {id}")))?;
-            unit.manifest.check_kernel_interface()?;
             let dir = self.unit_dir(id);
             let state = load_state(&dir)?;
             let prev = state.history.last().cloned();
@@ -355,6 +357,7 @@ impl PkgStore {
         Ok(Some(InstalledUnit {
             id: id.to_string(),
             version: version.clone(),
+            kernel_request: manifest.kernel_request(),
             path: dir.join(version.to_string()),
             daemon: manifest.daemon,
             requires: manifest.requires,

@@ -205,23 +205,11 @@ impl PluginManifest {
                 return err("manifest", format!("包内资源目录 {asset:?} 缺失或无效"));
             }
         }
-        manifest.check_kernel_interface()?;
         Ok(manifest)
     }
 
-    pub fn check_kernel_interface(&self) -> Result<()> {
-        if let Some(&required) = self.interfaces.get("kernel_request")
-            && required != KERNEL_PROTOCOL
-        {
-            return err(
-                "plugin_interface",
-                format!(
-                    "插件 {} {} 要求 kernel_request={required}，当前支持 {KERNEL_PROTOCOL}",
-                    self.id, self.version
-                ),
-            );
-        }
-        Ok(())
+    pub fn kernel_request(&self) -> Option<i64> {
+        self.interfaces.get("kernel_request").copied()
     }
 
     pub fn make_executable(&self, dir: &Path) -> Result<()> {

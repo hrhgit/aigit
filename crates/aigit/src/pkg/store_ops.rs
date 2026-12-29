@@ -205,13 +205,13 @@ impl PkgStore {
                 Some(prev) => {
                     let dir = self.unit_dir(&item.id);
                     let manifest = check_installed_version(&dir, &item.id, prev)?;
-                    manifest.check_kernel_interface()?;
                     next_installed.insert(
                         item.id.clone(),
                         UnitSpec {
                             id: item.id.clone(),
                             version: prev.clone(),
                             requires: manifest.requires.clone(),
+                            kernel_request: manifest.kernel_request(),
                         },
                     );
                     targets.push((item.clone(), Some(manifest)));
@@ -222,6 +222,7 @@ impl PkgStore {
                 }
             }
         }
+        deps::check_interfaces(&next_installed)?;
         for spec in next_installed.values() {
             for (dep, req) in &spec.requires {
                 let Some(actual) = next_installed.get(dep) else {
@@ -251,12 +252,18 @@ impl PkgStore {
         let specs: BTreeMap<String, &InstalledUnit> =
             units.iter().map(|u| (u.id.clone(), u)).collect();
         let mut problems = Vec::new();
+        let protocol = specs
+            .get("core")
+            .and_then(|core| core.kernel_request)
+            .unwrap_or(super::manifest::KERNEL_PROTOCOL);
 
         for u in &units {
             let dir = self.unit_dir(&u.id);
             match check_installed_version(&dir, &u.id, &u.version) {
                 Ok(manifest) => {
-                    if let Err(e) = manifest.check_kernel_interface() {
+                    if let Err(e) =
+                        deps::check_interface(&u.id, &u.version, u.kernel_request, protocol)
+                    {
                         problems.push(CheckProblem {
                             id: u.id.clone(),
                             code: e.code.to_string(),

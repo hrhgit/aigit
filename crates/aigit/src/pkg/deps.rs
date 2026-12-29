@@ -1,7 +1,7 @@
 //! 带版本约束的插件依赖图求解：传递依赖补齐、拓扑排序、循环依赖检测、
 //! 单升保护既有依赖方、以及卸载时的反向依赖拦截与级联求解。
 
-use super::manifest::version_matches;
+use super::manifest::{KERNEL_PROTOCOL, version_matches};
 use aigit_core::error::{Result, err};
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +11,36 @@ pub struct UnitSpec {
     pub id: String,
     pub version: Version,
     pub requires: BTreeMap<String, String>,
+    pub kernel_request: Option<i64>,
+}
+
+// 读清单时还不知道会选哪版核心。只在选定整套目标后核对，包括未换版的插件。
+pub fn check_interfaces(units: &BTreeMap<String, UnitSpec>) -> Result<()> {
+    let protocol = units
+        .get("core")
+        .and_then(|core| core.kernel_request)
+        .unwrap_or(KERNEL_PROTOCOL);
+    for unit in units.values() {
+        check_interface(&unit.id, &unit.version, unit.kernel_request, protocol)?;
+    }
+    Ok(())
+}
+
+pub fn check_interface(
+    id: &str,
+    version: &Version,
+    required: Option<i64>,
+    protocol: i64,
+) -> Result<()> {
+    if let Some(required) = required
+        && required != protocol
+    {
+        return err(
+            "plugin_interface",
+            format!("插件 {id} {version} 要求 kernel_request={required}，目标核心支持 {protocol}"),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -124,6 +154,8 @@ pub fn resolve_install(
             }
         }
     }
+
+    check_interfaces(&final_state)?;
 
     // 3. 环检测与拓扑排序（被依赖者排前面，先装底层再装上层）。
     expanded.extend(to_install.iter().cloned());
@@ -281,6 +313,7 @@ mod tests {
             UnitSpec {
                 id: id.into(),
                 version: Version::parse(v).unwrap(),
+                kernel_request: None,
                 requires: reqs
                     .iter()
                     .map(|(k, r)| ((*k).into(), (*r).into()))

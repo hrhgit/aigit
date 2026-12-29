@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: crates/aigit/src/pkg
 seen: 2026-12-29 ruihuas-MacBook-Air.local 495b9579
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local 495b9579
 **影响：** 目标组合彼此匹配，整包切换仍被拒绝。
 
 **已知原因：** check_kernel_interface 比较的是当前执行命令的程序支持的接口版本。求解出的目标 core 版本未参与这一步。
+
+**处理：** 读包只核对清单，选定目标组合后按目标核心接口检查所有插件。整包换版、单独换版拒绝、整批回退与单独回退拒绝已验证。

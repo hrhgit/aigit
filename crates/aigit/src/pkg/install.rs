@@ -185,6 +185,7 @@ fn specs_from(units: &BTreeMap<String, &StagedUnit>) -> BTreeMap<String, UnitSpe
                     id: u.manifest.id.clone(),
                     version: u.manifest.version.clone(),
                     requires: u.manifest.requires.clone(),
+                    kernel_request: u.manifest.kernel_request(),
                 },
             )
         })

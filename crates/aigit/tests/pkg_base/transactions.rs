@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn upgrade_and_rollback_use_the_target_core_protocol() {
+    let tmp = TempDir::new().unwrap();
+    let build = |version: &str, core_protocol: i64, plugin_protocol: i64| {
+        let unit = |id: &'static str| UnitDef {
+            id,
+            version,
+            target: TARGET,
+            requires: vec![],
+            daemon: false,
+            points: vec![],
+            script_body: version_script(id, version),
+            skill_text: None,
+        };
+        let name = format!("bundle-{version}");
+        build_bundle(
+            tmp.path(),
+            &name,
+            version,
+            &unit("core"),
+            &[unit("demo")],
+            &["demo"],
+        );
+        let dir = tmp.path().join(name);
+        let release_path = dir.join("release.json");
+        let mut release: Value = serde_json::from_slice(&fs::read(&release_path).unwrap()).unwrap();
+        for (path, protocol, entry) in [
+            ("core", core_protocol, "/core"),
+            ("plugins/demo", plugin_protocol, "/plugins/demo"),
+        ] {
+            let path = dir.join(path);
+            let manifest = path.join("plugin.json");
+            let mut value: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            value["interfaces"]["kernel_request"] = json!(protocol);
+            fs::write(manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+            release.pointer_mut(entry).unwrap()["sha256"] = json!(tree_sha256(&path));
+        }
+        fs::write(release_path, serde_json::to_vec(&release).unwrap()).unwrap();
+        dir
+    };
+    let old = build("1.0.0", 2, 2);
+    let new = build("2.0.0", 3, 3);
+    let mixed = build("3.0.0", 4, 3);
+    let run = |args: &[&str]| run_aigit(tmp.path(), tmp.path(), args, &[]);
+    let apply = |source: &Path, only: Option<&str>| {
+        let mut args = vec![
+            "plugins",
+            "apply",
+            "--from",
+            source.to_str().unwrap(),
+            "--json",
+        ];
+        if let Some(id) = only {
+            args.extend(["--only", id]);
+        }
+        run(&args)
+    };
+    assert!(apply(&old, None).0);
+    for (source, only) in [(&new, Some("core")), (&new, Some("demo")), (&mixed, None)] {
+        let (ok, value, raw) = apply(source, only);
+        assert!(!ok && value["error"] == "plugin_interface", "{raw}");
+    }
+    let (ok, _, raw) = apply(&new, None);
+    assert!(ok, "{raw}");
+    assert!(run(&["plugins", "check", "--json"]).0);
+    let (ok, value, raw) = run(&["plugins", "rollback", "demo", "--json"]);
+    assert!(!ok && value["error"] == "plugin_interface", "{raw}");
+    assert!(run(&["plugins", "rollback", "--json"]).0);
+    assert!(run(&["plugins", "check", "--json"]).0);
+}
+
+#[test]
 fn no_downgrade_mid_tx_rollback_explicit_rollback_and_skills_protection() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
