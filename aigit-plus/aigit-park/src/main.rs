@@ -7,6 +7,7 @@ mod join;
 mod multi;
 mod resolution;
 mod restore;
+mod source;
 mod state;
 mod stop;
 mod trees;

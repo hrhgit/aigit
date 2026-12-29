@@ -159,9 +159,6 @@ fn cycle(offline: bool, different_compiler: bool) {
     assert!(alpha.compiled(&parked));
     assert_eq!(alpha.on_main("api.txt"), OLD.trim_end());
     assert_eq!(alpha.read(&observer, "api.txt"), OLD);
-    let id = &bad[..12];
-    let wrong_machine = alpha.aigit_raw(&observer, &["park", "join", id], &[], None);
-    assert_eq!(wrong_machine.json["error"], "park_remote_origin");
     assert!(!alpha.hold(&observer));
     assert_eq!(beta.main_commit(), before);
     assert_eq!(beta.read(&author, "api.txt"), BAD);
@@ -338,6 +335,74 @@ fn remote_stop(name: &str, uninstall: bool) -> (Lab, Lab, std::path::PathBuf, St
     alpha.settle();
     round(&alpha);
     (alpha, beta, author, bad)
+}
+
+#[test]
+fn remote_join_returns_a_checked_repair_once_on_the_source_machine() {
+    let (alpha, beta, author, bad) = remote_stop("remote-join", false);
+    round(&beta);
+    let fixer = alpha.connect("fixer");
+    let id = &bad[..12];
+    let unrelated = alpha.connect("unrelated");
+    alpha.write(&unrelated, "api.txt", FIXED);
+    let wrong = format!("park-join-{id}=other:{bad}");
+    alpha.aigit(&unrelated, &["publish", "--label", &wrong]);
+    let joined = alpha.aigit(&fixer, &["park", "join", id]);
+    assert_eq!(joined["source"]["machine"], machine(&beta));
+    assert_eq!(joined["source"]["landing"], bad);
+    assert_eq!(joined["source"]["park"], alpha.main_commit());
+    let source = beta.git(&beta.repo, &["show", "-s", "--format=%B", &bad]);
+    assert!(source.contains(&format!(
+        "Aigit-Version: {}",
+        joined["source"]["version"].as_str().unwrap()
+    )));
+    assert!(source.contains(&format!(
+        "Aigit-Change: {}",
+        joined["source"]["change"].as_str().unwrap()
+    )));
+    assert_eq!(alpha.read(&fixer, "api.txt"), BAD);
+    assert!(alpha.hold(&fixer));
+    let again = alpha.aigit(&fixer, &["park", "join", id]);
+    assert_eq!(again["version"], joined["version"]);
+    round(&alpha);
+    round(&beta);
+    beta.reconcile();
+    assert_eq!(beta.count("Aigit-Unpark"), 0);
+    beta.write(&author, "author.txt", "author only\n");
+    beta.aigit(&author, &["publish"]);
+    alpha.write(&fixer, "fixer.txt", "fixer only\n");
+    alpha.repair(&fixer);
+    let repaired = alpha.aigit(&fixer, &["publish"]);
+    round(&alpha);
+    assert_eq!(alpha.count("Aigit-Unpark"), 0);
+    round(&beta);
+    beta.reconcile();
+    beta.settle();
+    assert_eq!(beta.count("Aigit-Unpark"), 1, "{}", beta.status());
+    assert!(alpha.compiled(&beta.main_commit()));
+    let message = beta.git(
+        &beta.repo,
+        &["show", "-s", "--format=%B", &beta.main_commit()],
+    );
+    assert!(message.contains(&format!(
+        "Aigit-Park-Repair: {}:{} {}",
+        machine(&alpha),
+        repaired["status"]["change"]["id"].as_str().unwrap(),
+        repaired["carried_version"].as_str().unwrap()
+    )));
+    assert_eq!(beta.on_main("author.txt"), "author only");
+    assert_eq!(beta.on_main("fixer.txt"), "fixer only");
+    assert_eq!(beta.on_main("api.txt"), FIXED.trim_end());
+    round(&beta);
+    round(&alpha);
+    round(&beta);
+    assert_eq!(alpha.main_commit(), beta.main_commit());
+    assert_eq!(alpha.count("Aigit-Unpark"), 1);
+    assert_eq!(beta.count("Aigit-Unpark"), 1);
+    assert!(!alpha.hold(&fixer));
+    assert!(!beta.hold(&author));
+    let retry = alpha.aigit_raw(&fixer, &["park", "join", id], &[], None);
+    assert_eq!(retry.json["error"], "not_found");
 }
 
 #[test]

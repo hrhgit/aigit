@@ -10,7 +10,12 @@ use std::collections::BTreeMap;
 
 type Versions = [(String, Version)];
 
-pub fn participants(client: &Client, journal: &Journal) -> Result<Vec<(String, Version)>> {
+pub fn participants(
+    git: &Git,
+    client: &Client,
+    park: &Park,
+    journal: &Journal,
+) -> Result<Vec<(String, Version)>> {
     let mut versions = work::versions(client)?;
     versions.retain(|(dir, _)| {
         journal.author.as_ref() == Some(dir)
@@ -21,6 +26,14 @@ pub fn participants(client: &Client, journal: &Journal) -> Result<Vec<(String, V
                 .is_some_and(|res| res.dir == *dir)
     });
     versions.sort_by_key(|(dir, _)| (journal.author.as_ref() != Some(dir), dir.clone()));
+    if git.config("aigit-multi.remote")?.is_some() {
+        let source = crate::source::Source::read(git, park)?;
+        let center = client.request(&serde_json::json!({"op":"main"}))?;
+        if center["machine"] != source.machine {
+            return err("park_source", "只有来源机器可以放回停放内容");
+        }
+        versions.extend(source.repairs(git, client, park)?);
+    }
     Ok(versions)
 }
 
@@ -108,7 +121,7 @@ pub fn checkout(
     main: &str,
     dir: &str,
 ) -> Result<Resolution> {
-    let mut versions = participants(client, journal)?;
+    let mut versions = participants(git, client, park, journal)?;
     if let Some(previous) = &journal.resolution {
         versions.retain(|(name, _)| *name != previous.dir);
     }

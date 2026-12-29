@@ -49,9 +49,6 @@ pub fn reconcile(
     if journal.dirs.len() != before || now() - journal.renewed >= 60 {
         work::occupy(store, id, &mut journal)?;
     }
-    if journal.repair.is_some() {
-        return land(probes, client, store, id, &journal);
-    }
     let tests = facts.tests_caused_by(&park.commit);
     if tests != journal.tests && (facts.last_tested.as_deref() == Some(main) || !tests.is_empty()) {
         journal.tests = tests;
@@ -60,11 +57,18 @@ pub fn reconcile(
     if journal.remote_origin {
         return Ok(Restore::Wait);
     }
-    let mut versions = resolution::participants(client, &journal)?;
+    let mut versions = resolution::participants(git, client, park, &journal)?;
+    let commits = resolution::commits(&versions);
+    if let Some(repair) = &journal.repair {
+        if repair.versions == commits {
+            return land(probes, client, store, id, &journal);
+        }
+        journal.repair = None;
+        store.save(&name, &journal)?;
+    }
     if versions.is_empty() && main == &park.commit {
         return Ok(Restore::Wait);
     }
-    let commits = resolution::commits(&versions);
     if let Some(last) = &journal.attempt
         && last.main == *main
         && last.versions == commits
@@ -96,13 +100,18 @@ pub fn reconcile(
         None => {
             handoff::update(git, park, &journal, true)?;
             match resolution::tree(git, park, main, &versions, journal.resolution.as_ref())? {
-                Ok(tree) => candidate(probes, main, park, &tree, author_updated)?,
+                Ok(tree) => candidate(probes, main, park, &tree, author_updated, &commits)?,
                 Err(problem) => Err(problem),
             }
         }
     };
     match result {
         Ok(candidate) => {
+            if commits
+                != resolution::commits(&resolution::participants(git, client, park, &journal)?)
+            {
+                return Ok(Restore::Wait);
+            }
             journal.repair = Some(Repair {
                 candidate,
                 versions: commits,
@@ -148,13 +157,19 @@ fn candidate(
     park: &Park,
     tree: &str,
     author_updated: bool,
+    versions: &std::collections::BTreeMap<String, String>,
 ) -> Result<std::result::Result<String, Problem>> {
     let git = probes.git;
     let make_candidate = |note: &str| {
-        let message = format!(
+        let mut message = format!(
             "放回已修好的落地{note}\n\nAigit-Unpark: {0}\nAigit-Before-Advance-Done: park {0}\n",
             park.id
         );
+        for (participant, version) in versions {
+            if !std::path::Path::new(participant).is_absolute() {
+                message.push_str(&format!("Aigit-Park-Repair: {participant} {version}\n"));
+            }
+        }
         trees::commit(git, main, tree, &message)
     };
     let judge = |commit: &str| probes.evaluate(commit, &park.parent, main, &park.checks);

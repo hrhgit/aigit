@@ -46,9 +46,19 @@ pub fn run(
         Some(journal) => journal,
         None => work::reconstruct(git, client, park)?,
     };
-    if journal.remote_origin {
-        return err("park_remote_origin", "请在来源落地的机器上接手这次停放");
-    }
+    let source = if journal.remote_origin {
+        if resolve.is_some() {
+            return err("park_remote_origin", "请在来源机器上处理放回冲突");
+        }
+        let source = crate::source::Source::read(git, park)?;
+        let center = client.request(&json!({"op":"main"}))?;
+        if center["machine"] == source.machine || !git.is_ancestor(&park.commit, &main)? {
+            return err("park_source", "停放来源与本机主干不符");
+        }
+        Some(source)
+    } else {
+        None
+    };
     if let Some(expected) = resolve {
         if expected != main {
             return err("main_moved", format!("主干已前进，请针对 {main} 重新处理"));
@@ -76,7 +86,7 @@ pub fn run(
                 },
             )
         } else {
-            apply(git, &local, &dir, park)
+            apply(git, &local, &dir, park, source.as_ref())
         };
         if let Err(error) = result {
             if added {
@@ -106,7 +116,7 @@ pub fn run(
         .filter(|res| res.dir == dir_name)
         .map(|res| &res.conflicts);
     Ok(
-        json!({"ok":true,"joined":id,"dir":dir_name,"version":view["carried_version"],"conflicts":conflicts}),
+        json!({"ok":true,"joined":id,"dir":dir_name,"version":view["carried_version"],"conflicts":conflicts,"source":source}),
     )
 }
 
@@ -129,7 +139,13 @@ fn apply_resolution(
     write_patch(git, dir, &resolution.main, &resolution.tree)
 }
 
-fn apply(git: &Git, local: &Client, dir: &Path, park: &Park) -> Result<()> {
+fn apply(
+    git: &Git,
+    local: &Client,
+    dir: &Path,
+    park: &Park,
+    source: Option<&crate::source::Source>,
+) -> Result<()> {
     let view = local.json(&["publish"])?;
     let required = |field| {
         view[field]
@@ -137,6 +153,9 @@ fn apply(git: &Git, local: &Client, dir: &Path, park: &Park) -> Result<()> {
             .ok_or_else(|| Error::new("publish", "没有取得目录版本"))
     };
     let base = required("base")?;
+    if source.is_some() && !git.is_ancestor(&park.commit, base)? {
+        return err("park_base", "请先让接手目录跟上停放提交");
+    }
     let ours = view["carried_version"]
         .as_str()
         .unwrap_or(required("head")?);
@@ -147,7 +166,16 @@ fn apply(git: &Git, local: &Client, dir: &Path, park: &Park) -> Result<()> {
         let files = merged.conflicts.into_iter().collect::<Vec<_>>().join("、");
         return err("conflict", format!("停下的内容和目录改动有冲突（{files}）"));
     }
-    write_patch(git, dir, ours, &merged.tree)
+    write_patch(git, dir, ours, &merged.tree)?;
+    if let Some(source) = source {
+        let saved = local.json(&["publish", "--label", &source.label()])?;
+        if saved["status"]["version"]["tree"] != merged.tree
+            || saved["status"]["version"]["commit"] != saved["carried_version"]
+        {
+            return err("changed", "接手期间目录发生变化，请核对已记版本");
+        }
+    }
+    Ok(())
 }
 
 fn write_patch(git: &Git, dir: &Path, ours: &str, tree: &str) -> Result<()> {

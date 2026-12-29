@@ -1,4 +1,5 @@
 //! 只从本机中心取快照、导入已经收下的版本。所有远端操作由调用方完成。
+mod join;
 mod offer;
 mod theirs;
 mod theirs_receive;
@@ -26,6 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 在当前工作目录接续本机已收到的外机草稿
+    Join {
+        #[arg(value_name = "改动号")]
+        change: String,
+    },
     /// 在已接入多机的仓库启用草稿收发
     Install {
         #[arg(short = 'n', long)]
@@ -89,6 +95,18 @@ fn dispatch(cli: &Cli) -> Result<()> {
     }
     let repo = Repo::discover(&cli.global.start()?, false)?;
     match cli.command {
+        Cmd::Join { ref change } => {
+            let result = join::run(&repo, &cli.global.start()?, change)?;
+            cli.global.say(
+                &result,
+                format!(
+                    "已接续 {} 的版本 {}，本机版本 {}",
+                    result["source"]["change"].as_str().unwrap_or_default(),
+                    result["source"]["version"].as_str().unwrap_or_default(),
+                    result["version"].as_str().unwrap_or_default()
+                ),
+            );
+        }
         Cmd::MultiFacts => {
             let request = serde_json::from_reader(std::io::stdin().lock())?;
             let reply = exchange(&repo, request)?;
