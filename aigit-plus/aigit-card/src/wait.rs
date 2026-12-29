@@ -36,9 +36,21 @@ pub struct Wait {
     pub reason: String,
     pub check_at: i64,
     pub since: i64,
+    /// 同一次等待的开始指令。交接失败恢复时，当前指令仍可往前推进。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_order_at: Option<i64>,
 }
 
 impl Wait {
+    fn new(reason: String, check_at: i64, order_at: i64) -> Self {
+        Self {
+            reason,
+            check_at,
+            since: now(),
+            started_order_at: Some(order_at),
+        }
+    }
+
     pub fn is_pending(&self, at: i64) -> bool {
         at < self.check_at
     }
@@ -98,32 +110,25 @@ pub fn retry(
     if order_at.is_some_and(|at| at != card.ordered_at()) {
         return err("changed", "任务卡已有更新的指令，忽略迟到的重试");
     }
+    let order_at = card.ordered_at();
     if card.active() {
         card.state = State::Waiting;
         card.launch = None;
         card.result = None;
         card.lessons.clear();
-        card.wait = spec.map(|(reason, check_at)| Wait {
-            reason,
-            check_at,
-            since: now(),
-        });
+        card.wait = spec.map(|(reason, check_at)| Wait::new(reason, check_at, order_at));
         return Ok(());
     }
     if card.waiting()
         && let Some((reason, check_at)) = spec
-        && let Some(prev) = &card.wait
+        && let Some(prev) = &mut card.wait
     {
-        let since = if prev.reason == reason {
-            prev.since
+        if prev.reason == reason {
+            prev.check_at = check_at;
+            prev.started_order_at.get_or_insert(order_at);
         } else {
-            now()
-        };
-        card.wait = Some(Wait {
-            reason,
-            check_at,
-            since,
-        });
+            *prev = Wait::new(reason, check_at, order_at);
+        }
         return Ok(());
     }
     err("not_active", "只有正在做的任务卡可以重试")
@@ -256,5 +261,37 @@ mod tests {
         );
         assert!(card.active());
         assert!(card.wait.is_none());
+    }
+
+    #[test]
+    fn restoring_a_legacy_wait_keeps_the_original_order() {
+        use crate::card::Order;
+
+        let mut card = dispatched_active();
+        let old_wait = serde_json::from_value(serde_json::json!({
+            "reason":"quota", "check_at":100, "since":50,
+        }))
+        .unwrap();
+        card.order = Some(Order { at: 95, say: None });
+        card.restore_after_move(
+            State::Waiting,
+            Some(Order { at: 42, say: None }),
+            Some(old_wait),
+            None,
+            false,
+        );
+        let restored_order = card.ordered_at();
+        assert!(restored_order > 95);
+        retry(
+            &mut card,
+            Some("quota".into()),
+            Some(200),
+            Some(restored_order),
+        )
+        .unwrap();
+        let wait = card.wait.unwrap();
+        assert_eq!(wait.started_order_at, Some(42));
+        assert_eq!(wait.since, 50);
+        assert_eq!(wait.check_at, 200);
     }
 }

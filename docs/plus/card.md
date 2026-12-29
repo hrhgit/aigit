@@ -148,6 +148,8 @@ aigit card install / uninstall / status [--all-machines]
 
 `end` 和 `retry` 都用本轮查到的 `dispatch_revision` 写入。任务卡已经换机、换轮或收到新指令时会拒绝迟到的操作。
 
+`wait.started_order_at` 记录开始这次等待时的指令号。更新下次检查时间或换机失败后恢复等候时沿用它。
+
 宿主在工作目录调用 `aigit card launched --json` 上报本轮启动。标准输入是一行 JSON，可先报会话，再报告实际配置。失败时用 `error` 给出原因码，未知字段可省略。
 
 ```json

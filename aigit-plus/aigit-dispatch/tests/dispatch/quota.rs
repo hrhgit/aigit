@@ -1,6 +1,9 @@
 use super::{HOST, Lab, Value, fs, json, wait_for};
 use aigit_plugin_kit::now;
 
+#[path = "quota/move_recovery.rs"]
+mod move_recovery;
+
 // 启动和记录请求沿用原来的假宿主，查询只读本次测试准备的答复。
 const QUERIES: &str = r#"#!/bin/sh
 case "$1" in

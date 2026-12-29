@@ -76,11 +76,14 @@ impl Round {
         if card["wait"]["reason"] != "quota" {
             return Ok(Some(wait));
         }
+        wait.order_at = card["wait"]["started_order_at"]
+            .as_i64()
+            .unwrap_or(order_at);
         let path = files.quota(card["id"].as_str().unwrap());
         match fs::read(path) {
             Ok(bytes) => {
                 let saved: Wait = serde_json::from_slice(&bytes)?;
-                if saved.order_at == order_at {
+                if saved.order_at == wait.order_at {
                     wait = saved;
                 }
             }
@@ -97,7 +100,11 @@ impl Round {
             Entry::Vacant(entry) => entry.insert(query(git, card, model)?),
         };
         match answer["state"].as_str() {
-            Some("available") => return Ok(Some(wait)),
+            Some("available") => {
+                // 续做后若再次进入等待，就从当前指令开始。
+                wait.order_at = order_at;
+                return Ok(Some(wait));
+            }
             Some("exhausted") => wait.reset_at = answer["reset_at"].as_i64(),
             _ => {
                 if let Some(reset) = wait.reset_at
@@ -107,6 +114,7 @@ impl Round {
                     wait.tried_at = Some(reset);
                     wait.probing = true;
                     wait.save(files, card)?;
+                    wait.order_at = order_at;
                     return Ok(Some(wait));
                 }
             }

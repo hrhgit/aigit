@@ -153,7 +153,12 @@ impl Card {
         report_pending: bool,
     ) {
         self.state = state;
-        self.wait = wait;
+        self.wait = wait.map(|mut wait| {
+            // 旧卡可能还未记开始等待时的指令，用交接前那条指令补上。
+            wait.started_order_at
+                .get_or_insert_with(|| order.as_ref().map_or(0, |order| order.at));
+            wait
+        });
         self.result = result;
         self.order = Some(Order {
             at: now().max(self.ordered_at() + 1),
