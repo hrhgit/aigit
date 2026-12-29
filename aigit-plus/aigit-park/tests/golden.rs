@@ -24,6 +24,7 @@ struct Scenario {
 struct Observation {
     op: String,
     height: usize,
+    checked: Option<bool>,
     stops: Vec<usize>,
     restores: Vec<usize>,
 }
@@ -157,7 +158,10 @@ fn judged_commit_survives_interruption_but_not_a_new_parent() {
         for expected in scenario.steps {
             match expected.op.as_str() {
                 "check" => {
+                    let before = lab.read(&lab.root, "compiles");
                     lab.reconcile();
+                    let checked = lab.read(&lab.root, "compiles") != before;
+                    assert_eq!(Some(checked), expected.checked, "{expected:?}");
                     if draft.exists() {
                         assert_eq!(
                             lab.status()["parks"][0]["attempt"]["problem"]["reason"],
@@ -182,6 +186,9 @@ fn judged_commit_survives_interruption_but_not_a_new_parent() {
                 }
                 "publish" => lab.repair(&author),
                 "incompatible_caller" => race(&lab, &other, false),
+                "update_caller" => {
+                    lab.land(&other, &[("late.txt", "call=none\n")]);
+                }
                 "independent_landing" => race(&lab, &other, true),
                 unknown => panic!("unknown park action {unknown}"),
             }

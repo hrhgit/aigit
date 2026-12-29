@@ -71,11 +71,32 @@ theorem preserves_operation (s : State) (acts : List Act) (k : Kind)
   rw [added, operations, List.filterMap_append]
   exact List.mem_append_right _ seen
 
+/-- Replaying a failed repair after a worker crash cannot trigger another test,
+    even with a different token or an optimistic reply. Existing children are
+    separate, so this does not assume that every outstanding write was canceled. -/
+theorem failed_restore_waits (s : State) (token retry : Nat) (reply : Bool)
+    (parked : next s.line = some .restore) (edits : s.versions ≠ [])
+    (published : explicitInputs s.versions = true) (fresh : s.failed ≠ some s.key) :
+    let t := run s [.prepare token, .judge false, .crash]
+    t.failed = some s.key ∧ prepare t retry = none ∧
+    run t [.prepare retry, .judge reply, .send] = t := by
+  unfold State.key at fresh
+  simp [run, step, prepare, parked, edits, published, fresh, judge, send, State.key]
+
+/-- Assuming an explicit, nonempty repair, a different check token is
+    irrelevant. Changing either main or the participant map enables a retry. -/
+theorem retry_iff_changed (s : State) (token : Nat) (last : AttemptKey)
+    (parked : next s.line = some .restore) (edits : s.versions ≠ [])
+    (published : explicitInputs s.versions = true) (failure : s.failed = some last) :
+    (prepare s token).isSome = true ↔ s.key ≠ last := by
+  simp [prepare, parked, edits, published, failure, ne_comm]
+
 theorem restore_round (s : State) (token : Nat) (parked : operations s.line = [.stop])
-    (edits : s.versions ≠ []) (published : explicitInputs s.versions = true) :
+    (edits : s.versions ≠ []) (published : explicitInputs s.versions = true)
+    (fresh : s.failed ≠ some s.key) :
     operations (run s (attempt token true)).line = [.restore, .stop] := by
   have phase : next s.line = some .restore := by simp [next, parked]
-  simp [run, attempt, step, prepare, phase, published, edits, judge, send, current,
+  simp [run, attempt, step, prepare, phase, published, edits, fresh, judge, send, current,
     advance, parked]
 
 def stableInputs (acts : List Act) : Prop := ∀ vs, Act.versions vs ∉ acts
@@ -94,13 +115,14 @@ theorem versions_unchanged (s : State) (acts : List Act) (stable : stableInputs 
     | deliver i => simp only [step, advance]; split <;> first | rfl | split <;> rfl
     | _ => rfl
 
-/-- Once all participants have published stable repairs, allow arbitrary
-    failed attempts, interruptions and competing commits. Progress needs one
-    uninterrupted round in which the merge and checks succeed. No bound is
-    placed on how long it takes to get that opportunity. -/
+/-- A failed (main, participant versions) pair stays blocked, including across
+    worker restarts. Progress needs a fresh pair and an uninterrupted round in
+    which merging, checking and advancing succeed. The wait can include any
+    number of crashes or failures on earlier tips. -/
 theorem eventually_restored {s : State} (h : Inv s) (waiting : List Act) (token : Nat)
     (parked : operations s.line = [.stop]) (edits : s.versions ≠ [])
-    (published : explicitInputs s.versions = true) (stable : stableInputs waiting) :
+    (published : explicitInputs s.versions = true) (stable : stableInputs waiting)
+    (fresh : (run s waiting).failed ≠ some (run s waiting).key) :
     ∀ later, .restore ∈ operations (run s (waiting ++ attempt token true ++ later)).line := by
   intro later
   simp only [run, List.foldl_append]
@@ -110,7 +132,7 @@ theorem eventually_restored {s : State} (h : Inv s) (waiting : List Act) (token 
   rcases (h.run waiting).order.phases with empty | stopped | done
   · simp [empty] at seen
   · have returned := restore_round (run s waiting) token stopped (versions ▸ edits)
-      (versions ▸ published)
+      (versions ▸ published) fresh
     exact returned.symm ▸ (by simp : Kind.restore ∈ [Kind.restore, Kind.stop])
   · exact preserves_operation (run s waiting) _ .restore (by simp [done])
 

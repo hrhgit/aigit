@@ -56,7 +56,7 @@ theorem Inv.judge {s : State} (h : Inv s) (passed : Bool) : Inv (judge s passed)
   cases checked : s.testing with
   | none =>
     simp only [Park.judge, checked]
-    exact { h with testing := by simp }
+    exact h
   | some c =>
     cases passed with
     | false =>
@@ -106,7 +106,8 @@ theorem Inv.step {s : State} (h : Inv s) (a : Act) : Inv (step s a) := by
   cases a with
   | versions vs => exact ⟨h.order, h.testing, h.judged, h.journal, h.sent, h.landed⟩
   | prepare token =>
-    exact { h with testing := fun _ hx => prepared hx, journal := by simp [Park.step] }
+    exact { h with testing := fun _ hx => prepared (s := s) (token := token) hx,
+                   journal := by simp [Park.step] }
   | judge passed => exact h.judge passed
   | send => exact h.send
   | deliver index =>

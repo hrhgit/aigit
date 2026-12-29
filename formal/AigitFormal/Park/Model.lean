@@ -17,6 +17,7 @@ inductive Kind where
   deriving DecidableEq, Repr
 
 structure Version where
+  participant : Nat
   commit : Nat
   backfill : Bool
   deriving DecidableEq, Repr
@@ -27,6 +28,13 @@ structure Candidate where
   token : Nat
   inputs : List Version
   deriving DecidableEq, Repr
+
+/-- The key used by restore::reconcile. The list represents a map in stable
+    participant order. The diagnostic and the check token aren't part of it. -/
+abbrev AttemptKey := Nat × List (Nat × Nat)
+
+def attemptKey (parent : Nat) (versions : List Version) : AttemptKey :=
+  (parent, versions.map fun v => (v.participant, v.commit))
 
 /-- Newest first. An ordinary landing is represented by none. -/
 abbrev Line := List (Option Candidate)
@@ -44,6 +52,8 @@ structure State where
   versions : List Version := []
   testing : Option Candidate := none
   journal : Option Candidate := none
+  /-- Last unsuccessful restore, persisted alongside the saved repair. -/
+  failed : Option AttemptKey := none
   /-- Requests remain available for late replies and duplicate delivery. -/
   sent : List Candidate := []
   /-- Observation only. The implementation never consults this list. -/
@@ -62,13 +72,16 @@ inductive Act where
 
 def explicitInputs (versions : List Version) : Bool := versions.all (!·.backfill)
 
+def State.key (s : State) : AttemptKey := attemptKey s.line.length s.versions
+
 /-- With no new repair, a restore can still be tried after main has moved. -/
 def prepare (s : State) (token : Nat) : Option Candidate :=
   match next s.line with
   | none => none
   | some kind =>
     let inputs := if kind = .restore then s.versions else []
-    if explicitInputs inputs ∧ (kind = .stop ∨ inputs ≠ [] ∨ s.line.head? = some none) then
+    if explicitInputs inputs ∧ (kind = .stop ∨ (s.failed ≠ some s.key ∧
+        (inputs ≠ [] ∨ s.line.head? = some none))) then
       some ⟨kind, s.line.length, token, inputs⟩
     else none
 
@@ -82,7 +95,10 @@ def judge (s : State) (passed : Bool) : State :=
   | some c, true =>
     { s with testing := none, judged := c :: s.judged,
              journal := if current s c then some c else none }
-  | _, _ => { s with testing := none }
+  | some c, false =>
+    let recorded := some (attemptKey c.parent c.inputs)
+    { s with testing := none, failed := if c.kind = .restore then recorded else s.failed }
+  | none, _ => s
 
 def send (s : State) : State :=
   match s.journal with
@@ -98,7 +114,10 @@ def advance (s : State) (c : Candidate) : State :=
 
 def step (s : State) : Act → State
   | .versions vs => { s with versions := vs }
-  | .prepare token => { s with testing := prepare s token, journal := none }
+  | .prepare token =>
+    let blocked := next s.line = some Kind.restore ∧ !explicitInputs s.versions
+    { s with testing := prepare s token, journal := none,
+             failed := if blocked then some s.key else s.failed }
   | .judge passed => judge s passed
   | .send => send s
   | .deliver index =>
