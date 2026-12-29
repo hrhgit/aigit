@@ -499,6 +499,10 @@ pub(super) fn tick(cwd: &Path) -> i32 {
         eprintln!("aigit-agent: {e}");
     }
     wake_all(&data, &dirs);
+    if let Err(error) = super::models::refresh(&place.root) {
+        eprintln!("aigit-agent: {error}");
+        return 1;
+    }
     0
 }
 

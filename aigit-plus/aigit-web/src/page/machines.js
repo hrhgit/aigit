@@ -37,7 +37,7 @@ async function refreshMachines() {
   fleet = report.machines || [];
   const rows = fleet.map(m => {
     const agents = (m.hosts || []).filter(h => h.ok !== false).map(h => h.agent).join("、");
-    const busy = typeof m.busy === "number" ? `${m.busy} 张卡在做` : m.busy === true ? "忙着" :
+    const busy = typeof m.busy === "number" ? `${m.busy} 个会话在工作` : m.busy === true ? "忙着" :
       m.busy === false ? "闲着" : "忙闲未知";
     const when = typeof m.written === "number" ? new Date(m.written * 1000).toLocaleString("zh-CN") : describe(m.written);
     return `<div class="item"><b>${esc(m.name || m.machine)}</b> ${m.self ? "本机" : ""}

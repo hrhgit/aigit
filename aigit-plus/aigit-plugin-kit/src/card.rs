@@ -24,3 +24,17 @@ pub fn follow_up(cwd: &Path, address: &str, key: &str, text: &str) -> Result<Opt
 pub fn dispatch_enabled(git: &Git) -> Result<bool> {
     Ok(git.config_local("aigit-card.ready.dispatch")?.as_deref() == Some("v1"))
 }
+
+/// 后台采集模型与实际派工使用同一份程序搜索路径。
+pub fn search_path(git: &Git) -> Result<std::ffi::OsString> {
+    use std::env;
+    let mut dirs = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+    if let Some(saved) = git.config_local("aigit-dispatch.path")? {
+        for dir in env::split_paths(&saved) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    env::join_paths(dirs).map_err(|e| crate::Error::new("path", e.to_string()))
+}

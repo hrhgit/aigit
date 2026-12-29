@@ -42,7 +42,8 @@ aigit agent start claude --model sonnet --effort high --dry-run --json
 ## 有哪些模型和强度
 
 ```text
-aigit agent models [<宿主ID>] [--json]
+aigit agent models [<宿主ID>] [--on <机器> | --all-machines] [--json]
+aigit agent models --publish [--json]
 ```
 
 列出 `--model` 和 `--effort` 可以写什么，不写宿主 ID 就把随包的和本仓库登记的都列出来。只读，不发消息给模型，不花额度。Claude Code 和 agy 要启动自己的程序，约两三秒。
@@ -60,7 +61,11 @@ aigit agent models [<宿主ID>] [--json]
 | `agy` | `agy models`，强度是命令行接受的那几个 | `true` |
 | `dsh` | `dsh --profile headless --dump-config` 里配置的提供方，运行时才取模型的提供方不在内 | `false` |
 
-[派工](../dispatch.md)发卡时用它核对，网页表单用它列出选项。
+在参与多机同步的仓库，后台每轮调用 agent 时采集本机清单，内容有变化就随多机同步发布。运行 `aigit agent models --publish` 可立即更新待发布的本机清单。它保留每个模型各自的强度、是否列全和每家失败的原因。启用派工的情况、正在工作的会话数、系统、agent 插件版本、同步程序版本和本机记版本的情况也一起上报。
+
+`aigit agent models codex --on windows-wsl` 从本机已收到的那台机器的记录读取，支持机器名、完整机器号或至少四位的唯一前缀。`--all-machines --json` 返回 `machines[]`，各机的 `hosts[]` 沿用本机结构。`written` 是该机器最后一次更新现状单的时间，机器当前可能已离线。未上报的机器标为 `not_reported`。注销记录不参加选择。
+
+[派工](../dispatch.md)发卡时用目标机器的清单核对，网页表单按机器列出选项。
 
 ## 看一个会话最近做了什么
 

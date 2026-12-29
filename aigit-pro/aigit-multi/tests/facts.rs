@@ -93,6 +93,98 @@ fn local_capabilities_select_the_recipient_and_one_bad_reply_does_not_hide_the_o
 }
 
 #[test]
+fn remote_models_follow_the_publishing_machine_and_keep_efforts_per_model() {
+    let mut cluster = Cluster::new("remote-catalog", &["laptop", "build"]);
+    let agent = aigit_plugin_kit::testing::build_bin(
+        std::path::Path::new(crate::common::MULTI),
+        "aigit-agent",
+        "aigit-agent",
+    );
+    let adapter = aigit_plugin_kit::testing::build_bin(
+        std::path::Path::new(crate::common::MULTI),
+        "aigit-host-codex",
+        "aigit-agent-codex",
+    );
+    let card = aigit_plugin_kit::testing::build_bin(
+        std::path::Path::new(crate::common::MULTI),
+        "aigit-card",
+        "aigit-card",
+    );
+    for machine in &mut cluster.machines {
+        machine.inner.link_bin(&agent, "aigit-agent");
+        machine.inner.link_bin(&card, "aigit-card");
+        machine.inner.aigit(machine.repo(), &["card", "install"]);
+        machine.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
+        let home = machine.inner.root.join("codex-catalog");
+        fs::create_dir_all(&home).unwrap();
+        machine.inner.set_env("CODEX_HOME", home.to_str().unwrap());
+        fs::write(
+            home.join("models_cache.json"),
+            json!({"models":[
+                {"slug":machine.name,"supported_reasoning_levels":[{"effort":"high"}]},
+                {"slug":"secondary","supported_reasoning_levels":[{"effort":"low"}]}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        machine.install_origin();
+    }
+    let (reader, worker) = (&cluster.machines[0], &cluster.machines[1]);
+    worker.config("aigit-card.ready.dispatch", "v1");
+    worker.inner.aigit(worker.repo(), &["agent", "install"]);
+    let tick = worker
+        .inner
+        .aigit_plain(worker.repo(), &["agent", "_tick"], &[], None);
+    assert_eq!(tick.code, 0, "{tick:?}");
+    worker.run_once_ok();
+    reader.run_once_ok();
+    let models = reader.inner.aigit(
+        reader.repo(),
+        &["agent", "models", "codex", "--on", "build"],
+    );
+    assert_eq!(models["machine"], worker.machine_id());
+    assert_eq!(models["dispatch"], true);
+    assert_eq!(
+        models["models"],
+        json!([{"model":"build","efforts":["high"]},{"model":"secondary","efforts":["low"]}])
+    );
+    let all = reader.inner.aigit(
+        reader.repo(),
+        &["agent", "models", "codex", "--all-machines"],
+    );
+    let rows = all["machines"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["hosts"][0]["models"][0]["model"], "laptop");
+    assert_eq!(rows[1]["hosts"][0]["models"], models["models"]);
+    let send = |target: &str, effort: &str| {
+        reader.inner.aigit_raw(
+            reader.repo(),
+            &[
+                "card",
+                "new",
+                "--goal",
+                "check catalog",
+                "--to",
+                "codex",
+                "--model",
+                "build",
+                "--on",
+                target,
+                "--effort",
+                effort,
+            ],
+            &[],
+            None,
+        )
+    };
+    assert_eq!(send("build", "low").json["error"], "effort");
+    let sent = send("auto", "high");
+    assert_eq!(sent.code, 0, "{sent:?}");
+    assert_eq!(sent.json["card"]["on"], worker.machine_id());
+    cluster.stop_and_assert_clean();
+}
+
+#[test]
 fn missing_or_incompatible_version_providers_are_reported_before_install() {
     let c = Cluster::new("fact-protocol", &["a"]);
     let m = &c.machines[0];

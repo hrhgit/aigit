@@ -10,8 +10,6 @@ use aigit_plugin_kit::{
 };
 use serde_json::Value;
 use std::{
-    env,
-    ffi::OsString,
     fs,
     path::Path,
     process::{ExitStatus, Stdio},
@@ -375,7 +373,7 @@ fn launch(
         .args(["--unattended", "--prompt", &prompt])
         // 发卡的可能是另一个会话，它的身份不能带给干活的。
         .env_remove("AIGIT_AGENT")
-        .env("PATH", search_path(git)?)
+        .env("PATH", aigit_plugin_kit::card::search_path(git)?)
         .stdin(stdin(running)?);
     if let Some(model) = card["model"]
         .as_str()
@@ -438,19 +436,6 @@ fn follow_up(id: &str, why: &str) -> String {
     format!(
         "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。做完才运行 `aigit card done {id} --result \"<一句结果>\"`。"
     )
-}
-
-/// 收卡的可能是后台服务，它的 PATH 里往往没有用户装 agent 的目录，补上启用时记下的。
-fn search_path(git: &Git) -> Result<OsString> {
-    let mut dirs = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
-    if let Some(saved) = git.config_local(crate::PATH)? {
-        for dir in env::split_paths(&saved) {
-            if !dirs.contains(&dir) {
-                dirs.push(dir)
-            }
-        }
-    }
-    env::join_paths(dirs).map_err(|e| Error::new("path", e.to_string()))
 }
 
 /// 出错的原因一般在最后一行。

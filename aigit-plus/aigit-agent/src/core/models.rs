@@ -4,15 +4,43 @@ use crate::{extension, hosts};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, thread};
 
-pub(super) const USAGE: &str = "用法：aigit agent models [<宿主名>] [--json]：列出宿主能用的模型和各自的思考强度，不写宿主名就列全部";
+mod directory;
+pub(super) use directory::{refresh, unregister};
+
+pub(super) const USAGE: &str = "用法：aigit agent models [<宿主名>] [--on <机器> | --all-machines] [--json] 列出模型和各自的思考强度。用 aigit agent models --publish 立即更新本机上报记录";
 
 pub(super) fn command(cwd: &Path, args: &[String]) -> Value {
-    let mut ids = args.iter().map(String::as_str).filter(|a| *a != "--json");
-    match (ids.next(), ids.next()) {
-        (Some(id), None) if !id.starts_with('-') => host(cwd, id),
-        (None, _) => all(cwd),
-        _ => json!({"ok":false,"error":"usage","message":USAGE}),
+    let mut args = args.iter().map(String::as_str).filter(|a| *a != "--json");
+    let mut agent = None;
+    let mut machine = None;
+    let mut all_machines = false;
+    let usage = || json!({"ok":false,"error":"usage","message":USAGE});
+    while let Some(arg) = args.next() {
+        match arg {
+            "--on" if machine.is_none() && !all_machines => {
+                let Some(name) = args.next().filter(|s| !s.starts_with('-') && !s.is_empty())
+                else {
+                    return usage();
+                };
+                machine = Some(name);
+            }
+            "--all-machines" if machine.is_none() && !all_machines => all_machines = true,
+            "--publish"
+                if agent.is_none()
+                    && machine.is_none()
+                    && !all_machines
+                    && args.next().is_none() =>
+            {
+                return directory::publish(cwd).unwrap_or_else(|e| e.to_json());
+            }
+            id if !id.starts_with('-') && agent.is_none() => agent = Some(id),
+            _ => return usage(),
+        }
     }
+    if machine.is_some() || all_machines {
+        return directory::query(cwd, machine, agent).unwrap_or_else(|e| e.to_json());
+    }
+    agent.map_or_else(|| all(cwd), |id| host(cwd, id))
 }
 
 fn host(cwd: &Path, id: &str) -> Value {
@@ -47,6 +75,28 @@ fn all(cwd: &Path) -> Value {
 }
 
 pub(super) fn text(value: &Value) -> String {
+    if let Some(rows) = value["machines"].as_array() {
+        return rows
+            .iter()
+            .map(|row| {
+                let name = row["name"].as_str().unwrap_or_default();
+                let id = aigit_plugin_kit::short_id(row["machine"].as_str().unwrap_or_default());
+                let ready = match row["dispatch"].as_bool() {
+                    Some(true) => "已启用派工",
+                    Some(false) => "未启用派工",
+                    None => "派工状态未知",
+                };
+                format!("{name} ({id}) · {ready}\n{}", text(row))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if value["ok"] == false {
+        return value["message"]
+            .as_str()
+            .unwrap_or("没有模型记录")
+            .to_owned();
+    }
     let Some(hosts) = value["hosts"].as_array() else {
         return lines(value).join("\n");
     };
