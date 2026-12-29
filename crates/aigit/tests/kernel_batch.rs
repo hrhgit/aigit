@@ -4,6 +4,7 @@
 
 use crate::common::Lab;
 use serde_json::{Value, json};
+use std::fs;
 
 // 152. `changes` 一次给出一批改动，按问的次序，一个改动一项；没有的
 // 那一项说 `not_found`，不连累别的；不带 `with` 时不给清单。不是列表、超过上限时整个拒绝。
@@ -57,6 +58,63 @@ fn changes_answers_a_batch_in_order() {
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
     let bad_with = lab.request(json!({"op": "changes", "open": true, "with": ["bogus"]}));
     assert_eq!(bad_with.json["error"], "usage", "{}", bad_with.out);
+}
+
+#[test]
+fn changes_checks_each_origin_once_per_answer() {
+    let lab = Lab::new("changes-origin-cost");
+    let repo = lab.repo();
+    lab.write(&repo, "main-edit.txt", "first\n");
+    lab.ok(&repo, &["publish"]);
+    let first = lab.change(&repo);
+    lab.ok(&repo, &["land", "-m", "first"]);
+    lab.write(&repo, "main-edit.txt", "second\n");
+    lab.ok(&repo, &["publish"]);
+    let second = lab.change(&repo);
+    assert_ne!(first, second);
+
+    let check = |name: &str, ids: &[&str]| {
+        let trace = lab.root.join(name);
+        fs::create_dir(&trace).unwrap();
+        let req = json!({"protocol":2, "op":"changes", "ids":ids, "with":["dir"]});
+        let run = lab.run(
+            &repo,
+            &["request"],
+            &[
+                // Observe git config reads in the subprocess backend.
+                ("AIGIT_NO_LIB", "1"),
+                ("AIGIT_NO_RUNNER", "1"),
+                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ],
+            Some(&req.to_string()),
+        );
+        assert_eq!(run.code, 0, "{} {}", run.out, run.err);
+        let items = run.json["changes"].as_array().unwrap();
+        assert_eq!(items.len(), ids.len());
+        assert!(
+            items.iter().all(|item| item["dir"]["gone"] == false),
+            "{items:?}"
+        );
+        fs::read_dir(trace)
+            .unwrap()
+            .map(|file| {
+                fs::read_to_string(file.unwrap().path())
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .filter(|event| {
+                        event["event"] == "start"
+                            && event["argv"]
+                                .as_array()
+                                .is_some_and(|args| args.iter().any(|arg| arg == "core.worktree"))
+                    })
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let single = check("one", &[&first]);
+    assert!(single > 0, "did not observe a core.worktree read");
+    assert_eq!(check("many", &[&first, &second]), single);
 }
 
 // 153. 落地请求带 `files`：落地提交第一行列出这次落地让主干变了的文件，按候选

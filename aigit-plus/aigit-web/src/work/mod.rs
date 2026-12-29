@@ -25,6 +25,8 @@ pub struct Cache {
     log: Log,
     commits: Commits,
     titles: Option<(Instant, Value)>,
+    cards: Vec<Value>,
+    card_revision: Option<String>,
     /// （机器的主干，共有主干）→ 落后几次、领先几次。
     distance: HashMap<(String, String), Value>,
 }
@@ -59,7 +61,12 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     let (turns, reported, cards, titles, read) = std::thread::scope(|s| {
         let turns = s.spawn(|| has_agent.then(|| ask(&["agent", "turns", "--since", &since_arg])));
         let reported = s.spawn(|| has_message.then(|| ask(&["message", "turns"])));
-        let cards = s.spawn(|| has_card.then(|| ask(&["card", "ls", "--all"])));
+        let cards = s.spawn(|| {
+            has_card.then(|| match cache.card_revision.as_deref() {
+                Some(revision) => ask(&["card", "ls", "--all", "--if-revision", revision]),
+                None => ask(&["card", "ls", "--all"]),
+            })
+        });
         let titles = s.spawn(|| match old_titles {
             Some((at, v)) if at.elapsed() < TITLES_TTL => Some((at, v)),
             old if has_agent => match ask(&["agent", "sessions"]) {
@@ -79,9 +86,22 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     });
     let turns = take("agent turns", turns);
     let reported = take("message turns", reported);
-    let cards = take("card ls", cards)
-        .and_then(|mut v| v["cards"].take().as_array().cloned())
-        .unwrap_or_default();
+    match take("card ls", cards) {
+        Some(mut reply) if reply["unchanged"] != true => {
+            cache.card_revision = reply["revision"].as_str().map(str::to_owned);
+            cache.cards = match reply["cards"].take() {
+                Value::Array(cards) => cards,
+                _ => Vec::new(),
+            };
+        }
+        Some(_) => {}
+        None => {
+            cache.card_revision = None;
+            if !has_card {
+                cache.cards.clear();
+            }
+        }
+    }
     if let Err(e) = read {
         errors.push(json!({"what": "events", "message": e}));
     }
@@ -109,7 +129,7 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     errors.extend(state["errors"].as_array().into_iter().flatten().cloned());
     let input = Input {
         now,
-        cards,
+        cards: cache.cards.clone(),
         since,
         repo: &state["repo"],
         decisions: &state["decisions"],

@@ -1,10 +1,10 @@
 use crate::card::{Card, Cards, Plan};
 use aigit_plugin_kit::{Error, Result, aigit, center, git::Git, hash::sha256_hex};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Turn {
     pub agent: String,
     pub session: String,

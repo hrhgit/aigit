@@ -17,7 +17,7 @@ aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effo
 - `--bound <边界>` 写不能越过的，可以写多条，比如“不推送”。发出后立刻开工，所以要在发卡时写好，事后补的 agent 看不到。
 - `--after <卡号>` 等那张卡做完才开工。那张没做成或放弃了，就一直排着，不做了用 `aigit card drop`。
 - 网页在“仓库状况”的“派出去的任务卡”里发。
-- `aigit dispatch status` 看在跑的和中断的。
+- `aigit dispatch status` 看在跑的和中断的。它从 `aigit card status` 的本机派工列表取卡，再核对进程是否还在。
 
 负责人 2026-12-28 定：
 

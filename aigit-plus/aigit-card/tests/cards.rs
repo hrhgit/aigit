@@ -277,6 +277,45 @@ fn replaced_card_uses_last_reply() {
 }
 
 #[test]
+fn all_cards_revision_tracks_turns_card_text_and_recorded_versions() {
+    let lab = Lab::new();
+    lab.agent();
+    lab.hook("UserPromptSubmit");
+    let card = lab.card("codex/a", &["new", "--goal", "甲"]);
+    let id = card["card"]["id"].as_str().unwrap();
+    let list = |revision: Option<&str>| {
+        let mut args = vec!["card", "ls", "--all"];
+        if let Some(revision) = revision {
+            args.extend(["--if-revision", revision]);
+        }
+        lab.repo.aigit(&lab.a, &args)
+    };
+    let first = list(None);
+    let revision = first["revision"].as_str().unwrap();
+    let same = list(Some(revision));
+    assert_eq!(same["unchanged"], true, "{same}");
+    assert!(same.get("cards").is_none(), "{same}");
+
+    lab.hook("Stop");
+    let with_reply = list(Some(revision));
+    assert_ne!(with_reply["revision"], revision);
+    assert_eq!(with_reply["cards"][0]["result"], "最后回复", "{with_reply}");
+
+    lab.card("codex/a", &["edit", id, "--goal", "甲更新"]);
+    let edited = list(with_reply["revision"].as_str());
+    assert_eq!(edited["cards"][0]["goal"], "甲更新", "{edited}");
+
+    lab.change(false);
+    let recorded = list(edited["revision"].as_str());
+    assert_eq!(
+        recorded["cards"][0]["actual"],
+        json!(["src/a.rs"]),
+        "{recorded}"
+    );
+    assert_eq!(recorded["cards"], list(None)["cards"]);
+}
+
+#[test]
 fn landing_after_the_result_still_belongs_to_the_card() {
     let lab = Lab::new();
     lab.agent();

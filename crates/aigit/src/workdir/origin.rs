@@ -5,6 +5,7 @@ use crate::center::{Center, is_local_dir};
 use aigit_core::error::{Error, Result};
 use aigit_core::names;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -134,6 +135,23 @@ pub fn tell_gone(center: &Center, shown: &mut Value) {
     if shown["dir"].is_object() {
         let gone = origin_gone(center, &shown["dir"]);
         shown["dir"]["gone"] = json!(gone);
+    }
+}
+
+/// Treat all appearances of one directory in a response as one observation.
+/// Later requests check the filesystem again, even if the center has no new events.
+pub(crate) fn tell_gone_batch(center: &Center, changes: &mut [Value]) {
+    let mut observed = HashMap::new();
+    for change in changes {
+        let Some(dir) = change.get_mut("dir").filter(|dir| dir.is_object()) else {
+            continue;
+        };
+        let field = |key| dir[key].as_str().map(str::to_owned);
+        let key = (field("machine"), field("git_dir"), field("id"));
+        let gone = observed
+            .entry(key)
+            .or_insert_with(|| origin_gone(center, dir));
+        dir["gone"] = json!(*gone);
     }
 }
 

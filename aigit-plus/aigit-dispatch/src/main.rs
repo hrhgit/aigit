@@ -192,15 +192,11 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
             fix: "aigit dispatch install",
         },
     )?;
-    let cards = center::command_json(cwd, &["card", "ls", "--json"])?;
+    let cards = center::command_json(cwd, &["card", "status", "--json"])?;
     let (mut running, mut held, mut interrupted) = (vec![], vec![], vec![]);
     let mut text = reg.format_status();
-    for card in cards["cards"].as_array().into_iter().flatten() {
-        if !card["machine"].is_null()
-            || card["state"] != "open"
-            || card["to"].is_null()
-            || !card["on"].is_null()
-        {
+    for card in cards["sent"].as_array().into_iter().flatten() {
+        if card["state"] != "open" || !card["on"].is_null() {
             continue;
         }
         let id = card["id"].as_str().unwrap_or_default();

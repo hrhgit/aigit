@@ -2,6 +2,7 @@ mod assign;
 mod card;
 mod facts;
 mod history;
+mod listing;
 mod register;
 mod related;
 use aigit_plugin_kit::{
@@ -67,6 +68,9 @@ enum Action {
         all: bool,
         #[arg(long, conflicts_with = "all")]
         related: Option<String>,
+        /// 与上次的 revision 相同时只返回 unchanged，供反复读总览的程序使用
+        #[arg(long, requires = "all")]
+        if_revision: Option<String>,
     },
     Show {
         id: String,
@@ -177,11 +181,6 @@ fn run(global: &Global, action: Action) -> Result<()> {
         return opening(&git, &root, work);
     }
     let history = History::read(work);
-    // 公共 git 目录只供查仓库，不能用继承的 AIGIT_AGENT 认领当前会话。
-    let agent = dirs
-        .worktree
-        .as_deref()
-        .and_then(|dir| aigit_plugin_kit::aigit::identity::current_agent(dir, None));
     let writing = matches!(
         action,
         Action::New { .. }
@@ -193,6 +192,14 @@ fn run(global: &Global, action: Action) -> Result<()> {
             | Action::Start { .. }
             | Action::End { .. }
     );
+    // 公共 git 目录只供查仓库，不能用继承的 AIGIT_AGENT 认领当前会话。
+    let agent = if writing {
+        dirs.worktree
+            .as_deref()
+            .and_then(|dir| aigit_plugin_kit::aigit::identity::current_agent(dir, None))
+    } else {
+        None
+    };
     let mut vetted = None;
     if let Action::New { plan, .. } | Action::Edit { plan, .. } = &action
         && plan.assigns()
@@ -213,6 +220,22 @@ fn run(global: &Global, action: Action) -> Result<()> {
     };
     let mut cards = Cards::load(&root)?;
     facts::load(&root, &mut cards)?;
+    if let Action::Ls {
+        all,
+        related: None,
+        if_revision,
+    } = &action
+    {
+        return listing::run(
+            global,
+            &git,
+            work,
+            &mut cards,
+            &history,
+            *all,
+            if_revision.as_deref(),
+        );
+    }
     let mut answer = json!({"ok":true,"errors":cards.errors,"turns_available":history.available});
     let mut lines = Vec::new();
     let created = matches!(action, Action::New { .. });
@@ -282,26 +305,6 @@ fn run(global: &Global, action: Action) -> Result<()> {
             Action::Ls {
                 related: Some(id), ..
             } => describe_related(&cards, cards.find(&id)?, true, &mut answer, &mut lines),
-            Action::Ls { all, .. } => {
-                let mut list = Vec::new();
-                for card in cards.items.iter().filter(|c| all || !c.ended()) {
-                    lines.push(format!(
-                        "{} {}{} {} {}{}{}",
-                        card.id,
-                        card.state,
-                        if card.stopped() { " 停着" } else { "" },
-                        card.agent
-                            .as_deref()
-                            .or(card.plan.to.as_deref())
-                            .unwrap_or("会话未知"),
-                        if card.auto { "自动 " } else { "" },
-                        card.plan.headline().unwrap_or("原话未知"),
-                        card.location()
-                    ));
-                    list.push(history.detail(card));
-                }
-                answer["cards"] = json!(list);
-            }
             _ => unreachable!(),
         }
     }

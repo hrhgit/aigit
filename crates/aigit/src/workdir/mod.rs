@@ -43,7 +43,7 @@ pub(crate) use done::{
 };
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
-pub(crate) use origin::{DirIdentity, tracked_identity};
+pub(crate) use origin::{DirIdentity, tell_gone_batch, tracked_identity};
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
 pub(crate) use record_check::Record;

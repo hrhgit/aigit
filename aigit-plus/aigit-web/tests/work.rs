@@ -100,6 +100,84 @@ fn a_request_its_landing_and_its_end_reach_the_page() {
 }
 
 #[test]
+fn work_reuses_card_rows_until_the_card_revision_changes() {
+    let lab = Lab::new("work-card-revision");
+    let now = aigit_web::now();
+    answers(
+        &lab,
+        "agent",
+        &[
+            ("status", json!({"ok":true,"installed":true,"dirs":[]})),
+            (
+                "turns",
+                json!({"ok":true,"turns":[turn(now - 60, Value::Null, "running", "任务")]}),
+            ),
+        ],
+    );
+    let response = |revision: &str, goal: &str| {
+        json!({"ok":true, "revision":revision, "cards":[
+            {"id":"card1","auto":false,"agent":"codex/s1","dir":"/w","start":now - 60,
+             "goal":goal,"files":[],"actual":["f.txt"]}
+        ]})
+    };
+    let card = lab.root.join("cards.json");
+    let called = lab.root.join("conditional");
+    let fail = lab.root.join("fail-card");
+    fs::write(&card, response("first", "原任务").to_string()).unwrap();
+    lab.write_exec(
+        lab.bin_dir.join("aigit-card"),
+        &format!(
+            r#"#!/bin/sh
+if [ -f '{}' ]; then
+  echo '{{"ok":false,"message":"暂时读不到"}}'
+  exit 1
+fi
+case " $* " in
+  *" --if-revision first "*)
+    touch '{}'
+    if grep -q '"revision":"first"' '{}'; then
+      echo '{{"ok":true,"revision":"first","unchanged":true}}'
+      exit 0
+    fi ;;
+esac
+cat '{}'
+"#,
+            fail.display(),
+            called.display(),
+            card.display(),
+            card.display()
+        ),
+    );
+    let addr = lab.start();
+    let mut sse = Sse::open(addr, None);
+    let goal = |v: &Value| v["sessions"][0]["cards"][0]["goal"].clone();
+    let within = Duration::from_secs(10);
+    aigit_plugin_kit::testing::wait_until("网页用上一次的 revision 查询", within, || {
+        called.exists()
+    });
+    assert_eq!(goal(&get_json(addr, "/api/work")), "原任务");
+
+    fs::write(&fail, "").unwrap();
+    let failed = sse.until(within, |p| {
+        p.event == "work"
+            && get_json(addr, "/api/work")["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["what"] == "card ls")
+    });
+    assert!(failed.1.is_some());
+    assert_eq!(goal(&get_json(addr, "/api/work")), "原任务");
+
+    fs::write(&card, response("second", "已更新").to_string()).unwrap();
+    fs::remove_file(&fail).unwrap();
+    let changed = sse.until(within, |p| {
+        p.event == "work" && goal(&get_json(addr, "/api/work")) == "已更新"
+    });
+    assert!(changed.1.is_some());
+}
+
+#[test]
 fn the_front_page_is_the_work_record_and_the_old_one_moves() {
     let lab = Lab::new("work-pages");
     let addr = lab.start();

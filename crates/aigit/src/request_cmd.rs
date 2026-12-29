@@ -5,7 +5,7 @@
 //! them. Still no service: it ends when its input does.
 use crate::center::Center;
 use crate::session::{CenterSession, FinishMode, PrepareMode};
-use crate::workdir::tell_gone;
+use crate::workdir::tell_gone_batch;
 use aigit_core::error::{Error, Result};
 use aigit_core::request;
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ pub fn answer(center: &Center, req: &Value) -> Result<Value> {
     if req["op"] == "changes"
         && let Some(items) = r["changes"].as_array_mut()
     {
-        items.iter_mut().for_each(|item| tell_gone(center, item));
+        tell_gone_batch(center, items);
     }
     // Whoever sends requests from outside learns from any answer which
     // way of writing them this center reads up to.

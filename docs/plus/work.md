@@ -48,7 +48,7 @@
 
 | 内容 | 来源 |
 |---|---|
-| 任务卡 | 每次整理并行问 `aigit card ls --all --json`，裸站点读每台机器的 `fact-card` |
+| 任务卡 | 本机问 `aigit card ls --all --json`，带上次的 `revision` 核对是否需要重算。暂时查不到时保留上次的卡并显示报错。裸站点读每台机器的 `fact-card` |
 | 本机的请求 | `aigit agent turns` |
 | 别的机器的请求和会话标题 | `aigit message turns`，只有起止和状态 |
 | 本机的会话标题 | `aigit agent sessions`，60 秒问一次 |
