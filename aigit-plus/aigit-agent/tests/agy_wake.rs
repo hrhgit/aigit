@@ -106,12 +106,15 @@ fn busy_session_is_not_woken() {
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 2. Stop with fullyIdle: false (waiting on background work): must NOT mark idle.
+    // 2. Stop with fullyIdle: false: the model has stopped, so it takes the todo
+    //    at this stop. Idle stays unconfirmed, which never wakes agy from outside.
+    let handed = agy_stop(&scene, "a", "sess-busy", false, false);
+    assert_eq!(handed["decision"], "continue", "{handed}");
+    assert!(handed["reason"].as_str().unwrap().contains("忙时来了"));
     assert_eq!(agy_stop(&scene, "a", "sess-busy", false, false), json!({}));
-    assert!(scene.agent_status("a")["idle"].is_null());
-    tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
-    assert_eq!(agy_stop(&scene, "a", "sess-busy", false, false), json!({}));
-    assert!(scene.agent_status("a")["idle"].is_null());
+    let st = scene.agent_status("a");
+    assert!(st["idle"].is_u64(), "{st}");
+    assert_eq!(st["idle_confirmed"], false, "{st}");
     tell_cmd(
         &scene,
         "a",

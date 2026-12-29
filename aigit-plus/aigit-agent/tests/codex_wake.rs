@@ -569,10 +569,13 @@ fn busy_codex_session_does_not_wake() {
     );
     assert!(fake.calls().is_empty());
 
-    // 3. Stop with active background tasks (WaitingBackground): not idle.
+    // 3. Stop with active background tasks: the model has stopped, so it is idle
+    //    (unconfirmed) and can be woken.
     tell_with_fake_codex(&scene, &fake, "a", &["--key", "k2", "--clear"]);
     assert_eq!(codex_stop(&scene, "a", session, Some(1)), Value::Null);
-    assert!(scene.agent_status("a")["idle"].is_null());
+    let st = scene.agent_status("a");
+    assert!(st["idle"].is_u64(), "{st}");
+    assert_eq!(st["idle_confirmed"], false, "{st}");
     tell_with_fake_codex(
         &scene,
         &fake,
@@ -586,11 +589,10 @@ fn busy_codex_session_does_not_wake() {
             "aigit-test：后台还在跑",
         ],
     );
-    assert!(fake.calls().is_empty());
-    assert!(scene.agent_status("a")["woken"].is_null());
+    assert_eq!(fake.calls().len(), 1);
+    assert_eq!(scene.agent_status("a")["woken"]["ok"], true);
 
     // 4. Interrupt (Failed): not idle.
-    tell_with_fake_codex(&scene, &fake, "a", &["--key", "k3", "--clear"]);
     assert_eq!(
         codex_hook(
             &scene,
@@ -617,8 +619,7 @@ fn busy_codex_session_does_not_wake() {
             "aigit-test：刚被打断",
         ],
     );
-    assert!(fake.calls().is_empty());
-    assert!(scene.agent_status("a")["woken"].is_null());
+    assert_eq!(fake.calls().len(), 1, "an interrupted session is not woken");
 }
 
 #[test]

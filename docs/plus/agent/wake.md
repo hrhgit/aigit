@@ -11,9 +11,9 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 
 - **只在闲着时叫。** 状态用 `IdleState::Idle { since, confirmed }` 表示
   **闲着（已确认／未确认）**。主 agent 回合结束满足五条才记为闲着：
-  1. 分类为 `TurnDisposition::Complete`（已确认闲着，`confirmed: true`）或
-     `TurnDisposition::Unverified`（未确认闲着，`confirmed: false`）；
-     `WaitingBackground` 与 `Failed` 保持 `Busy`。
+  1. 分类为 `TurnDisposition::Complete`（已确认闲着，`confirmed: true`），或
+     `Unverified`、`WaitingBackground`（未确认闲着，`confirmed: false`）；`Failed` 保持 `Busy`。
+     后台任务和模型工作分开看：后台还在跑只保留占位，模型停了就能收待办、能被叫醒。
   2. 没有因为续行（`continued: true`）跳过仍未送出的待办（防循环叫醒）。
   3. 回合结束 `publish` 成功。
   4. 插件回复 `Reply::Nothing`（没让它接着做）。

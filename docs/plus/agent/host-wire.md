@@ -110,7 +110,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `{"kind":"nothing"}` | 无话，输出宿主空回复并退出 `0` | 总是允许 |
 | `{"kind":"context","text":"..."}` | 本次 hook 注入上下文 | 请求 `replies.context:true` |
 | `{"kind":"deny","reason":"..."}` | `before_tool` 阻止整文件覆写 | 请求 `replies.deny:true` |
-| `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/无后台/非续行 |
+| `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/非续行（主会话有后台任务也可以，子 agent 有后台时不续行） |
 
 ## 3. 最小可执行例子
 

@@ -65,11 +65,7 @@ pub(in crate::core) fn hand_over<'t>(
 pub(in crate::core) fn mark_due_next_turn(
     state: &mut DirState,
     mine: impl Fn(&super::note::Note) -> bool,
-    background: bool,
 ) {
-    if background {
-        return;
-    }
     for w in &mut state.inbox.notes {
         if w.is_active_todo(&state.repo) && mine(w) {
             w.due_next_turn = true;

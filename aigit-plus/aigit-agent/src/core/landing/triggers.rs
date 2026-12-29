@@ -377,7 +377,7 @@ fn settle_commit_boundary(
     ) {
         outcome::settle_boundary(state, &call.place, &view, true);
     }
-    mark_due_next_turn(state, |w| w.from == CORE, false);
+    mark_due_next_turn(state, |w| w.from == CORE);
     true
 }
 

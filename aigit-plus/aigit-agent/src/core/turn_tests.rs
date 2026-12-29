@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn decision_table_lead_dispositions_and_local_bg() {
-    // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, stay busy
+    // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, unconfirmed idle
     // (it lands although the task is still open: no later turn end is promised).
     let lead_bg = decide_turn(TurnInput {
         is_lead: true,
@@ -15,9 +15,9 @@ fn decision_table_lead_dispositions_and_local_bg() {
         TurnPlan {
             holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
             land: true,
-            can_continue: false,
+            can_continue: true,
             bg_running: true,
-            idle: IdleMark::Busy,
+            idle: IdleMark::Idle { confirmed: false },
         }
     );
 
@@ -72,8 +72,8 @@ fn decision_table_lead_dispositions_and_local_bg() {
         }
     );
 
-    // Lead WaitingBackground: confirms bg holds, never continues, stays busy
-    // (it lands although the task is still open).
+    // Lead WaitingBackground: confirms bg holds, but the model itself has stopped:
+    // it takes todos and is idle, unconfirmed (it lands although the task is still open).
     assert_eq!(
         decide_turn(TurnInput {
             is_lead: true,
@@ -84,9 +84,9 @@ fn decision_table_lead_dispositions_and_local_bg() {
         TurnPlan {
             holds: HoldAction::ConfirmBackground,
             land: true,
-            can_continue: false,
+            can_continue: true,
             bg_running: true,
-            idle: IdleMark::Busy,
+            idle: IdleMark::Idle { confirmed: false },
         }
     );
 }
@@ -111,7 +111,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
         assert_eq!(p.holds, HoldAction::ReleaseSubtreeAll);
     }
 
-    // Helper with local bg: stays busy and cannot continue.
+    // Helper with local bg: never marks the main session idle; `finish_helper` holds its todos.
     assert_eq!(
         decide_turn(TurnInput {
             is_lead: false,
@@ -122,7 +122,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
         TurnPlan {
             holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
             land: false,
-            can_continue: false,
+            can_continue: true,
             bg_running: true,
             idle: IdleMark::Busy,
         }

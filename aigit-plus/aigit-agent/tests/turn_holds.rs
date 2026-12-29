@@ -204,8 +204,8 @@ fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
 }
 
 /// #02-2: when a subagent holds a confirmed background hold and main stops with
-/// `host_bg == None` (Codex / omitted `background_tasks`), main stays busy and
-/// KEEPS the confirmed background hold intact; the host does not promise another
+/// `host_bg == None` (Codex / omitted `background_tasks`), main is idle,
+/// unconfirmed, and KEEPS the confirmed background hold intact; the host does not promise another
 /// turn end, so this one lands although that task is still open.
 #[test]
 fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_lands() {
@@ -239,7 +239,9 @@ fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_lands() {
         held(&scene, "a"),
         "#02-2: host_bg=None must keep confirmed subtree bg hold intact"
     );
-    assert!(scene.agent_status("a")["idle"].is_null());
+    let st = scene.agent_status("a");
+    assert!(st["idle"].is_u64(), "{st}");
+    assert_eq!(st["idle_confirmed"], false, "{st}");
 
     // Once host explicitly reports `background_tasks: []` (`host_bg == Some(false)`),
     // the entire subtree's holds are released.

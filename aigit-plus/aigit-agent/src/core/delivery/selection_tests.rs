@@ -55,7 +55,7 @@ fn only_core_failures_expire_and_only_conflict_rejections_are_suppressed() {
     state.repo.main_conflict = Some(Default::default());
     state.inbox.notes = vec![rejected, todo(CORE, "land-failed:8"), todo(TELL, "review")];
     let mine = |w: &Note| w.from == CORE;
-    turn::mark_due_next_turn(&mut state, mine, false);
+    turn::mark_due_next_turn(&mut state, mine);
     let due = |s: &DirState| {
         s.inbox
             .notes
@@ -66,9 +66,7 @@ fn only_core_failures_expire_and_only_conflict_rejections_are_suppressed() {
     assert_eq!(due(&state), [false, true, false]);
     assert!(!state.inbox.notes[0].is_current_for_status(&state.repo, None, false));
     state.repo.main_conflict = None;
-    turn::mark_due_next_turn(&mut state, mine, true);
-    assert_eq!(due(&state), [false, true, false]);
-    turn::mark_due_next_turn(&mut state, mine, false);
+    turn::mark_due_next_turn(&mut state, mine);
     assert_eq!(due(&state), [true, true, false]);
 }
 

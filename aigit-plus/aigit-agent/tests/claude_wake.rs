@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod background;
+
 /// A local fake Claude Code cross-session messaging Unix socket server.
 struct FakeClaude {
     _sockets: tempfile::TempDir,
@@ -434,7 +436,7 @@ fn not_idle_session_does_not_send() {
     write_claude_session(&scene, 5005, "sess-act", sock, "idle", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-act", messaging);
 
-    // 1. Mid-turn (after PostToolUse, before Stop).
+    // Mid-turn (after PostToolUse, before Stop).
     claude_edit(
         &scene,
         "a",
@@ -460,28 +462,6 @@ fn not_idle_session_does_not_send() {
     let st = scene.agent_status("a");
     assert!(st["idle"].is_null(), "{st}");
     assert!(st["woken"].is_null(), "{st}");
-
-    // 2. Stop with active background_tasks (WaitingBackground).
-    tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
-    assert!(claude_stop(&scene, "a", "sess-act", 1, messaging).is_null());
-    assert!(scene.agent_status("a")["idle"].is_null());
-    let (code, told) = tell_cmd(
-        &scene,
-        "a",
-        &[
-            "--key",
-            "k2",
-            "--todo",
-            "--to-responsible",
-            "--text",
-            "aigit-test：后台未完",
-        ],
-    );
-    assert_eq!(code, 0, "{told}");
-    assert!(fake.take().is_empty());
-    let st = scene.agent_status("a");
-    assert!(st["woken"].is_null(), "{st}");
-    assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
 }
 
 #[test]

@@ -68,7 +68,9 @@ fn agy_background_turn_end_lands_and_keeps_hold_until_idle() {
         "the turn end lands although a background task is open"
     );
     assert!(held(&scene, "a"));
-    assert!(scene.agent_status("a")["idle"].is_null());
+    let waiting = scene.agent_status("a");
+    assert!(waiting["idle"].is_u64(), "the model has stopped: {waiting}");
+    assert_eq!(waiting["idle_confirmed"], false, "{waiting}");
 
     let stop_idle = json!({
         "hookEventName": "Stop",

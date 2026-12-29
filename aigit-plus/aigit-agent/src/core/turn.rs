@@ -81,9 +81,9 @@ fn decide_turn(input: TurnInput) -> TurnPlan {
         None => HoldAction::ReleaseSubtreeNonConfirmedBg,
     };
     let bg_running = TurnPlan::bg_running(input);
-    let can_continue = input.disposition != TurnDisposition::Failed
-        && input.disposition != TurnDisposition::WaitingBackground
-        && !bg_running;
+    // Background work and model work are separate facts: an open task keeps its
+    // holds, but the model has stopped, so it can take todos and be woken.
+    let can_continue = input.disposition != TurnDisposition::Failed;
     let idle = if !input.is_lead || !can_continue {
         IdleMark::Busy
     } else {
@@ -341,15 +341,8 @@ fn hand_over_turn<'a>(
     let self_session = standalone_agent.is_none() && is_session_self(call.event);
     let slot = locked.state.session.slot;
     let mine = |note: &Note| note.for_root(slot) && note.hears_actor(recipient, self_session);
-    let bg_waiting = plan.bg_running
-        || call.event.turn_end.as_ref().is_some_and(|t| {
-            matches!(
-                t.disposition(),
-                crate::contract::TurnDisposition::WaitingBackground
-            )
-        });
     if !plan.can_continue {
-        delivery_turn::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
+        delivery_turn::mark_due_next_turn(&mut locked.state, mine);
         return Some((locked, Reply::Nothing));
     }
     // On `continued == true`, `hand_over` will not block again: do not put
@@ -373,7 +366,7 @@ fn hand_over_turn<'a>(
     }
     let reply = delivery_turn::hand_over(&mut locked.state, call.carry(), call.event, mine, wait);
     if reply == Reply::Nothing {
-        delivery_turn::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
+        delivery_turn::mark_due_next_turn(&mut locked.state, mine);
     }
     Some((locked, reply))
 }

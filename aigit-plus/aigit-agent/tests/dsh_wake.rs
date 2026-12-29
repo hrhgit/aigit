@@ -382,19 +382,17 @@ fn busy_dsh_session_does_not_connect() {
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 2. Unsettled turn end (active background job): must NOT hijack with
-    //    `continue` (arch #14) and must NOT mark idle.
+    // 2. Turn end with an active background job: the model has stopped, so it
+    //    takes the todo now, and once quiet it is idle and can be woken.
+    let handed = dsh_stop(&scene, "a", "session-busy", 1, false, wake);
+    assert_eq!(handed["action"], "continue", "{handed}");
+    assert!(handed["reason"].as_str().unwrap().contains("忙时来了"));
     assert_eq!(
         dsh_stop(&scene, "a", "session-busy", 1, false, wake),
         Value::Null
     );
-    assert!(scene.agent_status("a")["idle"].is_null());
-    tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
-    assert_eq!(
-        dsh_stop(&scene, "a", "session-busy", 1, false, wake),
-        Value::Null
-    );
-    assert!(scene.agent_status("a")["idle"].is_null());
+    assert_eq!(scene.agent_status("a")["idle_confirmed"], false);
+    assert!(scene.agent_status("a")["idle"].is_u64());
     tell_cmd(
         &scene,
         "a",
@@ -407,9 +405,23 @@ fn busy_dsh_session_does_not_connect() {
             "aigit-test：后台还在跑",
         ],
     );
-    assert!(fake.take().is_empty());
+    assert_eq!(
+        fake.take().len(),
+        1,
+        "background work must not block waking"
+    );
 
     // 3. Turn end returning continue keeps the session busy.
+    let args = [
+        "--key",
+        "k2b",
+        "--todo",
+        "--to-responsible",
+        "--text",
+        "醒来后又来了",
+    ];
+    tell_cmd(&scene, "a", &args);
+    assert!(fake.take().is_empty(), "woken session is busy again");
     let cont2 = dsh_stop(&scene, "a", "session-busy", 0, false, wake);
     assert_eq!(cont2["action"], "continue", "{cont2}");
     assert!(scene.agent_status("a")["idle"].is_null());
