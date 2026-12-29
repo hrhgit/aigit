@@ -93,8 +93,18 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
     let sent = a.aigit(
         &a.repo,
         &[
-            "card", "new", "--goal", "防止过期换机", "--on", "beta", "--to", "demo", "--model",
-            "demo", "--effort", "high",
+            "card",
+            "new",
+            "--goal",
+            "防止过期换机",
+            "--on",
+            "beta",
+            "--to",
+            "demo",
+            "--model",
+            "demo",
+            "--effort",
+            "high",
         ],
     );
     let id = sent["card"]["id"].as_str().unwrap();
@@ -217,8 +227,18 @@ fn drop_after_move_reaches_current_worker_across_shuffled_sync_orders() {
         let sent = a.aigit(
             &a.repo,
             &[
-                "card", "new", "--goal", "换机后放弃", "--on", "beta", "--to", "demo", "--model",
-                "demo", "--effort", "high",
+                "card",
+                "new",
+                "--goal",
+                "换机后放弃",
+                "--on",
+                "beta",
+                "--to",
+                "demo",
+                "--model",
+                "demo",
+                "--effort",
+                "high",
             ],
         );
         let id = sent["card"]["id"].as_str().unwrap();
@@ -372,8 +392,18 @@ fn answered_relay_requests_are_cleaned_from_snapshots_after_requester_observes_r
     let sent = a.aigit(
         &a.repo,
         &[
-            "card", "new", "--goal", "清理中继快照", "--on", "beta", "--to", "demo", "--model",
-            "demo", "--effort", "high",
+            "card",
+            "new",
+            "--goal",
+            "清理中继快照",
+            "--on",
+            "beta",
+            "--to",
+            "demo",
+            "--model",
+            "demo",
+            "--effort",
+            "high",
         ],
     );
     let id = sent["card"]["id"].as_str().unwrap();

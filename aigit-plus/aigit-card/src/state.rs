@@ -147,10 +147,7 @@ impl Cards {
         let settle_needed = if awaiting {
             true
         } else if cards.items.iter().any(|c| {
-            c.machine.is_none()
-                && c.plan.on.is_none()
-                && c.waiting()
-                && !c.plan.after.is_empty()
+            c.machine.is_none() && c.plan.on.is_none() && c.waiting() && !c.plan.after.is_empty()
         }) {
             let mut probe = Self::load(root)?;
             crate::facts::load(root, &mut probe)?;
