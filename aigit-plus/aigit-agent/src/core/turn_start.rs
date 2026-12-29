@@ -6,14 +6,27 @@ use aigit_plugin_kit::{
     platform::{TimedOutput, run_with_timeout},
 };
 use serde::Deserialize;
-use serde_json::json;
-use std::{path::Path, process::Command, time::Duration};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 
 #[derive(Deserialize)]
 struct Answer {
     protocol: u32,
     ok: bool,
-    text: serde_json::Value,
+    #[serde(default)]
+    text: Value,
+    #[serde(default)]
+    commits: BTreeMap<String, Explained>,
+}
+
+/// What a commit belongs to, in the words of the plugin that knows.
+/// `name` identifies the work across commits; `points` are said once each.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Explained {
+    pub(super) name: String,
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) points: Vec<String>,
 }
 
 pub(super) fn ask(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
@@ -29,7 +42,14 @@ pub(super) fn ask(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
         "start": at
     })
     .to_string();
-    ask_plugins(place, plugins, "turnStart", "agent-turn-start", &input)
+    ask_plugins(
+        place,
+        plugins,
+        "turnStart",
+        "agent-turn-start",
+        &input,
+        text,
+    )
 }
 
 pub(super) fn on_write(
@@ -53,16 +73,39 @@ pub(super) fn on_write(
         "paths": paths
     })
     .to_string();
-    ask_plugins(place, plugins, "onWrite", "agent-on-write", &input)
+    ask_plugins(place, plugins, "onWrite", "agent-on-write", &input, text)
 }
 
-fn ask_plugins(
+/// Ask what landed commits were for. Commits nobody knows are left out.
+pub(super) fn explain(place: &Place, commits: &[&str]) -> BTreeMap<String, Explained> {
+    if commits.is_empty() {
+        return BTreeMap::new();
+    }
+    let plugins = &Config::load_for(place).origin;
+    if plugins.is_empty() {
+        return BTreeMap::new();
+    }
+    let input = json!({"protocol": 1, "dir": place.root, "commits": commits}).to_string();
+    let answers = ask_plugins(place, plugins, "origin", "agent-origin", &input, |answer| {
+        Ok(Some(answer.commits))
+    });
+    let mut all = BTreeMap::new();
+    for (commit, explained) in answers.into_iter().flatten() {
+        if !explained.name.trim().is_empty() {
+            all.entry(commit).or_insert(explained);
+        }
+    }
+    all
+}
+
+fn ask_plugins<T: Send>(
     place: &Place,
-    plugins: &std::collections::BTreeMap<String, String>,
+    plugins: &BTreeMap<String, String>,
     kind: &str,
     subcommand: &str,
     input: &str,
-) -> Vec<String> {
+    parse: impl Fn(Answer) -> Result<Option<T>, String> + Sync,
+) -> Vec<T> {
     let locator = PluginLocator::load(&Git {
         common_dir: place.common.clone(),
         data_dir: place.data(),
@@ -84,16 +127,16 @@ fn ask_plugins(
                 eprintln!("aigit-agent: 找不到 aigit-{name}");
                 continue;
             };
-            let dir = &place.root;
-            workers.push(
-                scope.spawn(move || match invoke(&path, dir, subcommand, input) {
-                    Ok(text) => text,
+            let (dir, parse) = (&place.root, &parse);
+            workers.push(scope.spawn(move || {
+                match invoke(&path, dir, subcommand, input).and_then(parse) {
+                    Ok(answer) => answer,
                     Err(error) => {
                         eprintln!("aigit-agent: {kind}.{name} {error}");
                         None
                     }
-                }),
-            );
+                }
+            }));
         }
         workers
             .into_iter()
@@ -102,12 +145,7 @@ fn ask_plugins(
     })
 }
 
-fn invoke(
-    path: &Path,
-    dir: &Path,
-    subcommand: &str,
-    input: &str,
-) -> Result<Option<String>, String> {
+fn invoke(path: &Path, dir: &Path, subcommand: &str, input: &str) -> Result<Answer, String> {
     let mut cmd = Command::new(path);
     cmd.current_dir(dir).args([subcommand, "--json"]);
     let output = run_with_timeout(
@@ -129,6 +167,10 @@ fn invoke(
     if !answer.ok || answer.protocol != 1 {
         return Err("回答失败或协议不符".into());
     }
+    Ok(answer)
+}
+
+fn text(answer: Answer) -> Result<Option<String>, String> {
     if answer.text.is_null() {
         return Ok(None);
     }

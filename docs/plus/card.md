@@ -96,6 +96,7 @@ aigit card install / uninstall / status [--all-machines]
 |---|---|---|
 | `aigit-agent.turnStart.<名字>` | `v1` | 每次请求开头问一次 `aigit-<名字> agent-turn-start --json` |
 | `aigit-agent.onWrite.<名字>` | `v1` | 写文件前（`phase: "before"`）或 shell 等未申报写路径的工具改完文件后（`phase: "after"`）问一次 `aigit-<名字> agent-on-write --json` |
+| `aigit-agent.origin.<名字>` | `v1` | 送出主干并入的来源附注时，问一次 `aigit-<名字> agent-origin --json`，格式见[送话](agent/delivery.md#问插件这次落地在做什么) |
 
 标准输入和标准输出各一个 JSON：
 
@@ -119,6 +120,8 @@ aigit card install / uninstall / status [--all-machines]
 - 上次请求开头以后，别人新开的、文件和当前卡重合的卡，附 1 张。
 
 中途和请求结束时都不说话。
+
+别人落地的文件第一次被读到或改到时，来源附注会写明那次落地属于哪张手写卡：卡号、目标首行和 `alters`。自动卡的目标只是当时的原话，不用它，附注照旧给提交标题。
 
 ## 派出去的卡
 
@@ -148,7 +151,7 @@ aigit card install / uninstall / status [--all-machines]
 
 ## 登记
 
-`install` 登记 `aigit.status`、`aigit-agent.turnStart.card` 和 `aigit-agent.onWrite.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
+`install` 登记 `aigit.status`、`aigit-agent.turnStart.card`、`aigit-agent.onWrite.card` 和 `aigit-agent.origin.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
 
 不装 `aigit-agent` 时命令照常能用，只是没有开头那句话，会话要靠 `AIGIT_AGENT`。
 

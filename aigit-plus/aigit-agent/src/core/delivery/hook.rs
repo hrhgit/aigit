@@ -15,6 +15,7 @@ use super::select::{
 use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
 use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
 use crate::core::hook::Call;
+use crate::core::origin::Told;
 use crate::core::peer;
 use crate::core::place::Place;
 use crate::core::run::now;
@@ -212,6 +213,9 @@ fn compose(
         }
     }
     flush_peer_hits(state, &peer_hits, carry.ticket, agent, at, message);
+    if !context.details.is_empty() {
+        context.told = Told::load(state, recipient_of(event));
+    }
     access::settle(state);
     state.tidy();
     context

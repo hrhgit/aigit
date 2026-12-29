@@ -6,6 +6,7 @@ mod handoff;
 mod history;
 mod listing;
 mod on_write;
+mod origin;
 mod register;
 mod related;
 mod relay;
@@ -157,6 +158,8 @@ enum Action {
     #[command(hide = true)]
     AgentOnWrite,
     #[command(hide = true)]
+    AgentOrigin,
+    #[command(hide = true)]
     MultiFacts,
     #[command(name = "_tick", hide = true)]
     Tick,
@@ -226,6 +229,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             None,
             Action::AgentTurnStart
             | Action::AgentOnWrite
+            | Action::AgentOrigin
             | Action::New { .. }
             | Action::Edit { id: None, .. }
             | Action::Done { id: None, .. }
@@ -239,6 +243,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     }
     if matches!(action, Action::AgentOnWrite) {
         return on_write::run(&git, &root, work);
+    }
+    if matches!(action, Action::AgentOrigin) {
+        return origin::run(&git, &root, work);
     }
     let history = History::read(work);
     let writing = matches!(

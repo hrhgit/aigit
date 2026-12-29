@@ -1,7 +1,7 @@
 //! Paths named by a tool. Shell arguments are hints only, never added to seen.
 use super::note::{CORE, Note, recipient_of};
 use crate::contract::{HookEvent, Moment, Reply};
-use crate::core::origin::Origin;
+use crate::core::origin::{Origin, Told};
 use crate::core::run::now;
 use crate::core::state::DirState;
 use crate::core::texts::Message;
@@ -209,12 +209,13 @@ pub(super) fn settle(state: &mut DirState) {
     }
 }
 
-/// Only supplement lines already accepted by Message::add. Resolve titles
-/// in one batch after the caller has released the worktree lock.
+/// Only supplement lines already accepted by Message::add. Resolve what the
+/// commits were for, and titles for the rest, in one batch after the caller has released the worktree lock.
 #[derive(Default)]
 pub(in crate::core) struct Context {
     pub(super) message: Message,
     pub(super) details: Vec<(usize, Origin)>,
+    pub(super) told: Told,
 }
 
 impl Context {
@@ -227,17 +228,26 @@ impl Context {
             return Reply::Nothing;
         }
         if !self.details.is_empty() {
+            let mut told = self.told;
+            told.ask(place, self.details.iter().map(|(_, group)| group));
             let titles = crate::core::sessions::titles(
                 &place.root,
                 self.details
                     .iter()
+                    .filter(|(_, group)| !told.explains(group))
                     .filter_map(|(_, group)| group.agent.as_deref())
                     .collect(),
             );
             for (line, group) in self.details {
-                self.message
-                    .extend_note(line, &group.details(place, &titles));
+                let work = told.describe(&group);
+                if self
+                    .message
+                    .extend_note(line, &group.details(place, work, &titles))
+                {
+                    told.mark(&group);
+                }
             }
+            told.save(place);
         }
         Reply::Context {
             text: self.message.text(),

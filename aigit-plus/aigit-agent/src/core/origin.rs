@@ -1,6 +1,7 @@
 //! Source facts and text for annotations on changes visible in this worktree.
 
 mod clues;
+mod explain;
 mod history;
 
 use super::place::Place;
@@ -10,6 +11,7 @@ use aigit_plugin_kit::short_id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) use explain::{Introduced, Told};
 pub(super) use history::{followed, handoff};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,29 +97,40 @@ impl Origin {
             }
         }
         text.push('。');
-        let mut context = Vec::new();
-        if let Some(agent) = &self.agent {
-            context.push(format!("来源记录 {agent}"));
-        }
-        if let Some(subject) = &self.subject {
-            context.push(format!("提交标题“{subject}”"));
-        }
-        if !context.is_empty() {
-            text.push_str(&texts::quoted(&context.join("，")));
-        }
         text
     }
 
-    pub(super) fn details(&self, place: &Place, titles: &BTreeMap<String, String>) -> String {
+    /// Background added when the note is said. `work` names what the commit was
+    /// for; without it the recorded session and commit title have to do.
+    pub(super) fn details(
+        &self,
+        place: &Place,
+        work: Option<String>,
+        titles: &BTreeMap<String, String>,
+    ) -> String {
         let mut context = Vec::new();
-        if let Some(title) = self.agent.as_ref().and_then(|agent| titles.get(agent)) {
-            context.push(format!("关联会话标题“{title}”"));
+        if let Some(work) = work {
+            context.push(work);
+        } else {
+            self.recorded(titles, &mut context);
         }
         context.extend(clues::details(place, self));
         if context.is_empty() {
             String::new()
         } else {
             texts::quoted(&context.join("，"))
+        }
+    }
+
+    fn recorded(&self, titles: &BTreeMap<String, String>, context: &mut Vec<String>) {
+        if let Some(agent) = &self.agent {
+            context.push(format!("来源记录 {agent}"));
+        }
+        if let Some(subject) = &self.subject {
+            context.push(format!("提交标题“{subject}”"));
+        }
+        if let Some(title) = self.agent.as_ref().and_then(|agent| titles.get(agent)) {
+            context.push(format!("关联会话标题“{title}”"));
         }
     }
 }

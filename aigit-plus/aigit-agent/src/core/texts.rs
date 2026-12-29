@@ -325,12 +325,15 @@ impl Message {
     const MAX_CHARS: usize = 9000;
 
     /// Optional details may only use space left after all accepted notes.
-    pub fn extend_note(&mut self, index: usize, extra: &str) {
+    /// Returns whether they fit.
+    pub fn extend_note(&mut self, index: usize, extra: &str) -> bool {
         let size = extra.chars().count();
-        if self.chars + size <= Self::MAX_CHARS {
+        let fits = self.chars + size <= Self::MAX_CHARS;
+        if fits {
             self.notes[index].push_str(extra);
             self.chars += size;
         }
+        fits
     }
 
     pub fn is_empty(&self) -> bool {

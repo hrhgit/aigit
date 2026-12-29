@@ -211,6 +211,9 @@ pub struct Session {
     pub(super) origins: Vec<super::origin::Origin>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) has_origins: bool,
+    /// Work whose purpose each receiver already knows, stored with seen paths.
+    #[serde(skip)]
+    pub(super) introduced: super::origin::Introduced,
     /// Cursor into the session roster. Selecting another root only swaps records.
     #[serde(flatten)]
     pub current: Root,
@@ -325,6 +328,7 @@ impl Session {
     /// Mark dirty only if the on-disk copy needs replacement or removal.
     pub(super) fn reset_file_context(&mut self, origins: Vec<super::origin::Origin>, dirty: bool) {
         self.replace_origins(origins);
+        self.introduced.clear();
         self.seen.clear();
         self.seen_order.clear();
         self.writers.clear();

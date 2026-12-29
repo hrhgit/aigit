@@ -7,10 +7,11 @@ use aigit_plugin_kit::settings::{self, Setting, shared, shared_refresh};
 use aigit_plugin_kit::{Global, Result, git::Git};
 use serde_json::json;
 
-/// 前两项只是本机登记。后两项是共享，仓库统一管设置时由仓库定，不写本机。
-const KEYS: [(&str, &str); 4] = [
+/// 前三项只是本机登记。后两项是共享，仓库统一管设置时由仓库定，不写本机。
+const KEYS: [(&str, &str); 5] = [
     ("aigit-agent.turnstart.card", "v1"),
     ("aigit-agent.onwrite.card", "v1"),
+    ("aigit-agent.origin.card", "v1"),
     ("aigit-multi.fact.card", "v1:both"),
     ("aigit-multi.factRefresh.card", "60"),
 ];
@@ -19,14 +20,14 @@ pub fn declared() -> Vec<Setting> {
     vec![
         Setting::enabled("card", true, "开工前写任务卡，看别人在做什么"),
         shared("card", true, "任务卡"),
-        shared_refresh("card", KEYS[3].1, "隔多少秒整理一次任务卡"),
+        shared_refresh("card", KEYS[4].1, "隔多少秒整理一次任务卡"),
     ]
 }
 
 /// 由这台机器自己写的那几项。
 fn own_keys(git: &Git) -> Result<&'static [(&'static str, &'static str)]> {
     Ok(if settings::managed(git)? {
-        &KEYS[..2]
+        &KEYS[..3]
     } else {
         &KEYS
     })

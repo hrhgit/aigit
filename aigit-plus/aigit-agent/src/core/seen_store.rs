@@ -26,6 +26,8 @@ fn is_zero(n: &u64) -> bool {
 struct SeenFile {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     origins: Vec<super::origin::Origin>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    introduced: super::origin::Introduced,
     /// Session id owning this sidecar (`None` for standalone subagent dirs).
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<String>,
@@ -86,6 +88,7 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
 
 fn apply_sidecar(file: SeenFile, session: &mut Session) {
     session.reset_file_context(file.origins, false);
+    session.introduced = file.introduced;
     for (agent, items) in file.seen {
         let mut map = BTreeMap::new();
         let mut order = Vec::with_capacity(items.len());
@@ -125,13 +128,18 @@ pub fn save_if_dirty(
     }
     let path = sidecar_path(state_path);
     let has_seen = session.seen.values().any(|m| !m.is_empty());
-    if !has_seen && session.writers.is_empty() && session.origins.is_empty() {
+    if !has_seen
+        && session.writers.is_empty()
+        && session.origins.is_empty()
+        && session.introduced.is_empty()
+    {
         return remove(state_path, sync_parent);
     }
     let mut head_idx: HashMap<&str, u32> = HashMap::new();
     let mut agent_idx: HashMap<&str, u32> = HashMap::new();
     let mut file = SeenFile {
         origins: session.origins.clone(),
+        introduced: session.introduced.clone(),
         session: session.sidecar_id().clone(),
         session_gen: session.session_gen,
         ..SeenFile::default()

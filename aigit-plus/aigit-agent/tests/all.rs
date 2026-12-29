@@ -9,6 +9,8 @@
 mod common;
 #[path = "host_extensions/fixture.rs"]
 mod fixture;
+#[cfg(unix)]
+mod origin_explain;
 #[path = "common/wake_server.rs"]
 mod wake_server;
 #[path = "host_extensions/wire.rs"]

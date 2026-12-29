@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-const CACHE_FORMAT: u32 = 4;
+const CACHE_FORMAT: u32 = 5;
 const MAX_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +34,8 @@ struct FileStamp {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredConfig {
     turn_start: BTreeMap<String, String>,
-    #[serde(default)]
     on_write: BTreeMap<String, String>,
+    origin: BTreeMap<String, String>,
     checks: Vec<String>,
     turn_end_wait_secs: u64,
     idle_steps: u32,
@@ -52,6 +52,7 @@ impl From<&Config> for StoredConfig {
         Self {
             turn_start: c.turn_start.clone(),
             on_write: c.on_write.clone(),
+            origin: c.origin.clone(),
             checks: c.checks.clone(),
             turn_end_wait_secs: c.turn_end_wait.as_secs(),
             idle_steps: c.idle_steps,
@@ -70,6 +71,7 @@ impl From<StoredConfig> for Config {
         Self {
             turn_start: s.turn_start,
             on_write: s.on_write,
+            origin: s.origin,
             checks: s.checks,
             turn_end_wait: Duration::from_secs(s.turn_end_wait_secs),
             idle_steps: s.idle_steps,
