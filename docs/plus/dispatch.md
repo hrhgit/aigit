@@ -97,7 +97,7 @@ agent 做完一轮程序就退出，但会话记录还在。带着会话号重�
 |---|---|---|
 | `aigit-dispatch.root` | `~/aigit-cards/<仓库名>-<短码>` | 工作目录放在哪 |
 | `aigit-dispatch.retry` | `10,60,300` | 没正常退出时，每次隔多少秒接着做，写几个就最多接着做几次 |
-| `aigit-dispatch.path` | `install` 时的 `PATH` | 后台服务的 `PATH` 里常常没有用户装 agent 的目录，启动时补在后面。换了安装位置就重跑 `install` |
+| `aigit-dispatch.path` | `install` 时的 `PATH` 和已保存的目录 | 重装时新路径在前，保留原来能找到工具的目录。后台启动时在自身 `PATH` 后补上这些目录 |
 
 每张卡的日志在 `<公共 git 目录>/aigit/dispatch/<卡号>.log`。
 

@@ -127,7 +127,13 @@ fn register(global: &Global, git: &Git, on: bool) -> Result<()> {
         &[Point::Status, Point::PreLand]
     };
     let result = git.set_registered_points("dispatch", points, on)?;
-    let path = std::env::var("PATH").unwrap_or_default();
+    let path = if on {
+        aigit_plugin_kit::card::search_path(git)?
+            .into_string()
+            .map_err(|_| aigit_plugin_kit::Error::new("path", "派工搜索路径无法保存为 UTF-8"))?
+    } else {
+        String::new()
+    };
     let mut changed = aigit_plugin_kit::daemon::register(git, "card", on)?;
     for (key, value) in [READY, (PATH, &path)] {
         if !on {

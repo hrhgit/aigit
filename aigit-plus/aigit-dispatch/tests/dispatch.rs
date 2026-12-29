@@ -341,6 +341,8 @@ fn a_service_without_the_user_path_still_finds_the_agent() {
         .write_exec(tools.join("only-here"), "#!/bin/sh\necho 找到了\n");
     let path = format!("{}:/usr/bin:/bin", tools.display());
     lab.repo.config("aigit-dispatch.path", &path);
+    // A service can repeat the installation without the user's tool directory.
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let id = lab.send("finds", &[]);
     assert_eq!(lab.wait(&id, "done")["state"], "closed");
     let log = fs::read_to_string(lab.show(&id)["log"].as_str().unwrap()).unwrap();
