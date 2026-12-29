@@ -155,6 +155,10 @@ fn find_in_dir_with_exts(dir: &Path, name: &str, exts: &[String]) -> Option<Path
     None
 }
 
+pub(super) fn can_execute(_meta: &Metadata) -> bool {
+    true
+}
+
 pub fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     let exts = pathext_list();
     find_in_dir_with_exts(dir, name, &exts)

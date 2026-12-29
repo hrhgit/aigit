@@ -1,5 +1,21 @@
 # 状态与查看
 
+## 状态快照
+
+插件可将 `status --json` 的回答原子写到 `<git-common-dir>/aigit/<名字>/status-snapshot.json`。顶层的 `format` 为 `2`，`read_at` 是开始计算回答时的 Unix 秒，`answer` 是返回的 JSON 对象，`basis` 记下计算所依据的状态。
+
+| `basis` 字段 | 取值 |
+|---|---|
+| `program` | `[绝对程序路径, [修改时间, 字节数]]`。路径解析符号链接后保存，并与现在按插件查找规则选中的程序核对 |
+| `env` | 名字以 `GIT_CONFIG` 开头的环境变量，以及 `HOME`、`XDG_CONFIG_HOME`，只记录已设置的值 |
+| `refs` | `refs/` 开头的完整引用名到对象号的映射。无法解析时为 `null` |
+| `files` | 文件绝对路径到 `[修改时间, 字节数]` 的映射，含 Git 读过的配置文件。文件不存在时为 `null` |
+| `locks` | 数组。每项含锁文件的绝对路径 `path` 和可空的协调锁路径 `probe_guard` |
+
+修改时间用 Unix 纳秒。探测锁使用已有文件，探测完成即释放。若设置了协调锁，探测已有的锁文件期间须先持有协调锁。两个文件都不存在时视为无锁。
+
+快照超过 60 秒、时间在未来、格式不支持、数据损坏或依据对不上时，读者运行插件命令。`AIGIT_NO_SNAPSHOT` 设为非空时直接运行命令。插件用 `aigit-plugin-kit::snapshot::answer` 写入，其他程序可用 `snapshot::read` 读取。`aigit status` 按同一格式独立核对。字段只加不改。
+
 ## 安装时修复
 
 插件的 `status --json` 可以在警报上声明 `"repair":"install"`，表示当前状态阻碍插件工作，可由插件自己的 `install --repair --json` 恢复。即使读取状态失败，插件也可随错误返回这条警报和登记情况。`setup --check` 会报告问题，普通安装提示修复，显式 `setup --repair` 才调用修复命令。插件在返回值的 `preserved` 数组列出原文件移入的目录。
@@ -26,7 +42,7 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 
 ## 不起进程给 `aigit status` 报情况
 
-登记在 `aigit.status` 里的插件，除了响应 `aigit-<名字> status --json`，还可以把同样结构的 JSON 原子写到自己数据目录下的 `.git/aigit/<名字>/status.json`（先写临时文件再 `rename` 到位）。`aigit status` 发现这个文件存在时直接读文件并按同样规则解析，不再起插件进程；文件不存在时照旧起 `aigit-<名字> status --json`。插件从 `status` 撤掉（`aigit plugin remove <名字>`）时，这个文件会一并删除。
+登记在 `aigit.status` 里的插件仍响应 `aigit-<名字> status --json`。快照可用时 `aigit status` 直接读取，否则照常运行插件命令。旧的 `status.json` 不再读取或清理。
 
 插件报给 `aigit status` 的 `alarms` 遵守 `conventions.md` 的两条规则：内核转述警报时会冠上插件名（`aigit-<名字>：`），`alarms[].text` 里不再写插件自己的名字；`alarms[].dir` 只指本机中心的工作目录，别处机器上的位置改给 `machine` + `path`。
 

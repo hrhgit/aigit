@@ -32,6 +32,17 @@ impl Ran {
             err => err.to_string(),
         }
     }
+
+    pub(crate) fn into_json(self) -> Fetched {
+        if self.ok && self.value.is_object() && self.value["ok"] != false {
+            return Ok(self.value);
+        }
+        let message = match self.message() {
+            m if m.is_empty() => "退出码不是 0，没说原因".to_string(),
+            m => m,
+        };
+        Err(format!("{}：{message}", self.what))
+    }
 }
 
 /// 构造一条 `aigit` 子进程命令：清掉 git 仓库定位变量和 `AIGIT_DIR`。
@@ -41,15 +52,7 @@ pub fn aigit_command(cwd: &Path) -> Command {
 
 /// 跑一条 aigit（`args` 后面自己加 `--json`），最多等 `timeout`。
 pub fn aigit_json(cwd: &Path, args: &[&str], timeout: Duration) -> Fetched {
-    let ran = run_aigit(cwd, args, None, timeout)?;
-    if ran.ok && ran.value.is_object() && ran.value["ok"] != false {
-        return Ok(ran.value);
-    }
-    let message = match ran.message() {
-        m if m.is_empty() => "退出码不是 0，没说原因".to_string(),
-        m => m,
-    };
-    Err(format!("{}：{message}", ran.what))
+    run_aigit(cwd, args, None, timeout)?.into_json()
 }
 
 /// 跑一条 aigit（`args` 后面自己加 `--json`），`input` 写进它的标准输入，最多等 `timeout`。

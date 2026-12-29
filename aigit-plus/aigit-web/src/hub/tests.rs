@@ -55,7 +55,7 @@ fn poke_before_stream_register_wakes_runner() {
     runner.join().unwrap();
     assert_eq!(
         woke,
-        Ok(true),
+        Ok(Some(Refresh::Full)),
         "poke 之后连上来的客户端应唤醒拿数据线程刷新"
     );
 }
@@ -73,8 +73,8 @@ fn poke_before_last_client_leaves_triggers_background_refresh() {
         let hub = hub.clone();
         std::thread::spawn(move || {
             let ran = hub.wait_for_round();
-            if ran {
-                hub.finish_round();
+            if let Some(refresh) = ran {
+                hub.finish_round(refresh);
             }
             let _ = done_tx.send(ran);
         })
@@ -83,5 +83,9 @@ fn poke_before_last_client_leaves_triggers_background_refresh() {
     let woke = done_rx.recv_timeout(Duration::from_secs(2));
     hub.stop();
     runner.join().unwrap();
-    assert_eq!(woke, Ok(true), "客户端断开后遗留的 poke 应触发按需刷新");
+    assert_eq!(
+        woke,
+        Ok(Some(Refresh::Full)),
+        "客户端断开后遗留的 poke 应触发按需刷新"
+    );
 }

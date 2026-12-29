@@ -79,7 +79,7 @@ fn separate_repositories_share_the_same_fast_check_and_log() {
     let log = lab.root.join("invocations");
     let gate = lab.root.join("release-check");
     lab.write_exec(
-        &bin.join("cargo"),
+        bin.join("cargo"),
         &format!(
             "#!/bin/sh\ncase \"$1\" in\n  check) echo \"$AIGIT_TEST_BLOCK:$RUSTFLAGS\" >> \"{}\"; while [ ! -e \"{}\" ]; do sleep 0.05; done; echo verified;;\n  -V) echo cargo-mock;;\nesac\n",
             log.display(), gate.display(),

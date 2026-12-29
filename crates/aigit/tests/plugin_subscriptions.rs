@@ -1,5 +1,5 @@
 //! Plugin event subscriptions (`aigit.<name>.events`), bare-repo
-//! `aigit status`, and `status.json` fast path (`docs/plugins/on-event.md`,
+//! `aigit status`, and status snapshots (`docs/plugins/on-event.md`,
 //! `docs/plugins/status.md`, W18, followups #83).
 
 use crate::common;
@@ -249,8 +249,10 @@ fn bare_repo_status_shows_center_and_null_workdir() {
 }
 
 #[test]
-fn plugin_status_reads_status_json_without_spawning_and_remove_deletes_it() {
-    let lab = Lab::new("status-file");
+fn status_uses_a_valid_snapshot_and_runs_only_on_a_miss() {
+    use aigit_plugin_kit::snapshot;
+
+    let lab = Lab::new("status-snapshot");
     let repo = lab.repo();
     let spawned = lab.root.join("spawned");
     let script = format!(
@@ -259,57 +261,73 @@ fn plugin_status_reads_status_json_without_spawning_and_remove_deletes_it() {
     );
     lab.plugin("fast", &script);
     lab.quiet(&repo, &["plugin", "add", "fast", "--status"]);
+    let dir = lab.data().join("fast");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(snapshot::FILE);
+    let program = lab.root.join("bin/aigit-fast").canonicalize().unwrap();
+    let meta = fs::metadata(&program).unwrap();
+    let modified = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let mut data = json!({
+        "format": 2, "read_at": aigit_plugin_kit::now(),
+        "basis": {
+            "program": [program, [modified.as_nanos() as u64, meta.len()]],
+            "env": {"HOME": lab.root, "XDG_CONFIG_HOME": lab.root.join(".config"),
+                "GIT_CONFIG_GLOBAL": lab.root.join("gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"},
+            "refs": {}, "files": {}, "locks": [{
+                "path": dir.join("busy.lock"), "probe_guard": null
+            }]
+        },
+        "answer": {"alarms":[{"message":"from snapshot"}],"held":[{"key":"k1"}]}
+    });
+    let ask = || lab.quiet(&repo, &["status"])["plugins"][0].clone();
+    let save = |data: &serde_json::Value| fs::write(&path, data.to_string()).unwrap();
+    save(&data);
+    let hit = ask();
+    assert_eq!(hit["alarms"][0]["message"], "from snapshot", "{hit}");
+    assert_eq!(hit["held_count"], 1, "{hit}");
+    assert!(!spawned.exists());
 
-    let status_dir = lab.data().join("fast");
-    fs::create_dir_all(&status_dir).unwrap();
-    let status_file = status_dir.join("status.json");
-    fs::write(
-        &status_file,
-        r#"{"alarms":[{"message":"from file"}],"held":[{"key":"k1"}]}"#,
-    )
-    .unwrap();
+    let miss = || assert_eq!(ask()["alarms"][0]["message"], "from process");
+    let lock = fs::File::create(dir.join("busy.lock")).unwrap();
+    lock.lock().unwrap();
+    miss();
+    drop(lock);
+    assert_eq!(ask(), hit);
+    fs::write(&path, "{").unwrap();
+    miss();
+    data["read_at"] = json!(aigit_plugin_kit::now() - 61);
+    save(&data);
+    miss();
+    data["read_at"] = json!(aigit_plugin_kit::now());
+    save(&data);
 
-    // Reads status.json directly without spawning `aigit-fast`.
-    let st = lab.quiet(&repo, &["status"]);
-    let p = &st["plugins"][0];
-    assert_eq!(p["name"], "fast", "{st}");
-    assert_eq!(p["ok"], true, "{st}");
-    assert_eq!(p["alarm_count"], 1, "{st}");
-    assert_eq!(p["alarms"][0]["message"], "from file", "{st}");
-    assert_eq!(p["held_count"], 1, "{st}");
-    assert!(
-        !spawned.exists(),
-        "plugin process must not be spawned when status.json exists"
+    lab.plugin("replacement", &script);
+    let replacement = lab.root.join("bin/aigit-replacement");
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    lab.git(
+        &repo,
+        &[
+            "config",
+            "aigit.fast.program",
+            replacement.to_str().unwrap(),
+        ],
     );
+    miss();
+    lab.git(&repo, &["config", "--unset", "aigit.fast.program"]);
+    assert_eq!(ask(), hit);
 
-    // Corrupt status.json reports an error without swallowing or spawning.
-    fs::write(&status_file, "{not valid json").unwrap();
-    let bad = lab.quiet(&repo, &["status"]);
-    assert_eq!(bad["plugins"][0]["ok"], false, "{bad}");
-    assert!(
-        !spawned.exists(),
-        "corrupt status.json must report error, not spawn"
-    );
-
-    // Removing plugin from `status` deletes status.json.
-    lab.quiet(&repo, &["plugin", "remove", "fast", "--status"]);
-    assert!(
-        !status_file.exists(),
-        "status.json must be removed when plugin is removed"
-    );
-
-    // Re-adding without status.json falls back to spawning the plugin process.
-    lab.quiet(&repo, &["plugin", "add", "fast", "--status"]);
-    let fallback = lab.quiet(&repo, &["status"]);
-    assert_eq!(fallback["plugins"][0]["ok"], true, "{fallback}");
-    assert_eq!(
-        fallback["plugins"][0]["alarms"][0]["message"], "from process",
-        "{fallback}"
-    );
-    assert!(
-        spawned.exists(),
-        "must spawn process when status.json is absent"
-    );
+    lab.plugin("fast", &format!("{script}\n# new program"));
+    miss();
+    assert_eq!(fs::read_to_string(spawned).unwrap().lines().count(), 5);
 }
 
 #[test]

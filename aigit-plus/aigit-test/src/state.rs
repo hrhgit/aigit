@@ -36,6 +36,7 @@ struct CachedRun {
     built_targets: Vec<String>,
 }
 const LOCK_FILE: &str = "worker.lock";
+const START_LOCK_FILE: &str = "worker.start.lock";
 /// Prune cached test outcomes older than 30 days.
 const CACHE_TTL_SECS: i64 = 30 * 86400;
 /// Prune `run_history` rows older than 90 days.
@@ -45,9 +46,7 @@ const HISTORY_TTL_SECS: i64 = 90 * 86400;
 /// and nonblocking claims so only a real worker can make a wakeup stand down.
 /// Never wait for `worker.lock` or run tests while holding this guard.
 fn lock_worker_start(state_dir: &Path) -> Result<FileLock> {
-    Ok(fsutil::lock_exclusive(
-        &state_dir.join("worker.start.lock"),
-    )?)
+    Ok(fsutil::lock_exclusive(&state_dir.join(START_LOCK_FILE))?)
 }
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
@@ -67,9 +66,21 @@ impl WorkerLock {
 
     /// Foreground runs wait for either kind of holder without blocking wakeups.
     pub fn acquire_blocking(state_dir: &Path) -> Result<Self> {
+        // Readers can probe an existing worker lock once the start lock exists.
+        // Release it before waiting on the worker.
+        if !state_dir.join(START_LOCK_FILE).try_exists()? {
+            drop(lock_worker_start(state_dir)?);
+        }
         Ok(Self {
             _lock: fsutil::lock_exclusive(&state_dir.join(LOCK_FILE))?,
         })
+    }
+}
+
+pub(crate) fn worker_idle_lock(state_dir: &Path) -> aigit_plugin_kit::snapshot::IdleLock {
+    aigit_plugin_kit::snapshot::IdleLock {
+        path: state_dir.join(LOCK_FILE),
+        probe_guard: Some(state_dir.join(START_LOCK_FILE)),
     }
 }
 

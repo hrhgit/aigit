@@ -167,6 +167,10 @@ pub(super) fn shown_name(name: &str, point: &str) -> String {
 }
 
 impl Program {
+    pub(crate) fn executable(&self) -> Option<&Path> {
+        self.path.as_deref().ok()
+    }
+
     pub(super) fn shown(&self, point: &str) -> String {
         shown_name(&self.name, point)
     }

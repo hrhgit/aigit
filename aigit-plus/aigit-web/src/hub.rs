@@ -1,15 +1,16 @@
 //! 服务的中间：记着看到第几个事件、现在的总览，把变化推给连着的页面。
 //!
 //! 一个线程负责拿数据：被事件监听线程（`aigit events --wait`）叫醒或到了 `aigit-web.refresh` 秒，
-//! 就按序号读新事件、一个个推出去，再重新整理总览，变了就推。页面用 SSE 连着：事件带 `id`（aigit
+//! 就按序号读新事件，再重新整理总览。页面连着时，每秒还检查插件快照。页面用 SSE 连着：事件带 `id`（aigit
 //! 的事件序号），断线重连时浏览器带上最后一个，服务从中心补上中间的事件，不丢不重；
 //! 服务重启过也一样，因为事件存在中心里，不在服务里。
 
-use crate::fetch::{Cache, Source, aigit_json};
+use crate::fetch::{Cache, PluginState, Source, aigit_json};
 use crate::view;
 use crate::work;
 use aigit_web_kit::sse::{KEEPALIVE, peer_closed, start, write_work};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -20,6 +21,13 @@ use std::time::{Duration, Instant};
 const PAGE: usize = 1000;
 /// 被叫醒后再等一会儿，把一阵连着来的事件合成一次。
 const SETTLE: Duration = Duration::from_millis(150);
+const SNAPSHOT_POLL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refresh {
+    Full,
+    Snapshots,
+}
 
 /// 推给页面的一条。
 #[derive(Clone)]
@@ -177,25 +185,34 @@ impl Hub {
 
     /// 拿数据的线程：一直跑到被叫停。
     pub fn run(self: &Arc<Self>, mut cache: Cache) {
-        while self.wait_for_round() {
-            self.round(&mut cache);
-            self.finish_round();
+        while let Some(refresh) = self.wait_for_round() {
+            match refresh {
+                Refresh::Full => self.round(&mut cache, None),
+                Refresh::Snapshots => {
+                    if let Some(plugins) = self.source.poll_plugins(&mut cache) {
+                        self.round(&mut cache, Some(plugins));
+                    }
+                }
+            }
+            self.finish_round(refresh);
         }
     }
 
-    fn finish_round(&self) {
+    fn finish_round(&self, refresh: Refresh) {
         let mut inner = self.lock();
-        inner.refreshed_at = Instant::now();
+        if refresh == Refresh::Full {
+            inner.refreshed_at = Instant::now();
+        }
         inner.refreshing = false;
     }
 
-    /// 等到该刷一轮时清掉标记并返回 `true`；服务被叫停时返回 `false`。
-    fn wait_for_round(&self) -> bool {
+    /// 等到该刷新时返回要做的事，服务被叫停时返回 None。
+    fn wait_for_round(&self) -> Option<Refresh> {
         let immediate = {
             let mut inner = self.lock();
             loop {
                 if inner.stopped {
-                    return false;
+                    return None;
                 }
                 if inner.demand {
                     break true;
@@ -206,13 +223,24 @@ impl Hub {
                 if inner.clients.is_empty() {
                     inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
                 } else if let Some(d) = self.refresh {
+                    let remaining = d.saturating_sub(inner.refreshed_at.elapsed());
+                    if remaining.is_zero() {
+                        break true;
+                    }
                     let (guard, timeout) = self
                         .wake
-                        .wait_timeout(inner, d)
+                        .wait_timeout(inner, remaining.min(SNAPSHOT_POLL))
                         .unwrap_or_else(|e| e.into_inner());
                     inner = guard;
-                    if timeout.timed_out() && !inner.clients.is_empty() && !inner.stopped {
-                        break true;
+                    if timeout.timed_out()
+                        && inner.refreshed_at.elapsed() < d
+                        && !inner.clients.is_empty()
+                        && !inner.stopped
+                        && !inner.demand
+                        && !inner.dirty
+                    {
+                        inner.refreshing = true;
+                        return Some(Refresh::Snapshots);
                     }
                 } else {
                     inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -234,21 +262,21 @@ impl Hub {
                 inner = guard;
             }
             if inner.stopped {
-                return false;
+                return None;
             }
         }
         let mut inner = self.lock();
         if inner.stopped {
-            return false;
+            return None;
         }
         inner.dirty = false;
         inner.demand = false;
         inner.refreshing = true;
-        true
+        Some(Refresh::Full)
     }
 
     /// 读新事件、推出去，再重新整理总览。
-    fn round(&self, cache: &mut Cache) {
+    fn round(&self, cache: &mut Cache, plugins: Option<BTreeMap<String, PluginState>>) {
         let from = self.lock().seq;
         let (events, error) = read_events(&self.source, from, None);
         let mut seq = from;
@@ -264,7 +292,7 @@ impl Hub {
         if error.is_some() {
             cache.clear_shows();
         }
-        let raw = self.source.fetch(cache);
+        let raw = self.source.fetch(cache, plugins);
         let now = crate::now();
         let mut state = view::build(&raw, now);
         state["seq"] = json!(seq);

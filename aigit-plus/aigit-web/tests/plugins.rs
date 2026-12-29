@@ -1,5 +1,7 @@
 //! 跨插件联调：用真的 `aigit-test` 和 `aigit-crosscheck` 验证 `aigit-web` 的 JSON 契约。
 
+mod snapshot;
+
 use crate::common::{Lab, get_json};
 use serde_json::{Value, json};
 

@@ -12,8 +12,6 @@ use aigit_core::{Git, platform};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 /// Everyone named, at every point, and how each stands.
@@ -194,7 +192,7 @@ pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) 
 
 /// Remove plugin `name` from the chosen points (every one if none is
 /// given). Also removes `aigit.<name>.events` when removing `on-event`,
-/// removes `.git/aigit/<name>/status.json` when removing `status`, and forgets
+/// and forgets
 /// `aigit.<name>.registered` once off every point.
 pub(crate) fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     exec::check_plain("插件名", name)?;
@@ -249,20 +247,6 @@ pub(crate) fn remove(common: &Path, name: &str, points: Points) -> Result<Value>
     }
     if removing_on_event && off_on_event {
         events::cleanup_removed_scratch(&common.join("aigit"), name);
-    }
-    let removing_status = list.iter().any(|(p, _)| *p == plugin_status::POINT);
-    if removing_status
-        && !git
-            .config_all(plugin_status::KEY)?
-            .iter()
-            .any(|v| v == name)
-    {
-        let file = plugin_status::status_file(&common.join("aigit"), name);
-        match fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
     }
     let points_list: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     Ok(json!({

@@ -106,6 +106,7 @@ pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
     let inputs = snapshot::Inputs {
         refs: &[MAIN_REF, notes::NOTES_REF],
         files: vec![state::path(repo)],
+        locks: vec![],
     };
     snapshot::answer(repo, &repo.state_dir, inputs, || {
         Ok(snapshot::Answer {

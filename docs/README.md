@@ -51,7 +51,7 @@
 | `pre-land.md` | 落地前被问：`pre-land` |
 | `on-event.md` | 有事件时被告诉：`on-event`，订阅与投递规则 |
 | [packages.md](plugins/packages.md) | `aigit plugins` 管理本机独立发行包 |
-| `status.md` | 写给 `status` 看的话、看插件的情况 |
+| `status.md` | 插件状态快照公开格式、写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `kernel-interface/` | 内核接口清单：总表与配置在 `README.md`，读请求、写请求、事件、错码各一篇 |

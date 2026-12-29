@@ -89,6 +89,11 @@ pub fn hostname() -> Option<String> {
         .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
 }
 
+/// Whether the platform requires and the file has executable permission bits.
+pub(crate) fn can_execute(meta: &std::fs::Metadata) -> bool {
+    imp::can_execute(meta)
+}
+
 /// 在单个绝对目录 `dir` 里找名为 `name` 的可执行文件（Unix 检查可执行位，Windows 按 `PATHEXT` 与无扩展名脚本查找）。
 pub fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || !dir.is_absolute() {

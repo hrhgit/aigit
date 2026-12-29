@@ -1,6 +1,8 @@
 //! 拿数据：只经 aigit、各插件的命令和 JSON，加上读主干的 git 命令。不整理，整理在 `view`。
 
-use aigit_plugin_kit::aigit::PluginLocator;
+mod plugins;
+
+use self::plugins::PluginCache;
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -23,7 +25,7 @@ const MAX_CULPRITS: usize = 256;
 const MAX_SIDE_PER_STEP: usize = 256;
 
 /// 一个插件问到的情况。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PluginState {
     /// 没装：PATH 上没有程序，或者它自己说没装（`installed: false`）。
     Missing,
@@ -71,6 +73,7 @@ pub struct Cache {
     shows: HashMap<String, (String, Value, Instant)>,
     files: HashMap<String, (Vec<String>, usize)>,
     culprits: HashMap<String, Value>,
+    plugins: PluginCache,
     /// 上一次推送给页面的总览（去掉了 `time`），避免每次重解析 JSON。
     pub(crate) comparable: Option<Value>,
     pub(crate) work: crate::work::Cache,
@@ -109,7 +112,7 @@ impl Source {
     }
 
     /// 拿一遍。各条命令的错误留在各自的位置上，不让一条坏了全都没有。
-    pub fn fetch(&self, cache: &mut Cache) -> Raw {
+    pub fn fetch(&self, cache: &mut Cache, plugins: Option<BTreeMap<String, PluginState>>) -> Raw {
         if cache.machine.is_none()
             && let Ok(ran) = run_aigit(
                 &self.cwd,
@@ -127,7 +130,12 @@ impl Source {
             ..Raw::default()
         };
         let plugins = std::thread::scope(|s| {
-            let plugins = s.spawn(|| self.plugins());
+            let plugins = s.spawn(|| {
+                plugins.unwrap_or_else(|| {
+                    self.refresh_plugins(&mut cache.plugins, true);
+                    cache.plugins.states()
+                })
+            });
             raw.changes = Some(self.json(&["ls"]));
             raw.dirs = Some(self.json(&["dirs"]));
             raw.queue = Some(self.json(&["queue", "ls"]));
@@ -341,50 +349,11 @@ impl Source {
             .map(|(v, _)| v))
     }
 
-    /// 只问登记了 status 的插件和已知支持 status 的程序。落地检查和事件处理可以只读标准输入。
-    fn plugins(&self) -> BTreeMap<String, PluginState> {
-        let mut names: BTreeSet<String> = KNOWN_PLUGINS.iter().map(|s| s.to_string()).collect();
-        if let Ok(listed) = self.json(&["plugin", "ls"]) {
-            for p in listed["plugins"].as_array().into_iter().flatten() {
-                if p["point"] == "status"
-                    && let Some(name) = p["name"].as_str().filter(|n| !n.is_empty())
-                {
-                    names.insert(name.to_string());
-                }
-            }
-        }
-        names.remove(crate::NAME);
-        let locator = &PluginLocator::load(&self.git);
-        std::thread::scope(|s| {
-            let asked: Vec<_> = names
-                .into_iter()
-                .map(|name| s.spawn(move || (name.clone(), self.plugin(&name, locator))))
-                .collect();
-            asked.into_iter().filter_map(|h| h.join().ok()).collect()
-        })
+    /// 检查插件快照。回答有变化时才重新整理总览。
+    pub fn poll_plugins(&self, cache: &mut Cache) -> Option<BTreeMap<String, PluginState>> {
+        self.refresh_plugins(&mut cache.plugins, false)
+            .then(|| cache.plugins.states())
     }
-
-    fn plugin(&self, name: &str, locator: &PluginLocator) -> PluginState {
-        if locator.find(name).is_none() {
-            return PluginState::Missing;
-        }
-        let status = match name {
-            "agent" => self.json(&["agent", "status", "--summary"]),
-            "card" => self.json(&["card", "status", "--all-machines"]),
-            _ => self.json(&[name, "status"]),
-        };
-        match status {
-            Ok(v) if v["installed"] == false && !plugin_has_live_state(&v) => PluginState::Missing,
-            Ok(v) => PluginState::Ok(v),
-            Err(e) => PluginState::Failed(e),
-        }
-    }
-}
-
-/// 插件虽然回报 `installed: false`，只要它有活跃警报或留存话，就不按 Missing 丢弃。
-fn plugin_has_live_state(v: &Value) -> bool {
-    let non_empty = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
-    non_empty("alarms") || non_empty("held")
 }
 
 const LANDING_FORMAT: &str = "--format=%H%x1f%P%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Machine,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Agent,valueonly,separator=%x1d)%x1f%N%x1e";
@@ -508,22 +477,5 @@ mod tests {
         prune_culprits(&mut cache, &active);
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key("00000001"));
-    }
-
-    #[test]
-    fn installed_false_with_live_alarms_or_held_is_not_treated_as_missing() {
-        assert!(!plugin_has_live_state(&json!({
-            "ok": true, "installed": false, "alarms": [], "held": []
-        })));
-        assert!(plugin_has_live_state(&json!({
-            "ok": true, "installed": false,
-            "alarms": [{"kind": "failing", "text": "x", "since": 1}],
-            "held": []
-        })));
-        assert!(plugin_has_live_state(&json!({
-            "ok": true, "installed": false,
-            "alarms": [],
-            "held": [{"key": "k", "dir": "/w", "reason": "no_agent", "since": 1}]
-        })));
     }
 }

@@ -86,6 +86,7 @@
 - 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里字段未变、本地目录列表未变化、未超过 60 秒且无新事件提到它（且读事件未出错）时用上次的，不重跑。补查旧落地的缓存也有上限（256 条）。
 - Agent 的忙闲、待办和警报取自它公开的 `aigit agent status --summary --json`。网页的文件列表来自已记版本。其他插件的 `status` 查询沿用 `aigit status` 的调用约定。
 - 网页并行查询登记在 `aigit.status` 的插件（网页自身除外），也会查 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`。其他插件要在网页显示状态，需用 `aigit plugin add <名字> --status` 登记。只登记落地检查或事件处理的程序可以只从标准输入读请求。网页经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.pluginPath`、`PATH` 找程序。找不到或插件说 `installed: false` 且没有警报和留存话，算没装。查询失败报在 `errors` 里。一条命令最多等 10 秒。
+- 页面连接时每秒核对插件状态快照，只重问依据变化的插件。常规总览和没有快照的插件沿用 `aigit-web.refresh`。设成 `0` 时只由事件和请求触发刷新。没有页面连接时暂停定时核对。快照格式见 [插件状态](../plugins/status.md)。
 - 页面用 SSE 连着 `GET /api/stream`（同时最多 128 个连接，满时回 503）。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
 
 ### 接口

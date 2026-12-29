@@ -6,14 +6,14 @@
 //! --json`, at most `aigit.pluginStatusTimeout` each (default 10s). A
 //! program not found, that cannot start, runs too long, fails, or says no
 //! JSON object, is said with `ok: false` and why, never skipped.
+
+mod snapshot;
 use crate::center::Center;
 use crate::plugin::exec;
 use aigit_core::error::Result;
 use aigit_core::platform::LockContext;
 use serde_json::{Value, json};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 pub const POINT: &str = "status";
@@ -23,14 +23,6 @@ pub const KEY: &str = "aigit.status";
 pub use exec::IN_PLUGIN_STATUS;
 pub const TIMEOUT_KEY: &str = "aigit.pluginStatusTimeout";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
-
-/// Path where plugin `name` may atomically publish its status JSON so
-/// `aigit status` can read it without spawning a process:
-/// `<git-common-dir>/aigit/<name>/status.json` (matching every plugin's
-/// existing `<data_dir>/<name>/` layout).
-pub fn status_file(data_dir: &Path, name: &str) -> PathBuf {
-    data_dir.join(name).join("status.json")
-}
 
 pub fn in_plugin_status() -> bool {
     std::env::var_os(IN_PLUGIN_STATUS).is_some()
@@ -58,12 +50,6 @@ fn programs(center: &Center) -> Result<Vec<exec::Program>> {
     exec::programs(center, POINT, KEY)
 }
 
-fn has_status_file(data_dir: &Path, program: &exec::Program) -> bool {
-    !program.name.is_empty()
-        && exec::plain(&program.name)
-        && status_file(data_dir, &program.name).exists()
-}
-
 /// Ask every program at the point `status` how it stands, all at once.
 pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
     let programs = programs(center)?;
@@ -72,8 +58,18 @@ pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
     }
     let limit = center.git.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
     let pid = std::process::id();
-    let needs_spawn = programs.iter().any(|p| !has_status_file(&center.dir, p));
-    if needs_spawn {
+    let answers: Vec<_> = programs
+        .iter()
+        .map(|program| {
+            if !exec::plain(&program.name) {
+                return None;
+            }
+            let dir = center.dir.join(&program.name);
+            snapshot::read(&center.git, &dir, program.executable()?)
+                .map(|answer| parse_answer(&program.name, answer))
+        })
+        .collect();
+    if answers.iter().any(Option::is_none) {
         center.done();
         // What an `aigit status` killed while it asked left behind: none runs
         // anywhere near this long.
@@ -86,7 +82,11 @@ pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
 
     let at = &exec::Places::of(center);
     if programs.len() == 1 {
-        let one = query_one(&programs[0], 0, cwd, at, limit, pid);
+        let one = answers
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap_or_else(|| query_one(&programs[0], 0, cwd, at, limit, pid));
         return Ok(Value::Array(vec![one]));
     }
 
@@ -94,22 +94,29 @@ pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = programs
             .iter()
+            .zip(answers)
             .enumerate()
-            .map(|(idx, program)| {
+            .map(|(idx, (program, answer))| {
                 let lock_ctx = &lock_ctx;
-                scope.spawn(move || {
-                    let _locks = lock_ctx.enter();
-                    query_one(program, idx, cwd, at, limit, pid)
-                })
+                answer.map_or_else(
+                    || {
+                        Err(scope.spawn(move || {
+                            let _locks = lock_ctx.enter();
+                            query_one(program, idx, cwd, at, limit, pid)
+                        }))
+                    },
+                    Ok,
+                )
             })
             .collect();
         handles
             .into_iter()
             .zip(programs.iter())
-            .map(|(handle, program)| {
-                handle.join().unwrap_or_else(|_| {
+            .map(|(answer, program)| match answer {
+                Ok(value) => value,
+                Err(handle) => handle.join().unwrap_or_else(|_| {
                     fail_entry(&program.name, "查询插件状态时内部线程异常退出".into())
-                })
+                }),
             })
             .collect()
     });
@@ -125,14 +132,6 @@ fn query_one(
     pid: u32,
 ) -> Value {
     let name = program.name.as_str();
-    if !name.is_empty() && exec::plain(name) {
-        let path = status_file(&at.data_dir, name);
-        match fs::read_to_string(&path) {
-            Ok(text) => return parse_json(name, &text),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return fail_entry(name, format!("读不出 {}：{e}", path.display())),
-        }
-    }
     let mut cmd = match program.command(POINT, exec::Called::Status, at) {
         Ok(cmd) => cmd,
         Err(why) => return fail_entry(name, why.message),
@@ -192,6 +191,10 @@ fn parse_json(name: &str, raw: &str) -> Value {
         }
         Err(e) => return fail_entry(name, format!("输出不是合法的 JSON：{e}")),
     };
+    parse_answer(name, val)
+}
+
+fn parse_answer(name: &str, val: Value) -> Value {
     if val["ok"] == Value::Bool(false) {
         let why = val["message"]
             .as_str()

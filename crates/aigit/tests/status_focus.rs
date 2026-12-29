@@ -3,14 +3,11 @@
 
 use crate::common::Lab;
 use serde_json::{Value, json};
-use std::fs;
 
 fn report(lab: &Lab, name: &str, data: Value) {
-    lab.plugin(name, "exit 1");
+    let json = data.to_string().replace('\'', "'\\''");
+    lab.plugin(name, &format!("printf '%s\\n' '{json}'"));
     lab.ok(&lab.repo(), &["plugin", "add", name, "--status"]);
-    let folder = lab.data().join(name);
-    fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("status.json"), data.to_string()).unwrap();
 }
 
 #[test]

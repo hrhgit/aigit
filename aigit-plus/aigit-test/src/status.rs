@@ -16,7 +16,7 @@ use crate::git::Repo;
 use crate::notify::{GONE_TELL_PREFIX, failure_key};
 use crate::state::{
     BlockRecord, FailureRow, HeldTellRow, RunningInfo, StateDb, TellRow, derive_block_summary,
-    is_worker_locked,
+    is_worker_locked, worker_idle_lock,
 };
 use aigit_plugin_kit::{git::MAIN_REF, snapshot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,9 +32,6 @@ pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
             value: serde_json::to_value(report)?,
         })
     };
-    if is_worker_locked(&repo.state_dir)? {
-        return Ok(compute()?.value);
-    }
     let files = [
         "state.db",
         "state.db-wal",
@@ -46,6 +43,7 @@ pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
     let inputs = snapshot::Inputs {
         refs: &[MAIN_REF],
         files: files.map(|f| repo.state_dir.join(f)).to_vec(),
+        locks: vec![worker_idle_lock(&repo.state_dir)],
     };
     snapshot::answer(repo, &repo.state_dir, inputs, compute)
 }

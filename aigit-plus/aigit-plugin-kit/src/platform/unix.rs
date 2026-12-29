@@ -44,8 +44,11 @@ pub fn on_path_in(name: &str, path_var: &OsStr) -> Option<PathBuf> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && can_execute(&meta))
+}
+
+pub(super) fn can_execute(meta: &Metadata) -> bool {
+    (meta.permissions().mode() & 0o111) != 0
 }
 
 pub fn fallback_home() -> Option<PathBuf> {

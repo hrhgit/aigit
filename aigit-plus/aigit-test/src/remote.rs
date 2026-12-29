@@ -82,10 +82,10 @@ impl Job {
             short_id(&self.on),
             short_id(&self.commit)
         );
-        if let Some(result) = &self.result {
-            if let Some(message) = result["message"].as_str().or(result["notice"].as_str()) {
-                line.push_str(&format!("，{message}"));
-            }
+        if let Some(result) = &self.result
+            && let Some(message) = result["message"].as_str().or(result["notice"].as_str())
+        {
+            line.push_str(&format!("，{message}"));
         }
         line
     }
