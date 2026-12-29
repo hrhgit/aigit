@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 ruihuas-MacBook-Air.local 1e7e6abe
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local 1e7e6abe
 **影响：** 内容跟着卡写入多机共享记录，还会放进下一任执行者的提示。连续交接会增加同步、存储和启动开销。
 
 **已知原因：** Transfer.context 是已编码的 JSON 字符串。每一轮把上一轮字符串写进 previous 再编码整份内容，双引号和反斜杠被重复转义。
+
+**修复：** 取消 `Transfer.context` 嵌套编码字符串，改为结构化列表 `Transfer.history: Vec<Record>`，每次换机追加一项，记录大小按换机次数线性增长。

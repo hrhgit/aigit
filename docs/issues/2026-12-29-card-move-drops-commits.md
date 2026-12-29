@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 claude-code-dev f9ca87a2
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 claude-code-dev f9ca87a2
 **影响：** 接手机缺了一部分工作却照常往下做。原目录还留着那次提交，可以手工取回。
 
 **已知原因：** handoff::patch 只算工作目录相对 HEAD 的差异，HEAD 相对主干的部分没有带，也没有和已记版本核对。和 card-move-skips-edit 同出一处：交接用文字补丁，没有用 aigit 已记的版本。
+
+**修复：** 交接前在执行目录运行 `aigit publish` 记成完整版本（包含已提交未落地、未提交和新增文件），交接内容只传基线与版本提交号，由草稿同步传到接手机合并核对。

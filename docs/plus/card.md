@@ -144,7 +144,7 @@ aigit card install / uninstall / status [--all-machines]
 
 **指定别的机器时**，发卡和执行两端沿用同一个卡号，各写自己这边的记录。列表只显示一张，详情会带上实际会话、目录、改动、落地提交和执行机器。接单确认看 `confirmed`，实际程序运行情况看 `running`，未上报时为 `null`。跨机器的往返靠定时同步。
 
-`card say` 按卡找到当前会话，跨机用 `message send`，返回的 `delivery` 可用于查收件结果。第三台机器也能用 `stop` 和 `continue`，操作会交给当前执行者，卡上 `operations` 给出请求编号、是否待处理和对方的答复。换机接手见[派工](dispatch.md)。
+`card say` 按卡找到当前会话，跨机用 `message send`，返回的 `delivery` 可用于查收件结果。第三台机器也能用 `stop` 和 `continue`，操作会交给当前执行者，卡上 `operations` 给出请求编号、是否待处理和对方的答复。换机接手依赖草稿同步传递已记版本，交接记录以结构化列表保存并在接手后从原机器快照移除，详见[派工](dispatch.md)。
 
 ## 登记
 

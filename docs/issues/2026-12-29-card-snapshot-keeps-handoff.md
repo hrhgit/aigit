@@ -13,3 +13,5 @@ seen: 2026-12-29 claude-code-dev f9ca87a2
 **影响：** 派工卡没有 14 天期限，每次刷新都带上全部旧补丁，同步和存储只增不减。
 
 **已知原因：** assign::start 只清接手机那份补丁，原机器的 handoff 没人清。relay::queue 只替换旧的读取请求，stop、continue、move 的请求一直留着，后一点只读了代码。
+
+**进展：** 交接部分已修复：交接不再携带补丁，只传基线、版本提交号与结构化记录，且接手完成后原机器在 `assign::follow` 中清除 `handoff`，刷新后快照不再携带交接内容并变小。`relay.requests` 里 `stop`/`continue`/`move` 请求不清理的部分归下一张任务卡处理，因此本问题保持 open。

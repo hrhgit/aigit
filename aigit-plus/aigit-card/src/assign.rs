@@ -50,14 +50,14 @@ fn listeners(git: &Git) -> Result<Vec<String>> {
 
 /// 该有 agent 在本机做的卡：要等的都做完了的，和已经开工还没收场的。后一种在跑不在跑这里不知道，
 /// 由派工插件核对，中断了就接着做。
-fn ready(cards: &Cards) -> Vec<&str> {
-    cards
-        .items
-        .iter()
-        .filter(|c| c.here())
-        .filter(|c| c.active() || cards.ready(c))
-        .map(|c| c.id.as_str())
-        .collect()
+fn ready<'a>(git: &Git, cards: &'a Cards) -> Result<Vec<&'a str>> {
+    let mut ids = Vec::new();
+    for card in cards.items.iter().filter(|c| c.here()) {
+        if card.active() || (cards.ready(card) && crate::handoff::objects_ready(git, card)?) {
+            ids.push(card.id.as_str());
+        }
+    }
+    Ok(ids)
 }
 
 /// 给宿主的消息开新卡，给已派出会话的消息沿用原目录和会话。
@@ -135,7 +135,7 @@ pub fn notify(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Resu
 }
 
 fn notify_ready(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Result<Vec<Value>> {
-    let ids = ready(cards);
+    let ids = ready(git, cards)?;
     let stopped = cards
         .items
         .iter()
@@ -281,37 +281,52 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
     Ok(())
 }
 
-fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
+pub fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
     for i in 0..cards.items.len() {
         let card = &cards.items[i];
-        if card.machine.is_some() || card.plan.on.is_none() || card.closed() {
+        if card.machine.is_some() || card.plan.on.is_none() {
+            continue;
+        }
+        if card.closed() {
+            if card.handoff.is_some() {
+                cards.items[i].handoff = None;
+                cards.items[i].save(root)?;
+            }
             continue;
         }
         let there = cards.worker(card);
         if std::ptr::eq(card, there) {
             continue;
         };
+        let taken_over =
+            there.generation > card.generation || !there.waiting() || !there.dir.is_empty();
+        let clear_handoff = card.handoff.is_some() && taken_over;
         // 那边还没看到这边最后说的，它的状态是旧的。那边自己叫停或叫继续的，这边跟上。
         let newer = there.ordered_at() > card.ordered_at();
-        if !there.closed()
+        let state_unchanged = !there.closed()
             && (there.ordered_at() < card.ordered_at()
-                || !newer && there.state == card.state && there.result == card.result)
-        {
+                || !newer && there.state == card.state && there.result == card.result);
+        if state_unchanged && !clear_handoff {
             continue;
         }
         let order = there.order.clone();
         let (state, start, end) = (there.state, there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
         let card = &mut cards.items[i];
-        card.order = order;
-        card.state = state;
-        card.start = start;
-        card.end = end;
-        card.result = result;
-        card.lessons = lessons;
-        card.mark_report();
-        // 这边叫停的，那边照办了不用再说一遍。
-        card.report_pending &= newer || card.closed();
+        if clear_handoff {
+            card.handoff = None;
+        }
+        if !state_unchanged {
+            card.order = order;
+            card.state = state;
+            card.start = start;
+            card.end = end;
+            card.result = result;
+            card.lessons = lessons;
+            card.mark_report();
+            // 这边叫停的，那边照办了不用再说一遍。
+            card.report_pending &= newer || card.closed();
+        }
         card.save(root)?;
     }
     Ok(())
@@ -413,10 +428,7 @@ pub fn recent(work: &Path, history: &History, card: &Card, last: usize) -> Resul
 /// 派工插件认领一张排着的卡。只有一个能成，别的得到 `not_queued`。
 pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Result<()> {
     let dir = fs::canonicalize(dir)?;
-    crate::handoff::restore(card, &dir)?;
-    if let Some(transfer) = &mut card.handoff {
-        transfer.patch.clear();
-    }
+    crate::handoff::restore(git, card, &dir)?;
     let dir = aigit_plugin_kit::platform::normalize_windows_verbatim(&dir.to_string_lossy());
     if card.dir.is_empty() || card.message.is_some() && card.log.is_none() {
         card.dir = dir;

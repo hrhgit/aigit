@@ -36,6 +36,7 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             let mut cards = Cards::load(root)?;
             load(root, &mut cards)?;
             cards.finish_manual(root, work)?;
+            assign::follow(root, &mut cards)?;
             cards.settle(root)?;
             let history = History::read(work);
             history.collect(git, work, &mut cards)?;
@@ -96,9 +97,6 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
         .into_iter()
         .map(|card| {
             let mut row = history.detail(card);
-            if let Some(transfer) = &card.handoff {
-                row["handoff"] = json!(transfer);
-            }
             if card.here() && !card.closed() {
                 row["running"] = json!(
                     fsutil::probe_lock_busy(

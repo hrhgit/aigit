@@ -133,7 +133,7 @@ pub fn receive(
             else {
                 continue;
             };
-            let result = match apply(git, work, root, card, history, request) {
+            let result = match apply(git, work, root, card, history, me, request) {
                 Ok(value) => value,
                 Err(e) if e.is_code("running") => continue,
                 Err(e) => json!({"ok":false,"error":e.code,"message":e.message}),
@@ -154,6 +154,7 @@ fn apply(
     root: &Path,
     card: &mut Card,
     history: &History,
+    me: &str,
     request: &Request,
 ) -> Result<Value> {
     if card.generation != request.generation || card.plan.on.is_some() {
@@ -185,9 +186,11 @@ fn apply(
             card.resume(say.clone());
         }
         Operation::Move { on } => {
-            if card.active() {
+            handoff::require_drafts(work, me, on)?;
+            if card.active() && handoff::running(git, card)? {
                 card.pause(Pause::Stopped, card.result.clone());
                 card.save(root)?;
+                return err("running", "请等原执行者停下再交接");
             }
             handoff::pass(git, history, card, on.clone())?;
         }

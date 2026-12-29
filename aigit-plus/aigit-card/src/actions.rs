@@ -228,16 +228,16 @@ pub fn prepare_move(root: &Path, work: &Path, id: &str, on: &mut String) -> Resu
         .unwrap_or_default()
         .to_owned();
     *on = target::machine(work, plan.on.as_deref().unwrap())?.unwrap_or_else(|| me.clone());
-    if worker
+    let from = worker
         .plan
         .on
         .as_ref()
         .or(worker.machine.as_ref())
-        .unwrap_or(&me)
-        == on
-    {
+        .unwrap_or(&me);
+    if from == on {
         return err("same_machine", "已经在这台机器上");
     }
+    handoff::require_drafts(work, from, on)?;
     if worker.here() && worker.active() {
         center::command_json(work, &["card", "stop", id])?;
     }

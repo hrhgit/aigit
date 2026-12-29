@@ -39,11 +39,10 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
             card = show(cwd, id)?;
             continue;
         }
-        if error
-            .as_ref()
-            .is_some_and(|e| e.is_code("busy") || e.is_code("stopped"))
-        {
-            // 另一张卡正在用原目录，保留就绪状态，等它收场或下次定时核对。叫停的也留着，等人叫继续。
+        if error.as_ref().is_some_and(|e| {
+            e.is_code("busy") || e.is_code("stopped") || e.is_code("handoff_waiting")
+        }) {
+            // 另一张卡正在用原目录、交接版本尚未同步到本机，或被叫停时保留原状等待。
             return Ok(());
         }
         let order = card["order"]["at"].as_i64().unwrap_or(0).to_string();
@@ -473,9 +472,13 @@ fn prompt(card: &Value, goal: Option<&str>) -> String {
             text.push_str(&format!("{title}：\n- {}\n", items.join("\n- ")));
         }
     }
-    if let Some(context) = card["handoff"]["context"].as_str() {
+    if let Some(history) = card["handoff"]["history"]
+        .as_array()
+        .filter(|h| !h.is_empty())
+    {
         text.push_str(&format!(
-            "上一台机器交接的工作记录（改动已接入当前目录）\n{context}\n"
+            "上一台机器交接的工作记录（改动已接入当前目录）\n{}\n",
+            serde_json::to_string(history).unwrap_or_default()
         ));
     }
     if let Some(say) = card["order"]["say"].as_str() {

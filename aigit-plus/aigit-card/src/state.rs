@@ -68,10 +68,6 @@ impl Card {
 
     pub fn public(&self) -> Value {
         let mut value = json!(self);
-        // 补丁只交给执行机器，状态和详情保留接手所需的上下文。
-        if let Some(transfer) = value["handoff"].as_object_mut() {
-            transfer.remove("patch");
-        }
         if !self.paused() && !self.closed() {
             value["reason"] = Value::Null;
         }
