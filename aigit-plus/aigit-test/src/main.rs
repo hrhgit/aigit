@@ -118,6 +118,10 @@ enum Cmd {
     Fast,
     #[command(name = "_repair", hide = true)]
     Repair,
+    /// 交接一个来源的修复，读取版本化 JSON 请求
+    RepairOpen,
+    /// 结束已交接的修复，读取版本化 JSON 请求
+    RepairClose,
     /// 核对自动修复的原失败是否仍在主干
     RepairCheck {
         id: String,
@@ -182,6 +186,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Cmd::Repair => {
             aigit_test::repair::run(&discover()?)?;
             return Ok(0);
+        }
+        Cmd::RepairOpen | Cmd::RepairClose => {
+            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let repo = discover()?;
+            let reply = if matches!(cli.cmd, Cmd::RepairOpen) {
+                aigit_test::repair::open(&repo, request)?
+            } else {
+                aigit_test::repair::close(&repo, request)?
+            };
+            (reply.to_string(), reply.to_string(), 0)
         }
         Cmd::RepairCheck {
             id,

@@ -11,12 +11,16 @@ pub const BAD: &str = "value=broken\n\napi=new\n\nbeta=initial\n";
 pub const FIXED: &str = "value=fixed\n\napi=new\n\nbeta=initial\n";
 pub const AFTER_B: &str = "value=broken\n\napi=new\n\nbeta=landed\n";
 
-fn plugin(name: &str) -> &'static Path {
+pub fn plugin(name: &str) -> &'static Path {
     static TEST: OnceLock<PathBuf> = OnceLock::new();
     static DAEMON: OnceLock<PathBuf> = OnceLock::new();
+    static CARD: OnceLock<PathBuf> = OnceLock::new();
+    static DISPATCH: OnceLock<PathBuf> = OnceLock::new();
     let bin = match name {
         "aigit-test" => &TEST,
         "aigit-daemon" => &DAEMON,
+        "aigit-card" => &CARD,
+        "aigit-dispatch" => &DISPATCH,
         _ => panic!("unknown plugin {name}"),
     };
     bin.get_or_init(|| build_bin(Path::new(PARK), name, name))
@@ -39,6 +43,7 @@ impl Lab {
         lab.add_extra_lock(lab.data_dir().join("park/worker.lock"));
         lab.add_extra_lock(lab.data_dir().join("test/worker.lock"));
         lab.add_extra_lock(lab.data_dir().join("test/fast/worker.lock"));
+        lab.add_extra_lock(lab.data_dir().join("test/repair/worker.lock"));
         let repo = &lab.repo;
         lab.write(repo, "api.txt", OLD);
         lab.write(repo, "caller.txt", "call=none\n");

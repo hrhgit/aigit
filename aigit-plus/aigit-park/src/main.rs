@@ -1,7 +1,9 @@
 //! Local compile-failure parking. The center only sees ordinary advance requests.
 
 mod checks;
+mod handoff;
 mod history;
+mod join;
 mod restore;
 mod state;
 mod stop;
@@ -49,6 +51,8 @@ enum Command {
     Check,
     /// 放弃放回，释放占位
     Drop { id: String },
+    /// 在当前工作目录接手停下的内容
+    Join { id: String },
     #[command(name = "_tick", hide = true)]
     DaemonTick,
     #[command(hide = true)]
@@ -114,6 +118,7 @@ fn run(cli: &Cli) -> Result<Value> {
             Ok(answer)
         }
         Command::Drop { id } => drop_park(&git, &store, &client, id),
+        Command::Join { id } => join::run(&git, &store, &client, &cli.global.start()?, id),
         Command::OnEvent => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
@@ -281,6 +286,13 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
                         work::occupy(store, id, &mut journal)?;
                         match advance(git, client, &stop)? {
                             Advance::Landed => {
+                                if let Some(main) = git.main_commit()?
+                                    && let Some(park) =
+                                        store.history(git, &main, true)?.parks.get(id)
+                                    && let Err(error) = handoff::open(git, park, &journal)
+                                {
+                                    eprintln!("aigit-park：修复交接 {id}：{error}");
+                                }
                                 store.forget("decision.json")?;
                                 return Ok(json!({"ok":true,"stopped":id,"retries":retries}));
                             }
@@ -310,7 +322,7 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
         match decision {
             stop::Decision::Ready(plan) => match stop::apply(&probes, client, store, main, &plan) {
                 Ok(Advance::Landed) => {
-                    report["stopped"] = json!(plan.id);
+                    report["stopped"] = json!(plan.park.id);
                     store.forget("decision.json")?;
                 }
                 Ok(Advance::Moved) => continue,
@@ -416,6 +428,9 @@ fn render(answer: &Value) -> String {
     }
     if let Some(id) = answer["dropped"].as_str() {
         return format!("已放开 {id} 的占位");
+    }
+    if let Some(id) = answer["joined"].as_str() {
+        return format!("已接手停放 {id}，修好后记下版本即可");
     }
     String::new()
 }

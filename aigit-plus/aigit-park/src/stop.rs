@@ -1,16 +1,14 @@
-use crate::checks::{Check, Facts, Probes};
-use crate::history::{self, History, Landing};
+use crate::checks::{Facts, Probes};
+use crate::history::{self, History, Landing, Park};
 use crate::state::{Journal, Problem, Store};
-use crate::{Advance, advance, trees, work};
-use aigit_plugin_kit::Result;
+use crate::{Advance, advance, handoff, trees, work};
 use aigit_plugin_kit::center::Client;
+use aigit_plugin_kit::{Result, now};
 use serde_json::{Value, json};
 
 pub struct Plan {
-    pub id: String,
+    pub park: Park,
     pub landings: Vec<Landing>,
-    pub checks: Vec<Check>,
-    pub candidate: String,
 }
 
 pub enum Decision {
@@ -27,8 +25,8 @@ impl Decision {
                 "ok":true, "main":main, "will_park":false, "problem":problem,
             }),
             Self::Ready(plan) => json!({
-                "ok":true, "main":main, "will_park":true, "id":plan.id, "candidate":plan.candidate,
-                "parked":plan.landings.iter().map(|landing| &landing.oid).collect::<Vec<_>>(),
+                "ok":true, "main":main, "will_park":true, "id":plan.park.id, "candidate":plan.park.commit,
+                "parked":plan.park.parked,
                 "paths":plan.landings.iter().flat_map(|landing| &landing.paths)
                     .collect::<std::collections::BTreeSet<_>>(),
             }),
@@ -151,10 +149,15 @@ pub fn plan(
     let candidate = trees::commit(git, &facts.main, &tree, &message)?;
     match probes.rejects(&candidate, &checks) {
         Ok(None) => Ok(Decision::Ready(Plan {
-            id,
+            park: Park {
+                id,
+                commit: candidate,
+                parent: facts.main.clone(),
+                parked: landings.iter().map(|landing| landing.oid.clone()).collect(),
+                checks,
+                since: now(),
+            },
             landings,
-            checks,
-            candidate,
         })),
         Ok(Some(judge)) => Ok(Decision::Declined(Problem::judge(
             "停下以后编译仍没有通过判定",
@@ -175,40 +178,44 @@ pub fn apply(
     if git.main_commit()?.as_deref() != Some(main) {
         return Ok(Advance::Moved);
     }
-    let id = &plan.id;
+    let park = &plan.park;
+    let id = &park.id;
     let name = format!("{id}.json");
     let mut journal = Journal::default();
     work::authors(client, &plan.landings, &mut journal)?;
     let versions = work::versions(client)?;
     work::touched(git, &versions, &mut journal)?;
     let result = (|| {
+        store.save(&name, &journal)?;
+        let dirs = handoff::open(git, park, &journal)?;
+        journal.dirs.extend(dirs);
         work::occupy(store, id, &mut journal)?;
         let before = journal.dirs.len();
-        work::dependents(
-            probes,
-            &plan.candidate,
-            &plan.checks,
-            &versions,
-            &mut journal,
-        )?;
+        work::dependents(probes, &park.commit, &park.checks, &versions, &mut journal)?;
         if journal.dirs.len() != before {
             work::occupy(store, id, &mut journal)?;
         }
-        work::tell(
-            git,
-            id,
-            &plan.landings[0].oid,
-            &plan.checks,
-            &mut journal,
-            None,
-        );
-        journal.stop = Some(plan.candidate.clone());
+        journal.stop = Some(park.commit.clone());
         store.save(&name, &journal)?;
-        advance(git, client, &plan.candidate)
+        advance(git, client, &park.commit)
     })();
-    if !matches!(result, Ok(Advance::Landed)) {
-        work::release(git, id, &journal, false)?;
-        store.forget(&name)?;
+    match &result {
+        Ok(Advance::Landed) => {
+            if let Err(error) = handoff::open(git, park, &journal) {
+                eprintln!("aigit-park：修复交接 {id}：{error}");
+            }
+        }
+        Ok(Advance::Moved) => {
+            work::release(git, id, &journal, false)?;
+            store.forget(&name)?;
+        }
+        // An advance with no reply might already be in flight. Preserve the
+        // journal so the next worker reconciles against the actual main.
+        Err(_) if journal.stop.is_some() => {}
+        Err(_) => {
+            work::release(git, id, &journal, false)?;
+            store.forget(&name)?;
+        }
     }
     result
 }

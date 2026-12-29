@@ -218,14 +218,14 @@ esac
 fn restart_reconciles_each_interrupted_step_using_trunk_and_the_hold_journal() {
     for stage in [
         "hold",
-        "tell",
+        "repair-open",
         "stop-before-advance",
         "stop-after-advance",
         "return-before-advance",
         "return-after-advance",
         "release",
         "catch-up",
-        "clear",
+        "repair-close",
     ] {
         let lab = Lab::new(stage);
         let a = lab.connect("a");
@@ -236,7 +236,7 @@ fn restart_reconciles_each_interrupted_step_using_trunk_and_the_hold_journal() {
         lab.fast();
         lab.enable();
         let releasing =
-            stage.starts_with("return") || ["release", "catch-up", "clear"].contains(&stage);
+            stage.starts_with("return") || ["release", "catch-up", "repair-close"].contains(&stage);
         if releasing {
             let stopped = lab.reconcile();
             assert!(stopped["stopped"].is_string(), "{stopped}");
@@ -261,8 +261,8 @@ case " $* " in
         ;;
     *" hold --release "*) "$real" "$@"; [ "$stage" != release ] || kill -KILL "$PPID" ;;
     *" hold park-"*) "$real" "$@"; [ "$stage" != hold ] || kill -KILL "$PPID" ;;
-    *" agent tell "*" --clear "*) "$real" "$@"; [ "$stage" != clear ] || kill -KILL "$PPID" ;;
-    *" agent tell "*" --todo "*) "$real" "$@"; [ "$stage" != tell ] || kill -KILL "$PPID" ;;
+    *" test repair-close "*) "$real" "$@"; [ "$stage" != repair-close ] || kill -KILL "$PPID" ;;
+    *" test repair-open "*) "$real" "$@"; [ "$stage" != repair-open ] || kill -KILL "$PPID" ;;
     *" publish --catch-up "*) "$real" "$@"; [ "$stage" != catch-up ] || kill -KILL "$PPID" ;;
     *) exec "$real" "$@" ;;
 esac

@@ -8,7 +8,7 @@ use aigit_plugin_kit::{Result, now};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -124,27 +124,29 @@ impl Problem {
 #[derive(Deserialize, Serialize)]
 pub struct Attempt {
     pub main: String,
-    pub version: Option<String>,
+    #[serde(default)]
+    pub versions: BTreeMap<String, String>,
     pub problem: Problem,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct Repair {
     pub candidate: String,
-    pub version: Option<String>,
+    #[serde(default)]
+    pub versions: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Journal {
     pub author: Option<String>,
     pub dirs: BTreeSet<String>,
+    #[serde(default)]
+    pub joined: BTreeSet<String>,
     pub paths: Paths,
     pub attempt: Option<Attempt>,
-    pub todo: Option<String>,
-    pub tell_reason: Option<String>,
     pub tests: BTreeSet<Check>,
     pub renewed: i64,
-    /// Holds and the notice are ready. An advance of this commit may still be in flight.
+    /// Holds and repair handoff are ready. An advance of this commit may still be in flight.
     pub stop: Option<String>,
     pub repair: Option<Repair>,
 }
@@ -156,7 +158,6 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
     let history = store.history(git, &main, false)?;
     let mut parks = Vec::new();
     let mut alarms = Vec::new();
-    let mut held = Vec::new();
     for (id, park) in &history.parks {
         if git
             .read_ref(&format!("{}{id}", crate::history::DROPPED))?
@@ -165,29 +166,31 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
             continue;
         }
         let journal = store.read::<Journal>(&format!("{id}.json"))?;
-        let data = if let Some(journal) = journal {
-            json!(journal)
-        } else {
-            json!(crate::work::reconstruct(git, client, park)?)
+        let journal = match journal {
+            Some(journal) => journal,
+            None => crate::work::reconstruct(git, client, park)?,
         };
         if now() - park.since >= 86400 {
             alarms.push(json!({"kind":"park_overdue","since":park.since,
                 "text":format!("停下 {id} 已超过 24 小时")}));
         }
-        if data["tell_reason"].is_string() {
-            held.push(json!({
-                "key":format!("park:{id}"), "dir":data["author"], "todo":true, "paths":data["paths"],
-                "reason":data["tell_reason"], "text":"停放的修复待办未交付", "since":park.since,
-            }));
+        let mut attempt = json!(journal.attempt);
+        if let Some(last) = &journal.attempt {
+            attempt["version"] = json!(
+                journal
+                    .author
+                    .as_ref()
+                    .and_then(|dir| last.versions.get(dir))
+            );
         }
         parks.push(json!({
-            "id":id, "commit":park.commit, "parked":park.parked, "paths":data["paths"],
-            "dirs":data["dirs"], "author":data["author"], "attempt":data["attempt"],
-            "tests":data["tests"], "tell_reason":data["tell_reason"],
+            "id":id, "commit":park.commit, "parked":park.parked, "paths":journal.paths,
+            "dirs":journal.dirs, "author":journal.author, "joined":journal.joined, "attempt":attempt,
+            "tests":journal.tests, "tell_reason":Value::Null,
         }));
     }
     let decision = store
         .read::<Value>("decision.json")?
         .filter(|last| last["main"] == main);
-    Ok(json!({"ok":true,"parks":parks,"alarms":alarms,"held":held,"decision":decision}))
+    Ok(json!({"ok":true,"parks":parks,"alarms":alarms,"held":[],"decision":decision}))
 }

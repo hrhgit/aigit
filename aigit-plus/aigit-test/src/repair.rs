@@ -2,7 +2,11 @@
 //! only publish evidence and wake this worker; repair probes have their own checkout.
 
 mod author;
+mod handoff;
 mod probe;
+
+pub(crate) use handoff::owns_failure;
+pub use handoff::{close, open};
 
 use crate::config::{Config, Mode};
 use crate::git::{Repo, short_id, trailers};
@@ -38,11 +42,38 @@ struct Repair {
     tell_dir: Option<String>,
     #[serde(default)]
     tell_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told_handoff: Option<String>,
     address: Option<String>,
     card: Option<String>,
     deadline: Option<i64>,
     resolved: bool,
     no_host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<handoff::Handoff>,
+}
+
+impl Repair {
+    fn new(origin: String, flaky: bool, observed_at: i64) -> Self {
+        Self {
+            origin,
+            flaky,
+            observed_at,
+            checks: BTreeSet::new(),
+            other_landing: None,
+            interaction_checked: false,
+            checked: None,
+            tell_dir: None,
+            tell_pending: false,
+            told_handoff: None,
+            address: None,
+            card: None,
+            deadline: None,
+            resolved: false,
+            no_host: false,
+            handoff: None,
+        }
+    }
 }
 
 type Repairs = BTreeMap<String, Repair>;
@@ -110,22 +141,7 @@ fn collect(repo: &Repo, db: &StateDb, config: &Config) -> Result<Repairs> {
         };
         let group = groups
             .entry(group_id(&origin, &check, flaky))
-            .or_insert_with(|| Repair {
-                origin,
-                flaky,
-                observed_at: row.updated_at,
-                checks: BTreeSet::new(),
-                other_landing: None,
-                interaction_checked: false,
-                checked: None,
-                tell_dir: None,
-                tell_pending: false,
-                address: None,
-                card: None,
-                deadline: None,
-                resolved: false,
-                no_host: false,
-            });
+            .or_insert_with(|| Repair::new(origin, flaky, row.updated_at));
         group.checks.insert(check);
         group.observed_at = group.observed_at.max(row.updated_at);
     }
@@ -138,13 +154,22 @@ fn collect(repo: &Repo, db: &StateDb, config: &Config) -> Result<Repairs> {
 }
 
 pub(crate) fn wake(repo: &Repo, config: &Config) -> Result<()> {
-    if !enabled(repo, config)? || crate::state::is_worker_locked(&directory(repo))? {
+    if crate::state::is_worker_locked(&directory(repo))? {
         return Ok(());
     }
-    let Some(db) = StateDb::open_if_exists(&repo.data_dir.join("test"))? else {
-        return Ok(());
+    let dispatch = enabled(repo, config)?;
+    let open = load(repo)?
+        .values()
+        .any(|job| !job.resolved && (dispatch || job.handoff.is_some()));
+    let due = if !open
+        && dispatch
+        && let Some(db) = StateDb::open_if_exists(&repo.data_dir.join("test"))?
+    {
+        !collect(repo, &db, config)?.is_empty()
+    } else {
+        false
     };
-    if !collect(repo, &db, config)?.is_empty() || load(repo)?.values().any(|job| !job.resolved) {
+    if open || due {
         worker::spawn_background(repo, &directory(repo), "_repair")?;
     }
     Ok(())
@@ -159,14 +184,31 @@ pub fn run(repo: &Repo) -> Result<()> {
         return Ok(());
     };
     let config = Config::load(repo)?;
-    if !enabled(repo, &config)? {
-        return Ok(());
-    }
-    let Some(db) = StateDb::open_if_exists(&repo.data_dir.join("test"))? else {
-        return Ok(());
-    };
+    let dispatch = enabled(repo, &config)?;
     let mut jobs = load(repo)?;
-    for (id, new) in collect(repo, &db, &config)? {
+    if dispatch && let Some(db) = StateDb::open_if_exists(&repo.data_dir.join("test"))? {
+        merge_collected(&mut jobs, collect(repo, &db, &config)?);
+    }
+    let mut probes = if dispatch
+        && jobs
+            .values()
+            .any(|job| !job.resolved && job.handoff.is_none())
+    {
+        Some(probe::Probes::new(repo, config)?)
+    } else {
+        None
+    };
+    let ids = jobs.keys().cloned().collect::<Vec<_>>();
+    for id in ids {
+        if let Err(e) = reconcile(repo, probes.as_mut(), dispatch, &mut jobs, &id) {
+            eprintln!("aigit-test：修复 {id}：{e}");
+        }
+    }
+    Ok(())
+}
+
+fn merge_collected(jobs: &mut Repairs, collected: Repairs) {
+    for (id, new) in collected {
         // One passing suite can briefly remove a flaky row. Keep the open
         // incident until the current main passes the targeted repetition.
         let id = if new.flaky {
@@ -190,7 +232,7 @@ pub fn run(repo: &Repo) -> Result<()> {
                     job.checked = None;
                     job.resolved = false;
                 }
-                if job.checks.len() != count {
+                if job.handoff.is_none() && job.checks.len() != count {
                     job.checked = None;
                     job.interaction_checked = false;
                     job.resolved = false;
@@ -198,17 +240,15 @@ pub fn run(repo: &Repo) -> Result<()> {
             }
         }
     }
-    let mut probes = probe::Probes::new(repo, config)?;
-    let ids = jobs.keys().cloned().collect::<Vec<_>>();
-    for id in ids {
-        if let Err(e) = reconcile(repo, &mut probes, &mut jobs, &id) {
-            eprintln!("aigit-test：修复 {id}：{e}");
-        }
-    }
-    Ok(())
 }
 
-fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &str) -> Result<()> {
+fn reconcile(
+    repo: &Repo,
+    probes: Option<&mut probe::Probes>,
+    dispatch: bool,
+    jobs: &mut Repairs,
+    id: &str,
+) -> Result<()> {
     let job = jobs.get_mut(id).unwrap();
     if job.resolved {
         return Ok(());
@@ -216,39 +256,59 @@ fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &s
     let Some(main) = repo.main_commit()? else {
         return Ok(());
     };
-    let verdict = probes.observe(job, &main)?;
-    if repo.main_commit()?.as_deref() != Some(&main) {
-        return Ok(());
-    }
     let key = format!("{PREFIX}{id}");
-    if verdict == probe::Verdict::Good {
-        if let Some(dir) = &job.tell_dir {
-            match crate::notify::clear_key(repo, dir, &key) {
-                Ok(()) | Err("dir_gone") => {}
-                Err(code) => return crate::err(code, "撤回修复待办失败"),
-            }
+    if let Some(handoff) = &job.handoff {
+        if !handoff.active(repo, &main)? {
+            return Ok(());
         }
-        job.resolved = true;
-        return save(repo, jobs);
-    }
-    if verdict != probe::Verdict::Bad || job.card.is_some() || expired(job) {
-        return save(repo, jobs);
-    }
-
-    if job.address.is_none() {
-        if !job.flaky && !job.interaction_checked {
-            job.other_landing = probes.interaction(job)?;
-            job.interaction_checked = true;
+        if job.card.is_some() {
+            handoff::update_card(repo, job, &key)?;
+            return save(repo, jobs);
         }
+        if !dispatch {
+            handoff::tell_author(repo, job, &key)?;
+            return save(repo, jobs);
+        }
+    } else {
+        let Some(probes) = probes else {
+            return Ok(());
+        };
+        let verdict = probes.observe(job, &main)?;
         if repo.main_commit()?.as_deref() != Some(&main) {
             return Ok(());
         }
+        if verdict == probe::Verdict::Good {
+            author::withdraw(repo, job, &key)?;
+            job.resolved = true;
+            return save(repo, jobs);
+        }
+        if verdict != probe::Verdict::Bad || job.card.is_some() || expired(job) {
+            return save(repo, jobs);
+        }
+        if job.address.is_none() && !job.flaky && !job.interaction_checked {
+            job.other_landing = probes.interaction(job)?;
+            job.interaction_checked = true;
+        }
+    }
+    assign(repo, jobs, id, &key, &main)
+}
+
+fn assign(repo: &Repo, jobs: &mut Repairs, id: &str, key: &str, main: &str) -> Result<()> {
+    let job = jobs.get_mut(id).unwrap();
+    if expired(job) || repo.main_commit()?.as_deref() != Some(main) {
+        return save(repo, jobs);
+    }
+    if job.address.is_none() {
         if !job.flaky && job.other_landing.is_none() {
-            match author::route(repo, job, &key, &main, &instructions(job, id))? {
+            let text = instructions(job, id);
+            match author::route(repo, job, key, main, &text)? {
                 author::Route::Wait => return save(repo, jobs),
-                author::Route::Told { dir, pending } => {
+                author::Route::Told { dir, pending, sent } => {
                     job.tell_dir = Some(dir);
                     job.tell_pending = pending;
+                    if sent && job.handoff.is_some() {
+                        job.told_handoff = Some(text);
+                    }
                     job.deadline.get_or_insert_with(|| now() + LIMIT);
                     return save(repo, jobs);
                 }
@@ -271,13 +331,13 @@ fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &s
     // Persist the selected address before invoking the idempotent card command.
     // If its reply is lost, the next worker uses the same address and key.
     save(repo, jobs)?;
-    if repo.main_commit()?.as_deref() != Some(&main) {
+    if repo.main_commit()?.as_deref() != Some(main) {
         return Ok(());
     }
     let job = jobs.get_mut(id).unwrap();
     let text = instructions(job, id);
     let address = job.address.as_deref().unwrap();
-    job.card = card::follow_up(&repo.common_dir, address, &key, &text)?;
+    job.card = card::follow_up(&repo.common_dir, address, key, &text)?;
     if job.card.is_none() && address.contains('/') {
         job.address = fixer(repo, job)?;
         job.no_host = job.address.is_none();
@@ -286,7 +346,7 @@ fn reconcile(repo: &Repo, probes: &mut probe::Probes, jobs: &mut Repairs, id: &s
         save(repo, jobs)?;
         let job = jobs.get_mut(id).unwrap();
         if let Some(address) = &job.address {
-            job.card = card::follow_up(&repo.common_dir, address, &key, &text)?;
+            job.card = card::follow_up(&repo.common_dir, address, key, &text)?;
         }
     }
     save(repo, jobs)
@@ -324,6 +384,9 @@ fn author_address(repo: &Repo, commit: &str) -> Option<String> {
 }
 
 fn instructions(job: &Repair, id: &str) -> String {
+    if let Some(handoff) = &job.handoff {
+        return handoff.text.clone();
+    }
     let origin = &job.origin;
     let reason = if job.flaky {
         "同一提交上的复跑有通过也有失败"
@@ -353,7 +416,7 @@ fn instructions(job: &Repair, id: &str) -> String {
         });
     format!(
         "{reason}，请修复。来源提交 {origin}。\n{other}{checks}\n\n\
-         动手前和落地前运行 `aigit test repair-check {id} --json`。若 state 为 fixed，结束任务。\n\
+         动手前和落地前运行 `aigit test repair-check {id} --json`。若 state 为 fixed，结束任务。有 handoff 时按其中的说明继续这张卡。\n\
          用 `aigit test status --json` 查失败。用 `aigit test history {origin} --json` 查执行编号，再用 `aigit test log <执行编号>` 看完整输出。\n\
          复验原失败后照常落地。只修改修复所需的内容。文件停放由系统决定。所有提交留在本机。"
     )
@@ -372,7 +435,6 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
     let Some(job) = jobs.get_mut(id) else {
         return crate::err("repair_unknown", "找不到这项自动修复");
     };
-    let mut probes = probe::Probes::new(repo, Config::load(repo)?)?;
     let Some(main) = main.map(str::to_owned).or(repo.main_commit()?) else {
         return crate::err("no_main", "主干不存在");
     };
@@ -380,7 +442,16 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
         "fixed"
     } else if expired(job) {
         "expired"
+    } else if let Some(handoff) = &job.handoff {
+        if !handoff.active(repo, &main)? {
+            "moved"
+        } else if candidate.is_some() {
+            "handed_off"
+        } else {
+            "broken"
+        }
     } else {
+        let mut probes = probe::Probes::new(repo, Config::load(repo)?)?;
         let verdict = probes.observe(job, &main)?;
         match (verdict, candidate) {
             (probe::Verdict::Good, _) => "fixed",
@@ -408,10 +479,14 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
     let config = fixer_config(repo)?;
     let model = config.as_ref().and_then(|c| c.get(1));
     let effort = config.as_ref().and_then(|c| c.get(2));
+    let mut reply = json!({"ok":true,"state":state,"main":main,"deadline":deadline,"model":model,"effort":effort});
+    if matches!(state, "broken" | "handed_off")
+        && let Some(handoff) = &job.handoff
+    {
+        reply["handoff"] = json!(handoff);
+    }
     save(repo, &jobs)?;
-    Ok(
-        json!({"ok":true,"state":state,"main":main,"deadline":deadline,"model":model,"effort":effort}),
-    )
+    Ok(reply)
 }
 
 pub(crate) fn alarms(repo: &Repo) -> Result<Vec<AlarmInfo>> {

@@ -108,6 +108,30 @@ pub fn transfer(git: &Git, base: &str, ours: &str, theirs: &str, keep_docs: bool
     Ok(result)
 }
 
+pub fn restored(git: &Git, park: &Park, onto: &str) -> Result<Merge> {
+    transfer(git, &park.commit, onto, &park.parent, false)
+}
+
+pub fn joined_base(
+    git: &Git,
+    park: &Park,
+    base: &str,
+) -> Result<std::result::Result<String, Problem>> {
+    let merged = restored(git, park, base)?;
+    if !merged.conflicts.is_empty() {
+        return Ok(Err(Problem::conflict(
+            "停下的内容和接手基线有冲突",
+            &merged.conflicts,
+        )));
+    }
+    let joined = if merged.tree == git.tree_of(base)? {
+        base.to_owned()
+    } else {
+        commit(git, base, &merged.tree, "aigit-park: 计算接手基线")?
+    };
+    Ok(Ok(joined))
+}
+
 fn keep_paths(git: &Git, tree: &str, ours: &str, paths: &Paths) -> Result<String> {
     let temp = tempfile::tempdir()?;
     let run = |args: &[&str], input: Option<&[u8]>| -> Result<Out> {
@@ -152,3 +176,5 @@ pub fn commit(git: &Git, parent: &str, tree: &str, message: &str) -> Result<Stri
         .checked(|| "git commit-tree".into())?
         .text())
 }
+use crate::history::Park;
+use crate::state::Problem;

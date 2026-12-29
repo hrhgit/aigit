@@ -37,16 +37,20 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
     assert!(lab.hold(&a) && lab.hold(&b));
     assert!(!lab.hold(&c));
     lab.aigit(&a, &["hold", "--release", "author-still-on-own-landing"]);
+    let key = format!("aigit-test:repair:{first}");
+    lab.wait("test plugin hands the repair to the author", || {
+        lab.tells().lines().any(|line| line.contains(&key))
+    });
     let tells = lab.tells();
     assert!(
         tells
             .lines()
-            .any(|line| line.starts_with(a.to_str().unwrap()) && line.contains("park:"))
+            .any(|line| line.starts_with(a.to_str().unwrap()) && line.contains(&key))
     );
     assert!(
         !tells
             .lines()
-            .any(|line| line.starts_with(b.to_str().unwrap()) && line.contains("park:"))
+            .any(|line| line.starts_with(b.to_str().unwrap()) && line.contains(&key))
     );
     lab.land(&c, &[("progress.txt", "C kept working\n")]);
     assert_eq!(lab.on_main("api.txt"), OLD.trim_end());
@@ -92,7 +96,7 @@ fn bad_removal_is_read_only_and_preserves_the_normal_notice() {
     assert_eq!(lab.count("Aigit-Park"), 0);
     assert!(!lab.hold(&a));
     assert!(lab.tells().contains(&bad));
-    assert!(!lab.tells().contains("park:"));
+    assert!(!lab.tells().contains("aigit-test:repair:"));
 }
 
 #[test]
@@ -111,7 +115,7 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
     lab.aigit(&lab.repo, &["test", "run"]);
     let a = lab.connect("a");
     let c = lab.connect("c");
-    lab.land(&a, &[("api.txt", BAD)]);
+    let origin = lab.land(&a, &[("api.txt", BAD)]);
     lab.land(&c, &[("progress.txt", "requires new\n")]);
     lab.fast();
     let initial_notices = lab
@@ -130,6 +134,9 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
             state["parks"][0]["tests"][0]["name"] == "api::secondary"
         },
     );
+    lab.wait("repair notice", || {
+        lab.tells().contains(&format!("aigit-test:repair:{origin}"))
+    });
     lab.settle();
     assert_eq!(lab.main_commit(), main);
     assert_eq!(lab.count("Aigit-Park"), 1);
@@ -197,12 +204,14 @@ fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
     let lab = Lab::new("lost-state");
     let a = lab.connect("a");
     let d = lab.connect("d");
-    lab.land(&a, &[("api.txt", BAD)]);
+    let origin = lab.land(&a, &[("api.txt", BAD)]);
     lab.write(&d, "pending.txt", "call=new\n");
     lab.aigit(&d, &["publish"]);
     lab.install();
     lab.fast();
     lab.wait("park commit", || lab.count("Aigit-Park") == 1);
+    let key = format!("aigit-test:repair:{origin}");
+    lab.wait("repair notice", || lab.tells().contains(&key));
     lab.settle();
     let main = lab.main_commit();
     let id = lab.id();
@@ -228,7 +237,7 @@ fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
     assert!(
         lab.tells()
             .lines()
-            .any(|line| line.contains("park:") && line.contains("--clear"))
+            .any(|line| line.contains(&key) && line.contains("--clear"))
     );
     assert_eq!(lab.park(&["uninstall"])["installed"], false);
     assert!(
@@ -319,5 +328,5 @@ fn stops_neither_the_local_landing_nor_the_remote_landing_it_touches() {
     assert_eq!(result["problem"]["data"], remote);
     assert_eq!(lab.main_commit(), merged);
     assert!(!lab.hold(&a));
-    assert!(!lab.tells().contains("park:"));
+    assert!(!lab.tells().contains("aigit-test:repair:"));
 }

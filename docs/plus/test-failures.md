@@ -84,3 +84,5 @@ git config aigit-test.rerun "cargo nextest run --profile ci --no-tests=pass -E '
 默认使用来源提交里 `Aigit-Agent` 的宿主及宿主默认模型。可以配 `git config aigit-test.fixer 'codex gpt-6.2-sol max'`，也可以只写宿主名。缺少可用地址时，`aigit status` 报 `repair_no_host`。派工从发卡起最多十分钟，仍未修好报 `repair_timeout`。
 
 启动前的 `aigit test repair-check <修复编号> --json` 在独立目录核对最新主干。落地检查绑定到队列的候选提交，要求原失败在候选基线上仍在且修复候选通过复验。
+
+停放插件交接修复后，原卡和原待办沿用同一来源。此时 `repair-check` 在 `handoff.text` 给出修复交回方式。停下让主干恢复编译，交接会继续等到修好放回或明确放弃。[停着时怎么做](park.md#停着时怎么做)

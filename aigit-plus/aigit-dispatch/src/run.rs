@@ -276,11 +276,13 @@ fn launch(
     verified: Option<&repair::Start>,
 ) -> Result<ExitStatus> {
     let id = text(card, "id");
-    let prompt = match (session, why) {
-        (_, None) => prompt(card),
-        (Some(_), Some(why)) => follow_up(id, why),
+    let handoff = verified.and_then(|start| start.handoff.as_ref());
+    let prompt = match (session, why, handoff) {
+        (_, _, Some(handoff)) => prompt(card, Some(&handoff.text)),
+        (_, None, None) => prompt(card, None),
+        (Some(_), Some(why), None) => follow_up(id, why),
         // 认不出会话就另开一个，把活和进展都交代清楚。
-        (None, Some(why)) => format!("{}\n\n{}", prompt(card), follow_up(id, why)),
+        (None, Some(why), None) => format!("{}\n\n{}", prompt(card, None), follow_up(id, why)),
     };
     let deadline = verified.map(|start| start.deadline);
     repair::check_deadline(deadline)?;
@@ -380,11 +382,11 @@ fn last_line(log: &Path) -> String {
         .collect()
 }
 
-fn prompt(card: &Value) -> String {
+fn prompt(card: &Value, goal: Option<&str>) -> String {
     let mut text = format!(
         "你在做任务卡 {}。没有人在旁边看着，不要停下来提问，拿不准的自己定，写进结果里。\n\n目标：{}\n",
         card["id"].as_str().unwrap_or_default(),
-        card["goal"].as_str().unwrap_or_default(),
+        goal.or_else(|| card["goal"].as_str()).unwrap_or_default(),
     );
     for (key, title) in [("done_when", "怎样算做完"), ("plan", "打算怎么做")] {
         if let Some(value) = card[key].as_str() {

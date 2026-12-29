@@ -19,6 +19,12 @@ pub struct Start {
     pub deadline: i64,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub handoff: Option<Handoff>,
+}
+
+#[derive(Deserialize)]
+pub struct Handoff {
+    pub text: String,
 }
 
 pub fn start(git: &Git, id: &str) -> Result<Option<Start>> {
@@ -143,6 +149,7 @@ pub fn pre_land(git: &Git, files: &Files, entry: &Value) -> Result<Value> {
         Some("fixed") => "主干已经修好，结束这项修复",
         Some("expired") => "自动修复超过 10 分钟",
         Some("moved") => "主干已经前进，须核对当前候选",
+        Some("handed_off") => "修复已经交接。运行 aigit test repair-check 查看如何交回修复",
         _ => "候选还未通过原失败的复验",
     };
     Ok(json!({"decision":"deny","reason":reason}))

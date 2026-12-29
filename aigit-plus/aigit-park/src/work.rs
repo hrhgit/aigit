@@ -1,11 +1,11 @@
 use crate::checks::{Check, Probes};
+use crate::handoff;
 use crate::history::{Landing, Park};
-use crate::state::{Journal, Problem, Store};
+use crate::state::{Journal, Store};
 use crate::trees::{self, Scope};
 use aigit_plugin_kit::aigit::parse_change_dir;
 use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::git::Git;
-use aigit_plugin_kit::tell::{TellAction, TellRecipient, TellReq, TellTarget, send_tell};
 use aigit_plugin_kit::{Result, now};
 use serde::Deserialize;
 use serde_json::json;
@@ -76,17 +76,14 @@ pub fn reconstruct(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
         .flatten()
         .filter_map(|dir| dir["dir"].as_str())
     {
-        if journal.dirs.contains(dir) {
-            continue;
-        }
         let holds = Client::new(dir).json(&["hold"])?;
-        if holds["holds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|hold| hold["key"] == format!("park-{}", park.id))
-        {
-            journal.dirs.insert(dir.to_owned());
+        for hold in holds["holds"].as_array().into_iter().flatten() {
+            if hold["key"] == hold_key(&park.id, true) {
+                journal.joined.insert(dir.to_owned());
+                journal.dirs.insert(dir.to_owned());
+            } else if hold["key"] == hold_key(&park.id, false) {
+                journal.dirs.insert(dir.to_owned());
+            }
         }
     }
     Ok(journal)
@@ -131,12 +128,21 @@ pub fn dependents(
     Ok(())
 }
 
+pub fn hold_key(id: &str, joined: bool) -> String {
+    if joined {
+        format!("park-{id}-joined")
+    } else {
+        format!("park-{id}")
+    }
+}
+
 pub fn occupy(store: &Store, id: &str, journal: &mut Journal) -> Result<()> {
     let name = format!("{id}.json");
     store.save(&name, journal)?;
     for dir in &journal.dirs {
         if Path::new(dir).is_dir() {
-            Client::new(dir).json(&["hold", &format!("park-{id}"), "--for", "900"])?;
+            let key = hold_key(id, journal.joined.contains(dir));
+            Client::new(dir).json(&["hold", &key, "--for", "900"])?;
         }
     }
     journal.renewed = now();
@@ -177,66 +183,14 @@ pub fn while_judging<T>(store: &Store, run: impl FnOnce() -> Result<T>) -> Resul
     })
 }
 
-pub fn tell(
-    git: &Git,
-    id: &str,
-    origin: &str,
-    checks: &[Check],
-    journal: &mut Journal,
-    problem: Option<&Problem>,
-) {
-    let Some(author) = &journal.author else {
-        return;
-    };
-    let names = checks
-        .iter()
-        .map(|check| check.name.as_str())
-        .collect::<Vec<_>>()
-        .join("、");
-    let mut text = format!(
-        "aigit-park：编译失败 {names}。已安排停下 {} 等落地（{id}），目录内容保留。照平时改和提交，编译通过后会自动放回。",
-        aigit_plugin_kit::short_id(origin)
-    );
-    if let Some(problem) = problem {
-        text.push_str(&format!(" 放回待处理：{}", problem.text));
-    }
-    if journal.todo.as_deref() == Some(&text) {
-        return;
-    }
-    let mut paths: Vec<_> = checks
-        .iter()
-        .filter_map(|check| check.path.clone())
-        .collect();
-    paths.sort();
-    paths.dedup();
-    let report = send_tell(
-        &git.common_dir,
-        &TellReq {
-            target: TellTarget::LocalDir(author),
-            key: &format!("park:{id}"),
-            action: TellAction::Say {
-                to: TellRecipient::Responsible,
-                text: &text,
-                todo: true,
-                paths: &paths,
-                version: None,
-                main: None,
-            },
-        },
-    );
-    journal.tell_reason = report.outcome.held_reason().map(str::to_owned);
-    if report.outcome.is_ok() {
-        journal.todo = Some(text);
-    }
-}
-
 pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
+    let closed = handoff::close(git, id);
     let incorporated = if catch_up
         && let Some(repair) = &journal.repair
         && let Some(main) = git.main_commit()?
         && git.is_ancestor(&repair.candidate, &main)?
     {
-        repair.version.as_deref()
+        Some(&repair.versions)
     } else {
         None
     };
@@ -245,15 +199,17 @@ pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result
             continue;
         }
         let client = Client::new(dir);
-        let holds = client.json(&["hold", "--release", &format!("park-{id}")])?;
+        if journal.joined.contains(dir) {
+            client.json(&["hold", "--release", &hold_key(id, true)])?;
+        }
+        let holds = client.json(&["hold", "--release", &hold_key(id, false)])?;
         if catch_up {
             let follow = client.json(&["publish", "--catch-up"])?;
             // Automatic follow protects edited files as a whole. Once main
             // contains this exact repair, sync can bring in the other edits
             // to its file without folding a newer local version into the fix.
-            if journal.author.as_ref() == Some(dir)
-                && let Some(version) = incorporated
-                && follow["carried_version"] == version
+            if let Some(version) = incorporated.and_then(|versions| versions.get(dir))
+                && follow["carried_version"] == version.as_str()
                 && follow["catch_up_blocked_conflict"] == false
                 && follow["catch_up_blocked_uncommitted"] == false
                 && follow["catch_up_blocked"]
@@ -265,22 +221,5 @@ pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result
             }
         }
     }
-    if let Some(dir) = &journal.author
-        && Path::new(dir).is_dir()
-    {
-        let report = send_tell(
-            &git.common_dir,
-            &TellReq {
-                target: TellTarget::LocalDir(dir),
-                key: &format!("park:{id}"),
-                action: TellAction::Clear,
-            },
-        );
-        if let Some(reason) = report.outcome.held_reason()
-            && reason != "no_agent"
-        {
-            return aigit_plugin_kit::err(reason, format!("没能撤掉 {dir} 的停放待办"));
-        }
-    }
-    Ok(())
+    closed
 }

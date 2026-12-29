@@ -119,7 +119,10 @@ pub(crate) fn reconcile_tells(
         // responsible-directory note could interrupt that turn or go to a successor.
         BTreeMap::new()
     } else {
-        compute_desired_tells(repo, config, &blocks, &failures, main, unverified)
+        let owned = crate::repair::owns_failure(repo, main)?;
+        let mut desired = compute_desired_tells(repo, config, &blocks, &failures, main, unverified);
+        desired.retain(|_, note| !owned.contains(&note.culprit_commit));
+        desired
     };
     let mut delivered_map: BTreeMap<(String, String), TellRow> = delivered
         .into_iter()
