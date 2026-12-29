@@ -272,6 +272,11 @@ fn touch_hook(state: &mut DirState, at: u64) {
     state.withdraw(CORE, alarms::WAKE_FAILED);
 }
 
+fn touch_subagent_hook(state: &mut DirState, at: u64) {
+    state.session.hook_seq = state.session.hook_seq.saturating_add(1);
+    state.session.last_hook = at;
+}
+
 fn enter_subagent(
     locked: Locked,
     place: &Place,
@@ -286,7 +291,7 @@ fn enter_subagent(
         return Ok(None);
     };
     let state = &mut locked.state;
-    touch_hook(state, at);
+    touch_subagent_hook(state, at);
     register_subagent(state, event, lineage, at);
     reopen_standalone_subagent(state, event);
     Ok(Some(locked))

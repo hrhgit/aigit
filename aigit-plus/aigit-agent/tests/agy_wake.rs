@@ -145,7 +145,8 @@ fn busy_session_is_not_woken() {
     assert!(fake.take().is_empty());
     assert_eq!(undelivered(&scene, "a").len(), 1);
 
-    // 4. A subagent hook after idle clears idle too.
+    // 4. A live subagent does not clear main's idle flag, but still blocks
+    //    waking agy (`checks_idle: false`); main's own hook flips idle to Busy.
     tell_cmd(&scene, "a", &["--key", "k3", "--clear"]);
     assert_eq!(agy_stop(&scene, "a", "sess-busy", true, false), json!({}));
     assert!(scene.agent_status("a")["idle"].is_u64());
@@ -156,6 +157,31 @@ fn busy_session_is_not_woken() {
             "hookEventName": "PreInvocation",
             "invocationNum": 0,
             "conversationId": "sub-1",
+            "rootConversationId": "sess-busy",
+            "cwd": scene.dir("a")
+        }),
+    );
+    assert!(scene.agent_status("a")["idle"].is_u64());
+    tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "k4",
+            "--todo",
+            "--to-responsible",
+            "--text",
+            "aigit-test：子 agent 正在干活",
+        ],
+    );
+    assert!(fake.take().is_empty());
+    agy_hook(
+        &scene,
+        "PreInvocation",
+        &json!({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1,
+            "conversationId": "sess-busy",
             "rootConversationId": "sess-busy",
             "cwd": scene.dir("a")
         }),
@@ -541,4 +567,158 @@ fn agy_wake_uses_app_data_dir_from_artifact_directory_path() {
         "expected wake via custom app_data_dir: {reqs:?}"
     );
     assert_eq!(reqs[0].body["cascadeId"], "sess-ide-1");
+}
+
+#[test]
+fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
+    let (scene, fake, _) = idle_agy_scene("wake-agy-substop", "sess-agy-sub");
+
+    agy_hook(
+        &scene,
+        "Stop",
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": "sub-away",
+            "rootConversationId": "sess-agy-sub",
+            "cwd": scene.dir("a"),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "error": "",
+            "continuationActive": false
+        }),
+    );
+    assert!(
+        scene.agent_status("a")["idle"].is_u64(),
+        "subagent stop must not clear main idle: {}",
+        scene.agent_status("a")
+    );
+
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "dispatch-done",
+            "--todo",
+            "--to",
+            "sess-agy-sub",
+            "--text",
+            "aigit-card：派工完成",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    let reqs = fake.take();
+    assert_eq!(reqs.len(), 1, "expected wake after subagent stop: {reqs:?}");
+    assert_eq!(reqs[0].body["cascadeId"], "sess-agy-sub");
+    let st = scene.agent_status("a");
+    assert_eq!(st["woken"]["ok"], true, "{st}");
+    assert_eq!(st["held"], json!([]), "{st}");
+}
+
+#[test]
+fn live_subagent_blocks_agy_wake_until_subagent_stops() {
+    let (scene, fake, _) = idle_agy_scene("wake-agy-sublive", "sess-agy-live");
+
+    // Subagent starts working: main idle stays set, but agy must not be interrupted.
+    agy_hook(
+        &scene,
+        "PreInvocation",
+        &json!({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": "sub-work",
+            "rootConversationId": "sess-agy-live",
+            "cwd": scene.dir("a")
+        }),
+    );
+    assert!(scene.agent_status("a")["idle"].is_u64());
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "k-live",
+            "--todo",
+            "--to",
+            "sess-agy-live",
+            "--text",
+            "aigit-card：子 agent 干活时别插话",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    assert!(
+        fake.take().is_empty(),
+        "agy must not be woken while its subagent is working"
+    );
+
+    // Subagent pauses with fullyIdle: false (still has background work): still must not wake.
+    agy_hook(
+        &scene,
+        "Stop",
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": "sub-work",
+            "rootConversationId": "sess-agy-live",
+            "cwd": scene.dir("a"),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "error": "",
+            "continuationActive": false
+        }),
+    );
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "k-bg",
+            "--todo",
+            "--to",
+            "sess-agy-live",
+            "--text",
+            "aigit-card：子 agent 还在等后台",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    assert!(
+        fake.take().is_empty(),
+        "agy must not be woken while its subagent is waiting on background work"
+    );
+
+    // Subagent finishes cleanly: next todo wakes agy and hands over all pending todos.
+    agy_hook(
+        &scene,
+        "Stop",
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": "sub-work",
+            "rootConversationId": "sess-agy-live",
+            "cwd": scene.dir("a"),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "error": "",
+            "continuationActive": false
+        }),
+    );
+    assert!(scene.agent_status("a")["idle"].is_u64());
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "k-done",
+            "--todo",
+            "--to",
+            "sess-agy-live",
+            "--text",
+            "aigit-card：子 agent 收尾后叫醒",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    let reqs = fake.take();
+    assert_eq!(reqs.len(), 1, "expected wake once subagent ends: {reqs:?}");
+    assert_eq!(reqs[0].body["cascadeId"], "sess-agy-live");
+    let st = scene.agent_status("a");
+    assert_eq!(st["woken"]["ok"], true, "{st}");
+    assert_eq!(st["held"], json!([]), "{st}");
 }

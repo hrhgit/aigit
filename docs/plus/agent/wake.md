@@ -20,9 +20,11 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   5. 会话未结束。
 - **已确认与未确认的区别**：只有 `wake_checks_idle`（外部宿主为 `wake.checks_idle`）为真的宿主（叫醒时会核对对方确实
   闲着，或把消息排到本轮结束后，如 Claude Code、Codex、dsh）才在“未确认的闲着”时叫醒；
-  可能插进忙会话的宿主（如 `agy`）只在“已确认的闲着”时叫。
-- **何时不再闲着**：之后只要再跑进入 `session::enter` 的任意 hook（除短路普通 `BeforeTool`
-  与 `foregroundHold = 0` 外的全部时刻，含子 agent）或会话结束，立刻翻回 `Busy`。
+  可能插进忙会话的宿主（如 `agy`）只在“已确认的闲着”且该主会话名下没有未结束的子 agent 时叫。
+- **何时不再闲着**：之后只要主会话再跑进入 `session::enter` 的任意 hook（除短路普通 `BeforeTool`
+  与 `foregroundHold = 0` 外的全部时刻）或会话结束，立刻翻回 `Busy`。子 agent 的 hook 与收尾
+  不改主会话的空闲标记（防止主会话停下后子 agent 收尾把它误标成忙）；对 `wake_checks_idle`
+  为假的宿主，只要名下还有未结束的子 agent 仍不会叫醒，等子 agent 收尾后再允许叫。
   - **为什么忙时不叫**：从外面给忙会话发消息会在工具调用间插话，打乱上下文。
     忙时来的话照原规则读到或改到挂着的文件时说，或等回合结束交。
 - **两个触发点**：`aigit agent tell` 记下或确认一句话之后（`--clear`、`--checking` 不触发）；

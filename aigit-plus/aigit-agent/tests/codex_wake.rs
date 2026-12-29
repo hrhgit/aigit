@@ -657,3 +657,74 @@ fn ephemeral_or_missing_sessions_transcript_refuses_wake_without_home_fallback()
         "{st}"
     );
 }
+
+#[test]
+fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
+    let scene = Scene::new("codex-wake-substop", &["a"]);
+    let fake = FakeCodex::in_scene(&scene);
+    let codex_home = scene.root.join("codex-home-substop");
+    let session = "thr-substop-1";
+    let _lock = hold_writer_lock(&codex_home, session);
+
+    codex_session_start(
+        &scene,
+        "a",
+        session,
+        &transcript_under(&codex_home, session),
+    );
+    assert_eq!(codex_stop(&scene, "a", session, Some(0)), Value::Null);
+    assert!(scene.agent_status("a")["idle"].is_u64());
+
+    assert_eq!(
+        codex_hook(
+            &scene,
+            "SubagentStop",
+            &json!({
+                "hook_event_name": "SubagentStop",
+                "session_id": session,
+                "agent_id": "sub-1",
+                "cwd": scene.dir("a"),
+                "stop_hook_active": false,
+                "background_tasks": [],
+            }),
+        ),
+        Value::Null
+    );
+    assert!(
+        scene.agent_status("a")["idle"].is_u64(),
+        "SubagentStop must not mark idle Codex session busy: {}",
+        scene.agent_status("a")
+    );
+
+    let (code, told) = tell_with_fake_codex(
+        &scene,
+        &fake,
+        "a",
+        &[
+            "--key",
+            "dispatch-done",
+            "--todo",
+            "--to",
+            session,
+            "--text",
+            "aigit-card：派工完成",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "expected codex queue wake: {calls:?}");
+    assert_eq!(
+        calls[0].args,
+        vec![
+            "queue",
+            "--thread",
+            session,
+            "--message",
+            "aigit 转交：aigit-card：派工完成",
+        ]
+    );
+    let st = scene.agent_status("a");
+    assert_eq!(st["woken"]["ok"], true, "{st}");
+    assert!(st["idle"].is_null(), "{st}");
+    assert_eq!(st["held"], json!([]), "{st}");
+}

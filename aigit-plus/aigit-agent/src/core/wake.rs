@@ -118,19 +118,27 @@ pub fn may_wake_with(state: &DirState, registry: &dyn WakeRegistry) -> bool {
     state
         .session
         .roots()
-        .any(|r| root_candidate(r, &state.dir, registry).is_some())
+        .any(|r| root_candidate(state, r, registry).is_some())
 }
 
 fn wake_candidate(
     state: &DirState,
     registry: &dyn WakeRegistry,
 ) -> Option<(String, Box<dyn WakeAdapter>, PathBuf)> {
-    root_candidate(&state.session.current, &state.dir, registry)
+    root_candidate(state, &state.session.current, registry)
+}
+
+fn has_live_subagent(state: &DirState, slot: u64) -> bool {
+    state
+        .session
+        .agents
+        .iter()
+        .any(|(id, entry)| !entry.ended && state::Session::actor_slot(id) == slot)
 }
 
 fn root_candidate(
+    state: &DirState,
     root: &state::Root,
-    dir: &str,
     registry: &dyn WakeRegistry,
 ) -> Option<(String, Box<dyn WakeAdapter>, PathBuf)> {
     if !root.idle.is_idle() || root.ended.is_some() {
@@ -142,10 +150,13 @@ fn root_candidate(
         .as_deref()
         .and_then(|h| registry.bound(h, root.binding.as_ref()))?;
     let caps = adapter.wake_capabilities();
-    if !caps.can_wake || (root.idle.is_unconfirmed() && !caps.checks_idle) {
+    if !caps.can_wake
+        || (!caps.checks_idle
+            && (root.idle.is_unconfirmed() || has_live_subagent(state, root.slot)))
+    {
         return None;
     }
-    let dir = PathBuf::from(dir);
+    let dir = PathBuf::from(&state.dir);
     if !dir.is_dir() {
         return None;
     }
@@ -677,5 +688,60 @@ mod tests {
         assert!(!pending.finished() && pending.wake_unconfirmed && pending.due_next_turn);
         let later = st.note(TELL, "k2").unwrap();
         assert!(!later.finished() && !later.wake_unconfirmed);
+    }
+
+    #[test]
+    fn live_subagent_blocks_unchecked_host_wake_until_ended_without_affecting_checked_or_other_slots()
+    {
+        use crate::contract::{HostBinding, WakeCapabilities};
+
+        struct StubAdapter(bool);
+        impl WakeAdapter for StubAdapter {
+            fn wake_capabilities(&self) -> WakeCapabilities {
+                WakeCapabilities {
+                    can_wake: true,
+                    checks_idle: self.0,
+                }
+            }
+            fn wake(&self, _call: &WakeCall) -> WakeOutcome {
+                WakeOutcome::Delivered
+            }
+        }
+        struct StubRegistry;
+        impl WakeRegistry for StubRegistry {
+            fn bound(
+                &self,
+                host: &str,
+                _binding: Option<&HostBinding>,
+            ) -> Option<Box<dyn WakeAdapter>> {
+                Some(Box::new(StubAdapter(host == "checked")))
+            }
+        }
+
+        let mut st = DirState::fresh("/tmp");
+        st.session.host = Some("unchecked".into());
+        st.session.id = Some("s1".into());
+        st.session.idle = IdleState::Idle {
+            since: 100,
+            confirmed: true,
+        };
+        assert!(may_wake_with(&st, &StubRegistry));
+
+        // Live subagent in the same root slot blocks a host with `checks_idle: false`.
+        st.register_agent("sub-1", None, true, false, 101);
+        assert!(!may_wake_with(&st, &StubRegistry));
+
+        // A host that verifies idleness itself (`checks_idle: true`) is still eligible.
+        st.session.host = Some("checked".into());
+        assert!(may_wake_with(&st, &StubRegistry));
+
+        // Ending the subagent makes the unchecked host eligible again.
+        st.session.host = Some("unchecked".into());
+        st.end_agent("sub-1");
+        assert!(may_wake_with(&st, &StubRegistry));
+
+        // A live subagent belonging to another root slot does not block slot 0.
+        st.register_agent("\01/peer-sub", None, true, false, 102);
+        assert!(may_wake_with(&st, &StubRegistry));
     }
 }

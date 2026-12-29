@@ -416,10 +416,9 @@ fn finalize_turn_state(
     reply: &Reply,
 ) {
     if let Some(agent) = standalone_agent {
-        if sub_ending && plan.can_continue && *reply == Reply::Nothing {
+        if sub_ending && !plan.bg_running && *reply == Reply::Nothing {
             state.end_agent(agent);
         }
-        state.session.idle = IdleState::Busy;
         return;
     }
     let main_recipient = state.session.id.as_deref().unwrap_or(MAIN);

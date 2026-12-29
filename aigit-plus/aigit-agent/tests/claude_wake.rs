@@ -634,3 +634,57 @@ fn claude_wake_persists_claude_config_dir_across_processes() {
     assert_eq!(received[0]["type"], "auth");
     assert_eq!(received[1]["message"]["content"], "aigit 转交：cross-proc");
 }
+
+#[test]
+fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
+    let scene = Scene::new("cw-substop", &["a"]);
+    let fake = FakeClaude::start();
+    let sock = &fake.path;
+    let token = "tok-substop";
+    let messaging = Some((sock.as_path(), token));
+
+    write_claude_session(&scene, 5007, "sess-csub", sock, "idle", &scene.dir("a"));
+    claude_session_start(&scene, "a", "sess-csub", messaging);
+    let mut prompt = common::base(&scene.dir("a"), "sess-csub", "UserPromptSubmit");
+    prompt["prompt"] = json!("dispatch work");
+    claude_hook_env(&scene, "UserPromptSubmit", &prompt, messaging);
+    assert!(claude_stop(&scene, "a", "sess-csub", 0, messaging).is_null());
+    assert!(scene.agent_status("a")["idle"].is_u64());
+
+    let mut sub_stop = common::base(&scene.dir("a"), "sess-csub", "SubagentStop");
+    sub_stop["agent_id"] = json!("away-summary-1");
+    sub_stop["stop_hook_active"] = json!(false);
+    sub_stop["background_tasks"] = json!([]);
+    assert!(claude_hook_env(&scene, "SubagentStop", &sub_stop, messaging).is_null());
+    assert!(
+        scene.agent_status("a")["idle"].is_u64(),
+        "SubagentStop must not mark idle main session busy: {}",
+        scene.agent_status("a")
+    );
+
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "dispatch-done",
+            "--todo",
+            "--to",
+            "sess-csub",
+            "--text",
+            "aigit-card：派工完成",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    let conns = fake.take();
+    assert_eq!(conns.len(), 1, "expected wake after SubagentStop: {conns:?}");
+    assert_eq!(conns[0][0], json!({"type": "auth", "token": token}));
+    assert_eq!(
+        conns[0][1]["message"]["content"],
+        "aigit 转交：aigit-card：派工完成"
+    );
+    let st = scene.agent_status("a");
+    assert_eq!(st["woken"]["ok"], true, "{st}");
+    assert!(st["idle"].is_null(), "{st}");
+    assert_eq!(st["held"], json!([]), "{st}");
+}

@@ -427,7 +427,7 @@ fn busy_dsh_session_does_not_connect() {
     );
     assert!(fake.take().is_empty());
 
-    // 4. Subagent hook after idle clears idle too.
+    // 4. Main hook (`agent/pre-step`) after idle clears idle and does not connect.
     tell_cmd(&scene, "a", &["--key", "k3", "--clear"]);
     assert_eq!(
         dsh_stop(&scene, "a", "session-busy", 0, false, wake),
@@ -441,15 +441,10 @@ fn busy_dsh_session_does_not_connect() {
             json!({
                 "hook": "agent/pre-step",
                 "dsh_event": "agent/pre-step",
-                "session_id": "session-child",
+                "session_id": "session-busy",
                 "cwd": scene.dir("a"),
-                "origin": "subagent",
-                "subagent": {
-                    "id": "session-child", "kind": "reviewer",
-                    "parent_is_root": true, "root_session": "session-busy"
-                },
-                "turn": 1,
-                "step": 2,
+                "turn": 2,
+                "step": 1,
             }),
             wake,
         ),
@@ -464,10 +459,81 @@ fn busy_dsh_session_does_not_connect() {
             "--todo",
             "--to-responsible",
             "--text",
-            "aigit-test：子 agent 刚动过",
+            "aigit-test：主会话又动了",
         ],
     );
     assert!(fake.take().is_empty());
+}
+
+#[test]
+fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
+    let scene = Scene::new("dsh-wake-substop", &["a"]);
+    let fake = FakeDsh::start(json!({"ok": true}));
+    let wake = Some((fake.port, "tok-substop"));
+
+    dsh_session_start(&scene, "a", "session-dsub", wake);
+    assert_eq!(
+        dsh_stop(&scene, "a", "session-dsub", 0, false, wake),
+        Value::Null
+    );
+    assert!(scene.agent_status("a")["idle"].is_u64());
+
+    assert_eq!(
+        dsh_hook(
+            &scene,
+            "agent/turn-stopping",
+            &with_wake(
+                json!({
+                    "hook": "agent/turn-stopping",
+                    "dsh_event": "agent/turn-stopping",
+                    "session_id": "session-child",
+                    "cwd": scene.dir("a"),
+                    "origin": "subagent",
+                    "subagent": {
+                        "id": "session-child",
+                        "kind": "reviewer",
+                        "parent_is_root": true,
+                        "root_session": "session-dsub"
+                    },
+                    "turn": 1,
+                    "stop_reason": "completed",
+                    "active_jobs": 0,
+                    "active_subagents": 0,
+                    "continued": false,
+                }),
+                wake,
+            ),
+        ),
+        Value::Null
+    );
+    assert!(
+        scene.agent_status("a")["idle"].is_u64(),
+        "subagent turn-stopping must not clear main idle: {}",
+        scene.agent_status("a")
+    );
+
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "dispatch-done",
+            "--todo",
+            "--to",
+            "session-dsub",
+            "--text",
+            "aigit-card：派工完成",
+        ],
+    );
+    assert_eq!(code, 0, "{told}");
+    let reqs = fake.take();
+    assert_eq!(reqs.len(), 1, "expected wake after subagent stop: {reqs:?}");
+    assert_eq!(reqs[0]["session"], "session-dsub");
+    assert_eq!(reqs[0]["text"], "aigit 转交：aigit-card：派工完成");
+    let st = scene.agent_status("a");
+    assert_eq!(st["woken"]["ok"], true, "{st}");
+    assert!(st["idle"].is_null(), "{st}");
+    assert_eq!(st["held"], json!([]), "{st}");
 }
 
 #[test]
