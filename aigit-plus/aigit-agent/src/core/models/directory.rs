@@ -58,12 +58,13 @@ fn local(cwd: &Path, git: &Git, id: Option<&str>) -> Result<Value> {
     let status = super::super::status::status(cwd, &["--summary".into()]);
     if let Some(entries) = status["dirs"].as_array() {
         let dirs: Vec<_> = entries.iter().map(|row| json!({
-            "dir":row["dir"],"agent":row["agent"],"session":row["session"],
+            "dir":row["dir"],"agent":row["agent"],"session":row["session"],"sessions":row["sessions"],
             "session_ended":row["session_ended"],"idle":row["idle"],"blocked":row["blocked"],
             "last_hook":row["last_hook"],"main_conflict":row["main_conflict"]
         })).collect();
         report["busy"] = json!(
             dirs.iter()
+                .flat_map(|d| d["sessions"].as_array().into_iter().flatten())
                 .filter(|d| d["session"].is_string()
                     && d["session_ended"].is_null()
                     && d["idle"].is_null())
