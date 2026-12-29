@@ -280,6 +280,69 @@ fn dev_dry_run_reads_real_workspace_and_includes_assets_and_dependencies() {
 }
 
 #[test]
+fn dev_rebuilds_at_one_commit_can_roll_back_to_the_previous_binary() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("src");
+    init_git_repo(tmp.path(), &repo);
+    fs::create_dir_all(repo.join("release/plugins")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        r#"
+[workspace]
+[workspace.package]
+version = "0.4.0"
+[package]
+name = "aigit-demo"
+version.workspace = true
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("release/plugins/demo.json"),
+        r#"{"schema":1,"id":"demo","entrypoints":["aigit-demo"]}"#,
+    )
+    .unwrap();
+    let source = repo.join("src/main.rs");
+    let build = |message: &str| {
+        fs::write(
+            &source,
+            format!(r#"fn main() {{ println!("{message}"); }}"#),
+        )
+        .unwrap();
+        let target = tmp.path().join("target");
+        let (ok, report, raw) = run_aigit(
+            tmp.path(),
+            &repo,
+            &["plugins", "dev", "demo", "--no-repos", "--json"],
+            &[("CARGO_TARGET_DIR", target.to_str().unwrap())],
+        );
+        assert!(ok, "{raw}");
+        report["version"].clone()
+    };
+    let first = build("first");
+    let second = build("second");
+    assert_ne!(first, second);
+    assert_eq!(second, build("second"));
+    let (ok, _, raw) = run_aigit(
+        tmp.path(),
+        &repo,
+        &["plugins", "rollback", "demo", "--no-repos", "--json"],
+        &[],
+    );
+    assert!(ok, "{raw}");
+    let output = Command::new(
+        tmp.path()
+            .join(".local/aigit/bin")
+            .join(format!("aigit-demo{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "first");
+}
+
+#[test]
 fn bundle_apply_deps_version_constraints_and_remove_cascade() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");

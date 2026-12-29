@@ -9,6 +9,7 @@ use super::{PkgOutput, install::Options};
 use aigit_core::error::{Error, Result, err};
 use semver::Version;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ pub(super) fn run_dev(
     let dry_run = options.dry_run;
     let repo_root = find_source_repo(start)?;
     let cargo_version = workspace_version(&repo_root)?;
-    let (version, commit, dirty) = compute_dev_version(&repo_root, &cargo_version)?;
+    let (mut version, commit, dirty) = compute_dev_version(&repo_root, &cargo_version)?;
     let build = BuildInfo {
         target: TARGET.into(),
         cargo_version: Some(cargo_version),
@@ -164,6 +165,24 @@ pub(super) fn run_dev(
             )?
         };
         staged_owned.insert(id.clone(), unit);
+    }
+    if !dry_run {
+        // 同一提交下也可能有不同的构建。按单元名顺序汇总写入最终版号前的内容。
+        let mut hash = Sha256::new();
+        for unit in staged_owned.values() {
+            hash.update(unit.sha256.as_bytes());
+        }
+        let digest = super::manifest::hex_lower(&hash.finalize());
+        version.build = semver::BuildMetadata::new(&format!("{}.{}", build.commit, &digest[..16]))
+            .map_err(|e| Error::new("version", e.to_string()))?;
+        for unit in staged_owned.values_mut() {
+            unit.manifest.version = version.clone();
+            fs::write(
+                unit.dir.join("plugin.json"),
+                serde_json::to_vec_pretty(&unit.manifest)?,
+            )?;
+            unit.sha256 = tree_sha256(&unit.dir)?;
+        }
     }
     let staged = staged_owned.iter().map(|(k, v)| (k.clone(), v)).collect();
     let mut output = options.install(store, staged, |_| Ok(requested))?;
