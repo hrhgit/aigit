@@ -34,6 +34,13 @@ pub(crate) fn launch_plan(
         ));
     }
 
+    if request.speed.is_some() && metadata["launch_speed"] != true {
+        return Err(LaunchError::new(
+            "speed_unsupported",
+            format!("宿主 {id} 未声明启动速度切换能力"),
+        ));
+    }
+
     let frame = LaunchFrame {
         version: CONTRACT_VERSION,
         id: id.to_owned(),

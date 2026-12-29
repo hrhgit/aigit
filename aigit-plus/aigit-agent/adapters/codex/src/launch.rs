@@ -7,6 +7,20 @@ use aigit_host_kit::launch::{
 pub(super) fn launch(request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
     let args = args(request)?;
     let program = native_program("codex")?;
+    if request.unattended && (request.speed.is_some() || aigit_host_kit::launch::card_launch()) {
+        let adapter = aigit_plugin_kit::platform::invoked_exe()
+            .map_err(|e| LaunchError::new("native_launch_failed", e.to_string()))?;
+        let adapter = adapter
+            .into_os_string()
+            .into_string()
+            .map_err(|_| LaunchError::new("native_launch_failed", "适配器路径无法传递"))?;
+        let frame = serde_json::to_string(request)
+            .map_err(|e| LaunchError::new("launch_protocol", e.to_string()))?;
+        return Ok(LaunchPlan {
+            program: adapter,
+            args: vec!["launch-turn".into(), program, frame],
+        });
+    }
     Ok(LaunchPlan { program, args })
 }
 
@@ -59,6 +73,7 @@ mod tests {
             effort: Some("high".into()),
             prompt: Some("--help".into()),
             unattended: false,
+            speed: None,
         };
         assert_eq!(
             args(&request).unwrap(),
@@ -96,6 +111,7 @@ mod tests {
             effort: Some("medium".into()),
             prompt: None,
             unattended: false,
+            speed: None,
         };
         assert_eq!(
             args(&request).unwrap(),
@@ -118,6 +134,7 @@ mod tests {
                 effort: None,
                 prompt: None,
                 unattended: false,
+                speed: None,
             };
             assert!(args(&request).is_err());
         }
@@ -132,6 +149,7 @@ mod tests {
             effort: Some(effort.into()),
             prompt: None,
             unattended: false,
+            speed: None,
         };
         let args = args(&request).unwrap();
         let parsed = args[1].parse::<toml_edit::DocumentMut>().unwrap();

@@ -55,6 +55,7 @@ mod tests {
             effort: Some("high".into()),
             prompt: None,
             unattended: false,
+            speed: None,
         };
         assert_eq!(args(&request).unwrap(), ["--model=sonnet", "--effort=high"]);
     }
@@ -85,6 +86,7 @@ mod tests {
             effort: Some("xhigh".into()),
             prompt: None,
             unattended: false,
+            speed: None,
         };
         assert_eq!(
             args(&request).unwrap(),
@@ -105,6 +107,7 @@ mod tests {
                 effort: None,
                 prompt: Some(prompt.into()),
                 unattended: false,
+                speed: None,
             };
             let args = args(&request).unwrap();
             assert_eq!(args[0], "--");
@@ -121,6 +124,7 @@ mod tests {
                 effort: None,
                 prompt: None,
                 unattended: false,
+                speed: None,
             };
             assert!(args(&request).is_err());
         }

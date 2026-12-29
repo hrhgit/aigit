@@ -3,6 +3,13 @@
 use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed {
+    Standard,
+    Fast,
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct LaunchRequest {
     pub session: Option<String>,
@@ -12,6 +19,8 @@ pub struct LaunchRequest {
     /// Run the prompt to completion without a terminal, with every permission granted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -77,4 +86,22 @@ pub fn is_session_uuid(value: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+/// Only dispatched runs have a card and an execution to identify the report.
+pub fn card_launch() -> bool {
+    ["AIGIT_CARD_ID", "AIGIT_CARD_EXECUTION"]
+        .into_iter()
+        .all(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+pub fn report(cwd: &std::path::Path, facts: &serde_json::Value) {
+    if !card_launch() {
+        return;
+    }
+    let mut input = facts.to_string();
+    input.push('\n');
+    // The card may have been superseded or the optional plugin may be absent.
+    let _ =
+        aigit_plugin_kit::aigit::run(cwd, &["card", "launched", "--json"], Some(input.as_bytes()));
 }

@@ -3,7 +3,7 @@
 在接入 aigit 的工作目录中运行 `aigit agent start`，直接指定宿主 ID。默认新开会话。`--resume` 使用该宿主保存的原会话 ID，保留会话上下文。`--model` 和 `--effort` 为本次启动指定模型和思考强度，省略时由宿主决定。
 
 ```text
-aigit agent start <宿主ID> [--resume <原会话ID>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--unattended] [--dry-run [--json]]
+aigit agent start <宿主ID> [--resume <原会话ID>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--unattended [--speed standard|fast]] [--dry-run [--json]]
 ```
 
 在当前目录打开 Codex，或为 Claude Code 选择模型和思考强度。
@@ -26,10 +26,12 @@ aigit agent start codex --prompt "总结工作区最近的改动"
 
 `--unattended` 不开终端界面，做完 `--prompt` 就退出，期间**不询问任何权限**，供[派工](../dispatch.md)这样的后台程序使用。必须同时给 `--prompt`。
 
+Codex 的无人值守启动可用 `--speed standard` 或 `--speed fast` 指定本轮速度，新开和 `--resume` 都适用。省略时沿用 Codex 的当前默认值，续开可沿用原会话的速度。宿主未声明速度切换能力时，明确返回 `speed_unsupported`。
+
 | 宿主 | 无人值守时用的参数 |
 |---|---|
 | `claude` | `--print --permission-mode=bypassPermissions` |
-| `codex` | `exec --dangerously-bypass-approvals-and-sandbox` |
+| `codex` | `exec --dangerously-bypass-approvals-and-sandbox`，派工或指定速度时为 app-server 的 `never` 与 `danger-full-access` |
 | `agy` | `--dangerously-skip-permissions --print` |
 | `dsh` | `--permission-mode danger-full-access`（本来就是单轮） |
 
@@ -94,6 +96,12 @@ aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
 ```
 
 支持无人值守的适配器在 `metadata` 里另加 `"unattended_launch":true`，请求里这时多一个 `"unattended":true`。没声明的宿主，`aigit-agent` 报 `unattended_unsupported`，不会改成打开终端界面。
+
+同时支持速度选择的适配器在 `metadata` 里声明 `"launch_speed":true`。指定速度时，启动请求才加 `"speed":"standard"` 或 `"speed":"fast"`。
+
+Codex 派工或显式指定速度时，由适配器启动一个私有的 app-server，在原工作目录执行一轮。会话号先随 `confirmed:false` 上报，看到本轮执行证据后再连同已知模型、强度和速度确认。通知由宿主在工作目录调用 `aigit card launched --json`，用环境中的 `AIGIT_CARD_ID` 和 `AIGIT_CARD_EXECUTION` 标识本轮，stdin 接收一行 JSON。脱离派工的启动可独立使用。
+
+Codex 明确返回速度拒绝码时，上报 `service_tier_not_allowed`。Codex 有时只留下 HTTP 403，若快速请求在出现本轮执行证据前被这样拒绝，上报 `fast_request_forbidden`，保留原因未知。两种情况都不会确认启动，也不会自动再发标准速度请求。
 
 `version` 和 `id` 必填。`session`、`model`、`effort`、`prompt` 四个字段为字符串或 `null`。`session:null` 表示新会话，非空字符串表示续开该会话。`model`、`effort` 或 `prompt` 为 `null` 时省略相应的原生参数。适配器负责把选项映射到本家宿主支持的形式。
 

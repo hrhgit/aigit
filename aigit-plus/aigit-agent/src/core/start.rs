@@ -1,11 +1,11 @@
 use super::place::Place;
 use crate::extension;
-use aigit_host_kit::launch::{LaunchError, LaunchRequest};
+use aigit_host_kit::launch::{LaunchError, LaunchRequest, Speed};
 use aigit_plugin_kit::{aigit, out::line};
 use serde_json::json;
 use std::path::Path;
 
-pub(super) const USAGE: &str = "用法：aigit agent start <宿主名> [--resume <会话号>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--unattended] [--dry-run [--json]]";
+pub(super) const USAGE: &str = "用法：aigit agent start <宿主名> [--resume <会话号>] [--model <模型>] [--effort <强度>] [--prompt <首条消息>] [--unattended [--speed standard|fast]] [--dry-run [--json]]";
 
 pub(super) fn command(cwd: &Path, args: &[String], leading_json: bool) -> i32 {
     let mut json_mode = leading_json;
@@ -30,7 +30,20 @@ fn start(cwd: &Path, args: &[String], json_mode: &mut bool) -> Result<i32, Launc
             "请在已接入 aigit 中心的工作目录中启动会话",
         ));
     }
-    let plan = extension::launch_plan(cwd, id, request)?;
+    let plan = match extension::launch_plan(cwd, id, request) {
+        Ok(plan) => plan,
+        Err(error) => {
+            if !dry_run && error.code == "speed_unsupported" {
+                aigit_host_kit::launch::report(
+                    cwd,
+                    &json!({
+                        "protocol":1,"host":id,"confirmed":false,"error":error.code
+                    }),
+                );
+            }
+            return Err(error);
+        }
+    };
     if dry_run {
         if *json_mode {
             line(json!({"ok": true, "agent": id, "dir": cwd, "plan": plan}));
@@ -77,6 +90,17 @@ fn parse<'a>(
                 request.unattended = true;
                 continue;
             }
+            "--speed" => {
+                if request.speed.is_some() {
+                    return Err(usage("--speed 只接受一次"));
+                }
+                request.speed = Some(match args.next() {
+                    Some("standard") => Speed::Standard,
+                    Some("fast") => Speed::Fast,
+                    _ => return Err(usage("--speed 需要 standard 或 fast")),
+                });
+                continue;
+            }
             "--resume" => &mut request.session,
             "--model" => &mut request.model,
             "--effort" => &mut request.effort,
@@ -98,6 +122,9 @@ fn parse<'a>(
     }
     if *json_mode && !dry_run {
         return Err(usage("--json 适用于 --dry-run，实际会话使用终端输入和输出"));
+    }
+    if request.speed.is_some() && !request.unattended {
+        return Err(usage("--speed 需要 --unattended"));
     }
     if request.unattended && request.prompt.is_none() {
         return Err(usage("--unattended 需要 --prompt"));

@@ -154,6 +154,9 @@ fn metadata(host: &dyn Host) -> Value {
     if host.can_launch() {
         metadata["session_launch"] = json!(true);
         metadata["unattended_launch"] = json!(host.can_launch_unattended());
+        if host.can_select_launch_speed() {
+            metadata["launch_speed"] = json!(true);
+        }
     }
     if host.can_list_models() {
         metadata["model_list"] = json!(true);
@@ -177,7 +180,16 @@ fn launch(host: &dyn Host) -> Result<i32, String> {
     if frame.version != CONTRACT_VERSION || frame.id != host.name() {
         return Err("会话启动请求的宿主名或版本不匹配".into());
     }
-    let plan = host.launch(&frame.request);
+    let plan = if frame.request.speed.is_some()
+        && (!frame.request.unattended || !host.can_select_launch_speed())
+    {
+        Err(LaunchError::new(
+            "speed_unsupported",
+            "这个宿主不支持本次启动指定速度",
+        ))
+    } else {
+        host.launch(&frame.request)
+    };
     answer(host, "plan", plan.map(|plan| json!(plan)))
 }
 

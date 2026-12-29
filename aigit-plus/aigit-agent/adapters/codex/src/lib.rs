@@ -9,6 +9,7 @@ mod models;
 mod quota;
 mod recent;
 mod stop;
+mod turn_launch;
 mod wake;
 
 use aigit_host_kit::contract::{
@@ -50,6 +51,10 @@ impl Host for Codex {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::launch(request)
+    }
+
+    fn can_select_launch_speed(&self) -> bool {
+        true
     }
 
     fn can_read_recent(&self) -> bool {
@@ -573,4 +578,9 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
         continued,
         reply: fields::original_text(obj, "last_assistant_message"),
     }))
+}
+
+/// Runs the command planned by the Codex adapter for an unattended turn.
+pub fn run_launch_turn() -> Result<(), LaunchError> {
+    turn_launch::run()
 }

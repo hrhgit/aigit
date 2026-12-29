@@ -297,3 +297,43 @@ fn launch_stops_when_capability_is_absent_or_the_adapter_refuses() {
     assert_eq!(recorded(&demo, 3), recorded(&demo, 1));
     assert!(!repo.repo.join("native.argv").exists());
 }
+
+#[test]
+fn speed_requires_unattended_and_an_explicit_host_capability() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    let mut metadata =
+        json!({"version":1,"id":"demo","session_launch":true,"unattended_launch":true});
+    script(&demo, 0, "", &metadata);
+    metadata["launch_speed"] = json!(true);
+    script(&demo, 1, "", &metadata);
+    script(
+        &demo,
+        2,
+        "",
+        &json!({"version":1,"id":"demo","ok":true,"plan":{"program":demo,"args":[]}}),
+    );
+    let start = |args: &[&str]| {
+        let args = [
+            &["agent", "start", "demo", "--dry-run", "--prompt", "work"][..],
+            args,
+        ]
+        .concat();
+        repo.aigit_raw(&repo.repo, &args, &[], None)
+    };
+    assert_eq!(start(&["--speed", "fast"]).json["error"], "usage");
+    assert_eq!(
+        start(&["--unattended", "--speed", "other"]).json["error"],
+        "usage"
+    );
+    assert_eq!(
+        start(&["--unattended", "--speed", "fast"]).json["error"],
+        "speed_unsupported"
+    );
+    assert_eq!(start(&["--unattended", "--speed", "standard"]).code, 0);
+    assert_eq!(recorded(&demo, 2)["speed"], "standard");
+}
+
+#[cfg(unix)]
+#[path = "codex_turn.rs"]
+mod codex_turn;

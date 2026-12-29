@@ -387,6 +387,11 @@ pub trait Host {
         false
     }
 
+    /// Whether unattended launches can explicitly select a speed.
+    fn can_select_launch_speed(&self) -> bool {
+        false
+    }
+
     /// Plan a new session or a resume without starting the host process.
     fn launch(
         &self,
