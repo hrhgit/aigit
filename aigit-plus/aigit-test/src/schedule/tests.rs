@@ -9,6 +9,9 @@ fn job(order: u64, parent: Option<&Job>, state: State, resource: Resource) -> Jo
         parent: parent.map(|p| p.id.clone()),
         id,
         order,
+        agent: None,
+        submitted_at_ms: 0,
+        estimated_ms: None,
         pid: 0,
         directory: String::new(),
         source: "exec".into(),
@@ -25,6 +28,129 @@ fn job(order: u64, parent: Option<&Job>, state: State, resource: Resource) -> Jo
 
 fn build(output: &str) -> Resource {
     Resource::Build(output.into())
+}
+
+fn pending(order: u64, agent: Option<&str>, submitted_at_ms: u64, estimated_ms: Option<u64>) -> Job {
+    Job {
+        agent: agent.map(str::to_owned),
+        submitted_at_ms,
+        estimated_ms,
+        ..job(order, None, State::Waiting, build(&format!("out-{order}")))
+    }
+}
+
+fn assert_selected(jobs: &[Job], limit: usize, expected: &[u64]) {
+    let selected: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.state == State::Waiting && can_start(job, jobs, limit).unwrap())
+        .map(|job| job.order)
+        .collect();
+    assert_eq!(selected, expected);
+}
+
+#[test]
+fn shorter_jobs_win_until_the_older_job_has_waited_out_the_difference() {
+    let long = pending(0, Some("a"), 100, Some(100));
+    for (arrival, winner) in [(110, 1), (189, 1), (190, 0), (191, 0)] {
+        let short = pending(1, Some("b"), arrival, Some(10));
+        assert_eq!(
+            can_start(&short, std::slice::from_ref(&long), 1).unwrap(),
+            winner == 1
+        );
+        assert_selected(&[long.clone(), short], 1, &[winner]);
+    }
+}
+
+#[test]
+fn one_agent_can_fill_spare_slots_but_each_pick_changes_the_next_choice() {
+    let jobs = [
+        pending(0, Some("a"), 100, Some(10)),
+        pending(1, Some("a"), 100, Some(11)),
+        pending(2, Some("b"), 100, Some(15)),
+    ];
+    assert_selected(&jobs, 1, &[0]);
+    assert_selected(&jobs, 2, &[0, 2]);
+    assert_selected(&jobs, 3, &[0, 1, 2]);
+    assert_selected(&jobs[..2], 2, &[0, 1]);
+}
+
+#[test]
+fn charge_each_running_root_once_and_let_waiting_outweigh_the_charge() {
+    let mut root = job(0, None, State::Running, build("root"));
+    root.agent = Some("a".into());
+    let mut child = job(1, Some(&root), State::Running, build("child"));
+    child.agent = root.agent.clone();
+    let older = pending(2, Some("a"), 100, Some(10));
+    let newer = pending(3, Some("b"), 101, Some(10));
+    let mut jobs = [root, child, older, newer];
+    assert_selected(&jobs, 2, &[3]);
+    jobs[3].submitted_at_ms = 111;
+    assert_selected(&jobs, 2, &[2]);
+    jobs[1] = job(1, None, State::Running, build("second"));
+    jobs[1].agent = Some("a".into());
+    assert_selected(&jobs, 3, &[3]);
+}
+
+#[test]
+fn no_history_uses_tickets_and_anonymous_jobs_do_not_share_a_charge() {
+    let jobs = [
+        pending(0, None, 110, None),
+        pending(1, None, 100, None),
+        pending(2, Some("a"), 120, None),
+        pending(3, Some("a"), 120, None),
+        pending(4, Some("b"), 120, None),
+    ];
+    assert_selected(&jobs, 1, &[0]);
+    assert_selected(&jobs, 2, &[0, 1]);
+    assert_selected(&jobs, 4, &[0, 1, 2, 4]);
+}
+
+#[test]
+fn an_unknown_duration_uses_the_median_and_ties_go_to_the_earlier_ticket() {
+    let jobs = [
+        pending(0, None, 100, Some(1000)),
+        pending(1, None, 100, None),
+        pending(2, None, 100, Some(20)),
+        pending(3, None, 100, Some(10)),
+    ];
+    assert_selected(&jobs, 1, &[3]);
+    assert_selected(&jobs, 2, &[1, 3]);
+    assert_selected(&jobs, 3, &[1, 2, 3]);
+}
+
+#[test]
+fn blocked_short_jobs_cost_no_slot_or_agent_charge_and_outputs_stay_exclusive() {
+    let running = job(0, None, State::Running, build("busy"));
+    let mut blocked = pending(1, Some("a"), 100, Some(1));
+    blocked.resource = running.resource.clone();
+    let mut slow = pending(2, Some("b"), 100, Some(11));
+    let fast = pending(3, Some("a"), 100, Some(10));
+    slow.resource = fast.resource.clone();
+    let free = pending(4, Some("c"), 100, Some(50));
+    let jobs = [running, blocked, slow, fast, free];
+    assert_selected(&jobs, 2, &[3]);
+    assert_selected(&jobs, 3, &[3, 4]);
+    assert_selected(&jobs, 0, &[3, 4]);
+}
+
+#[test]
+fn a_short_new_job_cannot_displace_a_resource_switch_or_a_nested_request() {
+    let running = job(0, None, State::Running, build("old"));
+    let short = pending(1, None, 101, Some(1));
+    let mut switching = running.clone();
+    switching.submitted_at_ms = 100;
+    switching.estimated_ms = Some(1000);
+    switching.resource = short.resource.clone();
+    let jobs = [running, short];
+    assert!(can_start(&switching, &jobs, 1).unwrap());
+    switching.state = State::Waiting;
+    assert_selected(&[switching, jobs[1].clone()], 0, &[0]);
+
+    let mut child = job(2, Some(&jobs[0]), State::Waiting, build("out-1"));
+    child.submitted_at_ms = 102;
+    child.estimated_ms = Some(1000);
+    let [parent, short] = jobs;
+    assert_selected(&[parent, short, child], 2, &[2]);
 }
 
 #[test]

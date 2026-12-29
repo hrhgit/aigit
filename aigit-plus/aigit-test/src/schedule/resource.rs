@@ -11,6 +11,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "policy.rs"]
+mod policy;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Resource {
@@ -219,11 +222,16 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
     }
     waiting.insert(waiting.partition_point(|other| other.order < job.order), job);
 
-    // Simulate in ticket order. Keep a parent's place for runnable children
-    // first. If every child is blocked, a job resuming between steps can
-    // borrow the unused slot. Only such jobs can already own a needed lock.
+    // Keep ticket order among nested calls and continuations. If every
+    // child is blocked, a job resuming between steps can borrow the unused
+    // slot. Only such jobs can already own a needed lock.
     let mut deferred = Vec::new();
+    let mut fresh = Vec::new();
     for other in waiting {
+        if other.parent.is_none() && !other.started && other.state == State::Waiting {
+            fresh.push(other);
+            continue;
+        }
         let continuing = other.state == State::Running || active.contains(&other.root);
         let has_place = places.len() < limit || places.contains(&other.root);
         if limit != 0 && !continuing && (active.len() >= limit || !has_place) {
@@ -254,7 +262,20 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
             active.insert(&other.root);
         }
     }
-    Ok(false)
+    let slots = if limit == 0 {
+        fresh.len()
+    } else {
+        limit.saturating_sub(places.len())
+    };
+    if slots == 0 {
+        return Ok(false);
+    }
+    if fresh.len() == 1 {
+        return resources.reserve(job);
+    }
+    // Count the root once, even when several children are using its place.
+    let occupants = jobs.iter().filter(|other| places.contains(&other.id));
+    policy::can_start(job, fresh, occupants, slots, &mut resources)
 }
 
 #[derive(Default)]
