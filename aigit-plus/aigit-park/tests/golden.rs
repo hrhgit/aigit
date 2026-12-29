@@ -25,6 +25,7 @@ struct Observation {
     op: String,
     height: usize,
     checked: Option<bool>,
+    revised: Option<bool>,
     stops: Vec<usize>,
     restores: Vec<usize>,
 }
@@ -77,7 +78,12 @@ fn check_history(lab: &Lab, origin: &str, expected: &Observation) {
         }
     }
     if !expected.restores.is_empty() {
-        assert_eq!(lab.on_main("api.txt"), FIXED.trim_end());
+        let repair = if expected.revised.unwrap() {
+            revised()
+        } else {
+            FIXED.to_owned()
+        };
+        assert_eq!(lab.on_main("api.txt"), repair.trim_end(), "{expected:?}");
         assert_ne!(
             lab.git_try(
                 &lab.repo,
@@ -89,8 +95,12 @@ fn check_history(lab: &Lab, origin: &str, expected: &Observation) {
     }
 }
 
-// Save the actual serialized advance. Deliver it a second time only after the
-// restarted worker has reconciled its journal against the current main.
+fn revised() -> String {
+    FIXED.replace("value=fixed", "value=revised")
+}
+
+// Save the actual serialized advance so the test can deliver it on either
+// side of a worker restart, including after another publication by the author.
 fn interrupt(lab: &Lab) {
     let wrapper = lab.wrapper(
         r#"
@@ -155,6 +165,7 @@ fn judged_commit_survives_interruption_but_not_a_new_parent() {
         lab.enable();
         let delayed = lab.root.join("delayed");
         let draft = author.join("unfinished.txt");
+        let mut republished = false;
         for expected in scenario.steps {
             match expected.op.as_str() {
                 "check" => {
@@ -174,10 +185,11 @@ fn judged_commit_survives_interruption_but_not_a_new_parent() {
                     lab.reconcile();
                     assert_eq!(lab.main_commit(), read_commit(&delayed));
                 }
-                "late" => {
+                "late" | "finish" => {
                     let request = fs::read(&delayed).unwrap();
                     let out = lab.aigit_raw(&lab.repo, &["request"], &[], Some(&request));
-                    assert_eq!(out.json["advanced"], false, "{out:?}");
+                    assert_eq!(out.json["advanced"], expected.op == "finish", "{out:?}");
+                    assert_eq!(lab.main_commit(), read_commit(&delayed));
                 }
                 "backfill" => scenarios::save_backfill(&lab, &author),
                 "publish" if draft.exists() => {
@@ -185,6 +197,11 @@ fn judged_commit_survives_interruption_but_not_a_new_parent() {
                     lab.aigit(&author, &["publish"]);
                 }
                 "publish" => lab.repair(&author),
+                "republish" => {
+                    lab.write(&author, "api.txt", &revised());
+                    lab.aigit(&author, &["publish"]);
+                    republished = true;
+                }
                 "incompatible_caller" => race(&lab, &other, false),
                 "update_caller" => {
                     lab.land(&other, &[("late.txt", "call=none\n")]);
@@ -194,6 +211,9 @@ fn judged_commit_survives_interruption_but_not_a_new_parent() {
             }
             lab.settle();
             check_history(&lab, &bad, &expected);
+            if republished {
+                assert_eq!(lab.read(&author, "api.txt"), revised(), "{expected:?}");
+            }
         }
     }
 }

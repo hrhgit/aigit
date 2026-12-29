@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rebuild every proof, list the axioms the main results use (no `sorry` allowed), then check
-# both model traces are current and mutations break the intended proof.
+# all model traces are current and mutations break the intended proof.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.elan/bin:$PATH"
@@ -16,5 +16,6 @@ diff -u queue-v3-golden.jsonl .lake/queue-v3-golden.jsonl
 python3 -B verify_queue_v3_golden.py queue-v3-golden.jsonl
 lake env lean --run AigitFormal/Multi/Golden.lean > .lake/multi-golden.jsonl
 diff -u multi-golden.jsonl .lake/multi-golden.jsonl
+lake env lean --run Scenarios.lean
 lake env python3 -B verify_exchange.py
-echo "formal: proofs build and queue-v3 and multi golden files match the models"
+echo "formal: proofs build and all golden files match the models"

@@ -6,11 +6,10 @@ namespace Park
 open Lean
 
 /-! Each command here is one observable boundary of the real subprocess test.
-    A worker can be stopped just after it sent advance. Resuming it sends the
-    same commit again. The original child then finishes as the second request
-    in the newest-first list. -/
+    A worker can be stopped just after it sent advance. The original request
+    can finish first, or a restarted worker can get there before it. -/
 private inductive Command where
-  | check | interrupt | resume | late | backfill | publish
+  | check | interrupt | resume | late | finish | backfill | publish | republish
   | incompatibleCaller | updateCaller | independentLanding
 
 private def Command.name : Command → String
@@ -18,8 +17,10 @@ private def Command.name : Command → String
   | .interrupt => "interrupt"
   | .resume => "resume"
   | .late => "late"
+  | .finish => "finish"
   | .backfill => "backfill"
   | .publish => "publish"
+  | .republish => "republish"
   | .incompatibleCaller => "incompatible_caller"
   | .updateCaller => "update_caller"
   | .independentLanding => "independent_landing"
@@ -33,8 +34,10 @@ private def commands (s : State) (op : Command) : List Act :=
   | .interrupt => checked ++ [.crash]
   | .resume => [.send, .deliver 0]
   | .late => [.deliver 1]
+  | .finish => [.deliver 0]
   | .backfill => [.versions [⟨1, 1, true⟩]]
   | .publish => [.versions [⟨1, 2, false⟩]]
+  | .republish => [.versions [⟨1, 3, false⟩]]
   | .incompatibleCaller => raced ++ [.prepare (token + 1), .judge false]
   | .updateCaller => [.other]
   | .independentLanding => raced ++ attempt (token + 1) true
@@ -49,9 +52,12 @@ private def trace (s : State) : List Command → List Json
     let checked := match op with
       | .check => [("checked", toJson (prepare s s.judged.length).isSome)]
       | _ => []
+    let repair := (t.line.filterMap id).find? (·.kind == .restore)
+    let revised := repair.map fun c => c.inputs.contains ⟨1, 3, false⟩
     let observation := Json.mkObj <| [
       ("op", toJson op.name), ("height", toJson t.line.length),
-      ("stops", toJson (parents t .stop)), ("restores", toJson (parents t .restore))] ++ checked
+      ("stops", toJson (parents t .stop)), ("restores", toJson (parents t .restore))] ++
+      checked ++ (revised.map fun b => ("revised", toJson b)).toList
     observation :: trace t rest
 
 private def scenario (name : String) (ops : List Command) : Json :=
@@ -69,6 +75,8 @@ private def receive (hook : Hook) : Json :=
 def golden : Json := Json.mkObj [
   ("local", toJson [
     scenario "restart" [.interrupt, .resume, .late, .publish, .interrupt, .resume, .late],
+    scenario "in-flight" [.check, .publish, .interrupt, .republish, .finish, .check],
+    scenario "recheck" [.check, .publish, .interrupt, .republish, .check],
     scenario "draft" [.check, .backfill, .check, .publish, .check],
     scenario "stop-race" [.incompatibleCaller],
     scenario "restore-race" [.check, .publish, .incompatibleCaller, .check, .updateCaller, .check],

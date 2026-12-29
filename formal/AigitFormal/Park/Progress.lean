@@ -58,12 +58,42 @@ theorem race_requires_recheck {s : State} (h : Inv s) (between : List Act) (a : 
   simp [step] at parent
   omega
 
+/-- A successful check can finish after a participant has published again. -/
+theorem stale_judgment_discarded (s : State) (c : Candidate) (checking : s.testing = some c)
+    (repair : c.kind = .restore) (newVersion : c.inputs ≠ s.versions) :
+    (judge s true).journal = none := by
+  simp [judge, checking, current, repair, newVersion]
+
 /-- Replaying the stored commit after an interruption uses the current
     participant snapshot. A child already sent can still finish its request. -/
 theorem stale_repair_discarded (s : State) (c : Candidate) (saved : s.journal = some c)
     (repair : c.kind = .restore) (newVersion : c.inputs ≠ s.versions) :
     (send s).sent = s.sent ∧ (send s).journal = none := by
   simp [send, saved, current, repair, newVersion]
+
+/-- Sending abstracts the final observation of participants. The kernel then
+    sees a Git commit and checks its parent, without consulting the drafts. -/
+theorem submitted_inputs (s : State) (c : Candidate) (repair : c.kind = .restore)
+    (submitted : (send s).sent = c :: s.sent) :
+    c.parent = s.line.length ∧ c.inputs = s.versions := by
+  unfold send at submitted
+  split at submitted
+  · simp at submitted
+  · split at submitted
+    · rename_i ok
+      have eq := (List.cons.inj submitted).1
+      simpa [eq, current, repair] using ok
+    · simp at submitted
+
+/-- A later author publication alone does not invalidate an advance that is
+    already in flight. The next draft stays separate from the judged inputs. -/
+theorem publication_after_send :
+    let first : Version := ⟨1, 10, false⟩
+    let later : Version := ⟨1, 11, false⟩
+    let state := run {} (attempt 0 true ++ [.versions [first], .prepare 1,
+      .judge true, .send, .crash, .versions [later], .deliver 0])
+    state.versions = [later] ∧ state.line.head? = some (some ⟨.restore, 1, 1, [first]⟩) := by
+  decide
 
 theorem preserves_operation (s : State) (acts : List Act) (k : Kind)
     (seen : k ∈ operations s.line) : k ∈ operations (run s acts).line := by

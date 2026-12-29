@@ -1,5 +1,87 @@
 -- Axioms the main results rest on; check.sh fails if any of them needs `sorryAx`.
 import AigitFormal
+-- Per-commit reconciliation and the historical R-11 counterexample
+#print axioms Landing.incremental
+#print axioms Landing.resume_from_prefix
+#print axioms Landing.live_iff
+#print axioms Landing.batch_order
+#print axioms Landing.same_version_survives
+#print axioms Landing.loss_iff
+#print axioms Landing.reopens_iff
+#print axioms Landing.manual_stays_closed
+#print axioms Landing.late_publish
+#print axioms Landing.visible_iff
+#print axioms Landing.index_consistent
+#print axioms Landing.rebuild_no_change
+#print axioms Landing.Counter.partial_revert
+-- Interrupted worktree updates
+#print axioms Workdir.no_backfill
+#print axioms Workdir.unsettled_keeps_scene
+#print axioms Workdir.incomplete_refused
+#print axioms Workdir.received_requires_evidence
+#print axioms Workdir.received_all_entries
+#print axioms Workdir.stale_join_refused
+#print axioms Workdir.undone_requires_both
+#print axioms Workdir.preserves_edits
+#print axioms Workdir.restart_equivalent
+#print axioms Workdir.no_half_publish
+#print axioms Workdir.received_exact_join
+#print axioms Workdir.revert_distinguishes_origin
+#print axioms Workdir.Replay.partial_then_complete_counterexample
+-- Parking, restoring and remote author holds
+#print axioms Park.landing_sound
+#print axioms Park.at_most_once
+#print axioms Park.prior_judgment
+#print axioms Park.race_requires_recheck
+#print axioms Park.stale_judgment_discarded
+#print axioms Park.stale_repair_discarded
+#print axioms Park.submitted_inputs
+#print axioms Park.publication_after_send
+#print axioms Park.failed_restore_waits
+#print axioms Park.retry_iff_changed
+#print axioms Park.eventually_restored
+#print axioms Park.request_pending
+#print axioms Park.requirements_covered
+#print axioms Park.outstanding_requires_hold
+#print axioms Park.settled_can_skip
+-- Journal publication, event identity, concurrent readers and recovery
+#print axioms Store.initial_inv
+#print axioms Store.step_inv
+#print axioms Store.run_inv
+#print axioms Store.stable_prefix
+#print axioms Store.output_whole_transactions
+#print axioms Store.flush_protects_read
+#print axioms Store.output_survives
+#print axioms Store.issued_not_reused
+#print axioms Store.reversed_completions
+#print axioms Store.draft_isolated
+#print axioms Store.atomic_publish
+#print axioms Store.pinned_snapshot
+#print axioms Store.truncated_rejected
+#print axioms Store.reopen_ignores_tail
+#print axioms Store.stale_header_witness
+#print axioms Store.changed_payload_witness
+-- Dispatch authority, handoff, pending work and receipts
+#print axioms Delivery.Dispatch.monotone
+#print axioms Delivery.Dispatch.stale_result
+#print axioms Delivery.Dispatch.stale_move
+#print axioms Delivery.Dispatch.stale_stop
+#print axioms Delivery.Dispatch.stop_during_move
+#print axioms Delivery.Dispatch.stop_before_claim
+#print axioms Delivery.Dispatch.accounted
+#print axioms Delivery.Dispatch.one_executor
+#print axioms Delivery.Dispatch.replay_ignored
+#print axioms Delivery.Dispatch.refused_offer
+#print axioms Delivery.Dispatch.round_trip_isolated
+#print axioms Delivery.Dispatch.same_order_restart
+#print axioms Delivery.Inbox.retired
+#print axioms Delivery.Inbox.stale_receipt
+#print axioms Delivery.Inbox.old_session
+#print axioms Delivery.Inbox.peer_preserves_receipt
+#print axioms Delivery.Inbox.lost_retry
+#print axioms Delivery.Inbox.indistinguishable
+#print axioms Delivery.Inbox.no_exactly_once
+-- Multi-machine exchange
 #print axioms Exchange.newest
 #print axioms Exchange.late
 #print axioms Exchange.monotone
