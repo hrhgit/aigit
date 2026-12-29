@@ -190,6 +190,7 @@ fn stale_post_wait_status_does_not_overwrite_new_session_and_new_version() {
 
     // While s1 holds the pre-race v1 rejection snapshot outside the lock,
     // s2 starts and edits src/lib.rs to publish v2.
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
     scene.edit("a", "s2", "src/lib.rs", "pub fn v2_clean() {}\n");
     let v2 = scene.version("a");
@@ -225,6 +226,7 @@ fn stale_post_wait_status_preserves_land_env_when_new_session_starts_during_stat
     let child = start_stop_with_status_barrier(&scene, "s1", port);
     let stream = wait_for_barrier(&listener);
 
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
 
     release_barrier(stream);

@@ -78,7 +78,7 @@
 已接入（仅 Unix，见 [../wake.md](../wake.md)）：
 
 - 主 agent hook 时从环境读 `CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN`
-  与可选 `CLAUDE_CONFIG_DIR`，存入目录状态文件（权限 `0600`），换会话时清零。
+  与可选 `CLAUDE_CONFIG_DIR`，存入目录状态文件（权限 `0600`），按 Claude 会话号独立保存，结束时清零。`SessionStart(source: compact)` 和恢复会话都沿用各自的登记。同目录文件共用，测试会互相影响，改动会一起落地。需要隔离时用 `aigit connect`。
 - 叫醒前先按套接字文件名直查 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<stem>.json`，
   未命中再按 mtime 从新到旧全扫 `*.json`（单文件限 64 KiB），核对 `sessionId` 一致且
   `status == "idle"`。

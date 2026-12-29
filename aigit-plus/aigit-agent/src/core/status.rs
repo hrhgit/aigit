@@ -399,6 +399,7 @@ fn dir_json(
             "dir": s.dir,
             "agent": s.session.host,
             "session": s.session.id,
+            "sessions": s.session.roots().filter(|root| root.id.is_some()).map(|root| json!({"agent":root.host,"session":root.id,"session_ended":root.ended,"last_hook":root.last_hook,"idle":root.idle.since(),"woken":root.woken})).collect::<Vec<_>>(),
             "session_ended": s.session.ended,
             "last_hook": s.session.last_hook,
             "idle": s.session.idle.since(),

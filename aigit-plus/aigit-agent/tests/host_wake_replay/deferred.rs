@@ -175,7 +175,10 @@ fn deferred_lineage_discards_stale_result_on_concurrent_session_switch() {
             .recv_timeout(Duration::from_secs(5))
             .expect("resolve_lineage entered");
 
-        // Concurrent new session switches `session_gen` while lock is free.
+        // A real end invalidates the outstanding lookup while the lock is free.
+        let mut end = start_mock_session(a.clone(), "s1", WakeWitness::Keep);
+        end.event.moment = Moment::SessionEnd;
+        common::replay::input(&end, &NoResolvers);
         common::replay::input(
             &start_mock_session(a.clone(), "s2", WakeWitness::Keep),
             &NoResolvers,
@@ -296,6 +299,9 @@ fn deferred_wake_address_rejects_stale_session_writeback() {
             .recv_timeout(Duration::from_secs(5))
             .expect("stale wake resolution entered");
 
+        let mut end = start_mock_session(a.clone(), "s1", WakeWitness::Keep);
+        end.event.moment = Moment::SessionEnd;
+        common::replay::input(&end, &NoResolvers);
         let s2 = start_mock_session(
             a,
             "s2",

@@ -443,8 +443,13 @@ fn stale_stop_after_pause_does_not_overwrite_new_session() {
     });
 
     let st = scene.agent_status("a");
-    assert_eq!(st["session"], "s2", "{st}");
-    assert!(st["idle"].is_null(), "{st}");
+    let s2 = st["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["session"] == "s2")
+        .unwrap();
+    assert!(s2["idle"].is_null(), "{st}");
     assert!(
         undelivered(&scene, "a")
             .iter()

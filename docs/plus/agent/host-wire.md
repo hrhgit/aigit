@@ -157,15 +157,13 @@ PY
 - **两步确认与 `confirmed: false`**：收到 `ack: true` 后须先写出并 `flush` 原生回复，再在原连接发 `{"version":1,"written":true}\n`，读 `{"version":1,"ok":true,"confirmed":<bool>}`。写出失败发 `written:false` 或关闭管道。若 `written:false`、话被替换/撤回重挂或 `session_gen` 已变，`aigit-agent` 返回 `confirmed:false`，对应话留待下次送出。
 - **失联重送**：发回执前断管、超时（5 秒）或回执版本错误时，`aigit-agent` 退出 `1` 并立即释放 `Note::pending`；若 `aigit-agent` 异常强杀，在途标记在持锁 `pid` 消失或 **30 秒**（`IN_FLIGHT_SECS`）后自动失效。未确认的话留在 `due`/`due_next_turn`，于下次可带话 hook 重送。
 
-## 5. 换会话、换宿主与协议版本
+## 5. 同目录会话与协议版本
 
-`aigit-agent` 按目录记录 `session.host`、`session.id`、`session.session_gen` 与 `session.binding`（协议版本 `version` 与 `wake` 能力，不钉死二进制 `file_stamp`）：
-
-- **同宿主换 `session`**：目录已有具名会话（`session.id` 非空）时，非当前 `event.session` 的常规 hook、带 `session:null` 的 `session_start`，以及带旧 `event.session` 或 `session:null` 的子 agent `session_start` 均直接报错（`ok:false`）；切换会话须由主会话发带非空 `session` 的 `session_start`。目录尚无会话号时仍允许匿名初次 `session_start`。
-- **同协议版本无缝升级与跨版本/换宿主切换**：升级或回退同为 `v1` 协议的适配器二进制时，活跃会话与反向叫醒可直接继续，无需重启会话。仅当 `host` 或协议 `version` 变化时，即使旧会话已结束，也不能凭同号的 `turn_start`、子 agent 或 `session:null` 接管，须由当前宿主发带非空 `session` 的 `session_start` 接管。
-- **首次取得会话号**时，先前匿名 hook 尚未确认的待办回执失效。原待办留在收件箱，子任务与阅读记录仍在。旧回执返回 `confirmed:false`。
-- **切换效果**：`session_start` 排空旧占位、递增 `session_gen`、清零旧 `binding`/`wake_to`/子 agent/`seen`/`looklog`、撤 `caught-up` 与 `wake-failed`，并将未完成待办重设为未说（清 `pending`/`waking_until`/`wake_unconfirmed`）。
-- **迟到事件与多目录隔离**：旧宿主/旧协议版本或非当前 `session` 的 `session_end` 被静默忽略（`reply:nothing`、`ack:false`）。同仓不同目录使用不同宿主即使 `session` 相同也不串话。
+- 主会话用宿主名和会话号成对登记。同一目录已有具名会话时，新来的主会话先发带号的 `session_start`。同宿主不同号与不同宿主同号都能共存。匿名初次接入仍可用，首次补上会话号时，旧匿名回执失效。
+- 每次 hook 选择自己的登记记录。子任务给出所属会话，独立子任务号在所属会话内使用。未登记的宿主或会话不能借用别人的登记、占位或叫醒地址。子任务的销毁通知不会关闭主会话。
+- 新主会话首次加入时，若已有其他主会话在用，开场上下文列出同伴并提示共享文件、测试和落地。压缩和恢复时重复发开场事件不会重置同伴，也不会重复提示。
+- `session_end` 收回本会话及子任务的占位，撤销这一代未完成的回执和叫醒。迟到的工具、轮末和子任务事件静默跳过。宿主在锁外查完地址、上级或任务后，插件重新选择原会话并核对代际。
+- v1 内更换适配器程序可续用原会话。协议版本不受支持时明确报错，请使用匹配的适配器并重新开会话。
 
 ## 6. 反向 `wake`
 

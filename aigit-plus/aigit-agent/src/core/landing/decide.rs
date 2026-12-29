@@ -111,6 +111,9 @@ pub(super) fn land_version(
     ask: Ask,
 ) -> Landing {
     let state = &mut locked.state;
+    if state.session.other_writer(now()) {
+        return Landing::Held;
+    }
     if !ask.past_open_task() && hold::has_open_task(state, now()) {
         return Landing::Held;
     }

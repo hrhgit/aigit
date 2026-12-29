@@ -178,40 +178,15 @@ fn late_subagent_session_start_from_old_session_cannot_pollute_or_clear_idle() {
     alpha.response(&alpha.request_for("turn_end", "s2"), true);
     assert!(!scene.agent_status("a")["idle"].is_null());
 
-    // Control: late subagent turn_start from old session s1 is rejected and keeps s2 Idle.
-    let mut old_sub_ts = alpha.request_for("turn_start", "s1");
-    old_sub_ts["event"]["subagent"] =
-        json!({"id": "old-sub-ts", "kind": "worker", "parent_is_root": true});
-    alpha.response(&old_sub_ts, false);
-    assert!(
-        scene.state("a")["session"]["agents"]
-            .get("old-sub-ts")
-            .is_none()
-    );
-    assert!(!scene.agent_status("a")["idle"].is_null());
-
-    // Repro: late subagent SessionStart from old session s1 must also be rejected, not register
-    // under s2 or clear s2's Idle state (which prevents reverse wake).
-    let mut old_sub_start = alpha.request_for("session_start", "s1");
-    old_sub_start["event"]["subagent"] =
-        json!({"id": "old-sub", "kind": "worker", "parent_is_root": true});
-    let mut c_sub = Guard(alpha.start(&old_sub_start));
-    let sub_msg = read_json(&mut c_sub.0);
-    let _ = c_sub.0.wait().unwrap();
-    assert_eq!(
-        sub_msg["ok"],
-        false,
-        "late subagent SessionStart from old session s1 must be rejected: reply={sub_msg}, session={}",
-        scene.state("a")["session"]
-    );
-    assert!(
-        scene.state("a")["session"]["agents"]
-            .get("old-sub")
-            .is_none(),
-        "old subagent polluted s2's agent registry"
-    );
-    assert!(
-        !scene.agent_status("a")["idle"].is_null(),
-        "old subagent SessionStart cleared s2's Idle state"
-    );
+    let mut child = alpha.request_for("session_start", "s1");
+    child["event"]["subagent"] = json!({"id":"child", "parent_is_root":true});
+    alpha.response(&child, true);
+    alpha.response(&alpha.request_for("session_end", "s1"), true);
+    for moment in ["session_start", "turn_start"] {
+        child["event"]["moment"] = json!(moment);
+        let late = alpha.response(&child, true);
+        assert_eq!(late["reply"]["kind"], "nothing");
+        assert!(scene.state("a")["session"]["agents"].get("child").is_none());
+        assert!(!scene.agent_status("a")["idle"].is_null());
+    }
 }

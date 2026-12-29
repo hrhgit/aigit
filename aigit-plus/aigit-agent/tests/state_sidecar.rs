@@ -126,6 +126,7 @@ fn stale_sidecar_from_prior_session_does_not_pollute_new_session() {
     let sidecar_path = state_path.with_extension("seen.json");
     let s1_sidecar = fs::read(&sidecar_path).expect("s1 sidecar exists");
 
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
     fs::write(&sidecar_path, &s1_sidecar).unwrap();
     tell(

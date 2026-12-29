@@ -34,7 +34,7 @@ pub use super::store::{
 
 /// The only accepted on-disk format for per-directory state files.
 /// Any other format version is rejected explicitly and preserved untouched.
-pub const FORMAT: u32 = 12;
+pub const FORMAT: u32 = 13;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -211,47 +211,20 @@ pub struct Session {
     pub(super) origins: Vec<super::origin::Origin>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) has_origins: bool,
-    /// The session last seen working here.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Monotonic generation bumped on session reset/end so sidecar files from
-    /// an earlier session or crashed write can never attach to this state (S-18).
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Cursor into the session roster. Selecting another root only swaps records.
+    #[serde(flatten)]
+    pub current: Root,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<Root>,
+    /// Directory lifetime of shared observations and receipts.
+    #[serde(skip_serializing_if = "is_zero")]
     pub session_gen: u64,
-    /// When that session ended (`SessionEnd`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended: Option<u64>,
-    /// Host of the owning session. A subagent must never redirect its wake.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    /// Only a session with a verified program binding can be woken.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binding: Option<crate::contract::HostBinding>,
-    /// Monotonic counter incremented on every hook call in this directory,
-    /// used for exact freshness checks across lock releases in `turn.rs` and `wake.rs`.
-    pub hook_seq: u64,
-    /// When a hook last ran here.
-    pub last_hook: u64,
-    /// Whether the main agent is busy or idle after a turn end.
-    #[serde(default, skip_serializing_if = "IdleState::is_busy")]
-    pub idle: IdleState,
-    /// Result of the most recent attempt to wake an idle session.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub woken: Option<Woken>,
-    /// Where to reach the session to wake it (`Host::wake_address`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wake_to: Option<String>,
+    /// Actors with unfinished writes, expiring on the existing foreground clock.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub writing: BTreeMap<String, u64>,
     /// Active foreground tool and per-agent background holds (`aigit hold`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<Hold>,
-    /// The reminder to commit was given in this session.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reminded: Option<String>,
-    /// Size of the look log (`looklog.rs`) after last rewrite.
-    pub look_log: u64,
-    /// Active standalone subagent identity for `looklog` when `session.id` is `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub look_agent: Option<String>,
     /// Who last changed each file in this session: `""` main agent, else subagent.
     /// Persisted compactly in `<key>.seen.json` (`seen_store.rs`).
     #[serde(skip)]
@@ -279,10 +252,66 @@ pub struct Session {
     /// used to detect agent-initiated commits without misattributing external commits.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_heads: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Root {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub slot: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub generation: u64,
+    /// The session last seen working here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+
+    /// When that session ended (`SessionEnd`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
+    /// Host of the owning session. A subagent must never redirect its wake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Only a session with a verified program binding can be woken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::contract::HostBinding>,
+    /// Monotonic counter incremented on every hook call in this session,
+    /// used for exact freshness checks across lock releases in `turn.rs` and `wake.rs`.
+    pub hook_seq: u64,
+    /// When a hook last ran here.
+    pub last_hook: u64,
+    /// Whether the main agent is busy or idle after a turn end.
+    #[serde(default, skip_serializing_if = "IdleState::is_busy")]
+    pub idle: IdleState,
+    /// Result of the most recent attempt to wake an idle session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub woken: Option<Woken>,
+    /// Where to reach the session to wake it (`Host::wake_address`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_to: Option<String>,
+    /// The reminder to commit was given in this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminded: Option<String>,
+    /// Size of the look log (`looklog.rs`) after last rewrite.
+    pub look_log: u64,
+    /// Active standalone subagent identity for `looklog` when `session.id` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_agent: Option<String>,
     /// Tool call id for which `onWrite` already ran at `BeforeTool`, avoiding a
     /// duplicate `AfterTool` invocation for the same write call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_write_hook_tool: Option<String>,
+}
+
+impl std::ops::Deref for Session {
+    type Target = Root;
+    fn deref(&self) -> &Root {
+        &self.current
+    }
+}
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Root {
+        &mut self.current
+    }
 }
 
 impl Session {
@@ -318,6 +347,7 @@ impl Session {
     pub(crate) fn reset_session_generation(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.binding = None;
+        self.last_write_hook_tool = None;
         self.look_log = 0;
         self.look_agent = None;
         self.looklog_reset = true;
@@ -326,6 +356,7 @@ impl Session {
             .retain(|h| super::hold::is_visitor_agent(&h.agent));
         self.reset_file_context(Vec::new(), true);
         self.agents.clear();
+        self.writing.clear();
 
         self.agent_heads.clear();
     }

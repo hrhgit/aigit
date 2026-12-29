@@ -407,8 +407,10 @@ fn failed_check_persists_across_session_switch_with_and_without_session_end() {
         "abrupt session switch must still preserve failed-check state"
     );
 
-    // Session 3 runs a passing check -> clears check_failed and lands.
+    // A passing check clears the failure but still waits for the writer.
     agy_run_command(&scene, "s3", 10, "cargo test", 0);
+    assert!(scene.queue().is_empty());
+    scene.stop("a", "s2", Some(0), false);
     assert!(
         !scene.queue().is_empty(),
         "passing check in new session must land"

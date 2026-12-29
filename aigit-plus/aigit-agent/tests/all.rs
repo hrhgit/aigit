@@ -158,3 +158,5 @@ fn all_integration_test_files_are_registered() {
         "tests/all.rs out of sync with tests/*.rs; missing={missing:?}, extra={extra:?}"
     );
 }
+
+mod multiple_sessions;

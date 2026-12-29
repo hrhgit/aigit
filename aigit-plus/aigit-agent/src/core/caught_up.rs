@@ -280,7 +280,9 @@ fn upsert_agent_caught_up(
     let files: Vec<String> = spots.keys().cloned().collect();
     let text = texts::caught_up(&files, &spots);
     let mut note = Note::new(
-        crate::core::delivery::note::RecipientSpec::one(agent),
+        crate::core::delivery::note::RecipientSpec::one(
+            state.session.recipient(agent).unwrap_or(agent),
+        ),
         CORE,
         &key,
         false,
@@ -288,6 +290,7 @@ fn upsert_agent_caught_up(
         text,
     );
 
+    note.slot = Some(crate::core::state::Session::actor_slot(agent));
     note.read_clears = true;
     note.per_file = Some(PerFile {
         template: texts::CAUGHT_UP_TEMPLATE.into(),

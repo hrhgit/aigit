@@ -174,7 +174,12 @@ fn race_with_end(next: Option<&str>) {
                 assert_eq!(state["session"]["id"], id);
                 assert!(state["session"]["ended"].is_null());
                 assert!(state["repo"]["version"].is_string());
-                assert_eq!(keys, old_keys);
+                if id == "s1" {
+                    assert_eq!(keys, old_keys);
+                } else {
+                    assert_eq!(keys.len(), 1);
+                    assert_ne!(keys, old_keys);
+                }
             } else {
                 assert_eq!(state["session"], closed);
             }

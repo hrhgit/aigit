@@ -41,6 +41,7 @@ fn switch_without_edits_preserves_canceled_version_across_turn_end_and_readonly_
 
     // Switch session with zero edits: read-only shell, passing check, and TurnEnd
     // must keep v1 (no duplicate version) and must not resurrect manual cancel.
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
     scene.bash("a", "s2", "git status");
     scene.checked_bash("a", "s2", "cargo test");
@@ -78,6 +79,7 @@ fn switch_without_edits_keeps_rejected_version_until_main_moves() {
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
 
     // Switch to s2 with zero edits: TurnEnd must not mint v2 or re-run pre-land.
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
     let _ = scene.stop("a", "s2", Some(0), false);
     scene.settle();
@@ -109,6 +111,7 @@ fn real_edits_edit_then_restore_and_unlanded_work_still_land_after_switch() {
     s_unlanded.session_start("a", "s1");
     s_unlanded.edit("a", "s1", "f.txt", "unlanded work\n");
     let v1 = s_unlanded.version("a");
+    s_unlanded.session_end("a", "s1");
     s_unlanded.session_start("a", "s2");
     assert!(s_unlanded.stop("a", "s2", Some(0), false).is_null());
     s_unlanded.settle();
@@ -126,6 +129,7 @@ fn real_edits_edit_then_restore_and_unlanded_work_still_land_after_switch() {
     s_edit.session_start("a", "s1");
     s_edit.edit("a", "s1", "f.txt", "draft 1\n");
     cancel_current(&s_edit, "a");
+    s_edit.session_end("a", "s1");
     s_edit.session_start("a", "s2");
     s_edit.write("a", "g.txt", "direct edit before stop\n");
     assert!(s_edit.stop("a", "s2", Some(0), false).is_null());
@@ -146,6 +150,7 @@ fn real_edits_edit_then_restore_and_unlanded_work_still_land_after_switch() {
     s_restore.session_start("a", "s1");
     s_restore.edit("a", "s1", "f.txt", "v1 content\n");
     cancel_current(&s_restore, "a");
+    s_restore.session_end("a", "s1");
     s_restore.session_start("a", "s2");
     s_restore.edit("a", "s2", "f.txt", "v2 intermediate\n");
     s_restore.edit("a", "s2", "f.txt", "v1 content\n");
@@ -185,6 +190,7 @@ fn same_tree_on_different_base_or_different_change_is_not_blocked() {
     assert_eq!(st_after_sync["status"]["version"]["tree"], v1_tree);
     assert_eq!(st_after_sync["status"]["versions"], 2);
 
+    s_base.session_end("a", "s1");
     s_base.session_start("a", "s2");
     assert!(s_base.stop("a", "s2", Some(0), false).is_null());
     s_base.settle();
@@ -207,6 +213,7 @@ fn same_tree_on_different_base_or_different_change_is_not_blocked() {
     let closed = s_chg.aigit(&s_chg.repo, &["close", &c1]);
     assert_eq!(closed["ok"], true, "{closed}");
 
+    s_chg.session_end("a", "s1");
     s_chg.session_start("a", "s2");
     assert!(s_chg.stop("a", "s2", Some(0), false).is_null());
     s_chg.settle();
@@ -226,6 +233,7 @@ fn untracked_files_in_existing_version_vs_new_untracked_files_after_switch() {
     cancel_current(&scene, "a");
 
     // Zero edits after switch: untracked file already in v1 must not trigger v2 or landing.
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
     assert!(scene.stop("a", "s2", Some(0), false).is_null());
     scene.settle();
@@ -260,6 +268,7 @@ fn aigit_ignore_and_failed_edit_tool_never_resurrect_canceled_change() {
     scene.edit("a", "s1", "f.txt", "do not land\n");
     cancel_current(&scene, "a");
 
+    scene.session_end("a", "s1");
     scene.session_start("a", "s2");
     assert!(scene.stop("a", "s2", Some(0), false).is_null());
     scene.settle();
@@ -280,6 +289,7 @@ fn aigit_ignore_and_failed_edit_tool_never_resurrect_canceled_change() {
     scene2.edit("a", "s1", "f.txt", "do not land\n");
     cancel_current(&scene2, "a");
 
+    scene2.session_end("a", "s1");
     scene2.session_start("a", "s2");
     let mut failed_edit = post_tool(
         &scene2.dir("a"),

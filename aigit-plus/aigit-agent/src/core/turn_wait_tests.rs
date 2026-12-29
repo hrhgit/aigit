@@ -214,6 +214,7 @@ fn reconcile_after_wait_releases_lock_and_discards_stale_snapshot_after_session_
     let (release_tx, release_rx) = mpsc::channel();
     let calls = AtomicUsize::new(0);
     let target = WaitTarget {
+        host: None,
         change: Some("c1"),
         version: Some("v1"),
         entry: 7,
@@ -295,6 +296,7 @@ fn reconcile_after_wait_merges_without_retry_when_on_event_and_tell_update_durin
     let (release_tx, release_rx) = mpsc::channel();
     let calls = AtomicUsize::new(0);
     let target = WaitTarget {
+        host: None,
         change: Some("c1"),
         version: Some("v1"),
         entry: 7,
@@ -395,6 +397,7 @@ fn reconcile_after_wait_preserves_land_env_when_new_session_starts_during_fetch(
     let (release_tx, release_rx) = mpsc::channel();
     let calls = AtomicUsize::new(0);
     let target = WaitTarget {
+        host: None,
         change: Some("c1"),
         version: Some("v1"),
         entry: 8,

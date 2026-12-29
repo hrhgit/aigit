@@ -71,7 +71,7 @@ fn child_visits_use_the_proven_root_and_disposal_does_not_reopen_a_child() {
         "{wrong:?}"
     );
     assert!(
-        String::from_utf8_lossy(&wrong.stderr).contains("会话号已变化"),
+        String::from_utf8_lossy(&wrong.stderr).contains("尚未登记"),
         "{wrong:?}"
     );
     assert_eq!(scene.state("a")["session"], before);

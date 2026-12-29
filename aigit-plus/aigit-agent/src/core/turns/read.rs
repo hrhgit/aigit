@@ -95,11 +95,13 @@ fn collect(data: &Path, since: u64) -> io::Result<Vec<Turn>> {
     if !turns.is_empty() {
         let mut last_hooks = BTreeMap::new();
         for entry in store::scan_all(data) {
-            if let Ok(store::ReadResult::Ok(state)) = entry.result
-                && let (Some(host), Some(id)) = (state.session.host, state.session.id)
-            {
-                let last = last_hooks.entry((host, id)).or_insert(0);
-                *last = (*last).max(state.session.last_hook);
+            if let Ok(store::ReadResult::Ok(state)) = entry.result {
+                for root in state.session.roots() {
+                    if let (Some(host), Some(id)) = (&root.host, &root.id) {
+                        let last = last_hooks.entry((host.clone(), id.clone())).or_insert(0);
+                        *last = (*last).max(root.last_hook);
+                    }
+                }
             }
         }
         for turn in &mut turns {

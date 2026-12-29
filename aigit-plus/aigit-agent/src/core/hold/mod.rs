@@ -199,6 +199,7 @@ fn fg_matches(h: &Hold, agent: &str, tool_id: Option<&str>, task_id: Option<&str
 
 /// Drop expired holds and prune expired per-source background entries.
 pub fn expire_stale(state: &mut DirState, at: u64) {
+    state.session.writing.retain(|_, until| *until >= at);
     state.session.holds.retain_mut(|h| {
         if !h.is_live(at) {
             return false;
@@ -280,6 +281,11 @@ pub fn has_retained_task_in_subtree(state: &DirState, actor: &str, at: u64) -> b
 }
 
 fn belongs_to_subtree(state: &DirState, actor: &str, agent: &str) -> bool {
+    if crate::core::state::Session::actor_slot(actor)
+        != crate::core::state::Session::actor_slot(agent)
+    {
+        return false;
+    }
     if actor == agent {
         return true;
     }
@@ -294,8 +300,8 @@ fn belongs_to_subtree(state: &DirState, actor: &str, agent: &str) -> bool {
         if parent == actor {
             return true;
         }
-        if parent.is_empty() || parent == current {
-            return actor.is_empty();
+        if crate::core::state::Session::local_actor(parent).is_empty() || parent == current {
+            return crate::core::state::Session::local_actor(actor).is_empty();
         }
         current = parent;
     }

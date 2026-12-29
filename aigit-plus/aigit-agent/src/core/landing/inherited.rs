@@ -408,6 +408,17 @@ fn apply_review(
                 .is_some_and(|skipped| {
                     Some(skipped) == after.version.as_deref() || skipped == request.version
                 });
+        if should_land
+            && locked.state.session.peers.iter().any(|r| r.ended.is_none())
+            && locked
+                .state
+                .session
+                .writing
+                .values()
+                .any(|until| *until >= crate::core::run::now())
+        {
+            return locked.save(true);
+        }
         if should_land {
             if let Some(version) = after.version.clone() {
                 let _ = decide::land(locked, place, client, after, &version, None, Ask::Timing);

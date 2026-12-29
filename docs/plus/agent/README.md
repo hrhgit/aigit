@@ -6,6 +6,12 @@
 `aigit-agent` 配四家随包宿主：[Claude Code](../../../aigit-plus/aigit-agent/adapters/claude/README.md)、[Codex](hosts/codex.md)、[Antigravity（`agy`）](../../../aigit-plus/aigit-agent/adapters/agy/README.md) 和 [`dsh`](hosts/dsh/README.md)。四家均为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），统一经[宿主适配器协议 v1](host-wire.md) 接入，`aigit-agent` 不再保留内置宿主入口或保留宿主名。
 核心只经命令和 JSON 与 `aigit` 来往，不依赖内核源码，也不起常驻服务。
 
+## 同目录多个会话
+
+同一目录里，多个 Claude 或不同宿主可以同时干活。每个具名主会话各自登记，第一次加入时会看到同伴名单。文件只有一份，测试会互相影响，改动可能在同一次落地里进入主干。需要隔离时用 `aigit connect <目录>` 另开目录。
+
+工具写完就记版本，可用 `aigit who <文件>` 查每次上报。自动落地会等其他会话写完这一轮。用 `aigit agent status --json` 查看各目录的 `sessions`。
+
 ## 给会话发消息
 
 用 `aigit agent sessions --json` 查看本项目的会话号。以 Codex 为例，`session_steer` 和 `session_queue` 分别表示宿主提供插话和排队能力。是否有正在进行的回合，由宿主在发送时核实。

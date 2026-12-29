@@ -3,6 +3,7 @@
 //! in [`deferred`].
 
 mod deferred;
+mod roster;
 
 pub(super) use self::deferred::settle_ended_tools;
 use self::deferred::{LineageLookup, apply_wake_witness, resolve_deferred_lineage};
@@ -92,8 +93,9 @@ fn intercept_late_after_end(
     if !is_late_after_end(&locked.state, event) {
         return false;
     }
-    let agent = agent_of(event);
+    let agent = locked.state.session.actor(event);
     hold::drain_agent_all(&mut locked.state, place, &agent, at);
+    locked.state.session.select_active();
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
@@ -173,7 +175,9 @@ fn assess_ownership(
         && !named_start
         && (binding.is_some() || conflicts_with_active_owner(session, event))
     {
-        return Err("宿主会话号已变化或缺失，请由当前主会话发出带会话号的 session_start".into());
+        return Err(
+            "宿主会话号缺失或尚未登记，请先由所属主会话发出带会话号的 session_start".into(),
+        );
     }
     Ok(PreCheck::Admit(Ownership {
         different_host,
@@ -191,6 +195,7 @@ pub(super) fn preflight(
     binding: Option<&HostBinding>,
     at: u64,
 ) -> Result<Option<Locked>, String> {
+    locked.state.session.select_event(event);
     if intercept_late_after_end(&mut locked, place, event, at) {
         return Ok(None);
     }
@@ -215,6 +220,7 @@ pub(super) fn enter(
     keep_seen_loaded: bool,
 ) -> Result<Option<Locked>, String> {
     let event = &input.event;
+    locked.state.session.select_event(event);
     if intercept_late_after_end(&mut locked, place, event, at) {
         return Ok(None);
     }
@@ -226,12 +232,28 @@ pub(super) fn enter(
     if event.subagent.is_some() {
         return enter_subagent(locked, place, event, resolvers, at, keep_seen_loaded);
     }
+    if is_named_session_start(event) && locked.state.session.id.is_some() {
+        let state = &mut locked.state;
+        if state.session.host.as_ref() != Some(&event.host) || state.session.id != event.session {
+            state.session.add_root(event);
+        } else if state.session.ended.is_some() {
+            state.session.woken = None;
+            for note in &mut state.inbox.notes {
+                if note.for_root(state.session.slot)
+                    && event.session.as_ref().is_some_and(|id| note.to.matches(id))
+                {
+                    note.due_next_turn = false;
+                }
+            }
+        }
+    }
     touch_hook(&mut locked.state, at);
     if event.moment == Moment::SessionEnd {
         on_end(locked, place, at)?;
         return Ok(None);
     }
-    sync_session_id(&mut locked, place, event, at, ownership.changed_boundary)?;
+    let reset = ownership.changed_boundary && locked.state.session.id != event.session;
+    sync_session_id(&mut locked, place, event, at, reset)?;
     // Persist selection together with the hook. Session switches clear any
     // old endpoint before the new host contributes its own witness.
     if ownership.different_host {
@@ -293,7 +315,7 @@ fn register_subagent(state: &mut DirState, event: &HookEvent, lookup: LineageLoo
     let Some(sub) = &event.subagent else {
         return;
     };
-    let id = agent_of(event);
+    let id = state.session.actor(event);
     let (parent, is_root, unknown) = if sub.parent_is_root {
         (None, true, false)
     } else if sub.parent.is_some() {
@@ -306,14 +328,23 @@ fn register_subagent(state: &mut DirState, event: &HookEvent, lookup: LineageLoo
             LineageLookup::NotRun => (None, false, false),
         }
     };
+    let parent = parent
+        .filter(|p| Some(p) != state.session.id.as_ref())
+        .map(|p| state.session.scoped(&p));
     state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
 }
 
 /// Finish the session before unlocking. A new session can reuse the same hold
 /// keys, and reverts discovered at this point are informational notes (X35).
 fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
-    hold::drain_all(&mut locked.state, place, at);
+    locked.ensure_seen_loaded()?;
+    let root = locked.state.session.scoped("");
+    hold::drain_subtree_all(&mut locked.state, place, &root, at);
     locked.state.close_session();
+    if locked.state.session.active() {
+        locked.state.session.select_active();
+        return locked.save(false);
+    }
     locked.save(false)?;
 
     let dir = locked.state.dir.clone();
@@ -333,7 +364,12 @@ fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
     // Guard on session ownership + hook_seq rather than file_stamp so a
     // concurrent `tell` never cancels X35 revert-as-note settlement.
     let mut locked = state::lock_light(&place.data(), &dir)?;
-    if locked.state.session.hook_seq != hook_seq
+    locked
+        .state
+        .session
+        .select_root(owner.host.as_deref(), owner.id.as_deref());
+    if locked.state.session.active()
+        || locked.state.session.hook_seq != hook_seq
         || deferred::SessionGuard::capture(&locked.state) != owner
     {
         return Ok(());
@@ -350,6 +386,7 @@ fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
         landing::SettleAt::MidTurn,
         main_guard,
     );
+    locked.state.session.select_active();
     locked.save(false)
 }
 
@@ -404,7 +441,7 @@ fn sync_session_id(
 /// Deliver notices due at the next opening together with the one-time session
 /// reminder (`Moment::SessionStart`).
 pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String> {
-    let agent = agent_of(call.event);
+    let agent = locked.state.session.actor(call.event);
     if call.event.subagent.is_some() {
         record_agent_head(&mut locked.state, &agent, call.place.head_fast().as_deref());
         return Ok(Reply::Nothing);
@@ -447,6 +484,18 @@ pub(super) fn on_start(call: &Call, locked: &mut Locked) -> Result<Reply, String
         reply = Reply::Context {
             text: format!("{}\n{text}", texts::SESSION_START),
         };
+    }
+    let others = state
+        .session
+        .peers
+        .iter()
+        .filter(|r| r.ended.is_none())
+        .filter_map(|r| Some(format!("{}/{}", r.host.as_deref()?, r.id.as_deref()?)))
+        .collect::<Vec<_>>();
+    if !others.is_empty()
+        && let Reply::Context { text } = &mut reply
+    {
+        text.push_str(&format!("\n{} 也在用这个目录。文件只有一份，测试会互相影响，改动会一起落地。要分开请用 aigit connect 另开目录。", others.join("、")));
     }
     state.session.reminded = Some(session);
     Ok(reply)

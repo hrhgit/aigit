@@ -266,6 +266,7 @@ fn stale_stop_wait_preserves_land_env_for_new_session() {
     let out = std::thread::scope(|scope| {
         let stop_thread = scope.spawn(|| scene_ref.hook_raw(&stop_s1));
         wait_for("pre-land hook started", || started.exists());
+        scene_ref.session_end("a", "s1");
         scene_ref.session_start("a", "s2");
         fs::write(&release, "").unwrap();
         stop_thread.join().unwrap()

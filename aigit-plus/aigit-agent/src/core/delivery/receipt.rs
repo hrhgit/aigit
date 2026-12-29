@@ -38,6 +38,7 @@ pub struct Pending {
     pub until: u64,
     /// `session.session_gen` when handed out: a later session does not confirm it.
     pub session_gen: u64,
+    pub slot: u64,
     /// What was handed out (`fingerprint`): a note changed since is said again.
     pub of: u64,
     /// Files to count as told once confirmed.
@@ -128,6 +129,9 @@ impl<'a> hook::Call<'a> {
 /// Shared by external receipts ([`Pending`]) and wake leases (`delivery::wake::PickedNote`).
 pub(in crate::core) fn fingerprint(note: &Note) -> u64 {
     let mut h = Fnv1a64::new();
+    if let Some(slot) = note.slot {
+        h.update(&slot.to_be_bytes());
+    }
     h.update(note.text.as_bytes())
         .update(&[u8::from(note.todo), u8::from(note.once)]);
     for p in &note.paths {
@@ -266,6 +270,7 @@ impl DirState {
                     pid: ticket.pid,
                     until: at.saturating_add(IN_FLIGHT_SECS),
                     session_gen,
+                    slot: self.session.slot,
                     of: fingerprint(w),
                     told: mentioned.to_vec(),
                     whole,

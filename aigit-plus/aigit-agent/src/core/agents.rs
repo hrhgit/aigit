@@ -115,7 +115,7 @@ impl DirState {
         lineage_unknown: bool,
         at: u64,
     ) {
-        if id.is_empty() || id == MAIN {
+        if super::state::Session::local_actor(id).is_empty() {
             return;
         }
         let resolved_parent = match (parent, parent_is_root) {
@@ -129,6 +129,13 @@ impl DirState {
             }
             _ => None,
         };
+        let resolved_parent = resolved_parent.map(|p| {
+            if p.is_empty() {
+                self.session.scoped(MAIN)
+            } else {
+                p
+            }
+        });
         if let Some(entry) = self.session.agents.entry_mut(id) {
             entry.last_seen = at;
             entry.ended = false;
@@ -143,7 +150,7 @@ impl DirState {
         }
         let (parent_val, unknown) = match resolved_parent {
             Some(p) => (p, false),
-            None => (MAIN.to_string(), lineage_unknown),
+            None => (self.session.scoped(MAIN), lineage_unknown),
         };
         self.session.agents.insert(
             id.to_string(),
@@ -219,7 +226,7 @@ impl DirState {
     /// never changes delivery or landing behavior.
     pub fn actor_role(&self, event: &HookEvent, at: u64) -> ActorRole {
         let _ = at;
-        let agent = super::delivery::note::agent_of(event);
+        let agent = self.session.actor(event);
         ActorRole::Lead {
             id: agent,
             is_subagent: event.subagent.is_some(),
@@ -231,9 +238,9 @@ impl DirState {
     pub fn clear_due(&mut self) {
         self.inbox
             .notes
-            .retain(|w| w.keep || !w.is_unattached_core_note());
+            .retain(|w| !w.for_root(self.session.slot) || w.keep || !w.is_unattached_core_note());
         for w in &mut self.inbox.notes {
-            if w.access.is_some() {
+            if !w.for_root(self.session.slot) || w.access.is_some() {
                 continue;
             }
             w.clear_turn_triggers();
@@ -244,12 +251,18 @@ impl DirState {
     /// on remaining todos, and reset session scope.
     pub fn close_session(&mut self) {
         let at = now();
+        self.session.generation += 1;
+        if self.session.peers.iter().any(|root| root.ended.is_none()) {
+            self.close_root(at);
+            return;
+        }
         self.inbox.notes.retain_mut(|w| {
             if w.access.is_some() {
                 return false;
             }
             // No receipt from the ended generation can still be confirmed.
             w.reset_delivery();
+            w.slot = None;
             if super::reverted::is_note(w) {
                 if w.finished() {
                     return drop_note(w, at);

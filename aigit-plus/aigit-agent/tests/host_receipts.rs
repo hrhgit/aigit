@@ -302,6 +302,7 @@ fn a_receipt_after_the_session_changed_is_not_confirmed() {
     let (_, receipt) = ext(&turn_end(&scene, "s1"));
     let receipt = receipt.expect("receipt");
     start(&scene, "s2");
+    ext(&input(Moment::SessionEnd, scene.dir("a"), "s1", CTX));
     assert_eq!(receipt.confirm(), Ok(false));
     assert!(
         held(&scene, "t").is_some(),

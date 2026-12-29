@@ -101,11 +101,17 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         return Ok(false);
     }
     let file = path(data, &state.dir);
-    let tag = state.session.looklog_tag();
+    let tag = state.session.log_owner();
     let expected = header_line(state.session.session_gen, tag.as_deref());
     let header = format!("{expected}\n");
     let mut text = String::new();
     for p in &paths {
+        if state.session.slot != 0 || state.session.generation != 0 {
+            text.push_str(&format!(
+                "\0{}:{}\0",
+                state.session.slot, state.session.generation
+            ));
+        }
         text.push_str(p);
         text.push('\n');
     }
@@ -179,6 +185,41 @@ pub fn load(
         return Ok(Vec::new());
     }
     Ok(distinct(&String::from_utf8_lossy(&bytes)))
+}
+
+pub fn active_reads(data: &Path, state: &DirState) -> Result<Vec<String>, String> {
+    let roster = &state.session;
+    let lines = load(
+        data,
+        &state.dir,
+        roster.session_gen,
+        roster.log_owner().as_deref(),
+    )?;
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for line in lines {
+        let (slot, generation, path) =
+            if let Some((tag, path)) = line.strip_prefix('\0').and_then(|s| s.split_once('\0')) {
+                let Some((slot, generation)) = tag.split_once(':') else {
+                    continue;
+                };
+                let (Ok(slot), Ok(generation)) = (slot.parse::<u64>(), generation.parse::<u64>())
+                else {
+                    continue;
+                };
+                (slot, generation, path)
+            } else {
+                (0, 0, line.as_str())
+            };
+        if roster
+            .roots()
+            .any(|r| r.ended.is_none() && r.slot == slot && r.generation == generation)
+            && seen.insert(path.to_owned())
+        {
+            paths.push(path.to_owned());
+        }
+    }
+    Ok(paths)
 }
 
 /// A path that fits on one line of the file.

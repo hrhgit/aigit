@@ -542,6 +542,7 @@ fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
     note.due = vec!["Cargo.toml".into()];
     let fp = fingerprint(note);
     note.pending = Some(Pending {
+        slot: 0,
         id: ticket.id.clone(),
         pid: ticket.pid,
         until: now().saturating_add(IN_FLIGHT_SECS),

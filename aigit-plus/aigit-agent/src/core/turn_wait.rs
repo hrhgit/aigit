@@ -29,6 +29,7 @@ pub(super) fn turn_is_fresh(
 }
 
 struct WaitTarget<'a> {
+    host: Option<&'a str>,
     change: Option<&'a str>,
     version: Option<&'a str>,
     entry: i64,
@@ -125,7 +126,16 @@ fn reconcile_after_wait(
             return None;
         }
     };
+    if let Some(host) = target.host {
+        locked
+            .state
+            .session
+            .select_root(Some(host), target.snap_session.as_deref());
+    }
     let fresh = turn_is_fresh(&locked.state, target.snap_session, target.snap_seq);
+    if !fresh {
+        locked.state.session.select_active();
+    }
     let prepared = match fetched {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -174,6 +184,7 @@ pub(super) fn wait_for_landing(
     drop(locked);
     landing::wait(&call.aigit, entry, limit);
     let target = WaitTarget {
+        host: Some(&call.event.host),
         change: change.as_deref(),
         version: version.as_deref(),
         entry,
@@ -385,6 +396,7 @@ pub(super) fn wait_confirmed(
                 return None;
             }
         };
+        locked.state.session.select_event(call.event);
         if !turn_is_fresh(&locked.state, snap_session, snap_seq) {
             return None;
         }

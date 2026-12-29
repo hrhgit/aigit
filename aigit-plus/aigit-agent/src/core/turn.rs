@@ -131,6 +131,15 @@ pub fn turn_end(call: &Call, mut locked: Locked, at: u64) -> Reply {
         ActorRole::Lead { id, is_subagent } => (true, id.clone(), *is_subagent),
         ActorRole::Helper(id) => (false, id.clone(), true),
     };
+    let session = &mut locked.state.session;
+    if is_subagent {
+        session.writing.remove(&actor_id);
+    } else {
+        let slot = session.slot;
+        session
+            .writing
+            .retain(|id, _| super::state::Session::actor_slot(id) != slot);
+    }
     let turn_end = call.event.turn_end.as_ref();
     let input = TurnInput {
         is_lead,
@@ -250,7 +259,7 @@ fn finish_lead<'a>(
     let continued = call.event.turn_end.as_ref().is_some_and(|t| t.continued);
     let sub_ending = is_subagent && call.event.is_subagent_end();
     let confirmed_idle = matches!(plan.idle, IdleMark::Idle { confirmed: true });
-    if confirmed_idle {
+    if confirmed_idle && locked.state.session.peers.iter().all(|r| r.ended.is_some()) {
         landing::on_confirmed_idle(&mut locked.state);
     }
 
@@ -280,7 +289,11 @@ fn finish_lead<'a>(
     landing::report_boundary(&mut locked.state);
 
     locked.state.clear_due();
-    hang_publish_failed(&mut locked.state, actor_id, publish_error.as_deref());
+    hang_publish_failed(
+        &mut locked.state,
+        recipient_of(call.event),
+        publish_error.as_deref(),
+    );
 
     let standalone = is_subagent.then_some(actor_id);
     let (mut locked, reply) = match hand_over_turn(
@@ -326,7 +339,8 @@ fn hand_over_turn<'a>(
 ) -> Option<(Locked, Reply)> {
     let recipient = recipient_of(call.event);
     let self_session = standalone_agent.is_none() && is_session_self(call.event);
-    let mine = |note: &Note| note.hears_actor(recipient, self_session);
+    let slot = locked.state.session.slot;
+    let mine = |note: &Note| note.for_root(slot) && note.hears_actor(recipient, self_session);
     let bg_waiting = plan.bg_running
         || call.event.turn_end.as_ref().is_some_and(|t| {
             matches!(

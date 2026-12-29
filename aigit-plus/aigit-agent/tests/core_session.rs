@@ -219,7 +219,8 @@ fn publish_from_hook_sets_aigit_agent_with_host_and_session() {
     );
     assert_eq!(st["status"]["version"]["labels"], serde_json::json!({}));
 
-    // A later publish from turn end with another session updates Aigit-Agent.
+    // The first writer finishes before the next session publishes at turn end.
+    scene.session_end("a", "5f3a9999");
     scene.session_start("a", "88bbccdd");
     scene.write("a", "g.txt", "from turn end\n");
     scene.stop("a", "88bbccdd", Some(0), false);
@@ -466,11 +467,7 @@ fn session_start_delivers_explicit_session_due_next_turn_todo_once_only_to_that_
         serde_json::json!(["s1"])
     );
 
-    // Re-entering s1 defers again via continued stop, then s1's SessionStart delivers
-    // once and confirms via receipt so a second SessionStart does not repeat it.
-    scene.session_start("a", "s1");
-    assert!(scene.stop("a", "s1", None, true).is_null());
-    assert_eq!(scene.state("a")["inbox"]["notes"][0]["due_next_turn"], true);
+    // The second opening must not clear the first session's deferred delivery.
     let first = Scene::said(&scene.session_start("a", "s1"));
     assert!(first.contains("只给 s1 的待办"), "{first}");
     assert!(undelivered(&scene, "a").is_empty());

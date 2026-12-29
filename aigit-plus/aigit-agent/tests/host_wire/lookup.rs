@@ -195,6 +195,7 @@ fn held_lookup_does_not_deadlock_session_switch_or_pollute_new_session() {
 
     let wake_q = wake_req(&alpha, "turn_start", Some(WAKE));
     let mut held_w = Hook::wake(&alpha, &wake_q, None);
+    alpha.quiet("session_end");
     held_w.switch_dir(&alpha, "s2");
     assert_eq!(held_w.reply(json!("ep/stale"))["reply"]["kind"], "nothing");
     let st = sess(&scene);
@@ -203,6 +204,7 @@ fn held_lookup_does_not_deadlock_session_switch_or_pollute_new_session() {
     let mut sub = sub_req(&alpha, json!({"id": "stale-sub"}), LIN);
     sub["event"]["session"] = json!("s2");
     let mut held_l = Hook::lin(&alpha, &sub);
+    alpha.response(&alpha.request_for("session_end", "s2"), true);
     held_l.switch_dir(&beta, "s3");
     let root = json!({"parent_is_root": true});
     assert_eq!(held_l.reply(root)["reply"]["kind"], "nothing");

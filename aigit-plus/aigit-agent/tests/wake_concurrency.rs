@@ -168,7 +168,7 @@ fn inflight_wake_window_dedups_concurrent_hook_and_clears_on_failure() {
 /// session, the old wake completion must NOT finish the new session's todo or
 /// overwrite its `idle`/`woken`.
 #[test]
-fn session_switch_during_wake_does_not_swallow_new_session_todo() {
+fn second_session_during_wake_preserves_old_delivery() {
     let scene = Scene::new("wake-sess-switch", &["a"]);
     assert_eq!(wake_token_raw(&scene, &scene.repo, &[]).0, 0);
 
@@ -219,11 +219,18 @@ fn session_switch_during_wake_does_not_swallow_new_session_todo() {
     server.join().unwrap();
 
     let st = scene.agent_status("a");
-    assert_eq!(st["session"], "sess-new", "{st}");
-    assert!(st["woken"].is_null(), "{st}");
-    let held = undelivered(&scene, "a");
-    assert_eq!(held.len(), 1, "{st}");
-    assert_eq!(held[0]["key"], "shared-k");
+    let sessions = st["sessions"].as_array().unwrap();
+    let new = sessions
+        .iter()
+        .find(|r| r["session"] == "sess-new")
+        .unwrap();
+    let old = sessions
+        .iter()
+        .find(|r| r["session"] == "sess-old")
+        .unwrap();
+    assert!(new["woken"].is_null(), "{st}");
+    assert_eq!(old["woken"]["ok"], true, "{st}");
+    assert!(undelivered(&scene, "a").is_empty(), "{st}");
 }
 
 /// A wake lock error after `tell` has durably saved its note must not turn

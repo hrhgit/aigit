@@ -147,6 +147,7 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     note.due = vec!["f.txt".into()];
     let fp = fingerprint(note);
     note.pending = Some(Pending {
+        slot: 0,
         id: "legacy".into(),
         pid: std::process::id(),
         until: now().saturating_add(IN_FLIGHT_SECS),

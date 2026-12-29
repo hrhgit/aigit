@@ -91,7 +91,7 @@ pub(super) fn collect_due_mentioned(note: &Note) -> Vec<String> {
 /// without inheriting in-flight leases (`pending`/`waking_until`) or spilling
 /// triggers onto unrelated paths.
 pub(super) fn inherit_replaced_triggers(note: &mut Note, old: &Note) {
-    if old.finished() || old.to != note.to {
+    if old.finished() || old.to != note.to || old.slot != note.slot {
         return;
     }
     note.due = keep_in(&old.due, &note.paths);
@@ -147,7 +147,8 @@ pub(super) fn pick_handover(
     let mut picked = Vec::new();
     let mut message = Message::default();
     for (i, w) in state.inbox.notes.iter().enumerate() {
-        if !w.has_explicit_recipients()
+        if !w.for_root(state.session.slot)
+            || !w.has_explicit_recipients()
             || w.access.is_some()
             || (waking && w.wake_unconfirmed)
             || (!w.todo && (waking || w.settles_per_file() || w.once))

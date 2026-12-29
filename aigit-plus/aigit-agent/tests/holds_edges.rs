@@ -383,10 +383,9 @@ fn foreground_tool_keys_scoped_per_agent_prevent_collision() {
     assert_eq!(hold_keys(&scene, "a").len(), 1);
 }
 
-/// Switching sessions without `SessionEnd` releases `hold`, and TTL expiry
-/// drops both kernel and disk holds.
+/// A second session preserves the first hold until its independent expiry.
 #[test]
-fn background_cleared_on_session_switch_and_hold_timeout() {
+fn background_survives_new_session_until_hold_timeout() {
     let scene = Scene::new("m03-bg-lifecycle", &["a"]);
     scene.config("aigit-agent.backgroundHold", "2");
     let dir = scene.dir("a");
@@ -403,9 +402,7 @@ fn background_cleared_on_session_switch_and_hold_timeout() {
     assert!(held(&scene, "a"));
 
     scene.session_start("a", "c2");
-    wait_for("M-03: hold released on session switch", || {
-        !held(&scene, "a")
-    });
+    assert!(held(&scene, "a"));
 
     let mut bg2 = post_tool(
         &dir,

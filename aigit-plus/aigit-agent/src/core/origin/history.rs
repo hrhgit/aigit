@@ -142,9 +142,13 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
         if session == current && state.session.host.as_deref() == Some(host) {
             // Resume only a still-active writer of this exact content. A
             // previous session's report provides context, never an address.
-            let actor = row["actor"].as_str().unwrap_or_default();
+            let scoped = state
+                .session
+                .scoped(row["actor"].as_str().unwrap_or_default());
+            let actor = scoped.as_str();
             if !state.session.writers.contains_key(&path)
-                && (actor.is_empty() || state.session.agents.entry(actor).is_some_and(|e| !e.ended))
+                && (crate::core::state::Session::local_actor(actor).is_empty()
+                    || state.session.agents.entry(actor).is_some_and(|e| !e.ended))
             {
                 state.wrote(actor, &[path]);
             }

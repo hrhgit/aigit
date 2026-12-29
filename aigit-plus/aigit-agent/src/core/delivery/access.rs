@@ -1,5 +1,5 @@
 //! Paths named by a tool. Shell arguments are hints only, never added to seen.
-use super::note::{CORE, Note, agent_of, recipient_of};
+use super::note::{CORE, Note, recipient_of};
 use crate::contract::{HookEvent, Moment, Reply};
 use crate::core::origin::Origin;
 use crate::core::run::now;
@@ -108,7 +108,7 @@ pub(super) fn queue(state: &mut DirState, place: &Place, event: &HookEvent, touc
         return;
     }
     let recipient = recipient_of(event);
-    let seen = state.session.seen.get(&agent_of(event));
+    let seen = state.session.seen.get(&state.session.actor(event));
     let existing: BTreeSet<_> = state
         .inbox
         .notes

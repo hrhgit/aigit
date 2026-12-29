@@ -134,7 +134,10 @@ fn compose(
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        if (preview && w.access.is_none()) || !w.is_active(&state.repo) {
+        if !w.for_root(state.session.slot)
+            || (preview && w.access.is_none())
+            || !w.is_active(&state.repo)
+        {
             continue;
         }
         let Some(settle_as) = w.recipient_if_unread(agent, self_session) else {
@@ -431,6 +434,7 @@ pub(in crate::core) fn deliver_notes(
         }
     };
     let state = &mut locked.state;
+    state.session.select_event(call.event);
     if !session::owns_visit(&state.session, call.event, binding) {
         return inline_warnings(call.replies, reply, notes);
     }

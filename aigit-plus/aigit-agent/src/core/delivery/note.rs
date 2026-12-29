@@ -142,6 +142,9 @@ pub struct Note {
     /// This never changes because a file was edited and is never inferred
     /// from a file writer.
     pub to: RecipientSpec,
+    /// Disambiguate equal addresses on different hosts or under different parents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u64>,
     pub text: String,
     pub since: u64,
     /// Files it has been delivered at. Kept for path rendering and the
@@ -228,6 +231,7 @@ impl Note {
             }
         }
         Note {
+            slot: None,
             to,
             key: key.into(),
             from: from.into(),
@@ -262,6 +266,10 @@ impl Note {
         S: Into<String>,
     {
         self.to = RecipientSpec::ids(ids);
+    }
+
+    pub fn for_root(&self, slot: u64) -> bool {
+        self.slot.is_none_or(|s| s == slot)
     }
 
     pub fn has_explicit_recipients(&self) -> bool {
@@ -536,9 +544,6 @@ impl DirState {
     }
 
     pub fn writers_for(&self, paths: &[String]) -> Vec<String> {
-        if self.session.ended.is_some() {
-            return Vec::new();
-        }
         let mut ids = std::collections::BTreeSet::new();
         for path in paths {
             for (file, writer) in self
@@ -548,19 +553,9 @@ impl DirState {
                 .take_while(|(file, _)| file.starts_with(path))
             {
                 if path_matches(file, path) {
-                    let id = if writer.is_empty() {
-                        self.session.id.as_deref().unwrap_or(MAIN)
-                    } else if self
-                        .session
-                        .agents
-                        .entry(writer)
-                        .is_some_and(|entry| !entry.ended)
-                    {
-                        writer
-                    } else {
-                        continue;
-                    };
-                    ids.insert(id.to_owned());
+                    if let Some(id) = self.session.recipient(writer) {
+                        ids.insert(id.to_owned());
+                    }
                 }
             }
         }
@@ -571,6 +566,7 @@ impl DirState {
         if ids.is_empty() {
             ids.push(self.active_owner().unwrap_or(MAIN).to_owned());
         }
+        ids.truncate(1);
         RecipientSpec::ids(ids)
     }
     pub fn note(&self, from: &str, key: &str) -> Option<&Note> {
@@ -595,6 +591,12 @@ impl DirState {
     /// Returns whether the note waits to be delivered.
     pub fn put(&mut self, mut note: Note, carry: bool) -> bool {
         let at = now();
+        if note.slot.is_none()
+            && let RecipientSpec::Ids { ids } = &note.to
+            && let [id] = ids.as_slice()
+        {
+            note.slot = self.session.recipient_slot(id, &note.paths);
+        }
         let old = self.find(&note.from, &note.key);
         if let Some(i) = old
             && self.update_existing_premise(i, &note)
@@ -604,7 +606,7 @@ impl DirState {
         let old = old.map(|i| self.inbox.notes.remove(i));
         note.since = at;
         if let Some(o) = &old {
-            if carry && note.to == o.to {
+            if carry && note.to == o.to && note.slot == o.slot {
                 note.since = o.since;
                 note.told = keep_in(&o.told, &note.paths);
                 note.said = o.said;
@@ -638,6 +640,7 @@ impl DirState {
             && o.todo == note.todo
             && o.paths == note.paths
             && o.to == note.to
+            && (o.slot.is_none() || o.slot == note.slot)
             && same_template
             && o.read_clears == note.read_clears
             && o.once == note.once

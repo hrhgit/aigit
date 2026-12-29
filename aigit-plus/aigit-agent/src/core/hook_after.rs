@@ -5,7 +5,7 @@
 use super::config::Config;
 use super::conflict;
 use super::delivery;
-use super::delivery::note::{agent_of, recipient_of};
+use super::delivery::note::recipient_of;
 use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
@@ -98,7 +98,7 @@ pub(super) fn after_tool(
     let Some(tool) = call.event.tool.as_ref() else {
         return Ok((Default::default(), None, Vec::new()));
     };
-    let agent = agent_of(call.event);
+    let agent = locked.state.session.actor(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
     let call_seq = locked.state.session.hook_seq;
     let freed = hold::released_last_task(&mut locked.state, at, |dir| {
@@ -133,6 +133,11 @@ pub(super) fn after_tool(
 
     let state = &mut locked.state;
     let actor = state.actor_role(call.event, at);
+    if step.touched || tool.writes.is_none() && step.snapshot.is_none() {
+        state
+            .session
+            .mark_writing(&agent, at, Config::load_for(&call.place).foreground_hold);
+    }
     if tool.writes.is_some() {
         state.wrote(&agent, &step.files);
     } else {

@@ -6,7 +6,7 @@ use super::{BindingKey, binding_key, intercept_late_after_end, same_binding};
 use crate::contract::{
     HookEvent, HookInput, HookResolvers, HostBinding, Lineage, Moment, WakeWitness,
 };
-use crate::core::delivery::note::agent_of;
+
 use crate::core::hold;
 use crate::core::place::Place;
 use crate::core::state::{self, DirState, Locked};
@@ -15,10 +15,11 @@ use std::path::Path;
 /// Snapshot of session ownership captured before releasing the directory lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionGuard {
-    id: Option<String>,
+    pub(super) id: Option<String>,
     session_gen: u64,
+    generation: u64,
     ended: Option<u64>,
-    host: Option<String>,
+    pub(super) host: Option<String>,
     binding: Option<BindingKey>,
 }
 
@@ -32,6 +33,7 @@ impl SessionGuard {
         Self {
             id: state.session.id.clone(),
             session_gen: state.session.session_gen,
+            generation: state.session.generation,
             ended: state.session.ended,
             host: state.session.host.clone(),
             binding: binding_key(state.session.binding.as_ref()),
@@ -45,7 +47,10 @@ impl SessionGuard {
         binding: Option<&HostBinding>,
         allow_attach: bool,
     ) -> bool {
-        if state.session.session_gen != self.session_gen || state.session.ended != self.ended {
+        if state.session.generation != self.generation
+            || state.session.session_gen != self.session_gen
+            || state.session.ended != self.ended
+        {
             return false;
         }
         let id_ok = match &self.id {
@@ -118,6 +123,7 @@ fn resolve_outside_lock<T>(
     drop(locked);
     let value = resolve();
     let mut locked = relock(&place.data(), &dir, opts.keep_seen_loaded)?;
+    locked.state.session.select_event(event);
     hold::expire_stale(&mut locked.state, opts.at);
     if intercept_late_after_end(&mut locked, place, event, opts.at) {
         return Ok(None);
@@ -132,7 +138,7 @@ fn needs_deferred_lineage(state: &DirState, event: &HookEvent) -> bool {
     let Some(sub) = &event.subagent else {
         return false;
     };
-    let id = agent_of(event);
+    let id = state.session.actor(event);
     sub.id.is_some()
         && sub.parent.is_none()
         && !sub.parent_is_root
@@ -241,7 +247,7 @@ pub(in crate::core) fn settle_ended_tools(
     {
         return Ok(Some((locked, false)));
     }
-    let agent = agent_of(event);
+    let agent = locked.state.session.actor(event);
     let current = event.tool.as_ref().and_then(|tool| tool.id.as_deref());
     let Some((ids, since)) = hold::unreported_calls(&locked.state, &agent, current, at) else {
         return Ok(Some((locked, false)));

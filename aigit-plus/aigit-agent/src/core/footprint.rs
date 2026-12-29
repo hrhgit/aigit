@@ -130,12 +130,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
     dirs.iter()
         .zip(dir_changes)
         .map(|(s, change)| Footprint {
-            read: looklog::load(
-                &data,
-                &s.dir,
-                s.session.session_gen,
-                s.session.looklog_tag().as_deref(),
-            ),
+            read: looklog::active_reads(&data, s),
             wrote: match change {
                 Err(e) => Err(e),
                 Ok(None) => Ok(Vec::new()),

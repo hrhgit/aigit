@@ -4,7 +4,7 @@
 
 ## 唯一的子 agent 登记表
 
-工作目录状态只维护一张登记表 `session.agents`：
+每个主会话用宿主名和会话号登记，主会话下的子任务和主会话共用同一组工具、占位与文件记录。子任务号和父级关系限定在该主会话下。所有子任务共用登记表 `session.agents`：
 `id -> { parent, last_seen, ended, lineage_unknown }`。
 
 - **登记**：任何子 agent 的每一次 hook 都更新它在 `session.agents` 中的条目

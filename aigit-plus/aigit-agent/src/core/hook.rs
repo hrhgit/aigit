@@ -2,7 +2,7 @@
 
 use super::config::Config;
 use super::delivery;
-use super::delivery::note::{CORE, agent_of};
+use super::delivery::note::CORE;
 use super::delivery::premise::Wait;
 use super::delivery::receipt::Ticket;
 use super::hold;
@@ -224,7 +224,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
             Reply::Nothing
         }
         Moment::TaskUpdate { task_id, state } => {
-            let agent = agent_of(call.event);
+            let agent = locked.state.session.actor(call.event);
             let freed = hold::released_last_task(&mut locked.state, at, |dir| {
                 hold::on_task_update(dir, &call.place, &agent, task_id.as_deref(), *state, at);
             });
@@ -294,7 +294,7 @@ pub(super) fn snapshot_now_at(
 /// are never misattributed as agent commits), and deliver due notes without
 /// reading `.seen.json` on ordinary `BeforeModel` calls.
 fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<delivery::access::Context, String> {
-    let agent = agent_of(call.event);
+    let agent = locked.state.session.actor(call.event);
     if call.event.moment == Moment::TurnStart {
         hold::on_turn_start(&mut locked.state, &call.place, &agent, at);
     } else {

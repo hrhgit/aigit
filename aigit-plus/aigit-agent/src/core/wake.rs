@@ -115,32 +115,37 @@ pub fn may_wake(state: &DirState) -> bool {
 
 /// Host-agnostic eligibility check against an arbitrary [`WakeRegistry`].
 pub fn may_wake_with(state: &DirState, registry: &dyn WakeRegistry) -> bool {
-    wake_candidate(state, registry).is_some()
+    state
+        .session
+        .roots()
+        .any(|r| root_candidate(r, &state.dir, registry).is_some())
 }
 
 fn wake_candidate(
     state: &DirState,
     registry: &dyn WakeRegistry,
 ) -> Option<(String, Box<dyn WakeAdapter>, PathBuf)> {
-    if !state.session.idle.is_idle() || state.session.ended.is_some() {
+    root_candidate(&state.session.current, &state.dir, registry)
+}
+
+fn root_candidate(
+    root: &state::Root,
+    dir: &str,
+    registry: &dyn WakeRegistry,
+) -> Option<(String, Box<dyn WakeAdapter>, PathBuf)> {
+    if !root.idle.is_idle() || root.ended.is_some() {
         return None;
     }
-    let session = state
-        .session
-        .id
-        .as_deref()
-        .filter(|s| !s.is_empty())?
-        .to_owned();
-    let adapter = state
-        .session
+    let session = root.id.as_deref().filter(|s| !s.is_empty())?.to_owned();
+    let adapter = root
         .host
         .as_deref()
-        .and_then(|h| registry.bound(h, state.session.binding.as_ref()))?;
+        .and_then(|h| registry.bound(h, root.binding.as_ref()))?;
     let caps = adapter.wake_capabilities();
-    if !caps.can_wake || (state.session.idle.is_unconfirmed() && !caps.checks_idle) {
+    if !caps.can_wake || (root.idle.is_unconfirmed() && !caps.checks_idle) {
         return None;
     }
-    let dir = PathBuf::from(&state.dir);
+    let dir = PathBuf::from(dir);
     if !dir.is_dir() {
         return None;
     }
@@ -219,7 +224,7 @@ pub fn wake_with(
     mut locked: Locked,
     registry: &dyn WakeRegistry,
 ) -> Result<Locked, String> {
-    if wake_candidate(&locked.state, registry).is_none() {
+    if !may_wake_with(&locked.state, registry) {
         return Ok(locked);
     }
     let dir_str = locked.state.dir.clone();
@@ -232,7 +237,7 @@ pub fn wake_with(
         return Ok(locked);
     };
 
-    let result = wake_loop(data, &dir_str, locked, registry);
+    let result = wake_roots(data, &dir_str, locked, registry);
     // Drop `wake_guard` while `dir_lock` is still held (on Ok), or on error exit.
     drop(wake_guard);
     result
@@ -249,6 +254,31 @@ struct RefreshSnap {
 enum PassOutcome {
     Continue(Locked),
     Done(Locked),
+}
+
+fn wake_roots(
+    data: &Path,
+    dir: &str,
+    mut locked: Locked,
+    registry: &dyn WakeRegistry,
+) -> Result<Locked, String> {
+    let roots = locked
+        .state
+        .session
+        .roots()
+        .filter(|r| r.idle.is_idle())
+        .map(|r| (r.host.clone(), r.id.clone()))
+        .collect::<Vec<_>>();
+    for (host, id) in roots {
+        if locked
+            .state
+            .session
+            .select_root(host.as_deref(), id.as_deref())
+        {
+            locked = wake_loop(data, dir, locked, registry)?;
+        }
+    }
+    Ok(locked)
 }
 
 fn wake_loop(
@@ -284,6 +314,8 @@ fn run_wake_pass(
         locked.save(true)?;
         return Ok(PassOutcome::Done(locked));
     };
+    let host = locked.state.session.host.clone();
+    let epoch = locked.state.session.generation;
     let needs_refresh = locked.state.inbox.stirred.is_some();
     let snap = RefreshSnap {
         stir_seq: locked.state.inbox.stir_seq,
@@ -303,6 +335,14 @@ fn run_wake_pass(
         .and_then(|st| delivery_wake::prepare_stirred(&dir, st, config.alarm_after));
 
     locked = state::lock(data, dir_str)?;
+    if !locked
+        .state
+        .session
+        .select_root(host.as_deref(), Some(&snap.session))
+        || locked.state.session.generation != epoch
+    {
+        return Ok(PassOutcome::Done(locked));
+    }
     if let Some(refresh_data) = fetched {
         match apply_refresh(&mut locked.state, &snap, refresh_data, registry) {
             RefreshOutcome::Applied => {}
@@ -354,7 +394,14 @@ fn run_wake_pass(
     });
 
     locked = state::lock(data, dir_str)?;
-    if locked.state.session.session_gen != generation {
+    if !locked
+        .state
+        .session
+        .select_root(host.as_deref(), Some(&session))
+        || locked.state.session.generation != epoch
+        || locked.state.session.session_gen != generation
+    {
+        locked.state.session.select_active();
         // An old reply, even for a reused id, proves nothing about a new session.
         return Ok(PassOutcome::Continue(locked));
     }

@@ -35,9 +35,11 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 - **宿主接口**：随包四家与用户另行登记的外部宿主统一走宿主适配器协议，`aigit-agent` 不再内置叫醒实现
   （明细见 [hosts/README.md](hosts/README.md) 与 [host-wire.md](host-wire.md)）。适配器在正向 hook 的
   会话绑定中声明 `wake` 能力并通过 `wake_witness` 上报地址（`claude`/`codex`/`dsh` 内联 `address`，
-  `agy` 用 `deferred` 配合按需 `wake_address` 查询缓存端口，按目录保存在 `session.wake_to`，换会话或结束时清零）。
+  `agy` 用 `deferred` 配合按需 `wake_address` 查询缓存端口，按宿主和会话号分别保存 `wake_to`，各自结束时清零）。
   触发叫醒时，`aigit-agent` 核对协议版本与缓存登记（随包宿主回退同目录程序）后调用 `<program> wake`（仅传
   `version`/`id`/`session`/`dir`/`address`/`text`，不传内部口令或数据目录，也不改投其他宿主或查 `PATH`）。
+
+同一目录里的每个空闲主会话按自己的地址和待办分别判断。另一个会话开场、压缩或结束不会取消在途叫醒。宿主返回后再核对原会话、代际和待办。
 
 ## 叫醒成功与失败
 
@@ -57,7 +59,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
   `version` 或 `id` 不匹配/未知 `outcome`，
   均按 `Unconfirmed` 处理——清在途锁、**留住本次待办**并置 `wake_unconfirmed: true` 与 `due_next_turn: true`，
   同时**保持会话空闲态**（不误翻 `Busy`，新到的无关待办仍可正常叫醒，而本次未确认待办绝不自动重叫），记 `woken.ok = false`（理由非空）。
-  系统不会改投其他宿主或转给其他会话（在途换会话/结束时旧结果按 `session_gen` 丢弃）；该待办留待原会话下一次正常 hook
+  系统不会改投其他宿主或转给其他会话（在途结束后按目录和会话代际丢弃旧结果）；该待办留待原会话下一次正常 hook
   （如 `TurnStart`/`BeforeModel` 带 `context`，或 `TurnEnd` 带 `continue`）送出并经回执确认。
 - **随包四家路径对照**（均经 `<program> wake` 返回 v1 回执，由 `aigit-agent` 按 5 秒时限监管进程组）：
   - `aigit-agent-agy wake`（默认进程内只读仓库口令，覆写 `AIGIT_AGENT_BIN` 时经 `aigit-agent` 只读查询）与 `aigit-agent-dsh wake` 的本机 TCP 连接失败、写出失败或对端明确拒收时回报 `failed`（`aigit-agent` 记 `Failed`）。

@@ -230,10 +230,12 @@ fn late_event_from_previous_session_cannot_replace_the_new_owner() {
     next["event"]["session"] = json!("new");
     next["wake_witness"]["address"] = json!("endpoint/new");
     host.response(&next, true);
-    let snapshot = scene.state("a");
-    host.response(&host.request("turn_end"), false);
+    host.response(&host.request("turn_end"), true);
     host.quiet("session_end");
+    let snapshot = scene.state("a");
+    host.response(&host.request("turn_end"), true);
     assert_eq!(scene.state("a")["session"], snapshot["session"]);
+    assert_eq!(snapshot["session"]["wake_to"], "endpoint/new");
 }
 
 fn deliver_and_confirm(host: &Host<'_>, moment: &str, expected: &str) {
@@ -248,6 +250,7 @@ fn late_subagent_event_from_old_session_must_not_steal_or_finish_new_sessions_to
     let mut old = s2.request("session_start");
     old["event"]["session"] = json!("s1");
     s2.response(&old, true);
+    s2.response(&s2.request_for("session_end", "s1"), true);
     s2.quiet("session_start");
     s2.send("work", "for s2 only");
 
@@ -393,6 +396,7 @@ fn in_flight_receipt_survives_replace_host_switch_rejected_acks_and_same_text_re
     beta.quiet("session_start");
     assert_eq!(scene.state("a")["session"]["host"], "beta");
 
+    alpha.quiet("session_end");
     // Old alpha's late confirmation cannot finish beta's todo.
     assert_eq!(send_ack(&mut alpha_end, 1, true)["confirmed"], false);
     assert!(alpha_end.wait().unwrap().success());

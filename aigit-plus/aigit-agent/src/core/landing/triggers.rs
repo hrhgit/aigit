@@ -71,6 +71,9 @@ pub(in crate::core) fn at_turn_end(
         match land_with_subject(call, locked, snap, None, ask) {
             Landing::Asked(entry) => (Some(entry), false),
             Landing::Nothing | Landing::CheckFailed => (active_entry_for_current(snap), false),
+            Landing::Held if super::active_rejection(&snap.landing_view()).is_some() => {
+                (None, false)
+            }
             Landing::SameAsMain | Landing::Held | Landing::Unconfirmed => (None, true),
             Landing::Done | Landing::Refused | Landing::Missed | Landing::Blocked => (None, false),
         }

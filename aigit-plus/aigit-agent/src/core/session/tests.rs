@@ -102,10 +102,13 @@ fn is_late_after_end_filters_only_matching_ended_host_and_moments() {
 #[test]
 fn visitor_requires_identified_active_origin_and_compatible_protocol_version() {
     let mut session = Session {
-        id: Some("sa".into()),
-        host: Some("demo".into()),
-        binding: Some(binding(1)),
-        ..Session::default()
+        current: super::super::state::Root {
+            id: Some("sa".into()),
+            host: Some("demo".into()),
+            binding: Some(binding(1)),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let mut edit = event("demo", Moment::AfterTool, Some("sa"), None);
     let v1 = binding(1);
@@ -129,10 +132,13 @@ fn visitor_requires_identified_active_origin_and_compatible_protocol_version() {
 #[test]
 fn assess_ownership_enforces_native_and_external_binding_boundaries() {
     let mut s = Session {
-        id: Some("s1".into()),
-        host: Some("alpha".into()),
-        binding: Some(binding(1)),
-        ..Session::default()
+        current: super::super::state::Root {
+            id: Some("s1".into()),
+            host: Some("alpha".into()),
+            binding: Some(binding(1)),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let b1 = binding(1);
     let b1_v2 = binding(2);
@@ -297,10 +303,13 @@ fn assess_ownership_rejects_null_and_stale_subagent_session_start_on_named_sessi
     let b1 = binding(1);
     let b2 = binding(1);
     let named = Session {
-        id: Some("s2".into()),
-        host: Some("alpha".into()),
-        binding: Some(b1.clone()),
-        ..Session::default()
+        current: super::super::state::Root {
+            id: Some("s2".into()),
+            host: Some("alpha".into()),
+            binding: Some(b1.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
     };
 
     // Active named bound session rejects null SessionStart and stale/null subagent SessionStart.
@@ -394,9 +403,12 @@ fn assess_ownership_preserves_anonymous_initial_start_and_session_end_rules() {
         same_host_admit
     );
     let anon = Session {
-        host: Some("alpha".into()),
-        binding: Some(b1.clone()),
-        ..Session::default()
+        current: super::super::state::Root {
+            host: Some("alpha".into()),
+            binding: Some(b1.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     assert_eq!(
         assess_ownership(
@@ -418,10 +430,13 @@ fn assess_ownership_preserves_anonymous_initial_start_and_session_end_rules() {
 
     // Old SessionEnd conventions remain intact.
     let named = Session {
-        id: Some("s2".into()),
-        host: Some("alpha".into()),
-        binding: Some(b1.clone()),
-        ..Session::default()
+        current: super::super::state::Root {
+            id: Some("s2".into()),
+            host: Some("alpha".into()),
+            binding: Some(b1.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     assert_eq!(
         assess_ownership(
@@ -454,9 +469,12 @@ fn assess_ownership_preserves_anonymous_initial_start_and_session_end_rules() {
 #[test]
 fn assess_ownership_unbound_guards_active_named_start_without_breaking_native_hosts() {
     let native = Session {
-        id: Some("main-1".into()),
-        host: Some("agy".into()),
-        ..Session::default()
+        current: super::super::state::Root {
+            id: Some("main-1".into()),
+            host: Some("agy".into()),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let same = PreCheck::Admit(Ownership {
         different_host: false,

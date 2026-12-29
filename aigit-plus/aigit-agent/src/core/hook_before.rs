@@ -85,7 +85,7 @@ pub(super) fn before_tool(
     else {
         return Ok(Reply::Nothing);
     };
-    let agent = agent_of(event);
+    let agent = locked.state.session.actor(event);
     if !existing.is_empty() {
         locked.ensure_seen_loaded()?;
     }
@@ -139,6 +139,13 @@ pub(super) fn before_tool(
     };
     if run_on_write && tool.id.is_some() {
         locked.state.session.last_write_hook_tool = tool.id.clone();
+        save = true;
+    }
+    if tool.has_write_paths() && !locked.state.session.peers.is_empty() {
+        locked
+            .state
+            .session
+            .mark_writing(&agent, at, Config::load_for(place).foreground_hold);
         save = true;
     }
     if save {

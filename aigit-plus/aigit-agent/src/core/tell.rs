@@ -360,7 +360,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let state = &mut locked.state;
     // Recheck the directory owner under the same lock that accepts the note.
     if let Some(host) = parsed.next_tool.as_deref()
-        && (state.session.host.as_deref() != Some(host)
+        && (!state.session.select_root(Some(host), Some(&parsed.to[0]))
             || state.active_owner() != Some(parsed.to[0].as_str())
             || state.session.idle.is_idle())
     {
@@ -386,6 +386,9 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         Form::Say(text) => {
             if parsed.writers || parsed.responsible {
                 parsed.to = state.writers_for(&paths);
+                if todo {
+                    parsed.to.truncate(1);
+                }
                 if parsed.responsible && parsed.to.is_empty() {
                     parsed.to.extend(state.active_owner().map(str::to_owned));
                 }

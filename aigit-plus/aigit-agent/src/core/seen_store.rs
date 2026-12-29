@@ -74,7 +74,7 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
             return Ok(true);
         }
     };
-    if file.session != session.id || file.session_gen != session.session_gen {
+    if &file.session != session.sidecar_id() || file.session_gen != session.session_gen {
         // S-18: stale sidecar from a different session or generation — ignore
         // it and schedule overwrite/removal on next save.
         session.reset_file_context(Vec::new(), true);
@@ -132,7 +132,7 @@ pub fn save_if_dirty(
     let mut agent_idx: HashMap<&str, u32> = HashMap::new();
     let mut file = SeenFile {
         origins: session.origins.clone(),
-        session: session.id.clone(),
+        session: session.sidecar_id().clone(),
         session_gen: session.session_gen,
         ..SeenFile::default()
     };

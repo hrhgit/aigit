@@ -6,7 +6,7 @@
 
 状态存在仓库数据目录 `<data>/agent/` 下，文件名按规范工作目录路径散列（`<hash>`）：
 
-1. **`dirs/<hash>.json`**（仅接受当前格式号 `12`，不做旧格式迁移）：唯一的 `DirState` 类型，分 `session`、`repo`、
+1. **`dirs/<hash>.json`**（仅接受当前格式号 `13`，不做旧格式迁移）：唯一的 `DirState` 类型，分 `session`、`repo`、
    `landing`、`inbox` 四组。`session.holds` 统一保存本目录与访客占位（每条唯一到期时间
    `until`，后台来源记 `tool_id -> Pending | Confirmed`）；`inbox.notes` 存全部待说的话。
    不持久化警报列表或 `stale_since`。
@@ -16,14 +16,15 @@
 3. **`reads/<hash>.log`（`looklog`）**：追加写的局部读/搜索记录（见 [hooks.md](hooks.md)），
    首行 `#session <gen> <id>`。
 
-**新会话与会话结束统一清零**：`Session::reset_session_generation` 同时推进 `session_gen`、
-清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与 `looklog`
-重置；`Session::clear_on_end` 同步清零 `wake_to`，`DirState::close_session` 与 `switch_session` 统一经 `landing::on_session_reset` 重置会话级落地跟踪；写主状态前先同步更新或删掉侧车与
-`looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
+每个主会话有独立的宿主、会话号、代际、活动时间、空闲状态、开场提醒和叫醒地址。`session` 展开当前选中的一条，`peers` 保存其余同样的条目。切换选中记录时保留所有条目。`slot` 标识主会话，主会话和子任务共用的表用它区分同名参与者。`writing` 按参与者记录本轮写入的到期时间。
+
+侧车和读日志由目录代际校验。读日志按会话及代际区分，状态查询汇总活跃记录。关闭单个会话只结束自己的回执、阅读和占位，最后一个关闭时统一清理目录记录并推进 `session_gen`。`dirs[].sessions` 列出各主会话，原有的单值字段展示选中记录。
+
+`landing.check_failed`
 （按检查范围记失败集合，复杂参数与执行环境只留指纹）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
 在全部失败范围通过、后续落地、改动关闭或回到与主干一致时清零。按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
 
-`landing.local_starts` 按工具记本地检查开始时的回执编号，和 `check_starts` 一起在换会话、关闭改动或确认空闲时清除。工作目录的上次实际执行结果保存在 git 私有目录下的 `aigit-test-local.json`。
+`landing.local_starts` 按工具记本地检查开始时的回执编号，和 `check_starts` 一起在最后一个会话结束、关闭改动或单会话确认空闲时清除。工作目录的上次实际执行结果保存在 git 私有目录下的 `aigit-test-local.json`。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完和支撑警报的条目另外保留）；`agents` 限 512；`opened` 限 64。
@@ -37,7 +38,7 @@
 核实失败原因和边界是否已报告。确认、失效或被新意图取代时清掉，见[重试条件](landing.md)。
 没有队列条目的明确拒绝用 `landing.request_error` 留下改动、版本、错误码和原因。
 
-这两个字段属于格式 12，缺省为空，空时省略。旧程序读取后再保存
+这两个字段缺省为空，空时省略。旧程序读取后再保存
 会丢掉它不认识的字段，退回前应先核实未决请求。
 
 ## 恢复会话处理
