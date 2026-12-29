@@ -13,6 +13,7 @@ mod identity_and_faults;
 mod install_options;
 mod install_status;
 mod local_record;
+mod machines;
 mod max;
 mod notify;
 mod regressions_daemon_and_state;

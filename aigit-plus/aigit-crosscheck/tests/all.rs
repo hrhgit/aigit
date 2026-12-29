@@ -15,6 +15,7 @@ mod reliability_and_tell;
 mod scope_and_path;
 mod self_landed;
 mod signature;
+mod snapshot;
 mod status;
 mod tell_competition;
 mod uninstall_competition;

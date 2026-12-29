@@ -16,13 +16,11 @@ pub use aigit_plugin_kit::short_id;
 
 pub const NOTES_REF: &str = "aigit";
 
-/// The repository, the plugin's own state directory and the top of the
-/// work tree it was found from.
+/// The repository and the plugin's own state directory.
 #[derive(Debug, Clone)]
 pub struct Repo {
     git: Git,
     pub state_dir: PathBuf,
-    pub repo_root: PathBuf,
 }
 
 impl Deref for Repo {
@@ -48,42 +46,29 @@ pub struct TreeEntry {
 
 impl Repo {
     /// Discover repository paths starting from `start` (or current directory).
-    ///
-    /// `repo_root` is anchored deterministically from `common_dir` (the main
-    /// working tree for standard repos, or `common_dir` itself for bare repos),
-    /// so relative `aigit-test.dir` resolves identically from linked worktrees,
-    /// foreground `run`, and background `_worker`.
     pub fn discover(start: &Path) -> Result<Self> {
         let mut git = Git::discover(start, false)?;
         git.config_error = Some("git");
-        let is_bare = git
-            .config("core.bare")
-            .ok()
-            .flatten()
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let repo_root = if is_bare {
-            git.common_dir.clone()
-        } else if let Some(wt) = git
-            .config("core.worktree")
-            .ok()
-            .flatten()
-            .filter(|v| !v.is_empty())
-        {
-            git.common_dir.join(wt)
-        } else if git.common_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
-            git.common_dir
-                .parent()
-                .unwrap_or(&git.common_dir)
-                .to_path_buf()
-        } else {
-            git.common_dir.clone()
-        };
         let state_dir = git.data_dir.join("test");
-        Ok(Self {
-            git,
-            state_dir,
-            repo_root,
-        })
+        Ok(Self { git, state_dir })
+    }
+
+    /// The directory a relative `aigit-test.dir` starts from: the main working
+    /// tree for standard repos, `common_dir` itself for bare repos. Derived
+    /// from `common_dir`, so linked worktrees, foreground `run`, and
+    /// background `_worker` agree. Reads git config, so ask only when needed.
+    pub fn root(&self) -> PathBuf {
+        let value = |key| self.config(key).ok().flatten();
+        let common = &self.common_dir;
+        if value("core.bare").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+            common.clone()
+        } else if let Some(tree) = value("core.worktree").filter(|v| !v.is_empty()) {
+            common.join(tree)
+        } else if common.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            common.parent().unwrap_or(common).to_path_buf()
+        } else {
+            common.clone()
+        }
     }
 
     /// Whether `ancestor` is an ancestor of `descendant` (including `ancestor == descendant`).

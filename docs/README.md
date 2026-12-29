@@ -6,7 +6,7 @@
 
 [统一设置设计稿](ideas/settings.md)讲哪些设置归仓库、哪些归机器，以及还没做的插件清单、共享范围和 `aigit-web` 里的设置页。已经能用的部分见 [plus/settings.md](plus/settings.md)。
 
-[插件互查状态设计稿](ideas/plugin-state.md)讲插件之间怎么查得轻、怎么知道回答旧没旧，还没写代码。
+[插件互查状态](ideas/plugin-state.md)讲插件之间怎么查得轻、怎么知道回答旧没旧。状态快照和 `aigit multi machines` 已实现，直接读快照还没做。
 
 [问题记录](issues/README.md)是发现了但还没解决的问题，一个问题一个文件，里面有写法。用 [`aigit issue`](plus/issue.md) 来写和查，为什么这样做见[设计稿](ideas/issues.md)。
 

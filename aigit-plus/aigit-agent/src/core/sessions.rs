@@ -41,7 +41,7 @@ fn resolve(cwd: &Path, name: &str, local: &str) -> Result<String> {
     if name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(name.to_owned());
     }
-    let mut rows = aigit::json(cwd, &["multi", "status", "--json"])
+    let mut rows = aigit::json(cwd, &["multi", "machines", "--json"])
         .filter(|(ok, _)| *ok)
         .and_then(|(_, mut reply)| reply["machines"].take().as_array().cloned())
         .unwrap_or_default();

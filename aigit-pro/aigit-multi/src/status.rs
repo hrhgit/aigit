@@ -1,12 +1,12 @@
 //! `aigit multi status`：严格只读，不碰远端、不建目录、不建锁、不写文件；
 //! 判断中心是否存在只经 `main` 请求（不探 `state.db`）；机器列表、等主干、本机已关与警报全部现算。
 
-pub use crate::status_render::render;
+pub use crate::status_render::{render, render_machines};
 
 use crate::alarms::{self, AlarmInput, UnsharedInfo};
 use crate::config::Config;
 use crate::landed::{self, LandedQuery};
-use crate::manifest::{self, ParsedManifest};
+use crate::manifest::ParsedManifest;
 use crate::recent_yields;
 use crate::refs;
 use crate::state::{LastRound, State};
@@ -20,9 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod local_record;
+mod machines;
+
+pub use machines::collect as machines;
 
 /// 收集只读状态（JSON 格式；不含 `summary`，警报统一 `kind`/`text`/`since`）。
-pub fn collect(repo: &Repo, start: &Path) -> Result<Value> {
+/// `local_record` 要核对各工作目录里的真实文件，比其余部分都慢，`with_record` 才算。
+pub fn collect(repo: &Repo, start: &Path, with_record: bool) -> Result<Value> {
     let (cfg, installed) = Config::load_with_installed(repo)?;
     let now_secs = now();
     let running = repo.is_daemon_running()?;
@@ -33,7 +37,8 @@ pub fn collect(repo: &Repo, start: &Path) -> Result<Value> {
     } else {
         collect_installed(repo, &cfg, running, now_secs)?
     };
-    if report["trunk"].is_object()
+    if with_record
+        && report["trunk"].is_object()
         && let Some(record) = local_record::collect(start)
     {
         report["local_record"] = record;
@@ -346,9 +351,9 @@ fn collect_versions_view(
             closed_here: Vec::new(),
         });
     }
-    let loaded = load_remote_manifests(repo, remote_name)?;
+    let loaded = machines::load(repo, remote_name)?;
     let (accepted, corrupt_accepted, seen_machines) = (loaded.ok, loaded.corrupt, loaded.seen);
-    let machines = build_machines_json(
+    let machines = machines::rows(
         &main_info.machine,
         &accepted,
         &seen_machines,
@@ -375,113 +380,6 @@ fn collect_versions_view(
         waiting,
         closed_here,
     })
-}
-
-struct LoadedRemoteManifests {
-    ok: BTreeMap<String, ParsedManifest>,
-    corrupt: Vec<(String, String)>,
-    seen: BTreeSet<String>,
-}
-
-/// 一次 `for-each-ref` + 一次 `cat-file --batch` 读完本机已收下现状单与 `seen` 机器集合。
-fn load_remote_manifests(repo: &Repo, remote_name: &str) -> Result<LoadedRemoteManifests> {
-    let acc_prefix = refs::local_remote_machines_prefix(remote_name);
-    let seen_prefix = refs::local_seen_machines_prefix(remote_name);
-    let raw = repo.list_refs_many(&[&acc_prefix, &seen_prefix])?;
-
-    let mut accepted_refs: Vec<(String, String)> = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (refname, oid) in raw {
-        if let Some(m) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
-            accepted_refs.push((m.to_string(), oid));
-        } else if let Some(m) = refs::parse_prefixed_machine(&seen_prefix, &refname) {
-            seen.insert(m.to_string());
-        }
-    }
-
-    let oids: Vec<String> = accepted_refs.iter().map(|(_, oid)| oid.clone()).collect();
-    let batch = manifest::read_commits_map(repo, &oids)?;
-    let mut ok = BTreeMap::new();
-    let mut corrupt = Vec::new();
-    for (m, oid) in accepted_refs {
-        match batch.get(&oid) {
-            Some(Ok(parsed)) => {
-                ok.insert(m, parsed.clone());
-            }
-            Some(Err(e)) => corrupt.push((m, e.message.clone())),
-            None => corrupt.push((m, format!("现状单提交 {oid} 不存在"))),
-        }
-    }
-    Ok(LoadedRemoteManifests { ok, corrupt, seen })
-}
-
-fn build_machines_json(
-    self_machine: &str,
-    accepted: &BTreeMap<String, ParsedManifest>,
-    seen_machines: &BTreeSet<String>,
-    stale_days: u64,
-    now_secs: i64,
-) -> Vec<Value> {
-    let stale_secs = i64::try_from(stale_days)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(86_400);
-
-    let mut rows: Vec<(bool, String, Value)> = Vec::new();
-    for (id, parsed) in accepted {
-        let is_self = id == self_machine;
-        let (name, site, branch, written, seq, changes, forgotten) = match parsed {
-            ParsedManifest::Active(m) => (
-                m.name.as_str(),
-                m.site.as_str(),
-                Some(m.branch.as_str()),
-                m.written,
-                m.seq,
-                m.changes.len(),
-                false,
-            ),
-            ParsedManifest::Forgotten(f) => (
-                f.name.as_deref().unwrap_or(""),
-                "",
-                None,
-                f.written,
-                f.seq,
-                0,
-                true,
-            ),
-            ParsedManifest::UnsupportedFormat { written, seq, .. } => {
-                ("", "", None, *written, seq.unwrap_or(0), 0, false)
-            }
-        };
-        let missing_on_remote = !is_self && !seen_machines.contains(id);
-        let stale = !forgotten
-            && !is_self
-            && stale_days > 0
-            && now_secs.saturating_sub(written) > stale_secs;
-        rows.push((
-            !is_self,
-            id.clone(),
-            json!({
-                "machine": id,
-                "name": name,
-                "site": site,
-                "branch": branch,
-                "self": is_self,
-                "written": written,
-                "seq": seq,
-                "changes": changes,
-                "main": if let ParsedManifest::Active(m)=parsed {Some(&m.main)} else {None},
-                "synced_shared": if let ParsedManifest::Active(m)=parsed {m.synced_shared.as_ref()} else {None},
-                "drafts":matches!(parsed,ParsedManifest::Active(m) if !m.drafts_paused),
-                "facts": if let ParsedManifest::Active(m)=parsed {m.facts.keys().collect::<Vec<_>>()} else {Vec::new()},
-                "fact_oids": if let ParsedManifest::Active(m)=parsed {Some(&m.facts)} else {None},
-                "stale": stale,
-                "forgotten": forgotten,
-                "missing_on_remote": missing_on_remote,
-            }),
-        ));
-    }
-    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    rows.into_iter().map(|(_, _, v)| v).collect()
 }
 
 fn compute_waiting_and_closed_here(

@@ -1,14 +1,14 @@
 //! `aigit crosscheck status`：记下的命中，和落地之后测试真坏的情况对照。
 //!
-//! 对照每次现算，不存：读主干最近 1000 步（含合并提交带进来的侧边落地）上 `refs/notes/aigit` 里 `tests` 来源的最后一段
+//! 对照从主干算出，`--json` 的回答在依据没变时复用上次的（`aigit_plugin_kit::snapshot`）：读主干最近 1000 步（含合并提交带进来的侧边落地）上 `refs/notes/aigit` 里 `tests` 来源的最后一段
 //! （经 `aigit_plugin_kit::notes` 统一解析 `tests: pass` / `tests: fail` 及结构化 `culprit: <提交>`），
 //! 不嵌套调用 `aigit test status`。
 
-use crate::git::{MainCommit, Repo};
+use crate::git::{MAIN_REF, MainCommit, Repo};
 use crate::state::{self, HeldNotice, Hit};
 use crate::{Result, check, short_id};
 use aigit_plugin_kit::aigit::RegistrationReport;
-use aigit_plugin_kit::notes;
+use aigit_plugin_kit::{notes, snapshot};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -99,6 +99,20 @@ pub struct Status {
     pub held: Vec<HeldNotice>,
     pub summary: Summary,
     pub hits: Vec<HitView>,
+}
+
+/// `status --json` 的回答：依据没变就用上次的，不再重读主干历史。
+pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
+    let inputs = snapshot::Inputs {
+        refs: &[MAIN_REF, notes::NOTES_REF],
+        files: vec![state::path(repo)],
+    };
+    snapshot::answer(repo, &repo.state_dir, inputs, || {
+        Ok(snapshot::Answer {
+            value: serde_json::to_value(collect(repo)?)?,
+            keep: true,
+        })
+    })
 }
 
 pub fn collect(repo: &Repo) -> Result<Status> {

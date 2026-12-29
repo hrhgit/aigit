@@ -96,10 +96,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let keys = format_point_keys(REGISTER_POINTS);
             g.say(out, format!("aigit-crosscheck：已从 {keys} 撤掉登记"));
         }
-        Cmd::Status => {
-            let s = report::collect(&repo)?;
-            g.say(serde_json::to_string(&s)?, report::render_text(&s));
-        }
+        Cmd::Status if g.json => g.say(report::answer(&repo)?, ""),
+        Cmd::Status => g.say("", report::render_text(&report::collect(&repo)?)),
         Cmd::Check => {
             let r = check::run(&repo)?;
             let text = format!(

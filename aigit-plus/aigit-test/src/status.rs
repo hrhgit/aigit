@@ -18,7 +18,37 @@ use crate::state::{
     BlockRecord, FailureRow, HeldTellRow, RunningInfo, StateDb, TellRow, derive_block_summary,
     is_worker_locked,
 };
+use aigit_plugin_kit::{git::MAIN_REF, snapshot};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The `status --json` answer, reused while everything it was read from is
+/// unchanged. A running worker is never answered from the snapshot: a killed
+/// worker frees its lock without touching any file.
+pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
+    let compute = || {
+        let report = collect(repo)?;
+        Ok(snapshot::Answer {
+            keep: report.running.is_none(),
+            value: serde_json::to_value(report)?,
+        })
+    };
+    if is_worker_locked(&repo.state_dir)? {
+        return Ok(compute()?.value);
+    }
+    let files = [
+        "state.db",
+        "state.db-wal",
+        "received/state.db",
+        "received/state.db-wal",
+        "fast/results.json",
+        "repair/repairs.json",
+    ];
+    let inputs = snapshot::Inputs {
+        refs: &[MAIN_REF],
+        files: files.map(|f| repo.state_dir.join(f)).to_vec(),
+    };
+    snapshot::answer(repo, &repo.state_dir, inputs, compute)
+}
 
 /// Collect live repository, config, lock, and state information into a `StatusReport`.
 pub fn collect(repo: &Repo) -> Result<StatusReport> {

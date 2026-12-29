@@ -147,7 +147,8 @@ fn update<T>(repo: &Repo, edit: impl FnOnce(&mut Inbox) -> Result<T>) -> Result<
 }
 
 fn multi(repo: &Repo) -> Result<Value> {
-    let Some((true, status)) = aigit::json(&repo.common_dir, &["multi", "status", "--json"]) else {
+    let Some((true, status)) = aigit::json(&repo.common_dir, &["multi", "machines", "--json"])
+    else {
         return err("no_multi", "跨机测试需要多机同步");
     };
     Ok(status)

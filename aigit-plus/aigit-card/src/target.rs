@@ -9,7 +9,7 @@ pub fn machine(work: &Path, name: &str) -> Result<Option<String>> {
     if me == name {
         return Ok(None);
     }
-    let Some((true, status)) = aigit::json(work, &["multi", "status", "--json"]) else {
+    let Some((true, status)) = aigit::json(work, &["multi", "machines", "--json"]) else {
         return err("no_multi", "指定机器要先启用多机同步，见 aigit multi");
     };
     let all = status["machines"]

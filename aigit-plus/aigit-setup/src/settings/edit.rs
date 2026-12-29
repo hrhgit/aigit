@@ -82,7 +82,7 @@ fn machine(git: &Git, start: &Path, name: &str) -> Result<String> {
         let said = center::request(&git.common_dir, &json!({"op": "main"}))?;
         return Ok(said["machine"].as_str().unwrap_or_default().into());
     }
-    let status = aigit::json(start, &["multi", "status", "--json"]);
+    let status = aigit::json(start, &["multi", "machines", "--json"]);
     let status = status.map(|(_, said)| said).unwrap_or_default();
     let rows = status["machines"].as_array().cloned().unwrap_or_default();
     let row = aigit_plugin_kit::machines::resolve(&rows, name)

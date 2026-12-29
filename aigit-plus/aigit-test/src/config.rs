@@ -250,7 +250,7 @@ impl Config {
                         );
                     }
                 },
-                "aigit-test.dir" if !val.is_empty() => config.dir = repo.repo_root.join(val),
+                "aigit-test.dir" if !val.is_empty() => config.dir = repo.root().join(val),
                 "aigit-test.alarmafter" => {
                     config.alarm_after = positive("aigit-test.alarmAfter")? as u32;
                 }

@@ -361,8 +361,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Cmd::Status { .. } => {
             let repo = discover()?;
-            let report = match status::collect(&repo) {
-                Err(e) if e.is_code("format") && cli.global.json => {
+            let (said, text) = match cli.global.json {
+                true => (status::answer(&repo), String::new()),
+                false => {
+                    let report = status::collect(&repo)?;
+                    (Ok(serde_json::Value::Null), status::render_text(&report))
+                }
+            };
+            let said = match said {
+                Err(e) if e.is_code("format") => {
                     let reg =
                         repo.check_points(aigit_test::NAME, REGISTER_POINTS, "aigit test install")?;
                     let mut result = e.to_json();
@@ -376,8 +383,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 }
                 result => result?,
             };
-            let text = status::render_text(&report);
-            (serde_json::to_string(&report)?, text, 0)
+            (said.to_string(), text, 0)
         }
         Cmd::Run {
             on: Some(on),

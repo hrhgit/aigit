@@ -96,7 +96,13 @@ enum Cmd {
         connected: bool,
     },
     /// 只读查看同步状态、机器列表、等主干改动与警报（不碰远端）
-    Status,
+    Status {
+        /// `--json` 时也核对各工作目录有没有未记的改动（文字输出总会核对）
+        #[arg(long)]
+        local_record: bool,
+    },
+    /// 只列有哪些机器，比 status 快
+    Machines,
     /// 注销一台不再来的机器（可给机器号前缀或机器名）
     Forget {
         /// 目标机器号前缀或机器名
@@ -188,8 +194,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
         }
         Cmd::Wait { .. } | Cmd::Settings => unreachable!(),
-        Cmd::Status => {
-            let report = status::collect(&repo, &start)?;
+        Cmd::Machines => {
+            let report = status::machines(&repo)?;
+            let text = status::render_machines(&report);
+            cli.global.say(report, text);
+        }
+        Cmd::Status { local_record } => {
+            let with_record = *local_record || !cli.global.json;
+            let report = status::collect(&repo, &start, with_record)?;
             let text = status::render(&report);
             cli.global.say(report, text);
         }

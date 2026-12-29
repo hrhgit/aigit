@@ -102,7 +102,7 @@ pub fn find_machine(start: &Path, destination: &str) -> Result<Option<String>> {
 pub fn unknown_machine(destination: &str) -> Error {
     Error::new(
         "target_not_found",
-        format!("没有找到机器名 {destination}，请先运行 aigit multi status --json 查看机器名"),
+        format!("没有找到机器名 {destination}，请先运行 aigit multi machines 查看机器名"),
     )
 }
 
@@ -111,16 +111,17 @@ pub fn is_machine_id(value: &str) -> bool {
 }
 
 fn machine_entries(start: &Path) -> Result<Vec<serde_json::Value>> {
-    let (_, mut status) = aigit::json(start, &["multi", "status", "--json"]).ok_or_else(|| {
-        Error::new(
-            "target_lookup",
-            "无法读取机器列表，请先运行 aigit multi status --json",
-        )
-    })?;
+    let (_, mut status) =
+        aigit::json(start, &["multi", "machines", "--json"]).ok_or_else(|| {
+            Error::new(
+                "target_lookup",
+                "无法读取机器列表，请先运行 aigit multi machines",
+            )
+        })?;
     let serde_json::Value::Array(entries) = status["machines"].take() else {
         return Err(Error::new(
             "target_lookup",
-            "机器列表格式无效，请先运行 aigit multi status --json",
+            "机器列表格式无效，请先运行 aigit multi machines",
         ));
     };
     Ok(entries)

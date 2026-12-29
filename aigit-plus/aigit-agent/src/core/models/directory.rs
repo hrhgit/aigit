@@ -81,7 +81,8 @@ fn local(cwd: &Path, git: &Git, id: Option<&str>) -> Result<Value> {
             .iter()
             .any(|(_, v)| v == "v1")
     );
-    if let Some((true, status)) = aigit::json(cwd, &["multi", "status", "--json"]) {
+    if let Some((true, status)) = aigit::json(cwd, &["multi", "status", "--local-record", "--json"])
+    {
         report["record"] = status["local_record"].clone();
         report["daemon_version"] = status["daemon_version"].clone();
     }
@@ -147,7 +148,7 @@ fn machine_report(git: &Git, cwd: &Path, row: &Value, id: Option<&str>, single: 
 pub(super) fn query(cwd: &Path, machine: Option<&str>, id: Option<&str>) -> Result<Value> {
     let git = Git::discover(cwd, false)?;
     let status = if git.config("aigit-multi.remote")?.is_some() {
-        center::command_json(cwd, &["multi", "status", "--json"])?
+        center::command_json(cwd, &["multi", "machines", "--json"])?
     } else {
         Value::Null
     };

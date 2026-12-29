@@ -27,6 +27,7 @@ pub mod registration;
 
 pub mod run_lock;
 pub mod settings;
+pub mod snapshot;
 pub mod tell;
 pub mod testing;
 pub mod util;

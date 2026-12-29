@@ -61,6 +61,7 @@ aigit setup --remote origin --machine-name desktop
 | `aigit multi start [--json]` | 清掉 `aigit-multi.paused` 并启动后台常驻，下一轮照常补齐停着期间两边内容（可重跑） | 已做 |
 | `aigit multi run [--once [--json]]` | 同步程序。前台跑时在标准错误先印远端、问远端间隔和 Ctrl-C 退出提示；已有常驻在跑时说“同步程序已在运行（PID n）”并退出 0。`--once` 等 `round.lock`（最多 30 秒）自己跑一轮，不因常驻在跑就跳过；常驻模式不收 `--json` | 已做 |
 | `aigit multi status [--json]` | 全的状态（不碰远端、不写插件文件；问中心走 `aigit request`，和任何 `aigit` 命令一样会顺带向已登记插件投递欠着的事件） | 已做 |
+| `aigit multi machines [--json]` | 只列有哪些机器，不读主干历史，也不核对工作目录。别的程序按名字或短号找机器时用它。每行和 `status` 的 `machines[]` 相同，另带 `installed`、`remote`、`versions`、`fact_aliases` | 已做 |
 | `aigit multi forget <机器> [--json]` | 持 `round.lock` 注销一台对端机器（排除本机同名），换已注销单并删/清扫其远端引用、关本机手里它的改动；重跑也会补扫残留引用 | 已做 |
 | `aigit-multi wait <仓库> [--once]` | 监听分支、现状单和事实变化，输出 v1 JSON 行（`server.md`） | 已做 |
 
@@ -140,7 +141,7 @@ aigit setup --remote origin --machine-name desktop
  "held": []}
 ```
 
-支持本机核对的 CLI 会提供可选的 `local_record`。数据来自 `aigit status --json --record-only`。其中 `gap` 和 `unknown` 来自当前目录的 `record` 和其他目录的 `record_dirs`。有未记改动或未能核对时，文字另给本机目录数。同步状态与推拉数量仍描述已经记下的内容。
+`local_record` 要核对各工作目录里的真实文件，比其余部分慢，所以 `--json` 默认不带，加 `--local-record` 才给。文字输出总会核对。数据来自 `aigit status --json --record-only`。其中 `gap` 和 `unknown` 来自当前目录的 `record` 和其他目录的 `record_dirs`。有未记改动或未能核对时，文字另给本机目录数。同步状态与推拉数量仍描述已经记下的内容。
 
 一屏里的“上一轮 / 共有 / 上次合上”从同一份快照读：正在跑一轮时（`round.lock` 被拿着），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`，文字输出标出“这一轮进行中”并展示上一轮写完时的主干快照；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，直接标出本轮已卡住。各处机器数统一为“共 N 台（含本机）”，已注销的不计入并另列“已注销 M 台”。本机有落地还没推上去且常驻在线运行时，文字输出说明“等下一轮推上去”。本机最近 24 小时内发生过抢输让路时，在主干行下给一行“近期让路”提示（列出最新被撤落地、所在目录与 `git show` 命令），无近期让路或超过 24 小时后不再出现。停用时首行简写“已停”、同步程序行写“已停（aigit multi start 恢复）”且不出未运行警报；未停用而常驻没在跑时同时提示并出 `not_running` 警报。常驻在跑且 `daemon_version` 与当前 `version` 不同时 `daemon_outdated` 为 `true`，文字输出提示“同步程序还在跑旧版本，下一轮会自己换”；`last_round.error_code` 为 `center` 时提示“同步程序连不上本机中心：<原因>”。
 

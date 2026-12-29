@@ -135,7 +135,7 @@ impl Default for State {
     }
 }
 
-fn path(repo: &Repo) -> std::path::PathBuf {
+pub fn path(repo: &Repo) -> std::path::PathBuf {
     repo.state_dir.join("state.json")
 }
 

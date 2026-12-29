@@ -51,7 +51,7 @@ aigit board delete task
 ## 直接消息
 
 ```sh
-aigit multi status --json
+aigit multi machines
 aigit message sessions
 aigit message turns [--json]
 aigit message sessions --machine <机器名或完整机器号> --agent codex --search review
@@ -67,7 +67,7 @@ aigit message recent codex <会话号> --on <机器短号> --last 5
 aigit message inbox
 ```
 
-从 `aigit multi status --json` 或 `aigit message sessions` 取得收件机器号。会话列表优先显示宿主保存的标题，没有标题时显示宿主和会话号。`--search` 忽略大小写，先列标题命中，再列会话号、宿主、机器号或工作目录命中。可以组合使用 `--machine` 和 `--agent` 缩小范围。JSON 的 `title` 可能为 `null`，`snapshot_at` 表示列表上次变化的时间。
+从 `aigit multi machines` 或 `aigit message sessions` 取得收件机器号。会话列表优先显示宿主保存的标题，没有标题时显示宿主和会话号。`--search` 忽略大小写，先列标题命中，再列会话号、宿主、机器号或工作目录命中。可以组合使用 `--machine` 和 `--agent` 缩小范围。JSON 的 `title` 可能为 `null`，`snapshot_at` 表示列表上次变化的时间。
 
 发送和筛选时也可以使用机器名或唯一的机器号前缀。`--to-session` 接受精确会话号或该机器上的会话标题，标题解析后会写入准确的会话号。省略机器名时，第一个位置参数按全局会话标题查找，标题在所有机器上唯一才会发送。标题或机器名重名时命令会列出候选，并提示使用完整机器号、机器名加 `--to-session` 会话号以及必要的 `--to-agent`。找不到时命令会停止并给出查询命令，不会广播消息。
 

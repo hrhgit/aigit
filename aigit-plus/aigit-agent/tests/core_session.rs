@@ -504,7 +504,7 @@ fn all_machine_sessions_prefer_live_local_history_without_refreshing() {
     let machines = json!({"ok":true,"machines":[{"name":"other","machine":remote}]});
     repo.write_exec(
         repo.bin_dir.join("aigit-multi"),
-        &format!("#!/bin/sh\ntest \"$*\" = 'status --json' || exit 1\necho '{machines}'\n"),
+        &format!("#!/bin/sh\ntest \"$*\" = 'machines --json' || exit 1\necho '{machines}'\n"),
     );
     let report = json!({"ok":true,"sessions":[
         {"machine":id,"local":true,"agent":"codex","session":"stale"},

@@ -46,12 +46,12 @@
 
 主干上有 `.aigit/config` 时，在任一台机器上运行一次 `aigit settings set aigit-test.runner <机器名>` 就行，各机自己换成发布或接收，见[统一设置](../plus/settings.md)。套件也由它统一。
 
-没有这个文件时各机分别登记。在准备承担测试的机器上运行以下命令。`aigit multi status --json` 里 `machines` 数组中 `self: true` 的 `machine` 是本机完整机器号。
+没有这个文件时各机分别登记。在准备承担测试的机器上运行以下命令。`aigit multi machines --json` 里 `machines` 数组中 `self: true` 的 `machine` 是本机完整机器号。
 
 ```sh
 aigit test install --runner self --environment linux-ci
 aigit test run
-aigit multi status --json
+aigit multi machines --json
 ```
 
 每台接收机填入运行机的 32 位机器号。下面以一个示例号代替。

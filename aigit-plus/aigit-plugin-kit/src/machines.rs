@@ -1,4 +1,4 @@
-//! Resolve a destination against a single snapshot of `aigit multi status`.
+//! Resolve a destination against a single answer of `aigit multi machines`.
 use crate::{Result, err};
 use serde_json::Value;
 

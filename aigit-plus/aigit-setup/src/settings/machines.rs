@@ -132,7 +132,7 @@ pub fn collect(git: &Git, start: &Path, wanted: Option<&str>) -> Result<Vec<Mach
     if git.config("aigit-multi.remote")?.is_none() {
         return Ok(Vec::new());
     }
-    let Some((true, status)) = aigit::json(start, &["multi", "status", "--json"]) else {
+    let Some((true, status)) = aigit::json(start, &["multi", "machines", "--json"]) else {
         return Ok(Vec::new());
     };
     let bytes = fs::read(received(git)).unwrap_or_default();

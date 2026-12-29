@@ -281,6 +281,16 @@ fn render_recent_yields_line(report: &Value, now_secs: i64, lines: &mut Vec<Stri
     }
 }
 
+/// `aigit multi machines` 的文字输出，和 `status` 里的机器一段一样。
+pub fn render_machines(report: &Value) -> String {
+    let mut lines = Vec::new();
+    render_machines_section(report, now(), &mut lines);
+    if lines.is_empty() {
+        lines.push("没有机器：多机同步没启用，或只共用主干".into());
+    }
+    lines.join("\n")
+}
+
 fn render_machines_section(report: &Value, now_secs: i64, lines: &mut Vec<String>) {
     let Some(machines) = report["machines"].as_array() else {
         return;
