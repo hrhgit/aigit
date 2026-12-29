@@ -39,10 +39,15 @@ native)
   switch) begin "$3"
     printf '{"protocol":1,"host":"demo","session":"s%s","confirmed":false}\n' "$$" | aigit card launched --json || exit 1
     echo saved > kept.txt; aigit card stop "$4" --blocked 等切换 ;;
-  switched|refused)
+  switched|refused|inherited_forbidden)
     [ "$AIGIT_CARD_ID" = "$4" ] && [ -n "$3" ] && [ -f kept.txt ] || exit 1
-    if [ "$2" = refused ]; then
-      printf '{"protocol":1,"host":"demo","session":"%s","confirmed":false,"error":"service_tier_not_allowed"}\n' "$3" | aigit card launched --json
+    error=
+    case "$2" in
+      refused) error=service_tier_not_allowed ;;
+      inherited_forbidden) error=fast_request_forbidden ;;
+    esac
+    if [ -n "$error" ]; then
+      printf '{"protocol":1,"host":"demo","session":"%s","speed":"fast","confirmed":false,"error":"%s"}\n' "$3" "$error" | aigit card launched --json
       exit 1
     fi
     printf '{"protocol":1,"host":"demo","session":"%s","model":"switched","effort":"xhigh","speed":"standard","confirmed":true}\n' "$3" | aigit card launched --json || exit 1

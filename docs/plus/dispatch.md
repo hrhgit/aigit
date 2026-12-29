@@ -82,7 +82,7 @@ aigit card continue <卡号> [--model <模型>] [--effort <强度>] [--speed sta
 
 暂停或等待额度的派工卡可以用 `aigit card continue <卡号> --model codex/gpt-6.2-sol --effort xhigh --speed standard` 在原会话续做。只填写要改的项。卡号、目录、未落地的文件和前置任务都保留。跨机由当前执行机核对配置和会话，两台机器都需要支持按卡号改配置。卡的 `operations` 显示答复。找不到原会话时会报告原因，卡保留原状态。
 
-`aigit card show <卡号>` 的 `execution_machine`、`agent` 显示执行机和会话，`model`、`effort`、`speed` 显示要求的配置。`launch` 显示宿主本轮报告的实际配置、确认状态和未确认原因。宿主未上报时显示 `no_report`。换轮重新核对。快速模式被宿主拒绝时卡会暂停，可按卡上的命令改用 `standard` 续做。
+`aigit card show <卡号>` 的 `execution_machine`、`agent` 显示执行机和会话，`model`、`effort`、`speed` 显示要求的配置。`launch` 显示宿主本轮报告的实际配置、确认状态和未确认原因。宿主未上报时显示 `no_report`。换轮重新核对。快速模式被宿主拒绝时卡会暂停，包括沿用会话快速设置的情况。若宿主只上报 HTTP 403，卡会说明具体原因未知。已有会话时，卡给出改用 `standard` 的续做命令。
 
 ## 自动接着做
 

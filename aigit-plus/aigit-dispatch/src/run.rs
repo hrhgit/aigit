@@ -351,12 +351,7 @@ fn work(
         let this_turn = latest_turn(cwd, &current, started, session.as_deref())?
             .filter(|turn| Some(turn) != previous_turn.as_ref());
         if let Some(code) = current["launch"]["error"].as_str() {
-            let reason = if code == "service_tier_not_allowed" && current["speed"] == "fast" {
-                format!("宿主拒绝快速模式，请运行 aigit card continue {id} --speed standard")
-            } else {
-                format!("宿主拒绝启动：{code}")
-            };
-            return err("launch_blocked", reason);
+            return Err(launch_error(&current, code));
         }
         if !status.success() {
             let model = card["model"]
@@ -564,6 +559,24 @@ fn follow_up(id: &str, why: &str) -> String {
     format!(
         "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。做完才运行 `aigit card done {id} --result \"<一句结果>\"`。"
     )
+}
+
+fn launch_error(card: &Value, code: &str) -> Error {
+    let reason = match code {
+        "service_tier_not_allowed" => "宿主拒绝快速模式",
+        "fast_request_forbidden" => "快速请求被拒绝（HTTP 403，具体原因未知）",
+        _ => return Error::new("launch_blocked", format!("宿主拒绝启动：{code}")),
+    };
+    let has_session = text(card, "agent")
+        .split_once('/')
+        .is_some_and(|(_, session)| !session.is_empty());
+    let message = if has_session {
+        let id = text(card, "id");
+        format!("{reason}，请运行 aigit card continue {id} --speed standard")
+    } else {
+        format!("{reason}。尚未取得会话号，任务已暂停")
+    };
+    Error::new("launch_blocked", message)
 }
 
 fn has_result(card: &Value) -> bool {

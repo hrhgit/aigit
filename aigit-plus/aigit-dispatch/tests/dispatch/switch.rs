@@ -99,3 +99,35 @@ fn new_speed_is_explicit_and_unreported_settings_are_unknown() {
     assert!(done["launch"]["reason"].is_string());
     assert_eq!(lab.requests()[0]["speed"], "standard");
 }
+
+#[test]
+fn inherited_fast_rejection_suggests_standard_and_does_not_retry() {
+    for (model, code, reason) in [
+        ("refused", "service_tier_not_allowed", "宿主拒绝快速模式"),
+        (
+            "inherited_forbidden",
+            "fast_request_forbidden",
+            "具体原因未知",
+        ),
+    ] {
+        let lab = setup(model);
+        let id = lab.send("switch", &[]);
+        let first = lab.wait(&id, "blocked");
+        let resumed = lab.card(&["continue", &id, "--model", model]);
+        assert_eq!(resumed.code, 0, "{resumed:?}");
+        let stopped = lab.wait(&id, "blocked");
+        assert_eq!(stopped["agent"], first["agent"]);
+        assert!(stopped["speed"].is_null());
+        assert_eq!(stopped["launch"]["speed"], "fast");
+        assert_eq!(stopped["launch"]["error"], code);
+        assert_eq!(stopped["launch"]["confirmed"], false);
+        let result = stopped["result"].as_str().unwrap();
+        assert!(result.contains(reason), "{stopped}");
+        assert!(
+            result.contains(&format!("aigit card continue {id} --speed standard")),
+            "{stopped}"
+        );
+        assert_eq!(lab.requests().len(), 2);
+        assert_eq!(lab.requests()[1]["speed"], "");
+    }
+}
