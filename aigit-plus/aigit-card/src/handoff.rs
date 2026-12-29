@@ -1,5 +1,7 @@
 //! 换机只由正在执行的机器交棒：把执行目录记成一版，仅同步基线、版本提交号与结构化记录。
 //! 接手机等对象到齐后按内核规则合并进目录，再按真实文件和 git 对象核对。
+pub mod progress;
+
 use crate::{card::Card, history::History};
 use aigit_plugin_kit::{
     Error, Result, aigit, center, err, fsutil,
@@ -232,6 +234,7 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
     card.dir.clear();
     card.agent = None;
     card.log = None;
+    card.execution = None;
     card.resume(say);
     Ok(())
 }

@@ -175,21 +175,28 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
     let mut dirty = adopt(git, root, &mut cards, me)?;
-    dirty |= follow(root, &mut cards)?;
     let mut history = None;
     let dropped = if cards.mail.values().any(|mail| mail.requested_from(me))
-        || cards.outgoing.needs_receive()
+        || cards.outgoing.needs_receive(me)
+        || cards
+            .items
+            .iter()
+            .any(|card| card.machine.is_none() && card.moving.is_some())
     {
         let h = History::read(work);
         h.collect(git, work, &mut cards)?;
         let (dropped, relay_changed) = crate::relay::receive(git, work, root, &mut cards, me, &h)?;
         dirty |= relay_changed;
+        if relay_changed && adopt(git, root, &mut cards, me)? {
+            h.collect(git, work, &mut cards)?;
+        }
         history = Some(h);
         dropped
     } else {
         dirty |= crate::relay::acknowledge(root, &mut cards)?;
         vec![]
     };
+    dirty |= follow(root, &mut cards)?;
     dirty |= cards.settle(root)?;
     if dirty {
         let h = match history {
@@ -242,10 +249,15 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<bool> {
             .iter_mut()
             .find(|c| c.machine.is_none() && c.id == card.id)
         {
-            if old.plan.on.is_none() || old.closed() {
+            if old.moving.is_some()
+                || old.closed()
+                || (old.plan.on.is_none() && !crate::handoff::progress::rejected(old))
+            {
                 continue;
             }
             card.by_dir = old.by_dir.clone();
+            card.move_results = std::mem::take(&mut old.move_results);
+            card.handoff_receipts = std::mem::take(&mut old.handoff_receipts);
             card.save(root)?;
             *old = card;
             changed = true;
@@ -262,7 +274,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
     let mut changed = false;
     for i in 0..cards.items.len() {
         let card = &cards.items[i];
-        if card.machine.is_some() || card.plan.on.is_none() {
+        if card.machine.is_some() || card.plan.on.is_none() || card.moving.is_some() {
             continue;
         }
         let there = cards.worker(card);
@@ -432,11 +444,15 @@ pub fn start(
 ) -> Result<()> {
     let execution = getrandom::u64().map_err(|e| Error::new("random", e.to_string()))?;
     let dir = fs::canonicalize(dir)?;
-    crate::handoff::restore(git, card, &dir)?;
+    if let Err(error) = crate::handoff::restore(git, card, &dir) {
+        crate::handoff::progress::claim_failed(card, &error);
+        return Err(error);
+    }
+    let incoming = crate::handoff::progress::awaiting_claim(card);
     let dir = aigit_plugin_kit::platform::normalize_windows_verbatim(&dir.to_string_lossy());
     if card.dir.is_empty() || card.message.is_some() && card.log.is_none() {
-        card.dir = dir;
         card.main = git.ok(&["rev-parse", git::MAIN_REF])?;
+        card.dir = dir;
         card.start = now();
     } else if card.dir != dir {
         return err("dir", "继续时要使用原工作目录");
@@ -446,6 +462,9 @@ pub fn start(
     card.lessons.clear();
     if fresh_session {
         card.agent = None;
+    }
+    if incoming {
+        card.record_handoff(crate::handoff::progress::Receipt::Accepted);
     }
     card.state = State::Active;
     card.wait = None;

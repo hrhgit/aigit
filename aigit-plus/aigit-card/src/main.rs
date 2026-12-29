@@ -299,11 +299,8 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             _ => unreachable!(),
         }
     }
-    let mut move_restore = None;
     if let Action::Move { id, on } = &mut action {
-        let prepared = actions::prepare_move(&git, &root, work, id, on)?;
-        vetted = prepared.note;
-        move_restore = prepared.restore;
+        vetted = actions::prepare_move(&root, work, id, on)?;
     }
     let mut lock = if writing {
         fs::create_dir_all(&root)?;
@@ -342,7 +339,6 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             &history,
             &action,
             vetted.as_deref(),
-            move_restore,
             &mut lock,
         )?
     {
@@ -372,10 +368,37 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
         let done = matches!(action, Action::Done { .. });
-        if matches!(action, Action::Start { .. }) {
+        let mut received_stop = false;
+        let starting_handoff = if let Action::Start { id, .. } = &action {
+            let index = cards.find(id)?;
+            let incoming = handoff::progress::awaiting_claim(&cards.items[index]);
+            if incoming {
+                let main = aigit_plugin_kit::center::request(work, &json!({"op":"main"}))?;
+                if let Some(me) = main["machine"].as_str()
+                    && relay::stop_in_inbox(&cards, me, &cards.items[index].id)
+                {
+                    relay::receive(&git, work, &root, &mut cards, me, &history)?;
+                    received_stop = true;
+                }
+            }
             cards.prepare_prerequisites(&git, work, Some(&history))?;
-        }
-        let index = write(&git, &root, &mut cards, action, agent, work)?;
+            incoming
+        } else {
+            false
+        };
+        let index = match write(&git, &root, &mut cards, action, agent, work) {
+            Ok(index) => index,
+            Err(error)
+                if starting_handoff && (received_stop || !error.is_code("handoff_waiting")) =>
+            {
+                let mut saved = Cards::load(&root)?;
+                facts::load(&root, &mut saved)?;
+                history.collect(&git, work, &mut saved)?;
+                facts::publish(&git, &saved, &history)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if done {
             cards.finish_manual(&root, work)?;
         }
@@ -643,18 +666,13 @@ fn write(
                 }
                 Action::Drop { result, .. } => {
                     let card = &mut cards.items[index];
+                    handoff::progress::drop_unclaimed(card, result.clone());
                     card.finish(Close::Dropped, result, vec![]);
                     card.report_pending &= agent != card.by;
                 }
                 Action::Stop { blocked, .. } => {
                     let card = &mut cards.items[index];
-                    if !card.paused() {
-                        if let Some(reason) = blocked {
-                            card.pause(Pause::Blocked, Some(reason));
-                        } else {
-                            let result = card.result.take();
-                            card.pause(Pause::Stopped, result);
-                        }
+                    if handoff::progress::stop(card, blocked) {
                         card.report_pending &= agent != card.by;
                     }
                 }
@@ -670,7 +688,15 @@ fn write(
                     log,
                     fresh_session,
                     ..
-                } => assign::start(git, &mut cards.items[index], &at, log, fresh_session)?,
+                } => {
+                    let card = &mut cards.items[index];
+                    if let Err(error) = assign::start(git, card, &at, log, fresh_session) {
+                        if handoff::progress::rejected(card) {
+                            card.save(root)?;
+                        }
+                        return Err(error);
+                    }
+                }
                 Action::End {
                     error,
                     dropped,

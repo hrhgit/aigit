@@ -29,6 +29,8 @@ pub fn sweep_machine(
     timeout: Option<Duration>,
 ) -> std::result::Result<SweepOutcome, SyncError> {
     let all_remote = remote::list_version_refs(repo, remote_name, timeout)?;
+    let pin_group = refs::pin_group(target_machine);
+    let mut pins = Vec::new();
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut change_ids: BTreeSet<String> = BTreeSet::new();
     for refname in all_remote {
@@ -36,13 +38,21 @@ pub fn sweep_machine(
             continue;
         }
         if let Some((cid, _commit)) = refs::parse_version_ref(&refname) {
+            if cid == pin_group {
+                pins.push(refname);
+                continue;
+            }
+            if cid.starts_with("pin-") {
+                continue;
+            }
             let cid = cid.to_string();
             change_ids.insert(cid.clone());
             candidates.push((refname, cid));
         }
     }
     if candidates.is_empty() {
-        return Ok(SweepOutcome::default());
+        let (deleted, failed) = remote::delete_refs(repo, remote_name, &pins, timeout)?;
+        return Ok(SweepOutcome { deleted, failed });
     }
 
     let ids: Vec<String> = change_ids.into_iter().collect();
@@ -66,6 +76,7 @@ pub fn sweep_machine(
         .into_iter()
         .filter(|(_, cid)| owned_by_target.contains(cid))
         .map(|(remote_ref, _)| remote_ref)
+        .chain(pins)
         .collect();
     let (deleted, failed) = remote::delete_refs(repo, remote_name, &delete_refs, timeout)?;
     Ok(SweepOutcome { deleted, failed })

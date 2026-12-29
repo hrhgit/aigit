@@ -175,6 +175,7 @@ mod tests {
             merge_rules: "aaaa".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            pins: Default::default(),
             drafts_paused: false,
             facts: BTreeMap::new(),
         })

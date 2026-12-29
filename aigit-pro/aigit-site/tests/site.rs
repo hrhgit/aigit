@@ -99,6 +99,7 @@ impl Lab {
             merge_rules: String::new(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            pins: Default::default(),
             facts: BTreeMap::new(),
             drafts_paused: false,
         }

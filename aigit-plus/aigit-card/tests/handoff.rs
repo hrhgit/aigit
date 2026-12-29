@@ -300,6 +300,17 @@ fn source_machine_snapshot_drops_handoff_and_shrinks_after_takeover() {
         fs::read(trio.c.repo.join("big.bin")).unwrap().len(),
         100_000
     );
+    sync(&trio.c);
+    sync(&trio.b);
+    refresh(&trio.b);
+
+    let after_takeover = trio.b.git(&trio.b.repo, &["cat-file", "blob", REF]);
+    assert!(
+        after_takeover.len() < before_size,
+        "接手后原机器快照应变小：before={before_size}, after={}",
+        after_takeover.len(),
+    );
+
     let wrote = trio.c.aigit_raw(
         &trio.c.repo,
         &["card", "done", &id, "--result", "做完了"],
@@ -330,9 +341,10 @@ fn source_machine_snapshot_drops_handoff_and_shrinks_after_takeover() {
         after_card.get("handoff").is_none(),
         "接手后原机器快照不应再带 handoff：{after_card}"
     );
+    assert_eq!(after_card["result"], "做完了");
     assert!(
-        after_size < before_size,
-        "接手后原机器快照应变小：before={before_size}, after={after_size}"
+        after_size < 10_000,
+        "收场后快照仍不应带上大文件，实际 {after_size}"
     );
 }
 
@@ -410,8 +422,16 @@ fn receiver_waits_for_missing_version_and_reports_conflict_files_without_startin
     let work_b = trio.b.connect("work-b");
     assert_eq!(claim(&trio.b, &id, &work_b).code, 0);
     fs::write(work_b.join("shared.txt"), "from beta\n").unwrap();
-    trio.b
-        .aigit(&trio.b.repo, &["card", "move", &id, "--on", "gamma"]);
+    fs::write(work_b.join("source-only.txt"), "source work").unwrap();
+    sync(&trio.b);
+    sync(&trio.a);
+    let moving = trio
+        .a
+        .aigit(&trio.a.repo, &["card", "move", &id, "--on", "gamma"]);
+    let request = moving["request"].as_str().unwrap();
+    sync(&trio.a);
+    sync(&trio.b);
+    refresh(&trio.b);
 
     // 只把卡片快照喂给丙，不把草稿版本对象同步过去：丙必须等待而不能显示已开工。
     let beta_id = trio.b.aigit(&trio.b.repo, &["status"])["machine"]
@@ -452,6 +472,7 @@ fn receiver_waits_for_missing_version_and_reports_conflict_files_without_startin
     sync(&trio.b);
     sync(&trio.c);
     fs::write(work_c.join("shared.txt"), "from gamma\n").unwrap();
+    fs::write(work_c.join("target-only.txt"), "target work").unwrap();
     let conflict = claim(&trio.c, &id, &work_c);
     assert_eq!(conflict.json["error"], "conflict", "{conflict:?}");
     assert!(
@@ -462,18 +483,62 @@ fn receiver_waits_for_missing_version_and_reports_conflict_files_without_startin
         "{conflict:?}"
     );
     let card = show(&trio.c, &id);
-    assert_eq!(card["state"], "waiting", "{card}");
+    assert_eq!(card["state"], "paused", "{card}");
     assert_eq!(card["dir"], "", "{card}");
     assert_eq!(
         fs::read_to_string(work_c.join("shared.txt")).unwrap(),
         "from gamma\n"
     );
+    assert_eq!(
+        fs::read_to_string(work_b.join("shared.txt")).unwrap(),
+        "from beta\n"
+    );
 
-    // 换一个干净目录认领：立刻成功开工并正确接入内容。
+    assert_eq!(
+        fs::read_to_string(work_b.join("source-only.txt")).unwrap(),
+        "source work"
+    );
+    assert_eq!(
+        fs::read_to_string(work_c.join("target-only.txt")).unwrap(),
+        "target work"
+    );
+    assert!(!work_c.join("source-only.txt").exists());
+
+    // 丙把拒绝接手写进快照。只能由保有原目录的乙恢复，丙不能再认领。
+    relay(&trio.c, &trio.b, &trio.c);
+    let source = show(&trio.b, &id);
+    assert_eq!(source["state"], "active", "{source}");
+    assert_eq!(source["dir"], work_b.to_str().unwrap(), "{source}");
     let clean_c = trio.c.connect("clean-c");
-    let ok = claim(&trio.c, &id, &clean_c);
-    assert_eq!(ok.code, 0, "{ok:?}");
-    assert_eq!(ok.json["card"]["state"], "active");
+    let retry = claim(&trio.c, &id, &clean_c);
+    assert!(
+        matches!(retry.json["error"].as_str(), Some("not_queued" | "changed")),
+        "{retry:?}"
+    );
+    sync(&trio.a);
+    let op = &show(&trio.a, &id)["operations"][request];
+    assert_eq!(op["response"]["error"], "conflict", "{op}");
+    assert!(
+        op["response"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shared.txt")
+    );
+
+    trio.b
+        .aigit(&trio.b.repo, &["card", "move", &id, "--on", "gamma"]);
+    sync(&trio.b);
+    sync(&trio.c);
+    fs::write(clean_c.join("target-only.txt"), "independent work").unwrap();
+    assert_eq!(claim(&trio.c, &id, &clean_c).code, 0);
+    assert_eq!(
+        fs::read_to_string(clean_c.join("target-only.txt")).unwrap(),
+        "independent work"
+    );
+    assert_eq!(
+        fs::read_to_string(clean_c.join("source-only.txt")).unwrap(),
+        "source work"
+    );
     assert_eq!(
         fs::read_to_string(clean_c.join("shared.txt")).unwrap(),
         "from beta\n"
@@ -590,4 +655,79 @@ fn old_snapshot_cannot_route_a_request_back_to_the_previous_machine() {
     assert_eq!(drop["machine"], cid, "{drop}");
     relay(a, c, a);
     assert_eq!(show(c, &id)["reason"], "dropped");
+}
+
+#[test]
+fn handoff_fetches_fixed_version_after_source_publishes_a_new_draft() {
+    let trio = Trio::new("pinned-version", &[], true);
+    let (b, c) = (&trio.b, &trio.c);
+    let id = trio.dispatch_to_beta("交接固定版本");
+    assert_eq!(claim(b, &id, &b.repo).code, 0);
+    fs::write(b.repo.join("unique.txt"), "original\n").unwrap();
+    b.aigit(&b.repo, &["card", "move", &id, "--on", "gamma"]);
+    let offer = show(b, &id);
+    let version = offer["handoff"]["version"].as_str().unwrap();
+    fs::write(b.repo.join("unique.txt"), "later\n").unwrap();
+    let newer = b.aigit(&b.repo, &["publish"]);
+    assert_ne!(newer["carried_version"], version);
+
+    sync(b);
+    let machine = b.aigit(&b.repo, &["status"])["machine"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pin = format!("refs/aigit/v/pin-{machine}/{version}");
+    let remote = trio._seed.root.join("remote.git");
+    let remote = remote.to_str().unwrap();
+    assert_eq!(
+        b.git(&b.repo, &["--git-dir", remote, "rev-parse", &pin]),
+        version
+    );
+    // 现状单已到，但固定引用暂时取不到。恢复同一个引用后应重试原现状单。
+    b.git(&b.repo, &["--git-dir", remote, "update-ref", "-d", &pin]);
+    for _ in 0..3 {
+        sync(c);
+    }
+    assert_ne!(c.git_try(&c.repo, &["cat-file", "-e", version]).code, 0);
+    let waiting = claim(c, &id, &c.repo);
+    assert_eq!(waiting.json["error"], "handoff_waiting", "{waiting:?}");
+    sync(&trio.a);
+    let unverified = show(&trio.a, &id);
+    assert_eq!(unverified["confirmed"], false, "{unverified}");
+    b.git(&b.repo, &["--git-dir", remote, "update-ref", &pin, version]);
+    sync(c);
+    assert_eq!(c.git_try(&c.repo, &["cat-file", "-e", version]).code, 0);
+    assert_eq!(claim(c, &id, &c.repo).code, 0);
+    assert_eq!(
+        fs::read_to_string(c.repo.join("unique.txt")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(
+        fs::read_to_string(b.repo.join("unique.txt")).unwrap(),
+        "later\n"
+    );
+    relay(c, b, c);
+    assert!(show(b, &id)["handoff"].is_null());
+    assert!(
+        b.git(&b.repo, &["for-each-ref", "refs/aigit/draft-pins"])
+            .is_empty()
+    );
+    assert_ne!(
+        b.git_try(
+            &b.repo,
+            &["--git-dir", remote, "show-ref", "--verify", &pin]
+        )
+        .code,
+        0
+    );
+    assert!(
+        c.git(
+            &c.repo,
+            &[
+                "for-each-ref",
+                &format!("refs/aigit/remote/origin/v/pin-{machine}/{version}")
+            ]
+        )
+        .is_empty()
+    );
 }

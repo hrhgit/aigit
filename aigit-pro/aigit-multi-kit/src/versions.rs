@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Offer {
     pub changes: BTreeMap<String, ChangeEntry>,
     pub landed: BTreeMap<String, LandedEntry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pins: BTreeSet<String>,
 }
 
 /// 一台对端机器在收/关或解析现状单时出的错（不挡其它机器，供 `status` 报警）。

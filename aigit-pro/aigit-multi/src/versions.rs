@@ -52,6 +52,10 @@ pub(crate) fn receive(
         }
     }
     let mut batches: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    let pin_groups: BTreeMap<_, _> = targets
+        .iter()
+        .map(|(machine, _)| (machine.as_str(), refs::pin_group(machine)))
+        .collect();
     for (machine, oid) in targets {
         let Some(ParsedManifest::Active(sheet)) = peers.parsed_cache.get(oid) else {
             continue;
@@ -60,11 +64,18 @@ pub(crate) fn receive(
             .routes
             .get(machine)
             .map_or(ctx.remote_name, String::as_str);
-        batches.entry(source).or_default().extend(
+        let items = batches.entry(source).or_default();
+        items.extend(
             sheet
                 .changes
                 .iter()
                 .filter_map(|(cid, entry)| entry.latest.as_deref().map(|ver| (cid.as_str(), ver))),
+        );
+        let group = pin_groups[machine.as_str()].as_str();
+        items.extend(
+            sheet
+                .pinned_versions()
+                .map(|version| (group, version.as_str())),
         );
     }
     for (source, items) in batches {

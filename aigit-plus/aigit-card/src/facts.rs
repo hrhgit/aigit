@@ -36,8 +36,6 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             let mut cards = Cards::load(root)?;
             load(root, &mut cards)?;
             cards.finish_manual(root, work)?;
-            assign::follow(root, &mut cards)?;
-            cards.settle(root)?;
             let history = History::read(work);
             history.collect(git, work, &mut cards)?;
             let me = request.machine.clone().or_else(|| {
@@ -51,6 +49,8 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
                 relay::acknowledge(root, &mut cards)?;
                 vec![]
             };
+            assign::follow(root, &mut cards)?;
+            cards.settle(root)?;
             let result = publish(git, &cards, &history)?;
             drop(lock);
             assign::notify(git, work, &cards, &dropped)?;

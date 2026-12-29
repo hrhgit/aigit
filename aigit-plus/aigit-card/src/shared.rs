@@ -57,6 +57,7 @@ impl Cards {
                 !crate::relay::has_pending_operation(self, &card.id)
                     && !worker.unavailable
                     && worker.plan.on.is_none()
+                    && !crate::handoff::progress::awaiting_claim(worker)
                     && (worker.generation, worker.ordered_at())
                         >= (card.generation, card.ordered_at())
                     && (!card.closed() || worker.state == card.state)

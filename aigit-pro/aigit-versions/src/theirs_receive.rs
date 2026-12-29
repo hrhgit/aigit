@@ -103,6 +103,27 @@ fn receive_one_version(
     publish_to_center(pctx, center, machine_id, item, &st_ref, out, flags)
 }
 
+/// 固定版本只保住对象，随现状单收回后由任务卡自己取用。
+pub(crate) fn keep_pins(
+    pctx: &PeerApplyCtx<'_>,
+    machine: &str,
+    pins: &BTreeSet<String>,
+) -> Result<bool> {
+    if pins.is_empty() {
+        return Ok(true);
+    }
+    let versions: Vec<_> = pins.iter().cloned().collect();
+    let missing: BTreeSet<_> = pctx.repo.missing_commits(&versions)?.into_iter().collect();
+    let group = refs::pin_group(machine);
+    for version in pins.difference(&missing) {
+        let reference = refs::local_remote_version_ref(pctx.remote_name, &group, version);
+        if pctx.staging.get(&reference) != Some(version) {
+            pctx.repo.update_ref(&reference, version)?;
+        }
+    }
+    Ok(missing.is_empty())
+}
+
 fn read_single_parent(
     repo: &Repo,
     machine_id: &str,
@@ -242,6 +263,10 @@ pub(crate) fn cleanup_orphan_staging_refs(
             return Ok(());
         };
         if let ParsedManifest::Active(m) = parsed {
+            let group = refs::pin_group(mid);
+            for ver in m.pinned_versions() {
+                keep.insert(refs::local_remote_version_ref(remote_name, &group, ver));
+            }
             for (cid, entry) in &m.changes {
                 if let Some(ver) = &entry.latest {
                     keep.insert(refs::local_remote_version_ref(remote_name, cid, ver));

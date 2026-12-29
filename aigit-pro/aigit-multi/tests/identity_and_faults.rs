@@ -201,6 +201,7 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            pins: Default::default(),
             facts: BTreeMap::new(),
             drafts_paused: false,
         })

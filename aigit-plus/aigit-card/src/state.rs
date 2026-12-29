@@ -71,7 +71,7 @@ impl Card {
         self.waiting() && self.wait.is_some()
     }
     pub fn can_resume(&self) -> bool {
-        self.paused() || self.waiting_until()
+        !crate::handoff::progress::rejected(self) && (self.paused() || self.waiting_until())
     }
 
     pub fn label(&self) -> &'static str {
@@ -89,6 +89,9 @@ impl Card {
 
     pub fn public(&self) -> Value {
         let mut value = json!(self);
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("moving");
+        fields.remove("move_results");
         if !self.paused() && !self.closed() {
             value["reason"] = Value::Null;
         }
@@ -341,6 +344,7 @@ impl Cards {
 
     pub fn ready(&self, card: &Card) -> bool {
         card.waiting()
+            && !crate::handoff::progress::rejected(card)
             && !card.wait_pending(now())
             && card
                 .plan

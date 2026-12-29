@@ -79,6 +79,9 @@ pub struct LandedEntry {
 /// 正常（未注销）的现状单。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// 仍需传送的确切版本。保留 Git 对象，不作为打开的改动导入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<Box<BTreeSet<String>>>,
     pub format: u32,
     pub machine: String,
     pub name: String,
@@ -115,11 +118,16 @@ impl Manifest {
             && self.merge_rules == other.merge_rules
             && self.changes == other.changes
             && self.landed == other.landed
+            && self.pins == other.pins
             && self.facts == other.facts
             && self.drafts_paused == other.drafts_paused
     }
 
-    /// 这份现状单声明“本机名下应该在远端上的版本引用”集合：`changes.*.latest` 加上 `landed.*.commit`。
+    pub fn pinned_versions(&self) -> impl Iterator<Item = &String> {
+        self.pins.iter().flat_map(|pins| pins.iter())
+    }
+
+    /// 这份现状单声明本机在远端保留的最新、已落地和固定版本引用。
     pub fn desired_version_refs(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for (cid, entry) in &self.changes {
@@ -129,6 +137,10 @@ impl Manifest {
         }
         for entry in self.landed.values() {
             out.insert(refs::version_ref(&entry.change, &entry.commit));
+        }
+        let pin_group = refs::pin_group(&self.machine);
+        for commit in self.pinned_versions() {
+            out.insert(refs::version_ref(&pin_group, commit));
         }
         out
     }
@@ -381,6 +393,7 @@ mod tests {
             },
         );
         Manifest {
+            pins: None,
             format: MANIFEST_FORMAT,
             machine: "m1".into(),
             name: "laptop".into(),

@@ -216,7 +216,16 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
     let moved_c = show_card(&c, id);
     assert_eq!(moved_c["state"], "waiting", "{moved_c}");
     assert_eq!(moved_c["order"]["say"], "newer", "{moved_c}");
-    assert_eq!(moved_c["operations"][&ok_req]["response"]["ok"], true);
+    assert_eq!(moved_c["operations"][&ok_req]["pending"], true);
+    c.aigit(
+        &c.repo,
+        &["card", "start", id, "--dir", c.repo.to_str().unwrap()],
+    );
+    sync_rounds(&[&a, &b, &c], &[2, 1, 0], 3);
+    assert_eq!(
+        show_card(&c, id)["operations"][&ok_req]["response"]["ok"],
+        true
+    );
 }
 
 /// 回归：2026-12-29-card-drop-after-move；发卡机与旧执行机不自行改状态，多次换机和打乱同步顺序结果一致。
@@ -373,7 +382,11 @@ fn move_preserves_continue_say_repair_message_and_card_fields() {
     assert!(gamma["agent"].is_null());
     assert!(gamma["log"].is_null());
 
-    // 再次换回乙：同样保留 --say 和 message。
+    // 丙核对并接手后再换回乙，仍保留 --say 和 message。
+    c.aigit(
+        &c.repo,
+        &["card", "start", id, "--dir", c.repo.to_str().unwrap()],
+    );
     c.aigit(&c.repo, &["card", "move", id, "--on", "beta"]);
     sync(&c);
     sync(&b);
@@ -467,3 +480,6 @@ fn answered_relay_requests_are_cleaned_from_snapshots_after_requester_observes_r
         .unwrap();
     assert!(beta_card.get("handoff").is_none(), "{beta_card}");
 }
+
+#[path = "relay/recovery.rs"]
+mod recovery;

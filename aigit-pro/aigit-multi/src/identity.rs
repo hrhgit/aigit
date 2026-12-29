@@ -269,6 +269,7 @@ mod tests {
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),
+            pins: Default::default(),
             drafts_paused: false,
             facts: BTreeMap::new(),
         }

@@ -65,6 +65,13 @@ pub fn version_ref(change: &str, commit: &str) -> String {
     format!("refs/aigit/v/{change}/{commit}")
 }
 
+/// 固定版本以发布机器分组，和中心的改动号使用不同的名字。
+pub fn pin_group(machine: &str) -> String {
+    format!("pin-{machine}")
+}
+
+pub const DRAFT_PINS_PREFIX: &str = "refs/aigit/draft-pins/";
+
 /// 远端版本引用的通配符前缀。
 pub const REMOTE_VERSIONS_GLOB: &str = "refs/aigit/v/*";
 

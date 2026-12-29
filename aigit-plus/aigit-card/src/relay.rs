@@ -2,20 +2,15 @@
 //! 请求记下办到哪一步：首次处理严格核对轮次和指令，正在等旧进程退出的换机可续办，失败时恢复原任务。
 use crate::{
     assign,
-    card::{Card, Cards, Order},
-    handoff,
+    card::{Card, Cards},
+    handoff::{self, progress},
     history::History,
-    state::{Close, Pause, State},
-    wait::Wait,
+    state::Close,
 };
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, hash::sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -48,29 +43,6 @@ struct Request {
     operation: Operation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Stage {
-    Stopping,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Progress {
-    stage: Stage,
-    card: String,
-    generation: u64,
-    pause_order: i64,
-    previous_state: State,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_order: Option<Order>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_wait: Option<Wait>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_result: Option<String>,
-    #[serde(default)]
-    previous_report_pending: bool,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Settled {
     request: Request,
@@ -93,15 +65,13 @@ impl Mail {
 }
 
 /// 存放在本机 `<AIGIT_DIR>/card/relay` 的完整中继状态。
-/// `progress` 和 `settled` 仅本机保存，不写进快照。
+/// `settled` 只在请求方本机保存。
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outbox {
     #[serde(default)]
     requests: BTreeMap<String, Request>,
     #[serde(default)]
     answers: BTreeMap<String, Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    progress: BTreeMap<String, Progress>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     settled: BTreeMap<String, Settled>,
 }
@@ -129,8 +99,8 @@ impl Outbox {
             answers: self.answers.clone(),
         }
     }
-    pub fn needs_receive(&self) -> bool {
-        !self.answers.is_empty() || !self.progress.is_empty()
+    pub fn needs_receive(&self, me: &str) -> bool {
+        !self.answers.is_empty() || self.requests.values().any(|request| request.machine == me)
     }
 }
 
@@ -160,7 +130,11 @@ pub fn queue(root: &Path, worker: &Card, machine: &str, operation: Operation) ->
 }
 
 pub fn answer<'a>(cards: &'a Cards, machine: &str, key: &str) -> Option<&'a Value> {
-    cards.mail.get(machine)?.answers.get(key)
+    cards
+        .mail
+        .get(machine)
+        .and_then(|mail| mail.answers.get(key))
+        .or_else(|| cards.outgoing.answers.get(key))
 }
 
 pub fn has_pending_operation(cards: &Cards, card_id: &str) -> bool {
@@ -234,85 +208,134 @@ pub fn receive(
 ) -> Result<(Vec<String>, bool)> {
     let mut local = Outbox::read(root)?;
     let mut changed = settle_answered(&mut local, cards);
+    let requests: BTreeMap<_, _> = cards
+        .mail
+        .values()
+        .flat_map(|mail| &mail.requests)
+        .chain(&local.requests)
+        .filter(|(_, request)| request.machine == me)
+        .map(|(key, request)| (key.clone(), request.clone()))
+        .collect();
     let mut answers = BTreeMap::new();
-    let mut progress = BTreeMap::new();
     let mut dropped = Vec::new();
-    let mut seen = BTreeSet::new();
-    for mail in cards.mail.values() {
-        for (key, request) in &mail.requests {
-            if request.machine != me {
+    // 先把本轮的指令都记好，再推进已受理的交接。
+    let mut ordered: Vec<_> = requests.iter().collect();
+    ordered.sort_by_key(|(_, request)| {
+        (
+            request.order,
+            !matches!(request.operation, Operation::Move { .. }),
+        )
+    });
+    for (key, request) in ordered {
+        let read = matches!(request.operation, Operation::Read { .. });
+        if !read && let Some(known) = local.answers.get(key) {
+            answers.insert(key.clone(), known.clone());
+            continue;
+        }
+        let Some(card) = cards
+            .items
+            .iter_mut()
+            .find(|c| c.id == request.card && c.machine.is_none())
+        else {
+            continue;
+        };
+        if matches!(request.operation, Operation::Stop { .. }) {
+            if let Some(done) = local.settled.get(key) {
+                answers.insert(key.clone(), done.response.clone());
                 continue;
             }
-            seen.insert(key.clone());
-            let read = matches!(request.operation, Operation::Read { .. });
-            if !read && let Some(known) = local.answers.get(key) {
-                answers.insert(key.to_owned(), known.clone());
-                continue;
-            }
-            let Some(card) = cards
-                .items
-                .iter_mut()
-                .find(|c| c.id == request.card && c.machine.is_none())
-            else {
-                continue;
-            };
-            let step = if let Some(existing) = local.progress.get(key) {
-                continue_move(git, work, root, card, history, me, request, existing)
-            } else {
-                apply_first(git, work, root, card, history, me, request, &mut dropped)
-            };
-            match step {
-                Ok(Step::Waiting(next)) => {
-                    progress.insert(key.to_owned(), next);
+            if let Some(on) = &card.plan.on
+                && card.moving.as_ref().is_some_and(|moving| {
+                    moving.offered_stop(card, request.generation, request.order)
+                })
+            {
+                // 发停卡时仍能看到原机等退出。现在只能由目标决定接手与叫停的先后。
+                if !local.requests.contains_key(key) {
+                    local.requests.insert(
+                        key.clone(),
+                        Request {
+                            machine: on.clone(),
+                            generation: card.generation,
+                            order: card.ordered_at(),
+                            ..request.clone()
+                        },
+                    );
+                    changed = true;
                 }
-                Ok(Step::Answered(value)) => {
-                    answers.insert(key.to_owned(), value);
+                continue;
+            }
+        }
+        if let Some(known) = card.move_results.get(key) {
+            answers.insert(key.clone(), known.clone());
+        } else if !card
+            .moving
+            .as_ref()
+            .is_some_and(|moving| moving.key == *key)
+        {
+            match apply_first(work, root, card, history, me, key, request, &mut dropped) {
+                Ok(Some(value)) => {
+                    answers.insert(key.clone(), value);
+                }
+                Ok(None) => {
+                    changed = true;
                 }
                 Err(error) => {
-                    answers.insert(key.to_owned(), error_json(error));
+                    answers.insert(key.clone(), error_json(error));
                 }
             }
         }
     }
-    for (key, orphaned) in &local.progress {
-        if seen.contains(key) {
-            continue;
-        }
-        if let Some(card) = cards
+    changed |= progress::advance(git, work, root, cards, me, history)?;
+    for (key, request) in &requests {
+        if let Some(known) = cards
             .items
-            .iter_mut()
-            .find(|c| c.id == orphaned.card && c.machine.is_none())
-            && card.generation == orphaned.generation
-            && card.plan.on.is_none()
-            && card.state == State::Paused(Pause::Stopped)
-            && card.ordered_at() == orphaned.pause_order
+            .iter()
+            .find(|card| card.id == request.card && card.machine.is_none())
+            .and_then(|card| card.move_results.get(key))
         {
-            card.restore_after_move(
-                orphaned.previous_state,
-                orphaned.previous_order.clone(),
-                orphaned.previous_wait.clone(),
-                orphaned.previous_result.clone(),
-                orphaned.previous_report_pending,
+            answers.insert(key.clone(), known.clone());
+        }
+    }
+    if answers != local.answers {
+        local.answers = answers;
+        changed = true;
+    }
+    // 本机换机也走同一个请求，答复无需经过一次远端同步。
+    for key in requests.keys() {
+        if let Some(answer) = local.answers.get(key)
+            && let Some(request) = local.requests.remove(key)
+        {
+            local.settled.insert(
+                key.clone(),
+                Settled {
+                    request,
+                    response: answer.clone(),
+                },
             );
-            card.save(root)?;
             changed = true;
         }
     }
-    if answers != local.answers || progress != local.progress {
-        local.answers = answers;
-        local.progress = progress;
-        changed = true;
-    }
     if changed {
         local.save(root)?;
-        cards.outgoing = local;
     }
+    cards.outgoing = local;
     Ok((dropped, changed))
 }
 
-enum Step {
-    Waiting(Progress),
-    Answered(Value),
+pub fn settled_answer<'a>(cards: &'a Cards, key: &str) -> Option<&'a Value> {
+    cards.outgoing.settled.get(key).map(|done| &done.response)
+}
+
+pub fn stop_in_inbox(cards: &Cards, me: &str, id: &str) -> bool {
+    cards
+        .mail
+        .values()
+        .flat_map(|mail| mail.requests.values())
+        .any(|request| {
+            request.machine == me
+                && request.card == id
+                && matches!(request.operation, Operation::Stop { .. })
+        })
 }
 
 fn ok_json(card: &Card) -> Value {
@@ -323,129 +346,22 @@ fn error_json(error: Error) -> Value {
     json!({"ok":false,"error":error.code,"message":error.message})
 }
 
-fn start_stopping(root: &Path, card: &mut Card) -> Result<Progress> {
-    let previous_state = card.state;
-    let previous_order = card.order.clone();
-    let previous_wait = card.wait.clone();
-    let previous_result = card.result.clone();
-    let previous_report_pending = card.report_pending;
-    let generation = card.generation;
-    card.pause(Pause::Stopped, previous_result.clone());
-    card.report_pending = false;
-    let pause_order = card.ordered_at();
-    card.save(root)?;
-    Ok(Progress {
-        stage: Stage::Stopping,
-        card: card.id.clone(),
-        generation,
-        pause_order,
-        previous_state,
-        previous_order,
-        previous_wait,
-        previous_result,
-        previous_report_pending,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn continue_move(
-    git: &Git,
-    work: &Path,
-    root: &Path,
-    card: &mut Card,
-    history: &History,
-    me: &str,
-    request: &Request,
-    prog: &Progress,
-) -> Result<Step> {
-    if card.generation != prog.generation || card.plan.on.is_some() {
-        return err("moved", "执行机器已经更换");
-    }
-    if card.closed() {
-        return err("closed", "任务已经结束");
-    }
-    if card.state != State::Paused(Pause::Stopped) || card.ordered_at() != prog.pause_order {
-        return err("changed", "卡上已有更新的指令");
-    }
-    let Operation::Move { on } = &request.operation else {
-        return err("changed", "请求类型与进行中的交接不一致");
-    };
-    let still_running = match handoff::running(git, card) {
-        Ok(running) => running,
-        Err(error) => {
-            card.restore_after_move(
-                prog.previous_state,
-                prog.previous_order.clone(),
-                prog.previous_wait.clone(),
-                prog.previous_result.clone(),
-                prog.previous_report_pending,
-            );
-            card.save(root)?;
-            return Ok(Step::Answered(error_json(error)));
-        }
-    };
-    if still_running {
-        return Ok(Step::Waiting(prog.clone()));
-    }
-    if let Err(error) = handoff::require_drafts(work, me, on) {
-        card.restore_after_move(
-            prog.previous_state,
-            prog.previous_order.clone(),
-            prog.previous_wait.clone(),
-            prog.previous_result.clone(),
-            prog.previous_report_pending,
-        );
-        card.save(root)?;
-        return Ok(Step::Answered(error_json(error)));
-    }
-    let backup_order = card.order.clone();
-    let backup_result = card.result.clone();
-    card.result = prog.previous_result.clone();
-    if let Some(order) = card.order.as_mut() {
-        order.say = prog.previous_order.as_ref().and_then(|o| o.say.clone());
-    }
-    match handoff::pass(git, history, card, on.clone()) {
-        Ok(()) => {
-            card.save(root)?;
-            Ok(Step::Answered(ok_json(card)))
-        }
-        Err(error) if error.is_code("running") => {
-            card.order = backup_order;
-            card.result = backup_result;
-            Ok(Step::Waiting(prog.clone()))
-        }
-        Err(error) => {
-            card.restore_after_move(
-                prog.previous_state,
-                prog.previous_order.clone(),
-                prog.previous_wait.clone(),
-                prog.previous_result.clone(),
-                prog.previous_report_pending,
-            );
-            card.save(root)?;
-            Ok(Step::Answered(error_json(error)))
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_first(
-    git: &Git,
     work: &Path,
     root: &Path,
     card: &mut Card,
     history: &History,
     me: &str,
+    key: &str,
     request: &Request,
     dropped: &mut Vec<String>,
-) -> Result<Step> {
+) -> Result<Option<Value>> {
     if card.generation != request.generation || card.plan.on.is_some() {
         return err("moved", "执行机器已经更换");
     }
     if let Operation::Read { full, log, recent } = &request.operation {
-        return Ok(Step::Answered(read(
-            work, history, card, *full, *log, *recent,
-        )?));
+        return Ok(Some(read(work, history, card, *full, *log, *recent)?));
     }
     if card.closed() {
         return err("closed", "任务已经结束");
@@ -453,49 +369,40 @@ fn apply_first(
     if card.ordered_at() != request.order {
         return err("changed", "卡上已有更新的指令");
     }
+    if let Operation::Move { on } = &request.operation {
+        if on == me {
+            return err("same_machine", "已经在这台机器上");
+        }
+        if !card.here() {
+            return err("not_dispatched", "只能转交还在本机派工的卡");
+        }
+        handoff::require_drafts(work, me, on)?;
+        progress::begin(root, card, key, on)?;
+        return Ok(None);
+    }
+    let mut next = card.clone();
     match &request.operation {
         Operation::Stop { blocked } => {
-            if !card.paused() {
-                if blocked.is_some() {
-                    card.pause(Pause::Blocked, blocked.clone());
-                } else {
-                    card.pause(Pause::Stopped, card.result.clone());
-                }
-            }
+            progress::stop(&mut next, blocked.clone());
         }
         Operation::Resume { say } => {
             if !card.can_resume() {
                 return err("not_stopped", "这张卡没有暂停或定时等待");
             }
-            card.resume(say.clone());
+            next.resume(say.clone());
         }
         Operation::Drop { result } => {
-            card.finish(Close::Dropped, result.clone(), vec![]);
-            dropped.push(card.id.clone());
+            progress::drop_unclaimed(&mut next, result.clone());
+            next.finish(Close::Dropped, result.clone(), vec![]);
         }
-        Operation::Move { on } => {
-            if on == me {
-                return err("same_machine", "已经在这台机器上");
-            }
-            if !card.here() {
-                return err("not_dispatched", "只能转交还在本机派工的卡");
-            }
-            handoff::require_drafts(work, me, on)?;
-            if handoff::running(git, card)? {
-                return Ok(Step::Waiting(start_stopping(root, card)?));
-            }
-            match handoff::pass(git, history, card, on.clone()) {
-                Ok(()) => {}
-                Err(error) if error.is_code("running") => {
-                    return Ok(Step::Waiting(start_stopping(root, card)?));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Operation::Read { .. } => unreachable!(),
+        Operation::Move { .. } | Operation::Read { .. } => unreachable!(),
     }
-    card.save(root)?;
-    Ok(Step::Answered(ok_json(card)))
+    next.save(root)?;
+    *card = next;
+    if matches!(request.operation, Operation::Drop { .. }) {
+        dropped.push(card.id.clone());
+    }
+    Ok(Some(ok_json(card)))
 }
 
 pub fn read(

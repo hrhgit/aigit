@@ -3,6 +3,7 @@ use aigit_multi_kit::{
     CenterConn, Repo, is_own_change,
     landed::{self, LandedQuery},
     manifest::{ChangeEntry, ManifestDir},
+    refs,
     versions::Offer,
 };
 use aigit_plugin_kit::Result;
@@ -13,7 +14,15 @@ pub fn collect(repo: &Repo, center: &mut CenterConn, query: &LandedQuery<'_>) ->
     let (_, _, open) = center.open_changes(&["dir"], false)?;
     let changes = build_open_changes(&open, query.self_machine);
     let landed = landed::compute(repo, center, query)?.entries;
-    Ok(Offer { changes, landed })
+    let pins = repo
+        .list_refs(refs::DRAFT_PINS_PREFIX)?
+        .into_values()
+        .collect();
+    Ok(Offer {
+        changes,
+        landed,
+        pins,
+    })
 }
 
 fn build_open_changes(open_changes: &[Value], self_machine: &str) -> BTreeMap<String, ChangeEntry> {

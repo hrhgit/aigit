@@ -131,6 +131,7 @@ pub(crate) fn plan(
         merge_rules: ctx.main_info.merge_rules.clone(),
         changes: offer.changes,
         landed: offer.landed,
+        pins: (!offer.pins.is_empty()).then(|| Box::new(offer.pins)),
         drafts_paused: ctx.cfg.drafts.is_none(),
         facts: ctx.fingerprint.facts.clone(),
     };
@@ -283,16 +284,22 @@ fn build_delete_refs(
     desired_refs: &BTreeSet<String>,
     on_remote_refs: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
+    let pin_group = refs::pin_group(self_machine);
+    let mut pins = Vec::new();
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut change_ids: BTreeSet<String> = BTreeSet::new();
     for refname in on_remote_refs.difference(desired_refs) {
         if let Some((cid, _)) = refs::parse_version_ref(refname) {
+            if cid == pin_group {
+                pins.push(refname.clone());
+                continue;
+            }
             change_ids.insert(cid.to_string());
             candidates.push((refname.clone(), cid.to_string()));
         }
     }
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(pins);
     }
     let ids: Vec<String> = change_ids.into_iter().collect();
     let items = center.changes_by_ids(&ids, &["dir"], false)?;
@@ -309,5 +316,6 @@ fn build_delete_refs(
         .into_iter()
         .filter(|(_, cid)| own_ids.contains(cid))
         .map(|(remote_ref, _)| remote_ref)
+        .chain(pins)
         .collect())
 }

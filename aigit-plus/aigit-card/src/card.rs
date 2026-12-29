@@ -145,6 +145,14 @@ pub struct Card {
     /// 手动写结果后，最后一次是否核对到目录已记齐。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_record_clean: Option<bool>,
+    /// 本机受理的交接和已答复的请求。快照不发布原执行目录或本地进度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<crate::handoff::progress::Moving>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub move_results: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 接手机在真实文件核对或拒绝后落盘。下一轮也保留本机的先前结论。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub handoff_receipts: std::collections::BTreeMap<String, crate::handoff::progress::Receipt>,
     #[serde(skip)]
     pub running: Option<bool>,
     /// 来自外部的消息号。只有发给已有会话时，排队前就有会话和工作目录。
@@ -215,6 +223,9 @@ impl Card {
             delivery: None,
             local_delivery: None,
             manual_record_clean: None,
+            moving: None,
+            move_results: Default::default(),
+            handoff_receipts: Default::default(),
             running: None,
             message: None,
             order: None,
@@ -261,6 +272,9 @@ impl Card {
         card.log = None;
         card.assigned_by = source;
         card.execution = None;
+        card.moving = None;
+        card.move_results.clear();
+        card.handoff_receipts.clear();
         card.running = None;
         card.ephemeral = false;
         card.actual.clear();
@@ -303,11 +317,14 @@ impl Card {
         }
     }
     pub fn save(&self, root: &Path) -> Result<()> {
+        let durable = self.moving.is_some()
+            || !self.move_results.is_empty()
+            || !self.handoff_receipts.is_empty();
         fsutil::write_atomic(
             &root.join(format!("{}.json", self.id)),
             &serde_json::to_vec(self)?,
-            false,
-            false,
+            durable,
+            durable,
         )?;
         Ok(())
     }
@@ -373,6 +390,13 @@ impl Card {
         self.lessons = lessons;
     }
 
+    pub fn handoff_receipt(&self, generation: u64) -> Option<&crate::handoff::progress::Receipt> {
+        self.handoff_receipts.get(&generation.to_string())
+    }
+    pub fn record_handoff(&mut self, receipt: crate::handoff::progress::Receipt) {
+        self.handoff_receipts
+            .insert(self.generation.to_string(), receipt);
+    }
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.plan
             .files

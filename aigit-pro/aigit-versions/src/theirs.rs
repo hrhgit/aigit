@@ -234,6 +234,16 @@ fn apply_active(
 ) -> Result<Option<AppliedPeer>> {
     let mut waiting_main = false;
     let mut retry_next = false;
+    if let Some(pins) = manifest.pins.as_deref()
+        && !theirs_receive::keep_pins(pctx, machine_id, pins)?
+    {
+        retry_next = true;
+        out.peer_errors.push(PeerError {
+            machine: machine_id.to_string(),
+            text: format!("机器 {} 的交接固定版本尚未取到", short_id(machine_id)),
+            since: now(),
+        });
+    }
 
     if !to_receive.is_empty() {
         let recv =
