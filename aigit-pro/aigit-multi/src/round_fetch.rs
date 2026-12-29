@@ -35,9 +35,16 @@ pub(crate) fn run(
         .machines
         .get(&ctx.main_info.machine)
         .map(String::as_str);
-    let plan = plan_fetches(ctx, self_remote_oid, reuse_fetched_peers)?;
+    let subscribed = ctx
+        .repo
+        .deliveries
+        .get(ctx.remote_name)
+        .is_some_and(|d| d.refs.is_some());
+    let plan = plan_fetches(ctx, self_remote_oid, reuse_fetched_peers || subscribed)?;
 
-    if let Err(e) = remote::fetch(ctx.repo, ctx.remote_name, &plan.specs, ctx.timeout()) {
+    if !(subscribed && use_delivered(ctx, &plan.specs)?)
+        && let Err(e) = remote::fetch(ctx.repo, ctx.remote_name, &plan.specs, ctx.timeout())
+    {
         return ctx.fail_remote(st, e);
     }
 
@@ -77,6 +84,35 @@ pub(crate) fn run(
         self_sync: Some(self_sync),
         peer_sync,
     })
+}
+
+/// 只写这次 fetch 原本会写的跟踪引用。计划中的对象缺了就整批交回 Git 拉取。
+fn use_delivered(ctx: &RoundCtx<'_>, specs: &[FetchSpec]) -> Result<bool> {
+    if specs.is_empty() {
+        return Ok(true);
+    }
+    let mut updates = String::new();
+    let mut commits = Vec::new();
+    for spec in specs {
+        let name = &spec.remote_ref;
+        let heads = &ctx.remote_refs.heads;
+        let machines = &ctx.remote_refs.machines;
+        let Some(oid) = refs::parse_head_ref(name)
+            .and_then(|b| heads.get(b))
+            .or_else(|| refs::parse_machine_ref(name).and_then(|m| machines.get(m)))
+        else {
+            return Ok(false);
+        };
+        commits.push(oid.clone());
+        updates.push_str(&format!("update {} {oid}\n", spec.local_ref));
+    }
+    if !ctx.repo.missing_commits(&commits)?.is_empty() {
+        return Ok(false);
+    }
+    ctx.repo
+        .run_input(&["update-ref", "--stdin"], Some(updates.as_bytes()))?
+        .checked(|| "更新订阅跟踪引用".into())?;
+    Ok(true)
 }
 
 fn plan_fetches(

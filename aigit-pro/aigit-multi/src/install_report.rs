@@ -173,7 +173,7 @@ fn render_dry_run_text(input: &DryRunInput<'_>, actions: &[String]) -> String {
 pub(crate) fn render_install_text(s: &InstallSummary<'_>) -> String {
     let mut lines = s.notices.to_vec();
     if s.opts.notify {
-        lines.push("已启用远端通知，可在 status 查看连接状态".into());
+        lines.push("已启用远端订阅，可在 status 查看各来源的连接状态".into());
     }
     if !s.opts.also.is_empty() {
         lines.push(format!("只拉来源 {}", s.opts.also.join("、")));

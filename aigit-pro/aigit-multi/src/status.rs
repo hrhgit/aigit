@@ -87,6 +87,7 @@ fn collect_uninstalled(
         "check":Value::Null,
         "drafts": cfg.versions && cfg.drafts.is_some(),
         "notification": "poll",
+        "subscriptions": {},
         "versions": cfg.versions,
         "running": running,
         "version": version,
@@ -176,6 +177,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
 
     let snap = read_consistent_snapshot(repo, cfg, remote_name, &mut center, now_secs)?;
     let state = snap.state.as_ref();
+    let (notification, subscriptions) = crate::notify::report(cfg, running, state);
     let main_info = &snap.main_info;
     let view = &snap.view;
     let last_round = state.and_then(|s| s.last_round_for(remote_name));
@@ -235,7 +237,8 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "installed": true,
         "paused": cfg.paused,
         "remote": remote_name,
-        "notification": state.filter(|_| running).map(|s| s.notification).unwrap_or_default(),
+        "notification": notification,
+        "subscriptions": subscriptions,
         "drafts": cfg.versions && cfg.drafts.is_some(),
         "check": check,
         "sources": state.map(|s| &s.sources).cloned().unwrap_or_default(),

@@ -61,6 +61,11 @@ pub fn run_one_with_refs(
     st.round_started_at = Some(started_at);
     if let Some(mode) = opts.notification {
         st.notification = mode;
+        st.subscriptions = repo
+            .deliveries
+            .iter()
+            .map(|(name, d)| (name.clone(), d.status.clone()))
+            .collect();
     }
     // 尽力先把本轮开始时间落盘，让卡在一轮里时 status 看得出来；写盘失败不掩盖主流程。
     let _ = st.write(&repo.state_path());

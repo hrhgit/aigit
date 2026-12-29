@@ -127,7 +127,7 @@ pub fn settings() -> Vec<Setting> {
             Kind::Switch,
             "aigit-multi.notify",
             "多机同步",
-            "和远端保持连接，有变化马上知道",
+            "向远端订阅变化和 Git 对象",
         )
         .default("false"),
         machine(
@@ -211,6 +211,8 @@ impl Config {
                 last.insert(key.to_ascii_lowercase(), val.as_deref());
             }
         }
+        // 单配 waitCommand 仍会启用订阅，显式的 notify=false 优先。
+        cfg.notify = last.contains_key("aigit-multi.waitcommand");
         for (key, val) in last {
             cfg.apply_pair(&key, val)?;
         }

@@ -33,11 +33,21 @@ pub const REFSPEC_CHUNK: usize = 150;
 
 fn run_remote_git(
     repo: &Repo,
+    remote: &str,
     label: &str,
     args: &[&str],
     timeout: Option<Duration>,
 ) -> std::result::Result<Out, RemoteError> {
     let mut cmd = repo.command();
+    // 主连接由同步程序单独持有。短命令的进程组即使超时也只会带走借用方。
+    if args.first() == Some(&"push")
+        && let Some(path) = repo.deliveries.get(remote).and_then(|d| d.socket.as_ref())
+    {
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            format!("ssh -o ControlMaster=no -S {}", path.display()),
+        );
+    }
     cmd.env("LC_ALL", "C")
         .env("LANG", "C")
         .env_remove("LANGUAGE")
@@ -95,6 +105,9 @@ fn ask_inner(
     candidate: Option<&str>,
     timeout: Option<Duration>,
 ) -> std::result::Result<RemoteRefs, RemoteError> {
+    if !all_heads && let Some(refs) = repo.deliveries.get(remote).and_then(|d| d.refs.as_ref()) {
+        return Ok(refs.clone());
+    }
     let call_n = ASK_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     maybe_pause("before_ask", call_n);
     let fault = check_errorpoint("ask", call_n);
@@ -109,7 +122,7 @@ fn ask_inner(
     let label = format!("git ls-remote {remote}");
     let mut args = vec!["ls-remote", remote, heads_pattern, REMOTE_MACHINES_GLOB];
     args.extend(candidate);
-    let out = run_remote_git(repo, &label, &args, timeout)?;
+    let out = run_remote_git(repo, remote, &label, &args, timeout)?;
 
     apply_after_fault(fault, "ask")?;
     maybe_pause("after_ask", call_n);
@@ -148,7 +161,7 @@ pub fn fetch_objects(
         for r in chunk {
             args.push(r.as_str());
         }
-        let out = run_remote_git(repo, &label, &args, timeout)?;
+        let out = run_remote_git(repo, remote, &label, &args, timeout)?;
         if out.code != 0 {
             return Err(classify_remote_error(repo, remote, &out.stderr, "fetch"));
         }
@@ -241,6 +254,9 @@ pub fn list_version_refs(
     remote: &str,
     timeout: Option<Duration>,
 ) -> std::result::Result<Vec<String>, RemoteError> {
+    if let Some(names) = repo.deliveries.get(remote).and_then(|d| d.drafts.as_ref()) {
+        return Ok(names.clone());
+    }
     let call_n = LIST_VER_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     maybe_pause("before_list_versions", call_n);
     let fault = check_errorpoint("list_versions", call_n);
@@ -249,6 +265,7 @@ pub fn list_version_refs(
     let label = format!("git ls-remote {remote} {REMOTE_VERSIONS_GLOB}");
     let out = run_remote_git(
         repo,
+        remote,
         &label,
         &["ls-remote", remote, REMOTE_VERSIONS_GLOB],
         timeout,
@@ -296,7 +313,7 @@ pub fn fetch(
             args.push(format!("+{}:{}", spec.remote_ref, spec.local_ref));
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_remote_git(repo, &label, &refs, timeout)?;
+        let out = run_remote_git(repo, remote, &label, &refs, timeout)?;
 
         apply_after_fault(fault, "fetch")?;
         maybe_pause("after_fetch", call_n);
@@ -400,5 +417,5 @@ fn run_push_chunk(
         format!("git push {remote}")
     };
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_remote_git(repo, &label, &refs, timeout)
+    run_remote_git(repo, remote, &label, &refs, timeout)
 }

@@ -3,10 +3,12 @@ use crate::{Repo, Result};
 use aigit_plugin_kit::platform::{FileStamp, file_stamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::Duration;
+
+mod subscription;
+pub use subscription::{Batch, Change, PROTOCOL, Selection, Subscribe, Tips};
 
 #[derive(Default)]
 pub struct RefWatch {
@@ -80,23 +82,16 @@ fn emit(event: Event) -> Result<()> {
 /// 默认持续等待；由客户端拉起时 stdin 管道随父进程或 SSH 断开而关闭。
 pub fn serve(path: &Path, once: bool, connected: bool) -> Result<()> {
     let repo = Repo::discover(path, false)?;
+    if connected {
+        return subscription::serve(&repo, once);
+    }
     let refs = ["refs/heads/", "refs/aigit/machines/", "refs/aigit/facts/"];
     let mut watch = RefWatch::new(&repo.common_dir, &refs);
     let mut previous = repo.list_refs_many(&refs)?;
     watch.add_parents(&repo.common_dir, previous.keys().cloned());
-    let (sender, disconnected) = mpsc::channel::<()>();
-    if connected {
-        let sender = sender.clone();
-        std::thread::spawn(move || {
-            let _ = std::io::stdin().read(&mut [0]);
-            let _ = sender.send(());
-        });
-    }
     emit(Event::Ready)?;
-    while disconnected
-        .recv_timeout(Duration::from_millis(250))
-        .is_err()
-    {
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
         if !watch.changed() {
             continue;
         }

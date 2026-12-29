@@ -1,4 +1,4 @@
-# 自建 Git 远端、通知和直连
+# 自建 Git 远端、订阅和直连
 
 一个能快进推送的 Git 远端就可以共用主干。主干的接收检查与传输身份由 `aigit-server` 在裸仓库上执行。常开运行机则是接入同一主干的普通中心，见 [共享测试](facts.md)。
 
@@ -56,18 +56,26 @@ aigit server setup /srv/demo.git --identity --check /opt/demo/check
 - 主干按本次新引入的可达历史检查，包含合并带进来的侧边。带 aigit 身份或落地尾注的提交须与推送者的机器号和 Git 作者相符。普通 Git 提交按主干快进和配置的检查处理。
 - 客户端已有中心后，用 `aigit setup --remote <地址> --notify` 接入。普通 Git 托管的账号权限与这里的机器级绑定范围不同。
 
-## 变化通知
+## 订阅变化和 Git 对象
 
 ```sh
 aigit multi install origin --notify
 aigit multi status --json
 ```
 
-客户端对主远端与每个启用的只拉来源各维护一条连接。本地目录直接运行等待程序，SSH 地址用 `ssh` 在服务器调用 `aigit-multi wait --connected -- <仓库>`。普通 SSH 登录需能找到 `aigit-multi`，使用上面的 `serve` 时直接在服务端处理等待请求。也可用 `aigit-multi.waitCommand` 指定本地命令，`AIGIT_MULTI_REMOTE` 是本次远端名。
+常驻同步程序对主远端与每个启用的只拉来源各维护一条连接。本地目录直接运行等待程序，SSH 地址用 `ssh` 在服务器调用 `aigit-multi wait --connected -- <仓库>`。普通 SSH 登录需能找到 `aigit-multi`，使用上面的 `serve` 时直接在服务端处理等待请求。也可用 `aigit-multi.waitCommand` 指定本地命令，`AIGIT_MULTI_REMOTE` 是本次远端名。命令需要双向转发标准输入和标准输出，协议见[订阅设计](subscription.md)。
 
-手动观察一次变化可运行 `aigit-multi wait /srv/demo.git --once`。先输出 `{"protocol":1,"event":"ready"}`，分支、现状单或事实引用变化后输出 `{"protocol":1,"event":"changed"}`。持续监听时每行一个对象，输入管道关闭时 `--connected` 退出。
+手动观察一次变化可运行 `aigit-multi wait /srv/demo.git --once`。先输出 `{"protocol":1,"event":"ready"}`，分支、现状单或事实引用变化后输出 `{"protocol":1,"event":"changed"}`。持续观察时每行一个对象。
 
-等待程序每 250 毫秒看文件戳，变化时才让 Git 核对引用。客户端收到信号后做普通同步，连接正常时每分钟也会核对一次。连接中断后按 `pollInterval` 轮询和重连。`notification` 的值为 `poll`、`connecting`、`listening` 或 `unavailable`，有多条连接时显示其总体状态。
+连接用的 `--connected` 走协议 2。客户端先报想接收的内容和已有提交。服务器立即补齐差异，随后每 250 毫秒看文件戳，变化时让 Git 核对引用，直接发新旧提交号和增量包。事实随现状单分块送达。客户端核对旧值、包、所需提交和事实内容，再按现有规则接收。验收失败就放弃该批，改用普通 Git 拉取。输入管道关闭后等待程序退出。
+
+`status --json` 的 `notification` 显示总体状态。`subscriptions` 按远端名列出 `mode`（`poll` 轮询、`connecting` 连接中、`listening` 已订阅、`unavailable` 已转轮询）、`incompatible_protocol`（不兼容的服务器协议号）和 `invalid_batch`（增量核对失败）。断线后按 `pollInterval` 轮询和重连，各来源独立恢复。普通 Git 托管可直接使用轮询。
+
+### 升级顺序
+
+1. 先升级提供等待命令的服务器。强制命令入口更新 `aigit-server`，普通 SSH 入口更新 `aigit-multi`，兼用两种入口就都更新。提供直连的机器也先更新其 `aigit-multi`。
+2. 再逐台更新工作机的 `aigit-multi` 和配套版本插件，重启原本运行中的多机服务。已有 `--notify` 配置继续有效。两端协议不同时走普通 Git，客户端遇到旧协议会在状态里提示升级。
+3. 在各工作机运行 `aigit multi status`，逐项核对订阅状态和最近一轮结果。
 
 ## 局域网直连
 
@@ -79,5 +87,5 @@ aigit multi install origin --also laptop --notify
 `--also` 可以重复，也可以直接用 `git config --add aigit-multi.also <远端名>`。删除一个来源用 `git config --unset-all --fixed-value aigit-multi.also laptop`。每个接收方分别配置自己需要的方向。
 
 - `aigit-multi.remote` 唯一决定主干先后、本机现状单的回执和推送目的地。其它来源只取对象，直接读取对方仓库时取它供直连的 `refs/aigit/machines/<机器号>`。
-- 并行询问各来源，按每台机器的有效 `seq` 选择最新单子。统一走看见、接受、应用的流程。等待基线的草稿仍需主干先包含基线。
+- 各来源独立订阅或轮询，按每台机器的有效 `seq` 选择最新单子。统一走看见、接受、应用的流程。等待基线的草稿仍需主干先包含基线。
 - 当主远端不可达时，本机仍发布供直连的现状单，并收取可达来源的版本和结论。`multi status --json` 的 `sources` 记录每个来源的机器数、选中的机器和错误。外网恢复后照常合主干。

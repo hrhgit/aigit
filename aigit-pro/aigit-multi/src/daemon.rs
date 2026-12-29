@@ -126,7 +126,7 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
     if is_foreground {
         let remote = ctx.cfg.remote.as_deref().unwrap_or("");
         eprintln!(
-            "aigit-multi：同步程序已启动（远端 {remote}，每 {} 秒问一次远端，按 Ctrl-C 退出）",
+            "aigit-multi：同步程序已启动（远端 {remote}，轮询间隔 {} 秒，按 Ctrl-C 退出）",
             ctx.cfg.poll_interval
         );
     }
@@ -143,7 +143,7 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
 
 /// 返回 true 时由调用方释放上下文后交接，普通退出仍遵守暂停和闲退。
 fn run_daemon_loop(repo: &Repo, mut daemon_lock: FileLock, ctx: &mut DaemonCtx) -> Result<bool> {
-    if !ctx.skip_initial_round {
+    if !ctx.skip_initial_round && ctx.notifications.mode() != crate::notify::Mode::Connecting {
         if !run_daemon_round(repo, ctx) {
             set_daemon_meta(repo, None, None);
             return Ok(false);
@@ -247,7 +247,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
 
     Some(DaemonCtx {
         run_lock: RunLockWatch::from_env(),
-        notifications: crate::notify::Notifications::open(repo, &cfg),
+        notifications: crate::notify::Notifications::open(repo, &cfg, &mut poll_center),
         cfg_watch,
         cfg,
         config_error: None,
@@ -326,13 +326,19 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
         push_deferred: ctx.push_deferred,
         last_local_activity: ctx.last_local_activity,
     };
-    let next = compute_next_action(&schedule);
+    let mut next = compute_next_action(&schedule);
 
     loop {
         match check_config_reload(repo, ctx, |error, version| {
             set_config_error(repo, error, version);
         }) {
             ConfigCheck::Stop => return WaitEvent::ConfigStop,
+            ConfigCheck::Reloaded
+                if ctx.notifications.mode() == crate::notify::Mode::Connecting =>
+            {
+                next =
+                    NextAction::RunAt(Instant::now() + Duration::from_secs(ctx.cfg.poll_interval));
+            }
             ConfigCheck::Reloaded => {
                 return WaitEvent::Run {
                     woke_by_local: false,
@@ -356,7 +362,11 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
         let due = match next {
             NextAction::RunAt(d) => {
                 if now_inst >= d {
-                    ctx.notifications.on_poll(repo, &ctx.cfg);
+                    // 重连首批就会补齐变化；连接失败也会唤醒，届时再普通拉取。
+                    if ctx.notifications.on_poll(repo, &ctx.cfg) {
+                        next = NextAction::RunAt(now_inst + schedule.poll_interval);
+                        continue;
+                    }
                     return WaitEvent::Run {
                         woke_by_local: false,
                     };
@@ -404,11 +414,13 @@ fn check_config_reload(
             if ctx.config_error.take().is_some() {
                 save_error(None, &ctx.version);
             }
-            ctx.notifications = crate::notify::Notifications::open(repo, &new_cfg);
             ctx.cfg = new_cfg;
             if !can_keep_running(installed, &ctx.cfg) {
                 ConfigCheck::Stop
             } else {
+                ctx.notifications.close();
+                ctx.notifications =
+                    crate::notify::Notifications::open(repo, &ctx.cfg, &mut ctx.poll_center);
                 ConfigCheck::Reloaded
             }
         }
@@ -489,8 +501,9 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
     // 每轮起独立的 CenterConn，跑完立刻关闭回收 `aigit request --stream`，
     // 防止它 finish() 时拉起的后台 `aigit` 子进程长期挂成 `[aigit] <defunct>` 僵尸。
     let mut round_center = CenterConn::new(&repo.common_dir);
+    let round_repo = ctx.notifications.for_round(repo);
     let res = round::run_one(
-        repo,
+        &round_repo,
         &ctx.cfg,
         &mut round_center,
         RoundOpts {
@@ -507,6 +520,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
 
     match res {
         Ok(outcome) => {
+            ctx.notifications.pushed(repo, &outcome);
             ctx.last_center_error = None;
             ctx.cursor = ctx.cursor.max(outcome.start_event);
             ctx.last_round_ok = true;

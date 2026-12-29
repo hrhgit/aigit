@@ -92,6 +92,8 @@ pub fn acquire_round_lock(repo: &Repo) -> Result<FileLock> {
 #[derive(Debug, Clone)]
 pub struct Repo {
     git: Git,
+    /// 只给常驻程序这一轮使用，每个来源各自决定是否需要问远端。
+    pub(crate) deliveries: std::collections::BTreeMap<String, notify::Delivery>,
     pub state_dir: PathBuf,
 }
 
@@ -134,7 +136,11 @@ impl Repo {
     pub fn discover(start: &Path) -> Result<Self> {
         let git = Git::discover(start, false)?;
         let state_dir = git.data_dir.join(NAME);
-        Ok(Self { git, state_dir })
+        Ok(Self {
+            git,
+            state_dir,
+            deliveries: Default::default(),
+        })
     }
 
     pub fn daemon_lock_path(&self) -> PathBuf {

@@ -1,4 +1,7 @@
-//! 验收 19：通知只唤醒同步程序，最终内容来自普通的 git 远端。
+//! 验收 19：在原来的等待连接上订阅 Git 增量，断线后回到普通轮询。
+#[cfg(unix)]
+#[path = "notify_link.rs"]
+mod link;
 use crate::common::{Cluster, wait_for_ok};
 use std::time::Instant;
 
@@ -11,7 +14,7 @@ fn idle_receiver_wakes_before_its_next_poll_then_reverts_to_polling() {
     b.config("aigit-multi.pollInterval", "180");
     b.config("aigit-multi.notify", "true");
     b.start_sync();
-    wait_for_ok("receiver acknowledges v1 notification stream", || {
+    wait_for_ok("receiver acknowledges v2 subscription", || {
         let status = b.status_json();
         if status["notification"] == "listening" && status["current_round"].is_null() {
             Ok(())

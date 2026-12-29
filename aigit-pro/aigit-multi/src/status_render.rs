@@ -25,11 +25,22 @@ pub fn render(report: &Value) -> String {
     let now_secs = now();
     let mut lines = vec![render_headline(report, now_secs)];
     render_daemon_section(report, now_secs, &mut lines);
-    match report["notification"].as_str() {
-        Some("listening") => lines.push("通知连接已建立".into()),
-        Some("connecting") => lines.push("正在连接通知程序".into()),
-        Some("unavailable") => lines.push("没有通知，按轮询间隔同步".into()),
-        _ => {}
+    if let Some(subscriptions) = report["subscriptions"].as_object() {
+        for (name, status) in subscriptions {
+            let detail = if let Some(version) = status["incompatible_protocol"].as_u64() {
+                format!("服务器订阅协议 {version} 不兼容，需要协议 2，请升级服务器。当前轮询")
+            } else if status["invalid_batch"] == true {
+                "增量核对失败，已改用普通拉取".into()
+            } else {
+                match status["mode"].as_str() {
+                    Some("listening") => "已订阅变化和对象".into(),
+                    Some("poll") => "按间隔轮询".into(),
+                    Some("connecting") => "正在订阅".into(),
+                    _ => "订阅不可用，正在轮询".into(),
+                }
+            };
+            lines.push(format!("{name}：{detail}"));
+        }
     }
     if let Some(sources) = report["sources"].as_object() {
         for (name, source) in sources {

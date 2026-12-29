@@ -1,14 +1,19 @@
-//! 一条通知连接只提供唤醒信号。读端与主同步循环分开，连接结束即回到原轮询间隔。
-//! 协议只传 v1 ready / changed，提交号仍由同一轮 git ls-remote 核对。
-use crate::{Repo, Result, config::Config, err};
+//! 每个来源一条订阅。读线程交出验过的快照，常驻程序只在同步轮边界切换快照。
+mod receive;
+mod transport;
+
+use crate::{CenterConn, Repo, Result, config::Config, refs, remote::RemoteRefs};
 pub use aigit_multi_kit::notify::serve;
-use aigit_multi_kit::notify::{Event, RefWatch, Signal};
-use aigit_plugin_kit::platform::{self, ProcessGroupChild};
+use aigit_multi_kit::notify::{Batch, PROTOCOL, RefWatch, Selection, Subscribe, Tips};
+use aigit_plugin_kit::platform::ProcessGroupChild;
+use receive::Message;
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
+use transport::Transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,18 +25,92 @@ pub enum Mode {
     Unavailable,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionStatus {
+    pub mode: Mode,
+    pub incompatible_protocol: Option<u64>,
+    pub invalid_batch: bool,
+}
+
+fn sources(cfg: &Config) -> impl Iterator<Item = &String> {
+    cfg.remote
+        .iter()
+        .chain(cfg.also.iter().filter(|_| cfg.versions))
+}
+
+pub(crate) fn report(
+    cfg: &Config,
+    running: bool,
+    state: Option<&crate::state::State>,
+) -> (Mode, BTreeMap<String, ConnectionStatus>) {
+    if !running || !cfg.notify {
+        return (Mode::Poll, BTreeMap::new());
+    }
+    if let Some(state) = state.filter(|s| !s.subscriptions.is_empty()) {
+        return (state.notification, state.subscriptions.clone());
+    }
+    let starting = ConnectionStatus {
+        mode: Mode::Connecting,
+        ..Default::default()
+    };
+    (
+        Mode::Connecting,
+        sources(cfg)
+            .map(|s| (s.clone(), starting.clone()))
+            .collect(),
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Delivery {
+    pub status: ConnectionStatus,
+    pub refs: Option<RemoteRefs>,
+    pub drafts: Option<Vec<String>>,
+    pub socket: Option<PathBuf>,
+}
+
 pub(crate) struct Notifications {
     streams: Vec<Stream>,
     publishing: Option<RefWatch>,
+    machine: String,
 }
 
 impl Notifications {
-    pub fn open(repo: &Repo, cfg: &Config) -> Self {
+    pub fn open(repo: &Repo, cfg: &Config, center: &mut CenterConn) -> Self {
         let mut streams = Vec::new();
-        if cfg.notify || cfg.wait_command.is_some() {
-            let sources = cfg.also.iter().filter(|_| cfg.versions);
-            for name in cfg.remote.iter().chain(sources) {
-                streams.push(Stream::open(repo, cfg, name));
+        let mut machine = String::new();
+        if cfg.notify
+            && let Ok(info) = center.main_info(true)
+        {
+            machine = info.machine.clone();
+            for name in sources(cfg) {
+                let primary = Some(name) == cfg.remote.as_ref();
+                let want = Selection {
+                    branch: info.branch.clone(),
+                    candidate: (primary && cfg.check.is_some())
+                        .then(|| crate::check::branch(&info.machine)),
+                    machines: cfg.versions,
+                    facts: cfg.versions
+                        && cfg
+                            .facts
+                            .values()
+                            .any(|cap| *cap != crate::facts::Capability::Publish),
+                    drafts: cfg.versions && cfg.drafts.is_some(),
+                };
+                let mut stream = Stream {
+                    name: name.clone(),
+                    want,
+                    connection: None,
+                    tips: Tips::new(),
+                    before: BTreeMap::new(),
+                    pushed: Tips::new(),
+                    status: ConnectionStatus {
+                        mode: Mode::Connecting,
+                        ..Default::default()
+                    },
+                };
+                stream.connect(repo, cfg);
+                streams.push(stream);
             }
         }
         let publishing = (cfg.versions
@@ -43,17 +122,30 @@ impl Notifications {
         Self {
             streams,
             publishing,
+            machine,
         }
     }
 
+    pub fn close(&mut self) {
+        self.streams.clear();
+    }
+
     pub fn mode(&self) -> Mode {
-        if self.streams.is_empty() {
+        if self.streams.iter().all(|s| s.status.mode == Mode::Poll) {
             return Mode::Poll;
         }
-        if self.streams.iter().any(|s| s.mode == Mode::Unavailable) {
+        if self
+            .streams
+            .iter()
+            .any(|s| matches!(s.status.mode, Mode::Unavailable | Mode::Poll))
+        {
             return Mode::Unavailable;
         }
-        if self.streams.iter().any(|s| s.mode == Mode::Connecting) {
+        if self
+            .streams
+            .iter()
+            .any(|s| s.status.mode == Mode::Connecting)
+        {
             return Mode::Connecting;
         }
         Mode::Listening
@@ -67,14 +159,60 @@ impl Notifications {
         changed
     }
 
-    /// 断开后由正常轮询顺带重连，失败只影响这条连接。
-    pub fn on_poll(&mut self, repo: &Repo, cfg: &Config) {
+    pub fn on_poll(&mut self, repo: &Repo, cfg: &Config) -> bool {
+        let mut started = false;
         for stream in &mut self.streams {
-            if stream.child.is_none() {
-                let mut opened = Stream::open(repo, cfg, &stream.name);
-                opened.mode = Mode::Unavailable;
-                *stream = opened;
+            if stream.connection.is_none() && stream.status.mode != Mode::Poll {
+                stream.connect(repo, cfg);
+                started |= stream.connection.is_some();
             }
+        }
+        started
+    }
+
+    pub fn for_round(&mut self, repo: &Repo) -> Repo {
+        let mut round = repo.clone();
+        for (index, stream) in self.streams.iter_mut().enumerate() {
+            stream.changed();
+            if index == 0
+                && stream.status.mode == Mode::Listening
+                && !stream
+                    .tracking_matches(repo, &self.machine)
+                    .unwrap_or(false)
+            {
+                stream.status.mode = Mode::Unavailable;
+                stream.status.invalid_batch = true;
+                stream.connection = None;
+                stream.tips.clear();
+            }
+            stream.before.clear();
+            round
+                .deliveries
+                .insert(stream.name.clone(), stream.delivery());
+        }
+        round
+    }
+
+    // 推成到订阅回送之间可能又跑一轮。以刚写下的回执为准，避免用旧值再推一次。
+    pub fn pushed(&mut self, repo: &Repo, outcome: &crate::round::RoundOutcome) {
+        let Some(primary) = self.streams.first_mut() else {
+            return;
+        };
+        if primary.connection.is_none() {
+            return;
+        }
+        let branch = &primary.want.branch;
+        if outcome.pushed_main
+            && let Ok(Some(oid)) =
+                repo.read_ref(&refs::local_shared_main_ref(&primary.name, branch))
+        {
+            primary.pushed.insert(refs::remote_main_ref(branch), oid);
+        }
+        if outcome.pushed_manifest
+            && let Ok(Some(oid)) =
+                repo.read_ref(&refs::local_seen_machine_ref(&primary.name, &self.machine))
+        {
+            primary.pushed.insert(refs::machine_ref(&self.machine), oid);
         }
     }
 
@@ -96,143 +234,172 @@ impl Notifications {
 
 struct Stream {
     name: String,
-    child: Option<ProcessGroupChild>,
-    events: Receiver<Event>,
-    mode: Mode,
+    want: Selection,
+    connection: Option<Connection>,
+    tips: Tips,
+    before: BTreeMap<String, Option<String>>,
+    pushed: Tips,
+    status: ConnectionStatus,
 }
 
-impl Drop for Stream {
+struct Connection {
+    child: ProcessGroupChild,
+    transport: Transport,
+    events: Receiver<Message>,
+}
+
+impl Drop for Connection {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            drop(child.take_stdin());
-            let _ = child.kill_tree();
-        }
+        let _ = self.child.kill_tree();
+    }
+}
+
+impl Connection {
+    fn open(repo: &Repo, cfg: &Config, name: &str, request: Subscribe) -> Result<Self> {
+        let mut transport = Transport::new(repo, cfg, name)?;
+        let cmd = transport
+            .command
+            .current_dir(&repo.common_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = ProcessGroupChild::spawn(cmd)?;
+        let input = child.take_stdin().expect("subscription input");
+        let output = child.take_stdout().expect("subscription output");
+        let (sender, events) = mpsc::sync_channel(1);
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            let _ = receive::read(repo, input, output, request, sender);
+        });
+        Ok(Self {
+            child,
+            transport,
+            events,
+        })
     }
 }
 
 impl Stream {
-    fn open(repo: &Repo, cfg: &Config, name: &str) -> Self {
-        let (sender, events) = mpsc::sync_channel(1);
-        let mut stream = Self {
-            name: name.to_string(),
-            child: None,
-            events,
-            mode: Mode::Connecting,
-        };
-        let result = command(repo, cfg, name).and_then(|mut cmd| {
-            cmd.current_dir(&repo.common_dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            Ok(ProcessGroupChild::spawn(&mut cmd)?)
-        });
-        let Ok(mut child) = result else {
-            stream.mode = Mode::Unavailable;
-            return stream;
-        };
-        let stdout = child.take_stdout().expect("notification pipe");
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout)
-                .lines()
-                .map_while(std::io::Result::ok)
-            {
-                let Ok(Signal { protocol: 1, event }) = serde_json::from_str(&line) else {
-                    break;
-                };
-                if sender.send(event).is_err() {
-                    break;
-                }
+    fn connect(&mut self, repo: &Repo, cfg: &Config) {
+        self.pushed.clear();
+        let opened =
+            receive::baseline(repo, &self.name, &self.want, self.tips.clone()).and_then(|have| {
+                self.tips = have.clone();
+                Connection::open(
+                    repo,
+                    cfg,
+                    &self.name,
+                    Subscribe {
+                        protocol: PROTOCOL,
+                        want: self.want.clone(),
+                        have,
+                    },
+                )
+            });
+        match opened {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.status.mode = Mode::Connecting;
             }
-        });
-        stream.child = Some(child);
-        stream
+            Err(e) if e.code == "notify_unsupported" => self.status.mode = Mode::Poll,
+            Err(_) => self.status.mode = Mode::Unavailable,
+        }
     }
 
-    pub fn changed(&mut self) -> bool {
-        if self.child.is_none() {
-            return false;
-        }
+    fn changed(&mut self) -> bool {
+        let previous = self.status.clone();
         let mut wake = false;
-        loop {
-            match self.events.try_recv() {
-                Ok(Event::Ready) => {
-                    self.mode = Mode::Listening;
-                    // 连接建立与上一轮之间也可能有一次推送。
+        while let Some(connection) = &self.connection {
+            match connection.events.try_recv() {
+                Ok(Message::Update(batch)) if self.matches(&batch) => {
+                    for (name, change) in batch.changes {
+                        self.pushed.remove(&name);
+                        self.before.entry(name.clone()).or_insert(change.old);
+                        if let Some(oid) = change.new {
+                            self.tips.insert(name, oid);
+                        } else {
+                            self.tips.remove(&name);
+                        }
+                    }
+                    self.status = ConnectionStatus {
+                        mode: Mode::Listening,
+                        ..Default::default()
+                    };
                     wake = true;
                 }
-                Ok(Event::Changed) if self.mode == Mode::Listening => wake = true,
-                Ok(Event::Changed) | Err(TryRecvError::Disconnected) => {
-                    let was_up = self.mode != Mode::Unavailable;
-                    self.mode = Mode::Unavailable;
-                    if let Some(mut child) = self.child.take() {
-                        let _ = child.kill_tree();
-                    }
-                    return was_up;
-                }
                 Err(TryRecvError::Empty) => return wake,
+                result => {
+                    self.status.mode = Mode::Unavailable;
+                    match result {
+                        Ok(Message::Incompatible(version)) => {
+                            self.status.incompatible_protocol = Some(version)
+                        }
+                        Ok(Message::Invalid | Message::Update(_)) => {
+                            self.status.invalid_batch = true
+                        }
+                        _ => {}
+                    }
+                    self.connection = None;
+                    return previous != self.status || wake;
+                }
             }
         }
+        wake
     }
-}
 
-fn command(repo: &Repo, cfg: &Config, remote: &str) -> Result<Command> {
-    if let Some(script) = &cfg.wait_command {
-        let mut cmd = platform::shell_command(script, &[]);
-        cmd.env("AIGIT_MULTI_REMOTE", remote);
-        return Ok(cmd);
+    fn matches(&self, batch: &Batch) -> bool {
+        batch
+            .changes
+            .iter()
+            .all(|(name, change)| self.tips.get(name) == change.old.as_ref())
     }
-    let url = repo.ok(&["remote", "get-url", remote])?;
-    if let Some((host, path, port)) = ssh_target(&url) {
-        let mut cmd = Command::new("ssh");
-        cmd.args(["-T", "-o", "BatchMode=yes"]);
-        if let Some(port) = port {
-            cmd.arg("-p").arg(port.to_string());
-        }
-        let path = path.replace('\'', "'\\''");
-        cmd.arg("--")
-            .arg(host)
-            .arg(format!("aigit-multi wait --connected -- '{path}'"));
-        return Ok(cmd);
-    }
-    let path = url.strip_prefix("file://").unwrap_or(&url);
-    if path.contains("://") {
-        return err("notify", "这个远端需要配置 aigit-multi.waitCommand");
-    }
-    let mut cmd = Command::new(platform::invoked_exe()?);
-    cmd.args(["wait", "--connected", "--", path]);
-    Ok(cmd)
-}
 
-fn ssh_target(url: &str) -> Option<(&str, &str, Option<u16>)> {
-    if let Some(address) = url.strip_prefix("ssh://") {
-        let split = address.find('/')?;
-        let (authority, path) = address.split_at(split);
-        let (name, port) = match authority.rsplit_once(':') {
-            Some((name, port)) if !port.contains(']') => (name, Some(port.parse().ok()?)),
-            _ => (authority, None),
+    // 拿到轮锁后再查一次。手动同步可能已经改了主干跟踪或本机回执；
+    // 其它机器的 seen 可能来自不同来源，由原有的选单和序号检查处理。
+    fn tracking_matches(&self, repo: &Repo, machine: &str) -> Result<bool> {
+        let branch = &self.want.branch;
+        let main = refs::local_shared_main_ref(&self.name, branch);
+        let own = refs::local_seen_machine_ref(&self.name, machine);
+        let local = repo.list_refs_many(&[&main, &own])?;
+        let matches = |name: String, path: &str| {
+            let current = local.get(path);
+            let next = self.pushed.get(&name).or_else(|| self.tips.get(&name));
+            current == next
+                || self
+                    .before
+                    .get(&name)
+                    .is_some_and(|old| current == old.as_ref())
         };
-        return Some((name, path, port));
+        Ok(matches(refs::remote_main_ref(branch), &main)
+            && (!self.want.machines || matches(refs::machine_ref(machine), &own)))
     }
-    let (name, path) = url.split_once(':')?;
-    (name.len() > 1 && !name.contains(['/', '\\']) && !path.starts_with("//"))
-        .then_some((name, path, None))
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ssh_urls_keep_original_path_and_user() {
-        assert_eq!(
-            ssh_target("u@work:src/my project.git"),
-            Some(("u@work", "src/my project.git", None))
-        );
-        assert_eq!(
-            ssh_target("ssh://u@work:2201/src/my.git"),
-            Some(("u@work", "/src/my.git", Some(2201)))
-        );
-        assert_eq!(ssh_target("https://host/a"), None);
-        assert_eq!(ssh_target("D:/temp/test.git"), None);
+    fn delivery(&self) -> Delivery {
+        let mut delivery = Delivery {
+            status: self.status.clone(),
+            ..Default::default()
+        };
+        if self.status.mode != Mode::Listening {
+            return delivery;
+        }
+        let mut remote = RemoteRefs::default();
+        let mut drafts = Vec::new();
+        for (name, oid) in self.tips.iter().chain(&self.pushed) {
+            if let Some(branch) = refs::parse_head_ref(name) {
+                remote.heads.insert(branch.into(), oid.clone());
+            } else if let Some(machine) = refs::parse_machine_ref(name) {
+                remote.machines.insert(machine.into(), oid.clone());
+            } else if refs::parse_version_ref(name).is_some() {
+                drafts.push(name.clone());
+            }
+        }
+        remote.main = remote.heads.get(&self.want.branch).cloned();
+        delivery.refs = Some(remote);
+        delivery.drafts = self.want.drafts.then_some(drafts);
+        delivery.socket = self
+            .connection
+            .as_ref()
+            .and_then(|c| c.transport.socket.clone());
+        delivery
     }
 }

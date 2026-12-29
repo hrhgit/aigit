@@ -95,6 +95,8 @@ pub struct State {
     pub sources: BTreeMap<String, SourceStatus>,
     #[serde(default)]
     pub notification: crate::notify::Mode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscriptions: BTreeMap<String, crate::notify::ConnectionStatus>,
     /// 上一次完整一轮开头读到的输入指纹。
     #[serde(default)]
     pub fingerprint: Option<RoundFingerprint>,

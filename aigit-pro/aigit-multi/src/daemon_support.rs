@@ -265,6 +265,9 @@ pub(crate) fn ensure_daemon_meta_unlocked(
     }
     if st.daemon_pid != pid {
         st.daemon_pid = pid;
+        // 上一个进程的连接已经结束，新进程要重新完成订阅握手。
+        st.subscriptions.clear();
+        st.notification = crate::notify::Mode::Poll;
         dirty = true;
     }
     match config_error {

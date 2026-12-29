@@ -42,6 +42,58 @@ fn read(m: &Machine, name: &str) -> Value {
 }
 
 #[test]
+fn subscribed_facts_reach_the_registered_receiver_without_drafts() {
+    let mut c = Cluster::new("subscriptions", &["author", "reader"]);
+    let trace = c.root.join("trace");
+    fs::create_dir(&trace).unwrap();
+    for m in &c.machines {
+        m.install_origin();
+    }
+    c.machines[1]
+        .inner
+        .set_env("GIT_TRACE2_EVENT", trace.to_str().unwrap());
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    receiver(b, "sample", 1);
+    a.config("aigit-multi.fact.sample", "v1:publish");
+    b.config("aigit-multi.fact.sample", "v1:receive");
+    b.config("aigit-multi.drafts", "off");
+    b.config("aigit-multi.notify", "true");
+    b.config("aigit-multi.pollInterval", "180");
+    b.start_sync();
+    crate::common::wait_for("subscribed", || {
+        b.status_json()["notification"] == "listening"
+    });
+    let id = a.machine_id();
+    let mut data = vec![b'a'; 48 * 1024];
+    for ch in *b"bc" {
+        data[8192] = ch;
+        let oid = write_fact(a, "sample", &data);
+        a.run_once_ok();
+        crate::common::wait_for("fact received", || {
+            let s = b.status_json();
+            s["current_round"].is_null()
+                && b.inner.bin_dir.join("aigit-sample.input").is_file()
+                && read(b, "sample")["sources"][&id] == oid
+        });
+        assert_eq!(
+            b.inner
+                .git(b.repo(), &["cat-file", "blob", &oid])
+                .as_bytes(),
+            data
+        );
+    }
+    let trace = crate::common::collect_git_trace(&trace);
+    assert!(trace.iter().any(|s| s == "index-pack"));
+    assert!(
+        !trace
+            .iter()
+            .any(|s| matches!(s.as_str(), "ls-remote" | "fetch")),
+        "{trace:?}"
+    );
+    c.stop_and_assert_clean();
+}
+
+#[test]
 fn a_round_uses_one_plugin_directory_and_the_next_round_picks_up_new_paths() {
     let c = Cluster::new("fact-programs", &["one"]);
     let machine = &c.machines[0];

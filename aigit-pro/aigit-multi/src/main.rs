@@ -65,7 +65,7 @@ enum Cmd {
         /// 额外的只拉远端，可重复
         #[arg(long, conflicts_with = "main_only")]
         also: Vec<String>,
-        /// 启用主远端和各只拉来源的通知连接
+        /// 向主远端和各只拉来源订阅变化和 Git 对象
         #[arg(long)]
         notify: bool,
     },
@@ -85,7 +85,7 @@ enum Cmd {
         #[arg(long, value_enum, hide = true, conflicts_with = "once")]
         background: Option<BackgroundMode>,
     },
-    /// 监听仓库的引用变化，输出 v1 JSON 行，供通知连接使用
+    /// 手动观察仓库的引用变化，输出 v1 JSON 行
     Wait {
         /// 服务器上的裸仓库或工作目录
         repository: std::path::PathBuf,

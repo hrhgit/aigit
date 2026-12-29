@@ -82,7 +82,7 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 | `tests/bench_large.rs`（`AIGIT_TEST_LONG=1`） | 3 机 × 200 改动（600 改动）量空转耗时/进程数、1 版收发耗时/进程数与远端字节数（实测结果见 `versions.md`） |
 | `tests/exchange_model.rs` | 五种模型分叉，核对父提交、退回范围、工作树、落地记录、事件、队列、重跑 |
 | `tests/sources.rs` | 只拉来源与主远端同时提供同一张单，断网、恢复、晚到、关闭、仅主干隔离 |
-| `tests/notify.rs` | 19，通知早于下一次轮询、主远端断开后直连、通知中断回轮询和重连 |
+| `tests/notify.rs`、`tests/notify_link.rs` | 19，模拟往返 200 毫秒时两秒内应用、接收端远端读命令计数、主远端断开后直连、缺包回退、重连补齐、协议不兼容、推送超时与进程回收 |
 | `tests/service.rs` | 登录启动预演、登记、强杀后接手、重跑、卸载与文件归属 |
 | `tests/facts.rs` | 多家提供方、选择方向、独立失败、卸装与 v1 接口 |
 | `tests/facts/transfer.rs` | 实测推拉的 Git 包和对象数、断线重连、跳过中间快照、重复块、清理缓存、删除事实和格式 1 拒收 |
