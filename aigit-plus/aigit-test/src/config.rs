@@ -53,6 +53,7 @@ pub struct BlockConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub(crate) fast_commands: BTreeMap<String, String>,
+    pub(crate) share_fast: bool,
     pub(crate) fingerprint: String,
     pub(crate) comparison_config: String,
     pub mode: Mode,
@@ -151,6 +152,7 @@ impl Config {
         let fields = repo.config_regexp(r"^aigit-test\.")?;
         let mut config = Config {
             fast_commands: BTreeMap::new(),
+            share_fast: false,
             fingerprint: aigit_plugin_kit::diagnostics::fingerprint(&fields)?,
             comparison_config: aigit_plugin_kit::diagnostics::fingerprint(
                 &fields
@@ -212,6 +214,9 @@ impl Config {
             match key.to_ascii_lowercase().as_str() {
                 "aigit-test.fastcmd" => {
                     config.fast_commands.insert("@all".into(), val.into());
+                }
+                "aigit-test.sharefast" => {
+                    config.share_fast = parse_bool("aigit-test.shareFast", val)?
                 }
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.runner" => config.runner = crate::shared::parse_runner(val)?,

@@ -56,6 +56,12 @@ enum Cmd {
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
     Status,
+    /// 查看本机各仓库的测试，或设置本机同时运行的路数
+    Jobs {
+        /// 最多同时运行几路测试，0 为不限
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// 查指定提交的完整测试记录，默认当前主干
     History { commit: Option<String> },
     /// 查看一次执行的原始输出，或在运行机显式发布该份日志
@@ -152,14 +158,55 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<i32> {
+    use aigit_test::schedule::{self, Admission};
     let start = cli.global.start()?;
     let discover = || Repo::discover(&start);
+    let job = match &cli.cmd {
+        Cmd::Exec { .. } => Some(("exec", None)),
+        Cmd::Local { plan: false } => Some(("local", None)),
+        Cmd::Run { .. } => Some(("run", None)),
+        Cmd::FastCheck { commit, .. } => Some(("fast", Some(commit.as_str()))),
+        Cmd::Review => Some(("_review", None)),
+        Cmd::Judge => Some(("judge", None)),
+        Cmd::Repair => Some(("_repair", None)),
+        Cmd::RepairCheck { .. } => Some(("repair-check", None)),
+        Cmd::Fast => Some(("_fast", None)),
+        Cmd::Worker => Some(("_worker", None)),
+        _ => None,
+    };
+    let stdin = if matches!(cli.cmd, Cmd::Review | Cmd::Judge) {
+        // The writer may be a test that already holds a slot. Drain its input
+        // before waiting so a whole pipe cannot keep that test from finishing.
+        Some(serde_json::from_reader::<_, serde_json::Value>(
+            std::io::stdin().lock(),
+        )?)
+    } else {
+        None
+    };
+    let _admission = if let Some((source, commit)) = job {
+        let command = match &cli.cmd {
+            Cmd::Exec { command } => Some(schedule::render_args(
+                command.iter().map(std::ffi::OsString::as_os_str),
+            )),
+            _ => None,
+        };
+        match schedule::enter(&start, source, commit, command)? {
+            Admission::Ready(scope) => scope,
+            Admission::Interrupted(signal) => return Ok(128 + signal),
+        }
+    } else {
+        None
+    };
 
     // What to say: as JSON, as text, and the exit code.
     let (said, text, code) = match &cli.cmd {
         Cmd::History { commit } => {
             let data = aigit_test::records::history(&discover()?, commit.as_deref())?;
             (data.to_string(), serde_json::to_string_pretty(&data)?, 0)
+        }
+        Cmd::Jobs { limit } => {
+            let report = schedule::report(*limit)?;
+            (serde_json::to_string(&report)?, report.text(), 0)
         }
         Cmd::Log { attempt, publish } => {
             let data = aigit_test::records::log(&discover()?, attempt, *publish)?;
@@ -324,12 +371,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             (serde_json::to_string(&result)?, text, 0)
         }
         Cmd::Review => {
-            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let request = serde_json::from_value(stdin.expect("review request"))?;
             let result = aigit_test::fast::review(&discover()?, &request)?;
             (serde_json::to_string(&result)?, String::new(), 0)
         }
         Cmd::Judge => {
-            let request = serde_json::from_reader(std::io::stdin().lock())?;
+            let request = serde_json::from_value(stdin.expect("judge request"))?;
             let result = aigit_test::judge::run(&discover()?, request)?;
             (
                 serde_json::to_string(&result)?,

@@ -305,7 +305,13 @@ pub(crate) fn precheck_fast_compile(
     if !ctx.config.has_fast_command(&unit.key) {
         return Ok(FastPrecheck::NotConfigured);
     }
-    let Some(obs) = crate::fast::observe_commit(ctx.repo, &unit.key, commit)? else {
+    let Some(obs) = crate::fast::observe_commit_with_sharing(
+        ctx.repo,
+        &unit.key,
+        commit,
+        !ctx.fresh && !ctx.clean,
+    )?
+    else {
         return Ok(FastPrecheck::NotConfigured);
     };
     if obs.check.passed && !obs.not_run && !obs.timed_out {

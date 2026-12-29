@@ -117,6 +117,8 @@ pub fn execute_command(
         cmd,
         Some(state_dir),
         Some(Duration::from_secs(env.timeout_secs)),
+        env.command.unwrap_or_default().to_owned(),
+        Some(env.commit),
         on_pgid,
     );
     let is_not_run_code = |code: Option<i32>| matches!(code, Some(126 | 127));

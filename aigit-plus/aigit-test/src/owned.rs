@@ -1,7 +1,7 @@
 //! One command owns one process group and one temporary directory.
 //! Checkout files, shared build caches and unrelated processes are never swept.
 
-use crate::{Error, Result, platform};
+use crate::{Error, Result, platform, schedule};
 use aigit_plugin_kit::hash::sha256_hex;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsString;
@@ -21,24 +21,44 @@ pub(crate) fn run(
     mut cmd: Command,
     state_dir: Option<&Path>,
     timeout: Option<Duration>,
+    description: String,
+    commit: Option<&str>,
     mut record: impl FnMut(Option<u32>) -> Result<()>,
 ) -> Result<End> {
+    let directory = cmd
+        .get_current_dir()
+        .expect("test command has a directory")
+        .to_owned();
+    let _scope = if schedule::registered() {
+        None
+    } else {
+        match schedule::enter(&directory, "test", commit, Some(description.clone()))? {
+            schedule::Admission::Ready(scope) => scope,
+            schedule::Admission::Interrupted(signal) => return Ok(End::Interrupted(signal)),
+        }
+    };
     let interrupts = platform::Interrupts::install()?;
     let scratch = scratch_dir(state_dir)?;
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());
     }
+    schedule::pass_to(&mut cmd);
     let mut child = platform::spawn(&mut cmd)
         .map_err(|e| Error::new("exec", format!("无法启动测试命令：{e}")))?;
     drop(cmd);
     let result = record(Some(child.id()))
-        .and_then(|()| wait(&mut child, timeout, &interrupts).map_err(Into::into));
+        .and_then(|()| schedule::Activity::start(&directory, description, commit, child.id()))
+        .map(|activity| {
+            let result = wait(&mut child, timeout, &interrupts).map_err(Into::into);
+            (activity, result)
+        });
 
     // The exit status is the command's. Reclaim its remaining children before
     // forgetting the group or removing any of their temporary files.
     child.finish(platform::TERM_GRACE)?;
     scratch.close()?;
     record(None)?;
+    let (_activity, result) = result?;
     match interrupts.received() {
         Some(signal) => Ok(End::Interrupted(signal)),
         None => result,
@@ -118,7 +138,8 @@ pub fn exec(dir: &Path, argv: &[OsString], json: bool) -> Result<i32> {
     if json {
         cmd.stdout(std::io::stderr());
     }
-    let code = match run(cmd, None, None, |_| Ok(()))? {
+    let description = schedule::render_args(argv.iter().map(OsString::as_os_str));
+    let code = match run(cmd, None, None, description, None, |_| Ok(()))? {
         End::Exited(status) => platform::exit_code(status),
         End::Interrupted(signal) => 128 + signal,
         End::Timeout => unreachable!("local commands have no deadline"),

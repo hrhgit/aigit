@@ -18,7 +18,9 @@ use std::sync::Arc;
 mod environment;
 mod publish;
 mod review;
+mod shared;
 pub use review::review;
+pub(crate) use shared::external_cargo_config;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
@@ -191,6 +193,15 @@ pub(crate) fn observe_commit(
     block_key: &str,
     commit: &str,
 ) -> Result<Option<Observation>> {
+    observe_commit_with_sharing(repo, block_key, commit, true)
+}
+
+pub(crate) fn observe_commit_with_sharing(
+    repo: &Repo,
+    block_key: &str,
+    commit: &str,
+    share: bool,
+) -> Result<Option<Observation>> {
     let outer_cfg = Config::load(repo)?;
     if outer_cfg.mode == Mode::Off || !outer_cfg.has_fast_command(block_key) {
         return Ok(None);
@@ -202,11 +213,12 @@ pub(crate) fn observe_commit(
     fast.state_dir = dir;
     let db = StateDb::open(&fast.state_dir)?;
     worker::cleanup_stale_running(&db, &fast)?;
-    let (fast_cfg, units) = configured(&fast, Config::load(&fast)?)?;
+    let (mut fast_cfg, units) = configured(&fast, Config::load(&fast)?)?;
     let Some(unit) = units.into_iter().find(|u| u.key == block_key) else {
         db.clear_finished()?;
         return Ok(None);
     };
+    fast_cfg.share_fast &= share;
     let mut ctx = EvalCtx::new(&fast, &db, &fast_cfg, commit);
     ctx.fast_environment = Some(environment::fingerprint(&fast_cfg));
     let res = observe(&mut ctx, &unit, commit);
@@ -231,8 +243,22 @@ fn observe_cached(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let shared = shared::CheckRun::for_unit(ctx, unit, commit)?;
+    let (result, reused) = if let Some(shared) = shared {
+        shared.observe(|| observe_uncached(ctx, unit, commit))?
+    } else {
+        (observe_uncached(ctx, unit, commit)?, false)
+    };
+    if !result.not_run && !result.timed_out {
+        fs::create_dir_all(dir)?;
+        write_private_atomic(&path, &serde_json::to_vec(&result)?, false, false)?;
+    }
+    Ok((result, reused))
+}
+
+fn observe_uncached(ctx: &mut EvalCtx<'_>, unit: &TestUnit, commit: &str) -> Result<Observation> {
     let outcome = ctx.eval(unit, commit, "compiling", false)?.outcome;
-    let result = Observation {
+    Ok(Observation {
         ok: true,
         main: commit.into(),
         definition: ctx.config.fingerprint.clone(),
@@ -250,12 +276,7 @@ fn observe_cached(
             diagnostics: outcome.diagnostics,
             ..Check::default()
         },
-    };
-    if !result.not_run && !result.timed_out {
-        fs::create_dir_all(dir)?;
-        write_private_atomic(&path, &serde_json::to_vec(&result)?, false, false)?;
-    }
-    Ok((result, false))
+    })
 }
 
 struct FastProbe<'a, 'b> {

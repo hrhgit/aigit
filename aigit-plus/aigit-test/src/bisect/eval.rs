@@ -150,6 +150,9 @@ impl<'a> EvalCtx<'a> {
             ] {
                 push_field(&mut buf, field);
             }
+            if let Some(config) = crate::fast::external_cargo_config(self, unit)? {
+                push_field(&mut buf, &config);
+            }
             return Ok(sha256_hex(&buf));
         }
         for field in [CACHE_VERSION, &def, &unit.key, &unit.cmd] {

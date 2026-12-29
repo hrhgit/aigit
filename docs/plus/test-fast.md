@@ -31,6 +31,12 @@ aigit test fast --commit "$base" --block block:api --json
 
 版本记录保存单次快检的结果、诊断、已编出的 target 列表（`built_targets`）、运行尝试（`attempt`）和实际编译环境 `system`（超时和 `not_run` 不写入缓存）。逐条二分由最新主干的后台流程单独执行，编译条目不做边界复核。历史补查不发修复提醒，`check.culprit` 和 `check.dir` 留空。已确认的逐条归因按 `(版本, 条目)` 另存，主干前进后仍可供后续对照复用。最新主干的 `test/fast/results.json` 保存快检视图，`test/state.db` 的 `failures` 与 `tells` 保存统一的失败条目与待办状态。补查 B 后，C 的最新报告与版本记录仍可读。补查占用检出目录时，主干事件唤起的快检排队等待，拿到锁后读取当时最新的主干。
 
+## 本机共用快检
+
+在需要共用结果的仓库和临时克隆都设 `git config aigit-test.shareFast true`。直接执行的 `cargo check …` 在提交、快检命令、块名、超时、工具和环境都一致时共用一次。普通测试命令可以各自选不同的用例。快检也核对检出上层和 Cargo 用户目录里的配置文件；变更外部依赖时，通过命令或环境传入版本，使结果能区分这些变化。需要依赖各自检出位置、仓库状态或外部文件来验证的快检保持默认独立运行。
+
+同时请求时后到的等待。复用保留原来那次执行的尝试号和输出，结果与日志保存到各中心自己的目录。普通测试照各自的配置运行，`run --fresh` 跳过跨仓库快检复用。共享结果只收录通过或有完整编译诊断的失败。同一组共享记录有新结果写入时，会回收超过 30 天的共享副本，各中心保留各自已取用的日志。
+
 ## 对照证据
 
 `aigit test status --json` 的 `fast` 含 `main`、`definition`（测试配置指纹）、`environment` 和 `checks[]`。检查项为 `block`、`command`、`passed`、`diagnostics`、`culprit`、`dir`、`notified`；同时 `failures[].items[]` 以 `source: "fast"` 列出每条失败的状态与归因。注意核对 `fast.main`，检查过程中它可能落后于主干。普通主干测试的 `last_tested`、`last_passed` 与 `tests:` 说明独立结算。带 `--message-format` 的普通测试若有经归因核实的 Cargo 错误，也在 `test/results.json` 提供本轮证据。缓存命中缺少完整诊断时不能推断。

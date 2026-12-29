@@ -24,6 +24,12 @@ pub fn all() -> Vec<Setting> {
         repo(Kind::Text, "cmd", "测试整个仓库的命令"),
         repo(Kind::Text, "rerun", "只重跑单条测试的命令模板"),
         repo(Kind::Text, "fastCmd", "快速检查的命令"),
+        repo(
+            Kind::Switch,
+            "shareFast",
+            "在本机的独立仓库间共用同样的 Cargo 快检",
+        )
+        .default("false"),
         repo(Kind::Choice, "mode", "落地后测哪些")
             .choices(&["part", "all", "off"])
             .default("part"),

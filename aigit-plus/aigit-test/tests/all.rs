@@ -27,6 +27,7 @@ mod regressions;
 mod repair;
 mod round_and_gone;
 mod run_history;
+mod scheduling;
 mod suite_only_settlement;
 mod tick;
 mod worker_and_timeout;

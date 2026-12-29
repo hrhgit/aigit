@@ -386,6 +386,7 @@ mod tests {
         };
         Config {
             fast_commands: BTreeMap::new(),
+            share_fast: false,
             fingerprint: String::new(),
             comparison_config: String::new(),
             runner: None,

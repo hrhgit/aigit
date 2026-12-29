@@ -98,12 +98,17 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
     std::fs::create_dir_all(dir)?;
     let common = repo.common_dir.to_string_lossy();
     let aigit_exe = aigit_plugin_kit::aigit::exe();
+    let parent = crate::schedule::parent_job();
+    let mut envs = vec![("AIGIT_EXE", aigit_exe.as_ref())];
+    if let Some(parent) = &parent {
+        envs.push((crate::schedule::PARENT_ENV, parent.as_os_str()));
+    }
     platform::spawn_detached(
         &aigit_plugin_kit::platform::invoked_exe()?,
         &["-C", &common, entry],
         &repo.common_dir,
         &dir.join("worker.log"),
-        &[("AIGIT_EXE", &aigit_exe)],
+        &envs,
     )?;
     Ok(())
 }

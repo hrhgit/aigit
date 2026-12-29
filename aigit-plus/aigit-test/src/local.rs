@@ -155,7 +155,7 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
         if json {
             cmd.stdout(std::io::stderr());
         }
-        let code = match owned::run(cmd, None, None, |_| Ok(()))? {
+        let code = match owned::run(cmd, None, None, unit.cmd.clone(), None, |_| Ok(()))? {
             owned::End::Exited(status) => platform::exit_code(status),
             owned::End::Interrupted(signal) => {
                 return crate::err("interrupted", format!("测试收到中断信号 {signal}"));

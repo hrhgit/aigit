@@ -40,6 +40,7 @@ pub(super) fn fingerprint(config: &Config) -> String {
                 | "AIGIT_TEST_BLOCK"
                 | "AIGIT_TEST_JOBS"
                 | "AIGIT_TEST_CLEAN"
+                | crate::schedule::PARENT_ENV
                 | "CODEX_THREAD_ID"
                 | "CLAUDE_SESSION_ID"
         ) {
