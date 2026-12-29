@@ -1,0 +1,156 @@
+use super::{REF, Trio, claim, show, sync};
+use aigit_plugin_kit::testing::TestRepo;
+use serde_json::{Value, json};
+
+fn machine(repo: &TestRepo) -> String {
+    repo.aigit(&repo.repo, &["status"])["machine"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn receive_only(repo: &TestRepo, source: &TestRepo, snapshot: &str) {
+    let blob = repo.exec(
+        "git",
+        &repo.repo,
+        &["hash-object", "-w", "--stdin"],
+        &[],
+        Some(snapshot.as_bytes()),
+    );
+    assert_eq!(blob.code, 0, "{blob:?}");
+    let request = json!({"protocol":1,"op":"receive","machine":machine(repo),"sources":{(machine(source)):blob.out.trim()}});
+    let out = repo.aigit_raw(
+        &repo.repo,
+        &["card", "multi-facts"],
+        &[],
+        Some(request.to_string().as_bytes()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.json["result"]["peer_errors"], json!([]), "{out:?}");
+}
+
+fn snapshot(repo: &TestRepo) -> String {
+    repo.git(&repo.repo, &["cat-file", "blob", REF])
+}
+
+fn after(repo: &TestRepo, id: &str) -> Value {
+    repo.aigit(
+        &repo.repo,
+        &["card", "new", "--goal", "下游", "--after", id],
+    )["card"]
+        .clone()
+}
+
+fn move_to_gamma(trio: &Trio, id: &str) {
+    trio.b
+        .aigit(&trio.b.repo, &["card", "move", id, "--on", "gamma"]);
+    sync(&trio.b);
+    sync(&trio.c);
+    assert_eq!(claim(&trio.c, id, &trio.c.repo).code, 0);
+}
+
+fn done(repo: &TestRepo, id: &str) {
+    let worker = show(repo, id);
+    let execution = worker["execution"].as_str().unwrap();
+    let revision = worker["dispatch_revision"].as_str().unwrap();
+    let out = repo.aigit_raw(
+        &repo.repo,
+        &["card", "done", id, "--result", "交付完成"],
+        &[("AIGIT_CARD_EXECUTION", execution)],
+        None,
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    repo.aigit(&repo.repo, &["card", "end", id, "--expect", revision]);
+    assert_eq!(show(repo, id)["reason"], "done");
+}
+
+#[test]
+fn previous_machine_landing_is_still_required() {
+    let trio = Trio::new("previous-delivery", &[], true);
+    let id = trio.dispatch_to_beta("两轮交付");
+    assert_eq!(claim(&trio.b, &id, &trio.b.repo).code, 0);
+    trio.b.write(&trio.b.repo, "api.txt", "v1");
+    trio.b.aigit(&trio.b.repo, &["land", "-m", "接口"]);
+    let first = trio.b.main_commit();
+    move_to_gamma(&trio, &id);
+    trio.c.write(&trio.c.repo, "client.txt", "v2");
+    trio.c.aigit(&trio.c.repo, &["land", "-m", "调用"]);
+    done(&trio.c, &id);
+    trio.c.aigit(&trio.c.repo, &["revert", &first]);
+    assert_eq!(trio.c.on_main("client.txt"), "v2");
+    assert_eq!(
+        trio.c
+            .git(&trio.c.repo, &["ls-tree", "refs/aigit/main", "api.txt"]),
+        ""
+    );
+    let dependent = after(&trio.c, &id);
+    assert_eq!(dependent["reason"], "blocked", "{dependent}");
+    assert!(
+        dependent["result"].as_str().unwrap().contains("撤回"),
+        "{dependent}"
+    );
+}
+
+#[test]
+fn relayed_completion_waits_for_every_landing_at_the_receiver() {
+    let trio = Trio::new("relayed-delivery", &[], true);
+    let id = trio.dispatch_to_beta("转述结果");
+    assert_eq!(claim(&trio.b, &id, &trio.b.repo).code, 0);
+    move_to_gamma(&trio, &id);
+    trio.c.write(&trio.c.repo, "new.txt", "new");
+    trio.c.aigit(&trio.c.repo, &["land", "-m", "new"]);
+    done(&trio.c, &id);
+
+    receive_only(&trio.b, &trio.c, &snapshot(&trio.c));
+    let forwarded = snapshot(&trio.b);
+    let mut without_delivery: Value = serde_json::from_str(&forwarded).unwrap();
+    // 模拟完整清单发出前收到的一版转述，保留新协议的快照顺序。
+    without_delivery["revision"] = json!(without_delivery["revision"].as_u64().unwrap() - 1);
+    let row = without_delivery["cards"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|card| card["id"] == id)
+        .unwrap();
+    assert_eq!(row["delivery"].as_array().unwrap().len(), 1);
+    row.as_object_mut().unwrap().remove("delivery");
+    receive_only(&trio.a, &trio.b, &without_delivery.to_string());
+    assert!(show(&trio.a, &id)["delivery"].is_null());
+    assert_eq!(
+        trio.a
+            .git(&trio.a.repo, &["ls-tree", "refs/aigit/main", "new.txt"]),
+        ""
+    );
+    let dependent = after(&trio.a, &id);
+    assert_eq!(dependent["state"], "waiting", "{dependent}");
+
+    // 先只送主干。没有交付清单时，即使碰巧已有文件，也还没有放行依据。
+    trio.a.git(
+        &trio.a.repo,
+        &[
+            "fetch",
+            "--no-tags",
+            trio.c.repo.to_str().unwrap(),
+            "refs/aigit/main",
+        ],
+    );
+    let advance = json!({"protocol":2,"op":"advance","commit":trio.c.main_commit(),"shared":true});
+    let out = trio.a.aigit_raw(
+        &trio.a.repo,
+        &["request"],
+        &[],
+        Some(advance.to_string().as_bytes()),
+    );
+    assert_eq!(out.json["advanced"], true, "{out:?}");
+    assert_eq!(trio.a.on_main("new.txt"), "new");
+    assert_eq!(
+        show(&trio.a, dependent["id"].as_str().unwrap())["state"],
+        "waiting"
+    );
+
+    receive_only(&trio.a, &trio.b, &forwarded);
+    assert_eq!(
+        show(&trio.a, dependent["id"].as_str().unwrap())["state"],
+        "active"
+    );
+}

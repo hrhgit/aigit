@@ -78,7 +78,18 @@ impl Lab {
     fn tick_due(&self, ids: &[&str]) {
         self.repo.aigit(&self.repo.repo, &["dispatch", "uninstall"]);
         for id in ids {
-            let out = self.card(&["retry", id, "--wait", "quota", "--check-at", "1"]);
+            let waiting = self.show(id);
+            let expect = waiting["dispatch_revision"].as_str().unwrap();
+            let out = self.card(&[
+                "retry",
+                id,
+                "--wait",
+                "quota",
+                "--check-at",
+                "1",
+                "--expect",
+                expect,
+            ]);
             assert_eq!(out.code, 0, "{out:?}");
         }
         self.repo.aigit(&self.repo.repo, &["dispatch", "install"]);

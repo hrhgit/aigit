@@ -3,6 +3,117 @@ use aigit_plugin_kit::{now, testing::wait_for};
 use serde_json::json;
 
 #[test]
+fn done_waits_for_work_that_has_not_been_recorded() {
+    let lab = Lab::new();
+    let prev = lab.card("codex/a", &["new", "--goal", "先交付接口"]);
+    let id = prev["card"]["id"].as_str().unwrap();
+    lab.repo.write(&lab.a, "src/a.rs", "a");
+    let done = lab.card("codex/a", &["done", "--result", "接口写完"]);
+    assert_eq!(done["card"]["state"], "active", "{done}");
+    let next = lab.card("codex/b", &["new", "--goal", "用接口", "--after", id]);
+    assert_eq!(next["card"]["state"], "waiting", "{next}");
+    lab.change(false);
+    assert_eq!(lab.show(&next["card"]["id"])["state"], "waiting");
+    lab.change(true);
+    assert_eq!(lab.repo.on_main("src/a.rs"), "a");
+    assert_eq!(lab.show(&prev["card"]["id"])["reason"], "done");
+    assert_eq!(lab.show(&next["card"]["id"])["state"], "active");
+}
+
+#[test]
+fn a_peers_newer_version_does_not_hide_the_cards_unlanded_work() {
+    let lab = Lab::new();
+    let prev = lab.card("codex/a", &["new", "--goal", "交付接口"]);
+    let id = prev["card"]["id"].as_str().unwrap();
+    lab.change(false);
+    lab.repo.write(&lab.a, "peer.txt", "wip");
+    let peer = lab
+        .repo
+        .aigit_raw(&lab.a, &["publish"], &[("AIGIT_AGENT", "codex/peer")], None);
+    assert_eq!(peer.code, 0, "{peer:?}");
+    let result = lab.card("codex/a", &["done", "--result", "接口写完"]);
+    assert_eq!(result["card"]["state"], "active", "{result}");
+    let next = lab.card("codex/b", &["new", "--goal", "用接口", "--after", id]);
+    assert_eq!(next["card"]["state"], "waiting", "{next}");
+    let landed = lab.repo.aigit_raw(
+        &lab.a,
+        &["land", "-m", "shared"],
+        &[("AIGIT_AGENT", "codex/peer")],
+        None,
+    );
+    assert_eq!(landed.code, 0, "{landed:?}");
+    assert_eq!(lab.repo.on_main("src/a.rs"), "a");
+    assert_eq!(lab.show(&next["card"]["id"])["state"], "active");
+}
+
+#[test]
+fn partial_revert_blocks_until_the_same_version_lands_again() {
+    let lab = Lab::new();
+    let prev = lab.card("codex/a", &["new", "--goal", "交付两项"]);
+    let id = prev["card"]["id"].as_str().unwrap();
+    let land = |file, content| {
+        lab.repo.write(&lab.a, file, content);
+        let out = lab.repo.aigit_raw(
+            &lab.a,
+            &["land", "-m", file],
+            &[("AIGIT_AGENT", "codex/a")],
+            None,
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+        lab.repo.main_commit()
+    };
+    let first = land("one", "1");
+    let second = land("two", "2");
+    lab.card("codex/a", &["done", "--result", "两项都已交付"]);
+    lab.repo.aigit(&lab.a, &["revert", &first]);
+    assert_eq!(
+        lab.show(&prev["card"]["id"])["live_landings"],
+        json!([second])
+    );
+    assert_eq!(lab.repo.on_main("two"), "2");
+    assert_eq!(
+        lab.repo.git(&lab.a, &["ls-tree", "refs/aigit/main", "one"]),
+        ""
+    );
+    let next = lab.card("codex/b", &["new", "--goal", "用两项交付", "--after", id]);
+    assert_eq!(next["card"]["reason"], "blocked", "{next}");
+    assert!(
+        next["card"]["result"].as_str().unwrap().contains("撤回"),
+        "{next}"
+    );
+
+    let message = lab.repo.git(&lab.a, &["show", "-s", "--format=%B", &first]);
+    let req = |input: serde_json::Value| {
+        let out = lab.repo.aigit_raw(
+            &lab.a,
+            &["request"],
+            &[],
+            Some(input.to_string().as_bytes()),
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+        out.json
+    };
+    let main = lab.repo.main_commit();
+    let tree = lab
+        .repo
+        .git(&lab.a, &["rev-parse", &format!("{second}^{{tree}}")]);
+    let again = lab
+        .repo
+        .git(&lab.a, &["commit-tree", &tree, "-p", &main, "-m", &message]);
+    assert_eq!(
+        req(json!({"protocol":2,"op":"advance","commit":again,"shared":true}))["advanced"],
+        true
+    );
+    assert_eq!(lab.repo.on_main("one"), "1");
+    assert_eq!(lab.repo.on_main("two"), "2");
+    let next = lab.card(
+        "codex/b",
+        &["continue", next["card"]["id"].as_str().unwrap()],
+    );
+    assert_eq!(next["card"]["state"], "active", "{next}");
+}
+
+#[test]
 fn unattributed_landing_goes_only_to_sole_open_card() {
     let lab = Lab::new();
     lab.agent();
@@ -40,6 +151,8 @@ fn unattributed_landing_goes_only_to_sole_open_card() {
     lab.repo.aigit(&lab.a, &["land", "-m", "orphan"]);
     assert_eq!(lab.show(&old["card"]["id"])["landed"], json!([]));
     assert_eq!(lab.show(&current["card"]["id"])["landed"], json!([m1]));
+    let orphan_second = now();
+    wait_for("孤立版本已早于下张卡", || now() > orphan_second);
 
     // 同目录同时有两张开着的卡时，无会话落地分不清，不归任何卡。
     let c1 = lab.card("codex/a", &["new", "--goal", "并发甲"]);
@@ -177,6 +290,7 @@ fn prerequisite_must_be_live_on_trunk_and_reports_revert_or_park() {
     let empty = card_a("codex/empty", &["new", "--goal", "无改动前置"]);
     let empty_id = empty["card"]["id"].as_str().unwrap();
     card_a("codex/empty", &["done", "--result", "无需改代码"]);
+    assert_eq!(lab.show(&empty["card"]["id"])["delivery"], json!([]));
     let after_empty = lab.card(
         "codex/b",
         &["new", "--goal", "无改动后续", "--after", empty_id],
@@ -205,9 +319,18 @@ fn prerequisite_must_be_live_on_trunk_and_reports_revert_or_park() {
     let why1 = d1["card"]["result"].as_str().unwrap();
     assert!(why1.contains(p1_id) && why1.contains("撤回"), "{d1}");
 
-    // 前置卡落地后被停放：live_landings 为空，后续卡暂停为 blocked 并说明停放；放回后可继续。
+    // 仍有另一笔生效时，停放也会挡住后续卡。放回后可继续。
     let p2 = card_a("codex/p2", &["new", "--goal", "会被停放"]);
     let p2_id = p2["card"]["id"].as_str().unwrap();
+    lab.repo.write(&lab.a, "still-live.txt", "ok");
+    let live = lab.repo.aigit_raw(
+        &lab.a,
+        &["land", "-m", "still live"],
+        &[("AIGIT_AGENT", "codex/p2")],
+        None,
+    );
+    assert_eq!(live.code, 0, "{live:?}");
+    let still_live = lab.repo.main_commit();
     lab.repo.write(&lab.a, "parked.txt", "v1");
     let l2 = lab.repo.aigit_raw(
         &lab.a,
@@ -238,8 +361,10 @@ fn prerequisite_must_be_live_on_trunk_and_reports_revert_or_park() {
         ),
     );
     assert_eq!(adv_park.code, 0, "{adv_park:?}");
-    assert_eq!(lab.show(&p2["card"]["id"])["landed"], json!([m2]));
-    assert_eq!(lab.show(&p2["card"]["id"])["live_landings"], json!([]));
+    let shown = lab.show(&p2["card"]["id"]);
+    assert_eq!(shown["landed"].as_array().unwrap().len(), 2);
+    assert_eq!(shown["live_landings"], json!([still_live]));
+    assert_eq!(lab.repo.on_main("still-live.txt"), "ok");
 
     let d2 = lab.card("codex/b", &["new", "--goal", "等停放卡", "--after", p2_id]);
     assert_eq!(d2["card"]["state"], "paused", "{d2}");
@@ -274,7 +399,13 @@ fn prerequisite_must_be_live_on_trunk_and_reports_revert_or_park() {
         ),
     );
     assert_eq!(adv_unpark.code, 0, "{adv_unpark:?}");
-    assert_eq!(lab.show(&p2["card"]["id"])["live_landings"], json!([m2]));
+    assert_eq!(
+        lab.show(&p2["card"]["id"])["live_landings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let resumed = lab.card("codex/b", &["continue", d2["card"]["id"].as_str().unwrap()]);
     assert_eq!(resumed["card"]["state"], "active", "{resumed}");
 }

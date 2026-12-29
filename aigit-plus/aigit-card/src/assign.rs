@@ -265,15 +265,17 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         if card.machine.is_some() || card.plan.on.is_none() {
             continue;
         }
+        let there = cards.worker(card);
         if card.closed() {
-            if card.handoff.is_some() {
+            let delivery = card.delivery_for(there);
+            if card.handoff.is_some() || delivery != card.delivery {
+                cards.items[i].delivery = delivery;
                 cards.items[i].handoff = None;
                 cards.items[i].save(root)?;
                 changed = true;
             }
             continue;
         }
-        let there = cards.worker(card);
         if std::ptr::eq(card, there) {
             continue;
         };
@@ -302,6 +304,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         let (state, start, end) = (there.state, there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
         let execution_results = there.execution_results.clone();
+        let delivery = there.complete_delivery();
         let card = &mut cards.items[i];
         if clear_handoff {
             card.handoff = None;
@@ -315,6 +318,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             card.result = result;
             card.lessons = lessons;
             card.execution_results = execution_results;
+            card.delivery = delivery;
             if notify_change {
                 card.mark_report();
             }

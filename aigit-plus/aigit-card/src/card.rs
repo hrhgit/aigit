@@ -136,6 +136,15 @@ pub struct Card {
     pub assigned_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<crate::handoff::Transfer>,
+    /// 从实际执行端收到的全卡交付，供发卡机和旧执行机转述。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::delivery::Delivery>,
+    /// 本机这一段，从版本和落地重新读取。
+    #[serde(skip)]
+    pub local_delivery: Option<crate::delivery::Delivery>,
+    /// 手动写结果后，最后一次是否核对到目录已记齐。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_record_clean: Option<bool>,
     #[serde(skip)]
     pub running: Option<bool>,
     /// 来自外部的消息号。只有发给已有会话时，排队前就有会话和工作目录。
@@ -203,6 +212,9 @@ impl Card {
             execution_results: vec![],
             assigned_by: None,
             handoff: None,
+            delivery: None,
+            local_delivery: None,
+            manual_record_clean: None,
             running: None,
             message: None,
             order: None,
@@ -255,6 +267,8 @@ impl Card {
         card.pending.clear();
         card.landed.clear();
         card.live_landings.clear();
+        card.delivery = None;
+        card.local_delivery = None;
         card.turns.clear();
         card.machine = None;
         card.unavailable = false;

@@ -26,6 +26,10 @@ pub struct Record {
     pub landed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::delivery::Delivery>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_unknown: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +216,8 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
         actual,
         landed: card.landed.clone(),
         pending: card.pending.clone(),
+        delivery: card.local_delivery.clone(),
+        delivery_unknown: card.local_delivery.is_none() && !card.dir.is_empty(),
     };
     let mut records = card.handoff.take().map(|h| h.history).unwrap_or_default();
     records.push(record);
