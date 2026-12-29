@@ -527,14 +527,13 @@ pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
         Ok(v) => v,
         Err(e) => return e.to_json(),
     };
-    let registered = aigit_plugin_kit::git::Git::discover(dir, false)
-        .and_then(|git| {
-            let changed = aigit_plugin_kit::daemon::register(&git, NAME, on)?;
-            if !on {
-                return Ok(super::models::unregister(&git)? || changed);
-            }
-            Ok(changed)
-        });
+    let registered = aigit_plugin_kit::git::Git::discover(dir, false).and_then(|git| {
+        let changed = aigit_plugin_kit::daemon::register(&git, NAME, on)?;
+        if !on {
+            return Ok(super::models::unregister(&git)? || changed);
+        }
+        Ok(changed)
+    });
     match registered {
         Ok(true) => result["changed"] = json!(true),
         Ok(false) => (),

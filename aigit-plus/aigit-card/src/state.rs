@@ -380,7 +380,11 @@ impl Cards {
 
     /// 在写卡和收卡的写锁内更新。派出去的卡由 start 认领，自己做的卡直接恢复。
     pub fn settle(&mut self, root: &Path) -> Result<()> {
-        if !self.items.iter().any(|c| c.machine.is_none() && c.waiting()) {
+        if !self
+            .items
+            .iter()
+            .any(|c| c.machine.is_none() && c.waiting())
+        {
             return Ok(());
         }
         let git = Self::git_from_root(root);

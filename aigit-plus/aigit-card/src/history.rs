@@ -415,10 +415,7 @@ impl History {
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                local(c)
-                    && !c.dir.is_empty()
-                    && c.dir == dir
-                    && self.in_same_turn_after_end(c, at)
+                local(c) && !c.dir.is_empty() && c.dir == dir && self.in_same_turn_after_end(c, at)
             })
             .map(|(i, _)| i)
             .collect();
