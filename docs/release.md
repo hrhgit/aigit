@@ -121,7 +121,7 @@ release/package.sh --plugin agent --target x86_64-pc-windows-gnu
 **安装目录**：
 
 - 底座根目录默认为 `~/.local/aigit/`（可通过 `--install-dir` 或 `AIGIT_INSTALL_ROOT` 改位置），统一维护 `core/<版本>/`、`plugins/<id>/<版本>/`、`repos.json`、`tx.json` 与唯一稳定入口目录 `~/.local/aigit/bin/`。
-- Linux/macOS 原子切软链；Windows 无管理员权限原子更新稳定入口。正在跑的旧进程不受影响；升级或退回时底座自动遍历 `repos.json` 对齐各仓库登记并平滑重启运行中的常驻插件（`web`、`multi` 等）。
+- Linux/macOS 原子切软链；Windows 更新稳定入口无需管理员权限，[运行中替换入口](issues/2026-12-29-plugins-windows-running-entry.md)待验证。升级或退回时底座遍历 `repos.json` 对齐各仓库登记，核对 web 和 multi 等常驻插件的自行交接结果。
 - 各家宿主插件包随 `agent` 插件保存在 `~/.local/aigit/plugins/agent/<版本>/hosts/`；在目标仓库里跑 `aigit setup` 会自动找到并装好（见 `docs/plus/setup.md`）。
 
 **默认从本机找包**：
@@ -166,11 +166,11 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 - **全局技能安装**：包内含 `skills/` 时，安装、升级、切换版本与退回默认把技能同步到 `~/.agents/skills/`，以及已存在的 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/`、`${CODEX_HOME:-~/.codex}/skills/`（设 `AIGIT_SKILLS_DIR` 时只装到该目录；传 `--no-install-skill` / `-NoInstallSkill` 跳过）。目标目录写入 `.aigit-managed` 摘要记录：未手改的受管技能自动随版本更新，已被手改、含额外文件、符号链接或同名外来技能一律保留并提示，不静默覆盖。
 - **PATH 配置与下一步提示**：Linux/macOS 首次安装把 `~/.local/aigit/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。装完结尾统一提示下一步（在目标仓库运行 `aigit setup` 自动完成中心、插件和 `hosts/` 宿主 hook 配置；若当前终端尚未把安装目录加进 `PATH`，一并给出立即可执行与持久化加入 `PATH` 的命令）。
 - **图形界面与 IDE 宿主**通常要重新登录或重启后才看得到新的 PATH。同协议版本的补丁升级经稳定入口尽量无感续跑，四家随包宿主的托管全局包（Claude Code、Codex、Antigravity、`dsh`）在 `aigit setup` 时支持原地自升级；仅当挪动安装目录或协议不兼容时，再运行 `aigit setup` / `aigit setup --host <id> --check` 核对登记与缓存并重开会话。详见[Claude Code 安装说明](../aigit-plus/aigit-agent/hosts/claude/README.md)与[配置说明](plus/setup.md)。
-- **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；各单元保留历史版本供回退。
-- **升级范围**：默认装 default，带多机程序的包可用 --set all 装齐。清单里已有的本机插件一并升级，清单外的插件保留。用 aigit plugins remove 显式卸载。
+- 每个单元留当前版和前两版，手改目录保留。切换中断后，下一次取得安装锁先恢复，再按真实入口修复缺失或错指。重跑也会补齐仓库登记。
+- **升级范围**：默认装 default，带多机程序的包可用 --set all 装齐。清单里已有的本机插件一并升级，清单外的插件保留。卸载或整批退回要移除在用插件时先列出仓库。确认要逐仓库卸载时用 `aigit plugins remove <id> --uninstall-repos` 或 `aigit plugins rollback --uninstall-repos`，多机插件可能清理远端引用。
 - **升级与退回**都通过安装脚本切换程序。新版本打包进 `~/aigit-releases/<版本>/` 后重跑安装脚本即可升级，`--rollback` 切回上一版。两种操作都不转换仓库数据。
 - **只支持当前中心格式。** 遇到 `format` 错误时，`aigit init`、普通 `aigit setup`、预演、`--check` 与不带 `--purge` 的 `--remove` 均明确拒绝并保留原中心和用户文件。需要切到新版时，运行 `aigit setup --remove --purge` 直接删除旧中心、内部引用、钩子与插件登记，再运行新版 `aigit setup` 重建。该操作保留 Git 工作树和用户文件，旧中心里的队列、事件、冲突与插件状态不迁移。
-- **失败说清**：任一步失败立即中止，输出卡在哪一步以及处理建议，不悄悄降级。
+- **退出码 3** 表示程序已切换，部分仓库登记或服务核对失败（`repo_alignment`）。两个安装脚本都会按所选参数处理完 PATH 再返回 3。按提示修好后重跑原安装命令即可。常驻服务自行换版，仍在运行旧程序时会显示“交接中”。
 
 ## GitHub 自动发布与在线安装
 

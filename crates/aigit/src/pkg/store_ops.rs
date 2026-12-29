@@ -2,6 +2,7 @@
 
 use super::deps::{self, UnitSpec};
 use super::manifest::{PluginManifest, check_id, version_matches};
+use super::repos::{self, RepoPlan, RepoSyncReport};
 use super::skills;
 use super::store::{
     CURRENT_FILE, CheckProblem, CheckReport, InstalledUnit, PkgStore, RECEIPT_FILE, Receipt,
@@ -22,27 +23,33 @@ impl PkgStore {
         requested: &[String],
         cascade: bool,
         dry_run: bool,
+        uninstall_repos: bool,
     ) -> Result<RemoveReport> {
         let _lock = if dry_run { None } else { Some(self.lock()?) };
         let installed = self.installed_specs()?;
         let order = deps::resolve_remove(requested, &installed, cascade)?;
-        if dry_run {
-            return Ok(RemoveReport {
-                dry_run: true,
-                changed: !order.is_empty(),
-                removed: order,
-            });
-        }
         // 先校验全部待删目录都未被手工改动，避免删一半才停住。
         let mut plans: Vec<(String, Vec<PathBuf>, Vec<String>)> = Vec::new();
         for id in &order {
+            self.inspect_entries(id)?;
             let dir = self.unit_dir(id);
             let (versions, active_bins) = self.prepare_remove_dir(id, &dir)?;
             plans.push((id.clone(), versions, active_bins));
         }
 
-        let mut transaction = Transaction::new(self)?;
+        let mut plan = RepoPlan::load(self)?;
+        plan.forget(&order);
+        repos::uninstall(self, &order, uninstall_repos, dry_run)?;
+        if dry_run {
+            return Ok(RemoveReport {
+                dry_run,
+                changed: !order.is_empty(),
+                removed: order,
+            });
+        }
+        let transaction = Transaction::new(self)?;
         transaction.run(|tx| {
+            plan.remember(self, tx)?;
             for (id, versions, active_bins) in &plans {
                 tx.switch(id, None, active_bins, &UnitState::default())?;
                 for path in versions {
@@ -51,7 +58,6 @@ impl PkgStore {
             }
             Ok(())
         })?;
-        transaction.finish()?;
         for id in &order {
             let dir = self.unit_dir(id);
             let _ = fs::remove_file(dir.join(CURRENT_FILE));
@@ -66,64 +72,106 @@ impl PkgStore {
     }
 
     /// 回退：带 `id` 时回退单个插件到上一激活版本；不带 `id` 时按 `tx.json` 整批回退。
-    pub fn rollback(&self, id: Option<&str>, dry_run: bool) -> Result<RollbackReport> {
+    pub fn rollback(
+        &self,
+        id: Option<&str>,
+        dry_run: bool,
+        no_repos: bool,
+        uninstall_repos: bool,
+    ) -> Result<(RollbackReport, RepoSyncReport)> {
         let _lock = if dry_run { None } else { Some(self.lock()?) };
-        match id {
-            Some(target_id) => self.rollback_single(target_id, dry_run),
-            None => self.rollback_tx(dry_run),
-        }
-    }
-
-    fn rollback_single(&self, id: &str, dry_run: bool) -> Result<RollbackReport> {
-        check_id(id)?;
-        let dir = self.unit_dir(id);
-        let mut state = load_state(&dir)?;
-        let cur_ver = state.history.pop();
-        let Some(prev_ver) = state.history.last().cloned() else {
-            return err("no_previous", format!("{id} 没有可回退的上一版本"));
+        let items = self.rollback_items(id)?;
+        let targets = self.rollback_targets(&items)?;
+        let mut restore = Vec::new();
+        let mut remove = Vec::new();
+        let mut report = RollbackReport {
+            dry_run,
+            changed: true,
+            items: vec![],
+            skills: vec![],
         };
-        let prev_manifest = check_installed_version(&dir, id, &prev_ver)?;
-        prev_manifest.check_kernel_interface()?;
-
-        let installed = self.installed_specs()?;
-        let next_spec = UnitSpec {
-            id: id.into(),
-            version: prev_ver.clone(),
-            requires: prev_manifest.requires.clone(),
-        };
-        deps::check_switch_compatible(id, &next_spec, &installed)?;
-
-        let item = RollbackUnit {
-            id: id.into(),
-            from: cur_ver.clone(),
-            to: Some(prev_ver.clone()),
-            daemon: prev_manifest.daemon,
-        };
-        if dry_run {
-            return Ok(RollbackReport {
-                dry_run: true,
-                changed: true,
-                items: vec![item],
-                skills: Vec::new(),
+        for (it, target) in &targets {
+            self.inspect_entries(&it.id)?;
+            if target.is_some() {
+                restore.push(it.id.clone());
+            } else {
+                remove.push(it.id.clone());
+            }
+            report.items.push(RollbackUnit {
+                id: it.id.clone(),
+                from: it.to.clone(),
+                to: it.from.clone(),
+                daemon: target.as_ref().is_some_and(|m| m.daemon),
             });
         }
-
-        let old_bins: Vec<String> = cur_ver
-            .as_ref()
-            .and_then(|v| check_installed_version(&dir, id, v).ok())
-            .map(|m| m.entrypoints.into_iter().map(|e| e.name).collect())
-            .unwrap_or_default();
-        Transaction::new(self)?.run(|tx| tx.switch(id, Some(&prev_manifest), &old_bins, &state))?;
-        let synced = skills::sync_unit_skills(id, &dir.join(prev_ver.to_string()), false);
-        Ok(RollbackReport {
-            dry_run: false,
-            changed: true,
-            items: vec![item],
-            skills: synced,
-        })
+        let mut repos = if no_repos {
+            RepoPlan::load(self)?
+        } else {
+            let daemons = self
+                .list()?
+                .into_iter()
+                .filter(|u| u.daemon)
+                .map(|u| u.id)
+                .collect();
+            RepoPlan::prepare(self, &restore, &daemons)?
+        };
+        repos.forget(&remove);
+        remove.reverse();
+        repos::uninstall(self, &remove, uninstall_repos, dry_run)?;
+        if !dry_run {
+            Transaction::new(self)?.run(|tx| {
+                repos.remember(self, tx)?;
+                for (it, target) in targets.iter().rev() {
+                    let dir = self.unit_dir(&it.id);
+                    let mut state = load_state(&dir)?;
+                    let active = state
+                        .history
+                        .pop()
+                        .ok_or_else(|| Error::new("state", "缺少当前版本"))?;
+                    let old_bins: Vec<_> = check_installed_version(&dir, &it.id, &active)?
+                        .entrypoints
+                        .into_iter()
+                        .map(|e| e.name)
+                        .collect();
+                    tx.switch(&it.id, target.as_ref(), &old_bins, &state)?;
+                }
+                if id.is_none() {
+                    tx.remove_file(&self.root().join(TX_FILE))?;
+                }
+                Ok(())
+            })?;
+            for (it, _) in targets {
+                if let Some(prev) = it.from {
+                    report.skills.extend(skills::sync_unit_skills(
+                        &it.id,
+                        &self.unit_dir(&it.id).join(prev.to_string()),
+                        false,
+                    ));
+                }
+            }
+        }
+        let sync = if no_repos {
+            RepoSyncReport::default()
+        } else {
+            repos.align(self, dry_run)
+        };
+        Ok((report, sync))
     }
 
-    fn rollback_tx(&self, dry_run: bool) -> Result<RollbackReport> {
+    fn rollback_items(&self, id: Option<&str>) -> Result<Vec<TxItem>> {
+        if let Some(id) = id {
+            check_id(id)?;
+            let mut state = load_state(&self.unit_dir(id))?;
+            let to = state.history.pop();
+            let Some(prev) = state.history.pop() else {
+                return err("no_previous", format!("{id} 没有可回退的上一版本"));
+            };
+            return Ok(vec![TxItem {
+                id: id.into(),
+                from: Some(prev),
+                to,
+            }]);
+        }
         let tx_path = self.root().join(TX_FILE);
         if !tx_path.is_file() {
             return err("no_previous", "没有可回退的最近一次批量事务记录");
@@ -136,13 +184,22 @@ impl PkgStore {
             return err("no_previous", "最近一次批量事务没有可回退的变更");
         }
 
+        Ok(tx.items)
+    }
+
+    fn rollback_targets(&self, items: &[TxItem]) -> Result<Vec<(TxItem, Option<PluginManifest>)>> {
         // 先构造回退后的完整已装集合并校验全部依赖约束。
         let mut next_installed = self.installed_specs()?;
         let mut targets: Vec<(TxItem, Option<PluginManifest>)> = Vec::new();
-        for item in &tx.items {
+        for item in items {
             check_id(&item.id)?;
             if next_installed.get(&item.id).map(|s| &s.version) != item.to.as_ref() {
                 return err("state", format!("{} 已在整批切版后另行变更", item.id));
+            }
+            let mut state = load_state(&self.unit_dir(&item.id))?;
+            state.history.pop();
+            if state.history.last() != item.from.as_ref() {
+                return err("state", format!("{} 的历史与 tx.json 不符", item.id));
             }
             match &item.from {
                 Some(prev) => {
@@ -185,62 +242,7 @@ impl PkgStore {
             }
         }
 
-        let report_items: Vec<RollbackUnit> = targets
-            .iter()
-            .map(|(it, m)| RollbackUnit {
-                id: it.id.clone(),
-                from: it.to.clone(),
-                to: it.from.clone(),
-                daemon: m.as_ref().is_some_and(|x| x.daemon),
-            })
-            .collect();
-        if dry_run {
-            return Ok(RollbackReport {
-                dry_run: true,
-                changed: true,
-                items: report_items,
-                skills: Vec::new(),
-            });
-        }
-
-        let mut transaction = Transaction::new(self)?;
-        transaction.run(|tx| {
-            for (it, target) in targets.iter().rev() {
-                let dir = self.unit_dir(&it.id);
-                let mut state = load_state(&dir)?;
-                let active = state
-                    .history
-                    .pop()
-                    .ok_or_else(|| Error::new("state", "缺少当前版本"))?;
-                if state.history.last() != it.from.as_ref() {
-                    return err("state", format!("{} 的历史与 tx.json 不符", it.id));
-                }
-                let old_bins: Vec<_> = check_installed_version(&dir, &it.id, &active)?
-                    .entrypoints
-                    .into_iter()
-                    .map(|e| e.name)
-                    .collect();
-                tx.switch(&it.id, target.as_ref(), &old_bins, &state)?;
-            }
-            fs::remove_file(&tx_path)?;
-            Ok(())
-        })?;
-        let mut synced_skills = Vec::new();
-        for (it, _) in targets {
-            if let Some(prev) = it.from {
-                synced_skills.extend(skills::sync_unit_skills(
-                    &it.id,
-                    &self.unit_dir(&it.id).join(prev.to_string()),
-                    false,
-                ));
-            }
-        }
-        Ok(RollbackReport {
-            dry_run: false,
-            changed: true,
-            items: report_items,
-            skills: synced_skills,
-        })
+        Ok(targets)
     }
 
     /// 全面检查已装单元：二进制存在性、稳定入口、接口版本、依赖版本约束。
@@ -264,15 +266,7 @@ impl PkgStore {
                     for entry in &manifest.entrypoints {
                         let stable = self.stable_bin(&entry.name);
                         let target = u.path.join(&entry.path);
-                        let matches = if stable.is_symlink() {
-                            stable.canonicalize().is_ok_and(|actual| {
-                                target.canonicalize().as_ref().ok() == Some(&actual)
-                            })
-                        } else {
-                            stable.is_file()
-                                && super::archive::digest(&mut fs::File::open(&stable)?)?
-                                    == super::archive::digest(&mut fs::File::open(&target)?)?
-                        };
+                        let matches = super::maintenance::matches_entry(&stable, &target)?;
                         if !matches {
                             problems.push(CheckProblem {
                                 id: u.id.clone(),

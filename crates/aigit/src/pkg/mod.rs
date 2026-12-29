@@ -4,6 +4,8 @@
 pub mod archive;
 pub mod deps;
 pub mod dev;
+mod install;
+mod maintenance;
 pub mod manifest;
 pub mod repos;
 pub mod skills;
@@ -12,17 +14,15 @@ mod store_ops;
 mod text;
 mod transaction;
 
-use aigit_core::error::{Error, Result, err};
-use archive::{LoadedSource, StagedUnit};
+use aigit_core::error::{Error, Result};
 use clap::{Args, Subcommand};
-use deps::UnitSpec;
+use install::{Options, abs_from, find_default_release};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use store::{ApplyReport, PkgStore, resolve_root};
-use text::{render_apply, render_check, render_remove, render_rollback};
+use store::{PkgStore, resolve_root};
+use text::{render_check, render_remove, render_rollback};
 
 #[derive(Args)]
 pub(crate) struct CommonOpts {
@@ -44,13 +44,13 @@ pub(crate) enum PluginsCmd {
         /// 只安装或升级指定单元（可重复或逗号分隔；依赖自动补齐）
         #[arg(long = "only", value_name = "插件", value_delimiter = ',')]
         only: Vec<String>,
-        /// 仅预演变更，不写磁盘、不重启服务
+        /// 仅预演变更，不写磁盘、不切换服务
         #[arg(short = 'n', long)]
         dry_run: bool,
         /// 允许覆盖同版本或降级到来源中的较低版本
         #[arg(long)]
         force: bool,
-        /// 跳过全机仓库登记对齐与常驻服务热重启
+        /// 跳过全机仓库登记对齐与常驻服务核对
         #[arg(long)]
         no_repos: bool,
         /// 跳过同步全局 AI 技能目录
@@ -72,7 +72,7 @@ pub(crate) enum PluginsCmd {
         /// 允许覆盖同版本或降级
         #[arg(long)]
         force: bool,
-        /// 跳过全机仓库对齐与常驻重启
+        /// 跳过全机仓库对齐与常驻服务核对
         #[arg(long)]
         no_repos: bool,
         /// 跳过同步全局 AI 技能目录
@@ -89,6 +89,9 @@ pub(crate) enum PluginsCmd {
         /// 一并卸载依赖它们的上层插件
         #[arg(long)]
         cascade: bool,
+        /// 逐仓库调用将移除插件的 uninstall（可能清理远端引用）
+        #[arg(long)]
+        uninstall_repos: bool,
         /// 仅预演，不实际删除
         #[arg(short = 'n', long)]
         dry_run: bool,
@@ -102,7 +105,10 @@ pub(crate) enum PluginsCmd {
         /// 仅预演，不写磁盘
         #[arg(short = 'n', long)]
         dry_run: bool,
-        /// 跳过同步仓库与重启常驻服务
+        /// 逐仓库调用将移除插件的 uninstall（可能清理远端引用）
+        #[arg(long)]
+        uninstall_repos: bool,
+        /// 跳过同步仓库与核对常驻服务
         #[arg(long)]
         no_repos: bool,
         #[command(flatten)]
@@ -118,7 +124,7 @@ pub(crate) enum PluginsCmd {
         /// 仅预演，不编译、不写磁盘
         #[arg(short = 'n', long)]
         dry_run: bool,
-        /// 跳过全机仓库对齐与常驻重启
+        /// 跳过全机仓库对齐与常驻服务核对
         #[arg(long)]
         no_repos: bool,
         /// 跳过同步全局 AI 技能目录
@@ -158,6 +164,34 @@ pub(crate) struct PkgOutput {
     pub code: i32,
 }
 
+impl PkgOutput {
+    fn aligned(mut value: Value, mut text: String, repos: repos::RepoSyncReport) -> Self {
+        let failed = repos.error.is_some()
+            || repos
+                .synced
+                .iter()
+                .flat_map(|r| &r.plugins)
+                .any(|p| p.warning.is_some());
+        value["ok"] = json!(!failed);
+        value["repos"] = json!(repos);
+        if failed {
+            let message = "程序已切换，部分仓库未对齐。请按当前版本重跑 plugins apply 补齐";
+            value["installed"] = json!(true);
+            value["error"] = json!("repo_alignment");
+            value["message"] = json!(message);
+            text.push_str(&format!("\n{message}"));
+            if let Some(error) = repos.error {
+                text.push_str(&format!("\n{error}"));
+            }
+        }
+        Self {
+            value,
+            text,
+            code: if failed { 3 } else { 0 },
+        }
+    }
+}
+
 pub(crate) fn run(cmd: PluginsCmd, start: &Path) -> Result<PkgOutput> {
     match cmd {
         PluginsCmd::Apply {
@@ -172,56 +206,13 @@ pub(crate) fn run(cmd: PluginsCmd, start: &Path) -> Result<PkgOutput> {
         } => {
             let store = PkgStore::new(resolve_root(opts.install_dir.as_deref(), start)?);
             let source_path = abs_from(start, &from);
-            let loaded = LoadedSource::open(&source_path)?;
-            let lock = if dry_run { None } else { Some(store.lock()?) };
-            let installed = store.installed_specs()?;
-
-            let (requested, staged_map, avail_specs) = match &loaded {
-                LoadedSource::Bundle { release, units, .. } => {
-                    let req = select_bundle_targets(release, set.as_deref(), &only, &installed)?;
-                    let refs: BTreeMap<String, &StagedUnit> =
-                        units.iter().map(|(k, v)| (k.clone(), v)).collect();
-                    let specs = specs_from(&refs);
-                    (req, refs, specs)
-                }
-                LoadedSource::Single { unit, .. } => {
-                    if !only.is_empty() && only.iter().any(|x| x != &unit.manifest.id) {
-                        return err(
-                            "not_found",
-                            format!("单插件包是 {}，不包含 {:?}", unit.manifest.id, only),
-                        );
-                    }
-                    let id = unit.manifest.id.clone();
-                    let refs = BTreeMap::from([(id.clone(), unit)]);
-                    let specs = specs_from(&refs);
-                    (vec![id], refs, specs)
-                }
-            };
-
-            let order = deps::resolve_install(&requested, &avail_specs, &installed, force)?;
-            let apply = store.apply_units(&staged_map, &order, force, dry_run, !no_skills)?;
-            drop(lock);
-            let daemon_ids = daemon_set(&apply);
-            let repo_sync = if no_repos {
-                repos::RepoSyncReport::default()
-            } else {
-                repos::sync_all_repos(&store, &order, &daemon_ids, dry_run)?
-            };
-            let text = render_apply(&apply, &repo_sync);
-            let value = json!({
-                "ok": true,
-                "dry_run": apply.dry_run,
-                "changed": apply.changed,
-                "root": apply.root,
-                "applied": apply.applied,
-                "skills": apply.skills,
-                "repos": repo_sync,
-            });
-            Ok(PkgOutput {
-                value,
-                text,
-                code: 0,
-            })
+            Options {
+                force,
+                dry_run,
+                no_repos,
+                no_skills,
+            }
+            .install_package(&store, &source_path, only, set.as_deref(), true)
         }
         PluginsCmd::Install {
             ids,
@@ -237,66 +228,23 @@ pub(crate) fn run(cmd: PluginsCmd, start: &Path) -> Result<PkgOutput> {
                 Some(path) => abs_from(start, &path),
                 None => find_default_release(start, &ids)?,
             };
-            let loaded = LoadedSource::open(&source_path)?;
-            let lock = if dry_run { None } else { Some(store.lock()?) };
-            let installed = store.installed_specs()?;
-            let (requested, staged_map, avail_specs) = match &loaded {
-                LoadedSource::Bundle { units, .. } => {
-                    if ids.is_empty() {
-                        return err(
-                            "usage",
-                            "从大包安装请指定插件名，或改用 aigit plugins apply --from <路径>",
-                        );
-                    }
-                    let refs: BTreeMap<String, &StagedUnit> =
-                        units.iter().map(|(k, v)| (k.clone(), v)).collect();
-                    let specs = specs_from(&refs);
-                    (ids, refs, specs)
-                }
-                LoadedSource::Single { unit, .. } => {
-                    let id = unit.manifest.id.clone();
-                    if !ids.is_empty() && (ids.len() != 1 || ids[0] != id) {
-                        return err("not_found", format!("安装包是 {id}，与请求的 {ids:?} 不符"));
-                    }
-                    let refs = BTreeMap::from([(id.clone(), unit)]);
-                    let specs = specs_from(&refs);
-                    (vec![id], refs, specs)
-                }
-            };
-
-            let order = deps::resolve_install(&requested, &avail_specs, &installed, force)?;
-            let apply = store.apply_units(&staged_map, &order, force, dry_run, !no_skills)?;
-            drop(lock);
-            let daemon_ids = daemon_set(&apply);
-            let repo_sync = if no_repos {
-                repos::RepoSyncReport::default()
-            } else {
-                repos::sync_all_repos(&store, &order, &daemon_ids, dry_run)?
-            };
-            let text = render_apply(&apply, &repo_sync);
-            let value = json!({
-                "ok": true,
-                "dry_run": apply.dry_run,
-                "changed": apply.changed,
-                "root": apply.root,
-                "applied": apply.applied,
-                "skills": apply.skills,
-                "repos": repo_sync,
-            });
-            Ok(PkgOutput {
-                value,
-                text,
-                code: 0,
-            })
+            Options {
+                force,
+                dry_run,
+                no_repos,
+                no_skills,
+            }
+            .install_package(&store, &source_path, ids, None, false)
         }
         PluginsCmd::Remove {
             ids,
             cascade,
+            uninstall_repos,
             dry_run,
             opts,
         } => {
             let store = PkgStore::new(resolve_root(opts.install_dir.as_deref(), start)?);
-            let report = store.remove_units(&ids, cascade, dry_run)?;
+            let report = store.remove_units(&ids, cascade, dry_run, uninstall_repos)?;
             let text = render_remove(&report);
             Ok(PkgOutput {
                 value: serde_json::to_value(&report)?,
@@ -306,43 +254,20 @@ pub(crate) fn run(cmd: PluginsCmd, start: &Path) -> Result<PkgOutput> {
         }
         PluginsCmd::Rollback {
             id,
+            uninstall_repos,
             dry_run,
             no_repos,
             opts,
         } => {
             let store = PkgStore::new(resolve_root(opts.install_dir.as_deref(), start)?);
-            let report = store.rollback(id.as_deref(), dry_run)?;
-            let changed_ids: Vec<String> = report
-                .items
-                .iter()
-                .filter(|i| i.to.is_some())
-                .map(|i| i.id.clone())
-                .collect();
-            let daemon_ids: BTreeSet<String> = report
-                .items
-                .iter()
-                .filter(|i| i.daemon && i.to.is_some())
-                .map(|i| i.id.clone())
-                .collect();
-            let repo_sync = if no_repos {
-                repos::RepoSyncReport::default()
-            } else {
-                repos::sync_all_repos(&store, &changed_ids, &daemon_ids, dry_run)?
-            };
-            let text = render_rollback(&report, &repo_sync);
-            let value = json!({
-                "ok": true,
-                "dry_run": report.dry_run,
-                "changed": report.changed,
-                "items": report.items,
-                "skills": report.skills,
-                "repos": repo_sync,
-            });
-            Ok(PkgOutput {
-                value,
+            let (report, sync) =
+                store.rollback(id.as_deref(), dry_run, no_repos, uninstall_repos)?;
+            let text = render_rollback(&report, &sync);
+            Ok(PkgOutput::aligned(
+                serde_json::to_value(report)?,
                 text,
-                code: 0,
-            })
+                sync,
+            ))
         }
         PluginsCmd::Dev {
             ids,
@@ -353,27 +278,18 @@ pub(crate) fn run(cmd: PluginsCmd, start: &Path) -> Result<PkgOutput> {
             opts,
         } => {
             let store = PkgStore::new(resolve_root(opts.install_dir.as_deref(), start)?);
-            let outcome = dev::run_dev(&store, start, &ids, all, dry_run, !no_repos, !no_skills)?;
-            let text = format!(
-                "源码开发版 {}\n{}",
-                outcome.version,
-                render_apply(&outcome.apply, &outcome.repos)
-            );
-            let value = json!({
-                "ok": true,
-                "version": outcome.version,
-                "dry_run": outcome.apply.dry_run,
-                "changed": outcome.apply.changed,
-                "root": outcome.apply.root,
-                "applied": outcome.apply.applied,
-                "skills": outcome.apply.skills,
-                "repos": outcome.repos,
-            });
-            Ok(PkgOutput {
-                value,
-                text,
-                code: 0,
-            })
+            dev::run_dev(
+                &store,
+                start,
+                &ids,
+                all,
+                Options {
+                    force: true,
+                    dry_run,
+                    no_repos,
+                    no_skills,
+                },
+            )
         }
         PluginsCmd::List { opts } => {
             let store = PkgStore::new(resolve_root(opts.install_dir.as_deref(), start)?);
@@ -454,141 +370,4 @@ pub(crate) fn run(cmd: PluginsCmd, start: &Path) -> Result<PkgOutput> {
             })
         }
     }
-}
-
-fn select_bundle_targets(
-    release: &manifest::ReleaseManifest,
-    set: Option<&str>,
-    only: &[String],
-    installed: &BTreeMap<String, UnitSpec>,
-) -> Result<Vec<String>> {
-    if !only.is_empty() {
-        let mut out = Vec::new();
-        for id in only {
-            let id = id.trim();
-            if id.is_empty() {
-                continue;
-            }
-            if id != "core" && !release.plugins.contains_key(id) {
-                return err("not_found", format!("安装包中不包含单元 {id}"));
-            }
-            if !out.iter().any(|x| x == id) {
-                out.push(id.to_string());
-            }
-        }
-        return Ok(out);
-    }
-
-    let mut chosen: Vec<String> = vec!["core".into()];
-    let set_name = set.unwrap_or("default");
-    if set_name == "all" {
-        for id in release.plugins.keys() {
-            chosen.push(id.clone());
-        }
-    } else if let Some(members) = release.sets.get(set_name) {
-        for id in members {
-            if release.plugins.contains_key(id) && !chosen.contains(id) {
-                chosen.push(id.clone());
-            }
-        }
-    } else {
-        return err(
-            "usage",
-            format!(
-                "发行清单中没有组合 {set_name:?}（可选：{:?} 或 \"all\"）",
-                release.sets.keys().collect::<Vec<_>>()
-            ),
-        );
-    }
-
-    // 同时把本机已安装且在当前清单里的插件一并纳入升级。
-    for id in installed.keys() {
-        if id != "core" && release.plugins.contains_key(id) && !chosen.contains(id) {
-            chosen.push(id.clone());
-        }
-    }
-    Ok(chosen)
-}
-
-fn specs_from(units: &BTreeMap<String, &StagedUnit>) -> BTreeMap<String, UnitSpec> {
-    units
-        .iter()
-        .map(|(k, u)| {
-            (
-                k.clone(),
-                UnitSpec {
-                    id: u.manifest.id.clone(),
-                    version: u.manifest.version.clone(),
-                    requires: u.manifest.requires.clone(),
-                },
-            )
-        })
-        .collect()
-}
-
-fn daemon_set(report: &ApplyReport) -> BTreeSet<String> {
-    report
-        .applied
-        .iter()
-        .filter(|a| a.daemon)
-        .map(|a| a.id.clone())
-        .collect()
-}
-
-fn abs_from(start: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        start.join(path)
-    }
-}
-
-fn find_default_release(start: &Path, ids: &[String]) -> Result<PathBuf> {
-    let base = std::env::var_os("AIGIT_RELEASE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| aigit_core::platform::home_dir().map(|h| h.join("aigit-releases")))
-        .ok_or_else(|| Error::new("release", "请用 --from 指定安装包或设置 AIGIT_RELEASE_DIR"))?;
-    let base = abs_from(start, &base);
-    if base.join("release.json").is_file() {
-        return Ok(base);
-    }
-    if ids.len() == 1 {
-        let dir = base.join("plugins").join(&ids[0]);
-        if dir.is_dir() {
-            let mut best: Option<(semver::Version, PathBuf)> = None;
-            for entry in std::fs::read_dir(&dir)? {
-                let entry = entry?;
-                if let Some(ver) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| semver::Version::parse(n).ok())
-                {
-                    let ext = if std::env::consts::EXE_SUFFIX == ".exe" {
-                        "zip"
-                    } else {
-                        "tar.gz"
-                    };
-                    let archive = entry.path().join(format!(
-                        "aigit-{}-{ver}-{}.{ext}",
-                        ids[0],
-                        manifest::TARGET
-                    ));
-                    if archive.is_file() && best.as_ref().is_none_or(|(b, _)| ver > *b) {
-                        best = Some((ver, archive));
-                    }
-                }
-            }
-            if let Some((_, p)) = best {
-                return Ok(p);
-            }
-        }
-    }
-    err(
-        "release",
-        format!(
-            "在 {} 找不到适用的安装包，请通过 --from 指定",
-            base.display()
-        ),
-    )
 }

@@ -434,3 +434,36 @@ fn install_script_explicit_url_profile_and_no_hardcoded_urls() {
         }
     }
 }
+
+#[test]
+fn installed_but_unaligned_still_sets_path_and_propagates_exit_code() {
+    let lab = Lab::empty("install-unaligned");
+    let home = lab.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let stage = lab.root.join("stage");
+    write_exec_script(&stage.join("core/bin/aigit"), "exit 3");
+    fs::write(stage.join("release.json"), "{}").unwrap();
+    let archive = lab.root.join("partial.tar.gz");
+    assert!(
+        Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&lab.root)
+            .arg("stage")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let digest = Command::new("sha256sum").arg(&archive).output().unwrap();
+    fs::write(lab.root.join("partial.tar.gz.sha256"), digest.stdout).unwrap();
+    let (code, stdout, stderr) = run_install(&home, &["--from", archive.to_str().unwrap()]);
+    assert_eq!(code, 3, "{stdout}{stderr}");
+    for file in [".bashrc", ".profile"] {
+        assert!(
+            fs::read_to_string(home.join(file))
+                .unwrap()
+                .contains(".local/aigit/bin")
+        );
+    }
+}

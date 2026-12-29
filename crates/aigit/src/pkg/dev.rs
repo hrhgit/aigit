@@ -1,12 +1,11 @@
 //! 本机源码仓直装（`aigit plugins dev`）：自动计算递增开发版本号、编译所需目标并走统一事务安装。
 
 use super::archive::StagedUnit;
-use super::deps::{self, UnitSpec};
 use super::manifest::{
     BuildInfo, Capabilities, Entry, KERNEL_PROTOCOL, PluginManifest, TARGET, tree_sha256,
 };
-use super::repos::{self, RepoSyncReport};
-use super::store::{ApplyReport, PkgStore};
+use super::store::PkgStore;
+use super::{PkgOutput, install::Options};
 use aigit_core::error::{Error, Result, err};
 use semver::Version;
 use serde::Deserialize;
@@ -35,22 +34,15 @@ struct SourcePluginDef {
     platforms: Vec<String>,
 }
 
-pub struct DevOutcome {
-    pub version: Version,
-    pub apply: ApplyReport,
-    pub repos: RepoSyncReport,
-}
-
 /// 在 aigit 源码仓内自动生成递增开发版本、按需编译并通过统一事务热装到本机及全部仓库。
-pub fn run_dev(
+pub(super) fn run_dev(
     store: &PkgStore,
     start: &Path,
     ids: &[String],
     all: bool,
-    dry_run: bool,
-    sync_repos: bool,
-    sync_skills: bool,
-) -> Result<DevOutcome> {
+    options: Options,
+) -> Result<PkgOutput> {
+    let dry_run = options.dry_run;
     let repo_root = find_source_repo(start)?;
     let cargo_version = workspace_version(&repo_root)?;
     let (version, commit, dirty) = compute_dev_version(&repo_root, &cargo_version)?;
@@ -80,7 +72,10 @@ pub fn run_dev(
     };
 
     // 校验请求 ID 存在，并自动补入本机未满足的源码内传递依赖。
-    let installed = store.installed_specs()?;
+    let installed = {
+        let _lock = if dry_run { None } else { Some(store.lock()?) };
+        store.installed_specs()?
+    };
     let mut to_build: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<String> = requested.clone();
     while let Some(id) = stack.pop() {
@@ -147,8 +142,6 @@ pub fn run_dev(
         .join("release")
     };
     let mut staged_owned: BTreeMap<String, StagedUnit> = BTreeMap::new();
-    let mut available_specs: BTreeMap<String, UnitSpec> = BTreeMap::new();
-
     for id in &to_build {
         let unit = if id == "core" {
             stage_core_unit(
@@ -170,47 +163,13 @@ pub fn run_dev(
                 dry_run,
             )?
         };
-        available_specs.insert(
-            id.clone(),
-            UnitSpec {
-                id: id.clone(),
-                version: unit.manifest.version.clone(),
-                requires: unit.manifest.requires.clone(),
-            },
-        );
         staged_owned.insert(id.clone(), unit);
     }
-
-    // 编译期间其他命令可能已切版，拿锁后按当前状态求解。
-    let lock = if dry_run { None } else { Some(store.lock()?) };
-    let order = deps::resolve_install(
-        &requested,
-        &available_specs,
-        &store.installed_specs()?,
-        true,
-    )?;
-    let staged_refs: BTreeMap<String, &StagedUnit> =
-        staged_owned.iter().map(|(k, v)| (k.clone(), v)).collect();
-    let apply = store.apply_units(&staged_refs, &order, true, dry_run, sync_skills)?;
-
-    drop(lock);
-    let daemon_ids: BTreeSet<String> = apply
-        .applied
-        .iter()
-        .filter(|a| a.daemon)
-        .map(|a| a.id.clone())
-        .collect();
-    let repo_report = if sync_repos {
-        repos::sync_all_repos(store, &order, &daemon_ids, dry_run)?
-    } else {
-        RepoSyncReport::default()
-    };
-
-    Ok(DevOutcome {
-        version,
-        apply,
-        repos: repo_report,
-    })
+    let staged = staged_owned.iter().map(|(k, v)| (k.clone(), v)).collect();
+    let mut output = options.install(store, staged, |_| Ok(requested))?;
+    output.value["version"] = serde_json::json!(version);
+    output.text = format!("源码开发版 {version}\n{}", output.text);
+    Ok(output)
 }
 
 fn find_source_repo(start: &Path) -> Result<PathBuf> {

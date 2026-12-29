@@ -451,7 +451,13 @@ if [ -n "$SET_NAME" ]; then set -- "$@" --set "$SET_NAME"; fi
 if [ "$APPLY_FORCE" -eq 1 ]; then set -- "$@" --force; fi
 if [ "$NO_INSTALL_SKILL" -eq 1 ]; then set -- "$@" --no-skills; fi
 
-"$BOOTSTRAP_AIGIT" "$@" || die "应用发行包" "aigit plugins apply 执行失败" "查看上方错误并核对安装包完整性"
+apply_code=0
+"$BOOTSTRAP_AIGIT" "$@" || apply_code=$?
+case "$apply_code" in
+    0|3) ;;
+    *) die "应用发行包" "aigit plugins apply 执行失败（退出码 $apply_code）" "查看上方错误并核对安装包完整性" ;;
+esac
 
 ensure_path
+if [ "$apply_code" -eq 3 ]; then exit 3; fi
 print_next_steps

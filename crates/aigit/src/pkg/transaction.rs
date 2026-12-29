@@ -1,121 +1,168 @@
-//! 依照实际写入的逆序恢复入口、激活记录和被替换的版本目录。
+//! 安装锁内只有一笔切换。先记原状，再改目标。把整个目录改名是提交点。
 use super::manifest::PluginManifest;
-use super::store::{CURRENT_FILE, PkgStore, UnitState, save_state};
+use super::store::{
+    CURRENT_FILE, PkgStore, UnitState, read_json, real_dir_exists, save_json_atomic,
+};
 use aigit_core::error::{Result, err};
 use aigit_core::platform;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
 
+#[derive(Deserialize, Serialize)]
 enum Previous {
     Missing,
     Link(PathBuf),
-    File(PathBuf),
-    Directory(Option<PathBuf>),
+    File,
+    Directory { existed: bool },
+}
+
+#[derive(Deserialize, Serialize)]
+struct Step {
+    path: PathBuf,
+    previous: Previous,
 }
 
 pub(super) struct Transaction<'a> {
     store: &'a PkgStore,
-    backup: TempDir,
-    undo: Vec<(PathBuf, Previous)>,
+    journal: PathBuf,
+    count: usize,
+}
+
+fn discard(root: &Path) -> Result<()> {
+    let retired = root.join(".switch-done");
+    fs::rename(root.join(".switch"), &retired)?;
+    // 已提交，即使清理被打断，下次拿锁时只需继续清理。
+    let _ = fs::remove_dir_all(retired);
+    Ok(())
+}
+
+pub(super) fn recover(root: &Path) -> Result<()> {
+    let retired = root.join(".switch-done");
+    if real_dir_exists(&retired)? {
+        fs::remove_dir_all(retired)?;
+    }
+    let journal = root.join(".switch");
+    if !real_dir_exists(&journal)? {
+        return Ok(());
+    }
+    let mut count = 0;
+    while journal.join(format!("{count}.json")).try_exists()? {
+        count += 1;
+    }
+    for index in (0..count).rev() {
+        let Step { path, previous } = read_json(&journal.join(format!("{index}.json")))?;
+        let saved = journal.join(index.to_string());
+        match previous {
+            Previous::Missing => platform::remove_entrypoint(&path)?,
+            Previous::Link(target) => platform::install_entrypoint(&target, &path)?,
+            Previous::File => {
+                // 备份保留到整笔还原完成，任一步再中断都可重放。
+                let temp = tempfile::NamedTempFile::new_in(&journal)?;
+                fs::copy(saved, temp.path())?;
+                temp.persist(&path).map_err(|e| e.error)?;
+            }
+            Previous::Directory { existed } => {
+                // 旧目录还没搬走或已经搬回时，目标就是原件。
+                if existed && !saved.try_exists()? {
+                    continue;
+                }
+                if real_dir_exists(&path)? {
+                    fs::remove_dir_all(&path)?;
+                }
+                if existed {
+                    fs::rename(saved, path)?;
+                }
+            }
+        }
+    }
+    discard(root)
 }
 
 impl<'a> Transaction<'a> {
     pub fn new(store: &'a PkgStore) -> Result<Self> {
-        let backup = tempfile::Builder::new()
-            .prefix(".switch-")
-            .tempdir_in(store.root())?;
+        let journal = store.root().join(".switch");
+        fs::create_dir(&journal)?;
         Ok(Self {
             store,
-            backup,
-            undo: Vec::new(),
+            journal,
+            count: 0,
         })
     }
 
-    pub fn run(&mut self, apply: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let Err(cause) = apply(self) else {
-            return Ok(());
-        };
-        let mut errors = Vec::new();
-        for (path, prev) in self.undo.drain(..).rev() {
-            let restored = match prev {
-                Previous::Missing => platform::remove_entrypoint(&path),
-                Previous::Link(target) => platform::install_entrypoint(&target, &path),
-                Previous::File(saved) => fs::rename(saved, &path),
-                Previous::Directory(saved) => {
-                    let clear = if path.is_dir() {
-                        fs::remove_dir_all(&path)
-                    } else {
-                        Ok(())
-                    };
-                    clear.and_then(|()| match saved {
-                        Some(old) => fs::rename(old, &path),
-                        None => Ok(()),
-                    })
-                }
-            };
-            if let Err(e) = restored {
-                errors.push(format!("{}：{e}", path.display()));
+    pub fn run(mut self, apply: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let root = self.store.root();
+        if let Err(cause) = apply(&mut self).and_then(|_| discard(root)) {
+            if let Err(e) = recover(root) {
+                return err(
+                    "switch",
+                    format!("{cause}，恢复失败：{e}，备份在 {}", self.journal.display()),
+                );
             }
-        }
-        if errors.is_empty() {
             return Err(cause);
         }
-        let saved = self.backup.path().to_path_buf();
-        self.backup.disable_cleanup(true);
-        err(
-            "switch",
-            format!(
-                "{cause}，恢复失败：{}，备份在 {}",
-                errors.join("、"),
-                saved.display()
-            ),
-        )
+        Ok(())
+    }
+
+    fn record(&mut self, path: &Path, previous: Previous) -> Result<()> {
+        let step = Step {
+            path: path.to_owned(),
+            previous,
+        };
+        save_json_atomic(&self.journal.join(format!("{}.json", self.count)), &step)?;
+        self.count += 1;
+        Ok(())
     }
 
     pub fn replace_directory(&mut self, content: &Path, dest: &Path) -> Result<()> {
-        let saved = if dest.try_exists()? {
-            let old = self.backup.path().join(self.undo.len().to_string());
-            fs::rename(dest, &old)?;
-            Some(old)
+        if real_dir_exists(dest)? {
+            self.take_directory(dest)?;
         } else {
-            None
-        };
-        self.undo
-            .push((dest.to_owned(), Previous::Directory(saved)));
+            self.record(dest, Previous::Directory { existed: false })?;
+        }
         fs::rename(content, dest)?;
         Ok(())
     }
 
     pub fn take_directory(&mut self, path: &Path) -> Result<()> {
-        let saved = self.backup.path().join(self.undo.len().to_string());
-        fs::rename(path, &saved)?;
-        self.undo
-            .push((path.to_owned(), Previous::Directory(Some(saved))));
+        let saved = self.journal.join(self.count.to_string());
+        self.record(path, Previous::Directory { existed: true })?;
+        fs::rename(path, saved)?;
         Ok(())
-    }
-
-    pub fn finish(self) -> Result<()> {
-        let path = self.backup.path().to_owned();
-        self.backup.close().map_err(|e| {
-            aigit_core::error::Error::new(
-                "remove",
-                format!("卸载已生效，清理 {} 失败：{e}", path.display()),
-            )
-        })
     }
 
     fn remember(&mut self, path: &Path) -> Result<()> {
         let previous = if path.is_symlink() {
             Previous::Link(fs::read_link(path)?)
         } else if path.try_exists()? {
-            let saved = self.backup.path().join(self.undo.len().to_string());
+            let saved = self.journal.join(self.count.to_string());
             fs::copy(path, &saved)?;
-            Previous::File(saved)
+            fs::File::open(saved)?.sync_all()?;
+            Previous::File
         } else {
             Previous::Missing
         };
-        self.undo.push((path.to_owned(), previous));
+        self.record(path, previous)
+    }
+
+    pub fn write_json(&mut self, path: &Path, value: &impl Serialize) -> Result<()> {
+        self.remember(path)?;
+        save_json_atomic(path, value)?;
+        interrupt_after(path);
+        Ok(())
+    }
+
+    pub fn remove_file(&mut self, path: &Path) -> Result<()> {
+        self.remember(path)?;
+        platform::remove_entrypoint(path)?;
+        interrupt_after(path);
+        Ok(())
+    }
+
+    pub fn publish(&mut self, target: &Path, link: &Path) -> Result<()> {
+        self.remember(link)?;
+        platform::install_entrypoint(target, link)?;
+        interrupt_after(link);
         Ok(())
     }
 
@@ -138,23 +185,24 @@ impl<'a> Transaction<'a> {
                 if !old_bins.contains(&entry.name) && (link.is_symlink() || link.try_exists()?) {
                     return err("entrypoint", format!("{} 已被占用，已保留", link.display()));
                 }
-                self.remember(&link)?;
-                if let Err(e) = platform::install_entrypoint(&version_dir.join(&entry.path), &link)
-                {
-                    // 原子替换失败时旧入口仍在，尤其是 Windows 下正在运行的程序。
-                    self.undo.pop();
-                    return Err(e.into());
-                }
+                self.publish(&version_dir.join(&entry.path), &link)?;
             }
         }
         for old in old_bins {
             if !entries.iter().any(|entry| entry.name == *old) {
-                let bin = self.store.stable_bin(old);
-                self.remember(&bin)?;
-                platform::remove_entrypoint(&bin)?;
+                self.remove_file(&self.store.stable_bin(old))?;
             }
         }
-        self.remember(&dir.join(CURRENT_FILE))?;
-        save_state(&dir, next)
+        self.write_json(&dir.join(CURRENT_FILE), next)
+    }
+}
+
+// 与 FAIL_SWITCH 不同，直接退出进程，完全绕过错误处理和析构。
+fn interrupt_after(path: &Path) {
+    if cfg!(debug_assertions)
+        && std::env::var_os("AIGIT_PKG_EXIT_AFTER")
+            .is_some_and(|name| Some(name.as_os_str()) == path.file_name())
+    {
+        std::process::exit(86);
     }
 }

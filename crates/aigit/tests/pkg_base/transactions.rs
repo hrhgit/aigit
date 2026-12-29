@@ -167,7 +167,7 @@ fn no_downgrade_mid_tx_rollback_explicit_rollback_and_skills_protection() {
 }
 
 #[test]
-fn multi_repo_upgrade_aligns_registrations_restarts_running_daemon_and_prunes_gone() {
+fn multi_repo_upgrade_aligns_registrations_checks_running_daemon_and_prunes_gone() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let pkgs = tmp.path().join("pkgs");
@@ -218,16 +218,18 @@ case "$cmd" in
     ;;
   status)
     if [ -f "$state" ]; then
-      printf '{{"ok":true,"installed":true,"running":true,"version":"%s"}}\n' "$(cat "$state")"
+      printf '%s' "{ver}" > "$state"
+      echo '{{"ok":true,"installed":true,"running":true,"daemon_outdated":false,"pid":{pid}}}'
     else
-      echo '{{"ok":true,"installed":true,"running":false}}'
+      echo '{{"ok":true,"installed":true,"running":false,"daemon_outdated":false}}'
     fi
     ;;
   stop)
-    rm -f "$state"
-    echo '{{"ok":true,"stopped":true}}'
+    touch "$state.unexpected"
+    exit 1
     ;;
   start)
+    test ! -f "$state" || touch "$state.unexpected"
     printf '%s' "{ver}" > "$state"
     printf '{{"ok":true,"running":true,"pid":{pid},"version":"{ver}"}}\n'
     ;;
@@ -366,6 +368,7 @@ esac
     assert_eq!(
         fs::read_to_string(repo_a.join(".git/web-stub-state")).unwrap(),
         "0.4.1",
-        "rollback must restart daemon back to 0.4.1: {rb}"
+        "rollback must hand off to 0.4.1: {rb}"
     );
+    assert!(!repo_a.join(".git/web-stub-state.unexpected").exists());
 }

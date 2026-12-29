@@ -45,6 +45,29 @@ fn atomic_symlink(target: &str, link: &Path) {
     fs::rename(&tmp, link).unwrap();
 }
 
+// 日志在交接之前写，exec 后 PID 也可以相同。让目标程序核对实际运行的文件。
+#[cfg(unix)]
+fn running_target(machine: &crate::common::Machine, bin: &Path) -> bool {
+    let out = machine
+        .inner
+        .command(bin, machine.repo())
+        .env("AIGIT_EXE", &machine.inner.aigit)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{:?} {} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    status["running"] == true
+        && status["daemon_verified"] == true
+        && status["daemon_outdated"] == false
+}
+
 /// 构造只含 `git` 与 `sh`、不含 `aigit` 的临时 `PATH` 目录。
 #[cfg(unix)]
 fn path_without_aigit(root: &Path) -> PathBuf {
@@ -106,7 +129,7 @@ fn daemon_hands_off_to_new_binary_without_an_event() {
         "v2 daemon running without another event",
         WAIT_LIMIT,
         || {
-            a.status_json()["running"] == true
+            running_target(a, &prog_via_current)
                 && a.daemon_pid() == Some(pid1)
                 && fs::read_to_string(a.data_dir().join("multi/daemon.log"))
                     .is_ok_and(|log| log.contains("程序文件已更新"))
@@ -204,6 +227,7 @@ fn daemon_ignores_unreadable_binary_then_hands_off_when_replaced() {
         fs::read_to_string(a.data_dir().join("multi/daemon.log"))
             .is_ok_and(|log| log.contains("程序文件已更新"))
             && a.daemon_pid() == Some(pid)
+            && running_target(a, &bin_path)
     });
     a.stop_sync();
     let out = daemon.wait_output("daemon stops when paused", WAIT_LIMIT);
@@ -247,6 +271,11 @@ fn status_reports_outdated_daemon_version_and_handles_missing_state() {
 
     // 模拟 state.json 里记着旧版常驻版本：status JSON 与文字输出都要明说。
     let mut raw: Value = serde_json::from_str(&fs::read_to_string(&st_path).unwrap()).unwrap();
+    let original = raw.clone();
+    raw["daemon_exe"]["stamp"]["len"] = json!(0);
+    fs::write(&st_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert_eq!(a.status_json()["daemon_outdated"], true);
+    raw = original;
     raw["daemon_version"] = json!("aigit-multi 0.0.1 (00000000)");
     fs::write(&st_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
 

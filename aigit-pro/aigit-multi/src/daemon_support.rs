@@ -202,6 +202,10 @@ fn read_log_tail(path: &Path) -> String {
         .to_string()
 }
 
+/// 一次启动只读一次程序。补写状态时也要用启动时的身份。
+pub(crate) static DAEMON_EXE: std::sync::LazyLock<Option<aigit_plugin_kit::platform::ExeWatch>> =
+    std::sync::LazyLock::new(aigit_plugin_kit::platform::ExeWatch::for_current_exe);
+
 /// 写入常驻程序版本号与 PID（启动拿锁后写入，或正常退出时尽力清空）。
 /// 清空时仅在 `state.json` 仍存在且立即拿到 `round.lock` 时更新，避免阻塞退出或复活已卸载目录。
 pub(crate) fn set_daemon_meta(repo: &Repo, version: Option<&str>, pid: Option<u32>) {
@@ -222,9 +226,10 @@ pub(crate) fn set_daemon_meta(repo: &Repo, version: Option<&str>, pid: Option<u3
                 && let Ok(Some(mut st)) = State::read(&repo.state_path())
             {
                 let v_cleared = st.daemon_version.take().is_some();
+                let exe_cleared = st.daemon_exe.take().is_some();
                 let p_cleared = st.daemon_pid.take().is_some();
                 let c_cleared = st.clear_config_error();
-                if v_cleared || p_cleared || c_cleared {
+                if exe_cleared || v_cleared || p_cleared || c_cleared {
                     let _ = st.write(&repo.state_path());
                 }
             }
@@ -251,6 +256,11 @@ pub(crate) fn ensure_daemon_meta_unlocked(
     let mut dirty = false;
     if st.daemon_version.as_deref() != Some(version) {
         st.daemon_version = Some(version.to_string());
+        dirty = true;
+    }
+    let exe = DAEMON_EXE.as_ref().map(|watch| watch.fingerprint());
+    if st.daemon_exe != exe {
+        st.daemon_exe = exe;
         dirty = true;
     }
     if st.daemon_pid != pid {
@@ -305,6 +315,7 @@ pub(crate) fn record_daemon_error(repo: &Repo, cfg: &Config, code: &str, msg: &s
             Err(_) => return,
         };
         st.daemon_version = Some(version.to_string());
+        st.daemon_exe = DAEMON_EXE.as_ref().map(|watch| watch.fingerprint());
         st.daemon_pid = Some(std::process::id());
         st.record_error(remote, now(), 0, code, msg.to_string());
         // 尽力写入状态文件，写盘失败不影响常驻主循环继续运行。

@@ -22,7 +22,9 @@ mod wsl;
 pub use dirfs::{
     DirFd, DirStat, EntryType, PinnedNode, is_symlink_or_not_dir_error, supports_pinned_dir_ops,
 };
-pub use exe::{ExeStatus, ExeWatch, PLUGIN_LAUNCHER_ENV, invoked_exe, plugin_launcher};
+pub use exe::{
+    ExeFingerprint, ExeStatus, ExeWatch, PLUGIN_LAUNCHER_ENV, invoked_exe, plugin_launcher,
+};
 pub use procs::{
     ProcessInfo, ProcessIssue, ProcessTable, complete_process_table, is_wsl, list_processes,
     probe_process_table, read_process_table, read_process_table_for_uid, supports_process_table,

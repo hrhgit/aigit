@@ -1,16 +1,16 @@
-//! 本机已接入仓库追踪（`~/.local/aigit/repos.json`）、跨仓库登记对齐与常驻插件热重启。
+//! 本机已接入仓库追踪（`~/.local/aigit/repos.json`）、跨仓库登记对齐与常驻插件交接。
 
 use super::store::{PkgStore, default_root, save_json_atomic};
 use aigit_core::Git;
 use aigit_core::error::{Error, Result};
 use aigit_core::platform;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 const REPOS_FILE: &str = "repos.json";
 
@@ -35,6 +35,7 @@ pub struct RepoPluginSync {
     pub registration_updated: bool,
     pub aligned: bool,
     pub restarted: bool,
+    pub handoff_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,6 +52,8 @@ pub struct RepoSyncEntry {
 pub struct RepoSyncReport {
     pub synced: Vec<RepoSyncEntry>,
     pub pruned: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// 在 `aigit init` / `aigit plugin add` 成功时尽力把仓库公共目录记进默认底座的 `repos.json`。
@@ -86,211 +89,6 @@ pub fn list_repos(root: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// 升级/回退后同步全部已记录仓库：
-/// 1. 自动清理已删除或非 aigit 仓库路径，不阻塞其他仓库；
-/// 2. 对仓库中已启用的受影响插件，把 `aigit.<id>.registered` 对齐到底座唯一稳定入口；
-/// 3. 对支持无参 `install --json` 的已启用插件幂等重跑对齐，自动补齐新版新增钩子与配置；
-/// 4. 对运行中的 `daemon: true` 插件，平滑停旧启新完成热切换。
-pub fn sync_all_repos(
-    store: &PkgStore,
-    changed_ids: &[String],
-    daemon_ids: &BTreeSet<String>,
-    dry_run: bool,
-) -> Result<RepoSyncReport> {
-    let root = store.root();
-    let plugin_ids: Vec<&String> = changed_ids
-        .iter()
-        .filter(|id| id.as_str() != "core")
-        .collect();
-    if plugin_ids.is_empty() {
-        return Ok(RepoSyncReport::default());
-    }
-
-    let data = load_repos(root)?;
-    if data.repos.is_empty() {
-        return Ok(RepoSyncReport::default());
-    }
-
-    let mut pruned = Vec::new();
-    let mut synced = Vec::new();
-
-    for raw in &data.repos {
-        let common = PathBuf::from(raw);
-        if !is_valid_aigit_common(&common) {
-            pruned.push(raw.clone());
-            continue;
-        }
-        let repo_dir = repo_workdir_from_common(&common);
-        let mut repo_plugins = Vec::new();
-        for id in &plugin_ids {
-            let is_daemon = daemon_ids.contains(id.as_str());
-            if let Some(entry) = sync_one_repo_plugin(store, &repo_dir, id, is_daemon, dry_run) {
-                repo_plugins.push(entry);
-            }
-        }
-        if !repo_plugins.is_empty() {
-            synced.push(RepoSyncEntry {
-                repo: repo_dir.to_string_lossy().into_owned(),
-                plugins: repo_plugins,
-            });
-        }
-    }
-
-    if !dry_run && !pruned.is_empty() {
-        let _lock = platform::LockGuard::take(&root.join(".repos.lock"))?;
-        let mut data = load_repos(root)?;
-        data.repos
-            .retain(|path| !pruned.contains(path) || is_valid_aigit_common(Path::new(path)));
-        save_json_atomic(&root.join(REPOS_FILE), &data)?;
-    }
-
-    Ok(RepoSyncReport { synced, pruned })
-}
-
-fn sync_one_repo_plugin(
-    store: &PkgStore,
-    repo_dir: &Path,
-    id: &str,
-    is_daemon: bool,
-    dry_run: bool,
-) -> Option<RepoPluginSync> {
-    let bin = store.stable_bin(&format!("aigit-{id}"));
-    if !bin.is_file() {
-        return None;
-    }
-    let git = Git::around(repo_dir);
-    let has_override = git
-        .config(&format!("aigit.{id}.program"))
-        .ok()
-        .flatten()
-        .is_some_and(|v| !v.trim().is_empty());
-    if has_override {
-        return None;
-    }
-    let has_registered = git
-        .config_local_all(&format!("aigit.{id}.registered"))
-        .ok()
-        .is_some_and(|v| !v.is_empty());
-    let has_point = ["aigit.onEvent", "aigit.preLand", "aigit.status"]
-        .iter()
-        .any(|key| {
-            git.config_local_all(key)
-                .ok()
-                .is_some_and(|vals| vals.iter().any(|v| v == id))
-        });
-    let daemon_status = if is_daemon {
-        run_plugin_json(store, &bin, repo_dir, &["status", "--json"])
-    } else {
-        None
-    };
-    let daemon_running = daemon_status
-        .as_ref()
-        .is_some_and(|v| v["running"].as_bool() == Some(true));
-    let daemon_installed = daemon_status
-        .as_ref()
-        .is_some_and(|v| v["installed"].as_bool() == Some(true));
-
-    if !has_registered && !has_point && !daemon_running && !daemon_installed {
-        return None;
-    }
-
-    let mut result = RepoPluginSync {
-        id: id.to_string(),
-        registration_updated: false,
-        aligned: false,
-        restarted: false,
-        pid: None,
-        warning: None,
-    };
-
-    if dry_run {
-        result.aligned = has_registered || has_point || daemon_installed;
-        result.restarted = daemon_running;
-        return Some(result);
-    }
-
-    // 1. 若用户未通过 `aigit.<id>.program` 显式钉死路径，则把 `registered` 对齐到底座稳定入口。
-    if has_registered || has_point {
-        let reg_key = format!("aigit.{id}.registered");
-        let cur = git
-            .config_local_all(&reg_key)
-            .ok()
-            .and_then(|v| v.into_iter().last());
-        let target_str = bin.to_string_lossy().into_owned();
-        if cur.as_deref() != Some(target_str.as_str())
-            && git.config_local_set(&reg_key, &target_str).is_ok()
-        {
-            result.registration_updated = true;
-        }
-    }
-
-    // 2. 幂等重跑 `<bin> install --json` 以补齐新版新增配置/钩子点；
-    //    若该插件的 install 需要额外必选参数（clap 退出码 2 或 error=="usage"），温和跳过。
-    match run_plugin_raw(store, &bin, repo_dir, &["install", "--json"]) {
-        Ok(out) if out.status.success() => {
-            result.aligned = true;
-        }
-        Ok(out) => {
-            let parsed: Option<Value> = serde_json::from_slice(&out.stdout).ok();
-            let is_usage = out.status.code() == Some(2)
-                || parsed
-                    .as_ref()
-                    .and_then(|v| v["error"].as_str())
-                    .is_some_and(|code| code == "usage");
-            if !is_usage {
-                let msg = parsed
-                    .as_ref()
-                    .and_then(|v| v["message"].as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_string());
-                result.warning = Some(format!("登记对齐失败：{msg}"));
-            }
-        }
-        Err(e) => {
-            result.warning = Some(format!("无法运行登记对齐：{e}"));
-        }
-    }
-
-    // 3. 若常驻服务正在跑，执行平滑停旧启新。
-    if daemon_running {
-        match restart_daemon(store, &bin, repo_dir) {
-            Ok(pid) => {
-                result.restarted = true;
-                result.pid = pid;
-            }
-            Err(msg) => {
-                result.warning = Some(match result.warning.take() {
-                    Some(prev) => format!("{prev}；热重启失败：{msg}"),
-                    None => format!("热重启失败：{msg}"),
-                });
-            }
-        }
-    }
-
-    Some(result)
-}
-
-fn restart_daemon(
-    store: &PkgStore,
-    bin: &Path,
-    repo_dir: &Path,
-) -> std::result::Result<Option<u64>, String> {
-    let stop = run_plugin_raw(store, bin, repo_dir, &["stop", "--json"])
-        .map_err(|e| format!("停止旧进程失败：{e}"))?;
-    if !stop.status.success() {
-        return Err(extract_error(&stop));
-    }
-    let start = run_plugin_raw(store, bin, repo_dir, &["start", "--json"])
-        .map_err(|e| format!("启动新进程失败：{e}"))?;
-    if !start.status.success() {
-        return Err(extract_error(&start));
-    }
-    let pid = serde_json::from_slice::<Value>(&start.stdout)
-        .ok()
-        .and_then(|v| v["pid"].as_u64());
-    Ok(pid)
-}
-
 fn extract_error(out: &std::process::Output) -> String {
     serde_json::from_slice::<Value>(&out.stdout)
         .ok()
@@ -306,20 +104,7 @@ fn extract_error(out: &std::process::Output) -> String {
         })
 }
 
-fn run_plugin_json(store: &PkgStore, bin: &Path, repo_dir: &Path, args: &[&str]) -> Option<Value> {
-    let out = run_plugin_raw(store, bin, repo_dir, args).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
-}
-
-fn run_plugin_raw(
-    store: &PkgStore,
-    bin: &Path,
-    repo_dir: &Path,
-    args: &[&str],
-) -> io::Result<std::process::Output> {
+fn plugin_command(store: &PkgStore, bin: &Path, repo_dir: &Path, args: &[&str]) -> Command {
     let aigit_bin = store.stable_bin("aigit");
     let aigit_exe = if aigit_bin.is_file() {
         aigit_bin
@@ -346,7 +131,7 @@ fn run_plugin_raw(
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_PREFIX")
         .env_remove("AIGIT_DIR");
-    cmd.output()
+    cmd
 }
 
 fn is_valid_aigit_common(common: &Path) -> bool {
@@ -378,7 +163,7 @@ fn load_repos(root: &Path) -> Result<ReposFile> {
             }
             Ok(data)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReposFile::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReposFile::default()),
         Err(e) => Err(e.into()),
     }
 }
@@ -395,4 +180,386 @@ fn same_path_str(a: &str, b: &str) -> bool {
     } else {
         a == b
     }
+}
+
+mod handoff;
+
+fn daemon_status(store: &PkgStore, repo: &Path, id: &str) -> Result<Value> {
+    let exe = store.executable(id, None)?;
+    let output = plugin_command(store, &exe, repo, &["status", "--json"]).output()?;
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    if !output.status.success() || status["ok"] == false || !status["running"].is_boolean() {
+        return Err(Error::new(
+            "daemon_status",
+            format!(
+                "{} 无法核对 {id}：{}",
+                repo.display(),
+                extract_error(&output)
+            ),
+        ));
+    }
+    Ok(status)
+}
+
+#[derive(Serialize)]
+struct Usage {
+    id: String,
+    repo: PathBuf,
+    common: PathBuf,
+    registered: bool,
+    running: bool,
+}
+
+// 整包可能包含几十个插件。每座仓库只读一次本地登记，避免按插件逐点派生 git。
+struct Registrations {
+    git: Git,
+    points: BTreeSet<String>,
+    keys: BTreeSet<String>,
+}
+
+impl Registrations {
+    fn read(common: &Path) -> Result<Self> {
+        let git = Git::new(common);
+        let config = git.run(&["config", "--local", "--null", "--list"])?;
+        let mut points = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for record in config.split_terminator('\0') {
+            let Some((key, value)) = record.split_once('\n') else {
+                continue;
+            };
+            if matches!(key, "aigit.onevent" | "aigit.preland" | "aigit.status") {
+                points.insert(value.to_owned());
+            } else if key.starts_with("aigit.") && !value.is_empty() {
+                keys.insert(key.to_owned());
+            }
+        }
+        Ok(Self { git, points, keys })
+    }
+
+    fn usage(
+        &self,
+        store: &PkgStore,
+        common: &Path,
+        repo: &Path,
+        id: &str,
+        daemon: bool,
+        pending: bool,
+    ) -> Result<Option<Usage>> {
+        let registered =
+            self.keys.contains(&format!("aigit.{id}.registered")) || self.points.contains(id);
+        let tick = self.keys.contains(&format!("aigit.daemon.{id}"));
+        if !registered && !tick && !daemon {
+            return Ok(None);
+        }
+        if self
+            .git
+            .config(&format!("aigit.{id}.program"))?
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        let mut running = false;
+        let mut installed = false;
+        if daemon {
+            // 从激活版本直接问，即使稳定入口丢失也能在修复前取到状态。
+            let status = daemon_status(store, repo, id)?;
+            running = status["running"] == true || (pending && status["paused"] != true);
+            installed = status["installed"] == true;
+        }
+        Ok((registered || tick || running || installed).then(|| Usage {
+            id: id.into(),
+            repo: repo.to_owned(),
+            common: common.to_owned(),
+            registered,
+            running,
+        }))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RepoPlan {
+    users: Vec<Usage>,
+    pruned: Vec<String>,
+    pending: BTreeSet<(PathBuf, String)>,
+}
+
+const PENDING: &str = "handoff.json";
+
+impl RepoPlan {
+    pub fn load(store: &PkgStore) -> Result<Self> {
+        let mut plan = Self::default();
+        let file = store.root().join(PENDING);
+        if file.try_exists()? {
+            plan.pending = super::store::read_json(&file)?;
+        }
+        Ok(plan)
+    }
+
+    pub fn forget(&mut self, ids: &[String]) {
+        self.pending.retain(|(_, id)| !ids.contains(id));
+    }
+
+    pub fn prepare(store: &PkgStore, ids: &[String], daemons: &BTreeSet<String>) -> Result<Self> {
+        let mut plan = Self::load(store)?;
+        for raw in load_repos(store.root())?.repos {
+            let common = PathBuf::from(&raw);
+            if !is_valid_aigit_common(&common) {
+                plan.pruned.push(raw);
+                plan.pending.retain(|(dir, _)| *dir != common);
+                continue;
+            }
+            let repo = repo_workdir_from_common(&common);
+            let registered = Registrations::read(&common)?;
+            for id in ids
+                .iter()
+                .filter(|id| !matches!(id.as_str(), "core" | "daemon"))
+            {
+                let daemon = daemons.contains(id);
+                let key = (common.clone(), id.clone());
+                let pending = plan.pending.remove(&key);
+                if let Some(user) = registered.usage(store, &common, &repo, id, daemon, pending)? {
+                    if user.running {
+                        plan.pending.insert(key);
+                    }
+                    plan.users.push(user);
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    // 运行清单和入口一起提交，切换失败时不能留下会误叫醒服务的记录。
+    pub fn remember(
+        &self,
+        store: &PkgStore,
+        tx: &mut super::transaction::Transaction<'_>,
+    ) -> Result<()> {
+        let path = store.root().join(PENDING);
+        if !self.pending.is_empty() {
+            tx.write_json(&path, &self.pending)?;
+        } else if path.try_exists()? {
+            tx.remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn align(mut self, store: &PkgStore, dry_run: bool) -> RepoSyncReport {
+        let mut report = RepoSyncReport {
+            pruned: std::mem::take(&mut self.pruned),
+            ..Default::default()
+        };
+        let mut checks = Vec::new();
+        for user in &self.users {
+            let repo = user.repo.to_string_lossy();
+            if report.synced.last().is_none_or(|entry| entry.repo != repo) {
+                report.synced.push(RepoSyncEntry {
+                    repo: repo.into_owned(),
+                    plugins: vec![],
+                });
+            }
+            let index = report.synced.len() - 1;
+            let plugins = &mut report.synced[index].plugins;
+            if user.running && !dry_run {
+                checks.push((index, plugins.len(), user));
+            }
+            plugins.push(user.align(store, dry_run));
+        }
+        if !dry_run {
+            let deadline = Instant::now() + handoff::BUDGET;
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = checks
+                    .into_iter()
+                    .map(|(i, j, user)| {
+                        let job = scope.spawn(move || handoff::check(store, user, deadline));
+                        (i, j, user, job)
+                    })
+                    .collect();
+                for (i, j, user, job) in jobs {
+                    let result = &mut report.synced[i].plugins[j];
+                    match job.join().expect("handoff worker") {
+                        Ok(state) => {
+                            result.pid = state.pid;
+                            result.handoff_pending = state.outdated;
+                            result.restarted = !state.outdated;
+                            self.pending.remove(&(user.common.clone(), user.id.clone()));
+                        }
+                        Err(message) => {
+                            result.warning = Some(match result.warning.take() {
+                                Some(previous) => format!("{previous}，{message}"),
+                                None => message,
+                            });
+                        }
+                    }
+                }
+            });
+            if let Err(e) = self.finish(store, &report.pruned) {
+                report.error = Some(e.to_string());
+            }
+        }
+        report
+    }
+
+    fn finish(&self, store: &PkgStore, pruned: &[String]) -> Result<()> {
+        let file = store.root().join(PENDING);
+        if self.pending.is_empty() {
+            platform::remove_entrypoint(&file)?;
+        } else {
+            save_json_atomic(&file, &self.pending)?;
+        }
+        if !pruned.is_empty() {
+            let _lock = platform::LockGuard::take(&store.root().join(".repos.lock"))?;
+            let mut data = load_repos(store.root())?;
+            data.repos
+                .retain(|path| !pruned.contains(path) || is_valid_aigit_common(Path::new(path)));
+            save_json_atomic(&store.root().join(REPOS_FILE), &data)?;
+        }
+        Ok(())
+    }
+}
+
+impl Usage {
+    fn align(&self, store: &PkgStore, dry_run: bool) -> RepoPluginSync {
+        let mut result = RepoPluginSync {
+            id: self.id.clone(),
+            registration_updated: false,
+            aligned: false,
+            restarted: false,
+            handoff_pending: false,
+            pid: None,
+            warning: None,
+        };
+        if dry_run {
+            result.aligned = true;
+        } else if let Err(e) = self.register(store, &mut result) {
+            result.warning = Some(format!("登记对齐失败：{e}"));
+        }
+        result
+    }
+
+    fn register(&self, store: &PkgStore, result: &mut RepoPluginSync) -> Result<()> {
+        let bin = store.stable_bin(&format!("aigit-{}", self.id));
+        let git = Git::new(&self.common);
+        let key = format!("aigit.{}.registered", self.id);
+        let path = bin.to_string_lossy();
+        if self.registered
+            && git.config_local_all(&key)?.last().map(String::as_str) != Some(path.as_ref())
+        {
+            git.config_local_set(&key, &path)?;
+            result.registration_updated = true;
+        }
+        let out = plugin_command(store, &bin, &self.repo, &["install", "--json"]).output()?;
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        // 有必填参数的 install 不能替用户填，例如 multi 的远端。
+        if parsed["error"] == "usage" || (out.status.code() == Some(2) && parsed.is_null()) {
+            return Ok(());
+        }
+        if !out.status.success() || parsed["ok"] == false {
+            return Err(Error::new("install", extract_error(&out)));
+        }
+        if self.registered
+            && git.config_local_all(&key)?.last().map(String::as_str) != Some(path.as_ref())
+        {
+            return Err(Error::new(
+                "registration",
+                format!("{key} 未指向 {}", bin.display()),
+            ));
+        }
+        result.aligned = true;
+        Ok(())
+    }
+}
+
+pub(super) fn uninstall(
+    store: &PkgStore,
+    ids: &[String],
+    explicit: bool,
+    dry_run: bool,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let installed = store.list()?;
+    let mut users = Vec::new();
+    let repos = list_repos(store.root())?;
+    for id in ids.iter().filter(|id| *id != "core") {
+        let daemon = installed.iter().any(|unit| unit.id == *id && unit.daemon);
+        if id == "daemon" {
+            // 全机服务单独列出受管仓库，不能对每个已知仓库运行 install。
+            let exe = store.executable(id, None)?;
+            let out = plugin_command(store, &exe, store.root(), &["status", "--json"]).output()?;
+            let status: Value = serde_json::from_slice(&out.stdout)?;
+            let rows = status["repos"]
+                .as_array()
+                .filter(|_| out.status.success() && status["ok"] == true)
+                .ok_or_else(|| Error::new("daemon_status", extract_error(&out)))?;
+            for row in rows {
+                let common: PathBuf = serde_json::from_value(row["dir"].clone())?;
+                users.push(Usage {
+                    id: id.clone(),
+                    repo: repo_workdir_from_common(&common),
+                    common,
+                    registered: false,
+                    running: false,
+                });
+            }
+            continue;
+        }
+        for common in repos.iter().filter(|p| is_valid_aigit_common(p)) {
+            let repo = repo_workdir_from_common(common);
+            if let Some(user) =
+                Registrations::read(common)?.usage(store, common, &repo, id, daemon, false)?
+            {
+                users.push(user);
+            }
+        }
+    }
+    if !users.is_empty() && !explicit {
+        let names = users
+            .iter()
+            .map(|u| format!("{}（{}）", u.repo.display(), u.id))
+            .collect::<Vec<_>>();
+        let message = format!(
+            "仍有仓库在用：{}。加 --uninstall-repos 会逐仓库执行插件自己的卸载，可能清理远端引用",
+            names.join("、")
+        );
+        return Err(Error::new("plugin_in_use", message).with(json!({"repos": users})));
+    }
+    if dry_run {
+        return Ok(());
+    }
+    for user in users {
+        let exe = store.executable(&user.id, None)?;
+        let out = plugin_command(store, &exe, &user.repo, &["uninstall", "--json"]).output()?;
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if !out.status.success() || parsed["ok"] == false {
+            return Err(Error::new(
+                "uninstall",
+                format!(
+                    "{} 卸载 {} 失败：{}",
+                    user.repo.display(),
+                    user.id,
+                    extract_error(&out)
+                ),
+            ));
+        }
+        if installed.iter().any(|u| u.id == user.id && u.daemon)
+            && daemon_status(store, &user.repo, &user.id)?["running"] == true
+        {
+            return Err(Error::new(
+                "uninstall",
+                format!(
+                    "{} 的 {} 卸载后仍在运行，已保留程序",
+                    user.repo.display(),
+                    user.id
+                ),
+            ));
+        }
+        crate::plugin::remove(&user.common, &user.id, Default::default())?;
+        let git = Git::new(&user.common);
+        let key = format!("aigit.daemon.{}", user.id);
+        if !git.config_local_all(&key)?.is_empty() {
+            git.config_local_unset_all(&key, None)?;
+        }
+    }
+    Ok(())
 }

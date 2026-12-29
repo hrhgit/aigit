@@ -384,7 +384,7 @@ pub fn status(git: &Git) -> Result<Value> {
     let paths = Paths::new(git);
     let mut out = json!({
         "ok": true, "installed": reg.complete, "registration": reg.to_json(),
-        "running": false, "starting": false,
+        "running": false, "starting": false, "daemon_outdated": false, "daemon_verified": false,
         "url": null, "pid": null, "started": null, "seq": null, "clients": null,
         "alarms": [], "held": [],
     });
@@ -414,6 +414,12 @@ pub fn status(git: &Git) -> Result<Value> {
         return Ok(out);
     }
     let info = info.unwrap_or(Value::Null);
+    if let Ok(exe) = serde_json::from_value::<platform::ExeFingerprint>(info["daemon_exe"].clone())
+    {
+        let status = exe.check_current();
+        out["daemon_verified"] = json!(status != platform::ExeStatus::Unreadable);
+        out["daemon_outdated"] = json!(status == platform::ExeStatus::Changed);
+    }
     for k in ["url", "pid", "started"] {
         out[k] = info[k].clone();
     }
@@ -468,7 +474,7 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     let mut run_lock = RunLockWatch::from_env();
     let watch = platform::ExeWatch::for_current_exe();
     let mut next_check = Instant::now();
-    let booted = boot_server(git, cwd, nonce, started, paths);
+    let booted = boot_server(git, cwd, nonce, started, paths, watch.as_ref());
     let (listener, addr, hub, cache, token) = match booted {
         Ok(parts) => parts,
         Err(e) => {
@@ -554,7 +560,14 @@ type Booted = (
     String,
 );
 
-fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) -> Result<Booted> {
+fn boot_server(
+    git: &Git,
+    cwd: &Path,
+    nonce: &str,
+    started: i64,
+    paths: &Paths,
+    watch: Option<&platform::ExeWatch>,
+) -> Result<Booted> {
     let stable_cwd = workdir(git, cwd);
     aigit_plugin_kit::aigit::require_plugins(
         git,
@@ -584,6 +597,7 @@ fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) 
         "state": "ready", "nonce": nonce, "pid": std::process::id(), "addr": addr.to_string(),
         "url": format!("http://{addr}/"), "token": token, "started": started,
         "cwd": stable_cwd.to_string_lossy(),
+        "daemon_exe": watch.map(platform::ExeWatch::fingerprint),
     });
     Paths::write_json(&paths.info, &info)?;
     Ok((listener, addr, hub, cache, token))

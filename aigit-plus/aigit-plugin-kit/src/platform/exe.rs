@@ -87,8 +87,43 @@ fn resolve_arg0(arg0: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct ExeWatch {
     path: PathBuf,
+    fingerprint: ExeFingerprint,
+}
+
+/// 常驻进程启动时记录的程序身份。status 用自己的程序路径比对，避免跟着旧目录查旧程序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExeFingerprint {
     stamp: FileStamp,
     digest: u64,
+}
+
+impl ExeFingerprint {
+    pub fn check_current(&self) -> ExeStatus {
+        match invoked_exe() {
+            Ok(path) => self.check_path(&path),
+            Err(_) => ExeStatus::Unreadable,
+        }
+    }
+
+    fn check_path(&self, path: &Path) -> ExeStatus {
+        let Some(cur_stamp) = file_stamp(path) else {
+            return ExeStatus::Unreadable;
+        };
+        if cur_stamp == self.stamp {
+            return ExeStatus::Same;
+        }
+        if cur_stamp.len != self.stamp.len {
+            return ExeStatus::Changed;
+        }
+        let Ok(cur_digest) = file_fnv1a64(path) else {
+            return ExeStatus::Unreadable;
+        };
+        if cur_digest != self.digest {
+            ExeStatus::Changed
+        } else {
+            ExeStatus::Same
+        }
+    }
 }
 
 impl ExeWatch {
@@ -104,8 +139,7 @@ impl ExeWatch {
         let digest = file_fnv1a64(&path).ok()?;
         Some(Self {
             path,
-            stamp,
-            digest,
+            fingerprint: ExeFingerprint { stamp, digest },
         })
     }
 
@@ -121,20 +155,11 @@ impl ExeWatch {
     /// - 元数据有变时读取文件计算 FNV-1a-64 摘要：长度或摘要不同返回 [`ExeStatus::Changed`]，
     ///   内容仍完全一致（如仅改了 mtime）返回 [`ExeStatus::Same`]。
     pub fn check(&self) -> ExeStatus {
-        let Some(cur_stamp) = file_stamp(&self.path) else {
-            return ExeStatus::Unreadable;
-        };
-        if cur_stamp == self.stamp {
-            return ExeStatus::Same;
-        }
-        let Ok(cur_digest) = file_fnv1a64(&self.path) else {
-            return ExeStatus::Unreadable;
-        };
-        if cur_stamp.len != self.stamp.len || cur_digest != self.digest {
-            ExeStatus::Changed
-        } else {
-            ExeStatus::Same
-        }
+        self.fingerprint.check_path(&self.path)
+    }
+
+    pub fn fingerprint(&self) -> ExeFingerprint {
+        self.fingerprint
     }
 
     /// 程序文件是否明确已换成另一份（`Unreadable` 与 `Same` 均返回 `false`）。

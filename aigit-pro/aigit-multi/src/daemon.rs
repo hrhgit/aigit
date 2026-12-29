@@ -21,7 +21,7 @@ use crate::state::State;
 use crate::{CenterConn, Error, Repo, Result, acquire_round_lock, err};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::ConfigWatch;
-use aigit_plugin_kit::platform::{self, ExeWatch};
+use aigit_plugin_kit::platform::ExeWatch;
 use aigit_plugin_kit::run_lock::RunLockWatch;
 use std::time::{Duration, Instant};
 
@@ -222,8 +222,8 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         }
     };
     let version = crate::current_version();
+    let exe_watch = crate::daemon_support::DAEMON_EXE.clone();
     set_daemon_meta(repo, Some(&version), Some(std::process::id()));
-    let exe_watch = platform::ExeWatch::for_current_exe();
 
     let (skip_initial_round, installed_cursor) =
         check_after_install_skip(repo, &cfg, after_install);

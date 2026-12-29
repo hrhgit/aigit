@@ -340,11 +340,13 @@ try {
     if ($Force -or $ExplicitVersion) { $applyArgs += "--force" }
     if ($NoInstallSkill) { $applyArgs += "--no-skills" }
     & $bootstrap @applyArgs
-    if ($LASTEXITCODE -ne 0) {
+    $applyCode = $LASTEXITCODE
+    if ($applyCode -notin 0, 3) {
         Fail-Step "应用发行包" "aigit plugins apply 执行失败（退出码 $LASTEXITCODE）" "查看上方错误并核对安装包完整性"
     }
 
     Ensure-UserPath $InstallDir
+    if ($applyCode -eq 3) { exit 3 }
     Write-Host "下一步：在目标仓库目录里运行 aigit setup。"
 } finally {
     if ($tmpWork -and (Test-Path -LiteralPath $tmpWork)) { Remove-Item -LiteralPath $tmpWork -Recurse -Force -ErrorAction SilentlyContinue }

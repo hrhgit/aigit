@@ -6,7 +6,7 @@ use super::store::{ApplyReport, CheckReport, RemoveReport, RollbackReport};
 pub(crate) fn render_apply(apply: &ApplyReport, repos: &RepoSyncReport) -> String {
     let prefix = if apply.dry_run { "[预演] " } else { "" };
     let mut lines = Vec::new();
-    if apply.applied.is_empty() {
+    if apply.applied.is_empty() && !apply.changed {
         lines.push(format!("{prefix}已是最新，无需安装或升级"));
     } else {
         for u in &apply.applied {
@@ -37,6 +37,11 @@ pub(crate) fn render_apply(apply: &ApplyReport, repos: &RepoSyncReport) -> Strin
             ));
         }
     }
+    render_repos(&mut lines, prefix, repos);
+    lines.join("\n")
+}
+
+fn render_repos(lines: &mut Vec<String>, prefix: &str, repos: &RepoSyncReport) {
     for r in &repos.synced {
         let detail = r
             .plugins
@@ -47,10 +52,12 @@ pub(crate) fn render_apply(apply: &ApplyReport, repos: &RepoSyncReport) -> Strin
                     tags.push("已对齐");
                 }
                 if p.restarted {
-                    tags.push("已热重启");
+                    tags.push("已核实当前程序");
+                } else if p.handoff_pending {
+                    tags.push("交接中");
                 }
                 if let Some(w) = &p.warning {
-                    return format!("{}（警告：{w}）", p.id);
+                    return format!("{}（对齐失败：{w}）", p.id);
                 }
                 if tags.is_empty() {
                     p.id.clone()
@@ -65,7 +72,6 @@ pub(crate) fn render_apply(apply: &ApplyReport, repos: &RepoSyncReport) -> Strin
     for gone in &repos.pruned {
         lines.push(format!("{prefix}已清理失效仓库记录：{gone}"));
     }
-    lines.join("\n")
 }
 
 pub(crate) fn render_remove(report: &RemoveReport) -> String {
@@ -89,21 +95,7 @@ pub(crate) fn render_rollback(report: &RollbackReport, repos: &RepoSyncReport) -
             (None, None) => format!("{prefix}{}：无变化", it.id),
         })
         .collect();
-    for r in &repos.synced {
-        let restarted: Vec<&str> = r
-            .plugins
-            .iter()
-            .filter(|p| p.restarted)
-            .map(|p| p.id.as_str())
-            .collect();
-        if !restarted.is_empty() {
-            lines.push(format!(
-                "{prefix}仓库 {} 已重启：{}",
-                r.repo,
-                restarted.join("、")
-            ));
-        }
-    }
+    render_repos(&mut lines, prefix, repos);
     lines.join("\n")
 }
 

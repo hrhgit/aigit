@@ -137,6 +137,8 @@ pub struct State {
     /// 当前在跑的常驻同步程序的版本串（`aigit-multi --version`）；启动拿锁后写入，退出时清空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_exe: Option<aigit_plugin_kit::platform::ExeFingerprint>,
     /// 当前在跑的常驻同步程序的进程号（Windows 无法读被排他锁住的 `daemon.lock` 时的跨平台回退）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_pid: Option<u32>,

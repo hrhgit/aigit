@@ -202,7 +202,7 @@ fn run_aigit(
     let mut cmd = Command::new(AIGIT);
     cmd.current_dir(cwd)
         .args(args)
-        .env_remove("AIGIT_INSTALL_ROOT")
+        .env("AIGIT_INSTALL_ROOT", home.join(".local/aigit"))
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -229,7 +229,7 @@ fn init_git_repo(home: &Path, dir: &Path) {
     ] {
         let out = Command::new("git")
             .current_dir(dir)
-            .env_remove("AIGIT_INSTALL_ROOT")
+            .env("AIGIT_INSTALL_ROOT", home.join(".local/aigit"))
             .env("HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
@@ -381,7 +381,7 @@ fn bundle_apply_deps_version_constraints_and_remove_cascade() {
     assert!(ok && check_val["ok"] == true, "check failed: {raw}");
     let out = Command::new(AIGIT)
         .current_dir(&work)
-        .env_remove("AIGIT_INSTALL_ROOT")
+        .env("AIGIT_INSTALL_ROOT", home.join(".local/aigit"))
         .env("HOME", &home)
         .env("PATH", "/usr/bin:/bin")
         .args(["web", "--version"])
@@ -594,5 +594,7 @@ fn bundle_apply_deps_version_constraints_and_remove_cascade() {
     assert!(!ok && err_val["error"] == "dependency_cycle", "{err_val}");
 }
 
+#[path = "pkg_base/switch.rs"]
+mod switch;
 #[path = "pkg_base/transactions.rs"]
 mod transactions;

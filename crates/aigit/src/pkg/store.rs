@@ -244,15 +244,17 @@ impl PkgStore {
     }
 
     /// 原子批量安装/升级 `order` 中列出的单元（由调用方先经 `deps::resolve_install` 排好拓扑序）。
-    pub fn apply_units(
+    pub(super) fn apply_units(
         &self,
         staged: &BTreeMap<String, &StagedUnit>,
-        order: &[String],
-        force: bool,
-        dry_run: bool,
-        sync_skills: bool,
+        plan: &super::deps::InstallPlan,
+        repairs: &[super::maintenance::Repair],
+        options: &super::install::Options,
+        repos: Option<&super::repos::RepoPlan>,
     ) -> Result<ApplyReport> {
         // 调用方从读取已装版本到完成切换一直持有安装锁。
+        let order = &plan.order;
+        let force = options.force;
         let mut applied = Vec::new();
 
         // 1. 预检全部单元的现有状态（干跑直接汇报，不碰磁盘）。
@@ -282,78 +284,64 @@ impl PkgStore {
             });
         }
 
-        if dry_run {
-            let mut skill_entries = Vec::new();
-            if sync_skills {
+        let changed = !repairs.is_empty() || applied.iter().any(|u| u.changed);
+        if !options.dry_run {
+            let transaction = super::transaction::Transaction::new(self)?;
+            let tx_items = AppliedUnit::version_changes(&applied);
+            transaction.run(|tx| {
                 for id in order {
-                    if let Some(unit) = staged.get(id) {
-                        skill_entries.extend(skills::sync_unit_skills(id, &unit.dir, true));
+                    self.stage_version_dir(id, staged[id], force, tx)?;
+                }
+                if let Some(plan) = repos {
+                    plan.remember(self, tx)?;
+                }
+                for id in order {
+                    let (old_state, old_bins) = &before_map[id];
+                    let manifest = &staged[id].manifest;
+                    let mut next = old_state.clone();
+                    next.activate(&manifest.version);
+                    tx.switch(id, Some(manifest), old_bins, &next)?;
+                }
+                // 同版重跑也截短之前积下的长历史。目录只能在整笔提交后删。
+                for id in plan.targets.iter().filter(|id| !order.contains(id)) {
+                    let dir = self.unit_dir(id);
+                    let mut state = load_state(&dir)?;
+                    if state.trim_history() {
+                        tx.write_json(&dir.join(CURRENT_FILE), &state)?;
                     }
                 }
-            }
-            let any_changed = applied.iter().any(|u| u.changed);
-            return Ok(ApplyReport {
-                dry_run: true,
-                changed: any_changed,
-                root: self.root.clone(),
-                applied,
-                skills: skill_entries,
-            });
-        }
-
-        let mut transaction = super::transaction::Transaction::new(self)?;
-        let tx_items: Vec<TxItem> = applied
-            .iter()
-            .filter(|a| a.from.as_ref() != Some(&a.to))
-            .map(|a| TxItem {
-                id: a.id.clone(),
-                from: a.from.clone(),
-                to: Some(a.to.clone()),
-            })
-            .collect();
-        transaction.run(|tx| {
-            for id in order {
-                self.stage_version_dir(id, staged[id], force, tx)?;
-            }
-            for id in order {
-                let (old_state, old_bins) = &before_map[id];
-                let manifest = &staged[id].manifest;
-                let mut next = old_state.clone();
-                if next.history.last() != Some(&manifest.version) {
-                    next.history.push(manifest.version.clone());
+                for repair in repairs {
+                    tx.publish(&repair.target, &repair.link)?;
                 }
-                tx.switch(id, Some(manifest), old_bins, &next)?;
-            }
-            if !tx_items.is_empty() {
-                save_json_atomic(
-                    &self.root.join(TX_FILE),
-                    &TxRecord {
-                        schema: 1,
-                        items: tx_items,
-                    },
-                )?;
-            }
-            Ok(())
-        })?;
-
-        // 5. 同步随包全局 AI 技能（安全跳过用户手改项）。
-        let mut skill_entries = Vec::new();
-        if sync_skills {
-            for id in order {
-                let ver_dir = self
-                    .unit_dir(id)
-                    .join(staged[id].manifest.version.to_string());
-                skill_entries.extend(skills::sync_unit_skills(id, &ver_dir, false));
+                if !tx_items.is_empty() {
+                    tx.write_json(
+                        &self.root.join(TX_FILE),
+                        &TxRecord {
+                            schema: 1,
+                            items: tx_items,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        let mut skills = Vec::new();
+        if !options.no_skills {
+            for unit in &applied {
+                let src = if options.dry_run {
+                    &staged[&unit.id].dir
+                } else {
+                    &unit.path
+                };
+                skills.extend(skills::sync_unit_skills(&unit.id, src, options.dry_run));
             }
         }
-
-        let any_changed = applied.iter().any(|u| u.changed);
         Ok(ApplyReport {
-            dry_run: false,
-            changed: any_changed,
+            dry_run: options.dry_run,
+            changed,
             root: self.root.clone(),
             applied,
-            skills: skill_entries,
+            skills,
         })
     }
 
@@ -432,7 +420,10 @@ impl PkgStore {
         fs::create_dir_all(&self.root)?;
         real_dir_exists(&self.root)?;
         real_dir_exists(&self.bin_dir())?;
-        platform::LockGuard::take(&self.root.join(".lock"))
+        let lock = platform::LockGuard::take(&self.root.join(".lock"))?;
+        super::transaction::recover(&self.root)?;
+        self.clear_stages()?;
+        Ok(lock)
     }
 }
 
@@ -462,11 +453,6 @@ pub(super) fn load_state(dir: &Path) -> Result<UnitState> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(UnitState::default()),
         Err(e) => Err(e.into()),
     }
-}
-
-pub(super) fn save_state(dir: &Path, state: &UnitState) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    save_json_atomic(&dir.join(CURRENT_FILE), state)
 }
 
 pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -556,4 +542,18 @@ pub(super) fn inventory(root: &Path) -> Result<Inventory> {
         }
     }
     Ok(files)
+}
+
+impl AppliedUnit {
+    fn version_changes(applied: &[Self]) -> Vec<TxItem> {
+        applied
+            .iter()
+            .filter(|a| a.from.as_ref() != Some(&a.to))
+            .map(|a| TxItem {
+                id: a.id.clone(),
+                from: a.from.clone(),
+                to: Some(a.to.clone()),
+            })
+            .collect()
+    }
 }

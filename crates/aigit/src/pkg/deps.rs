@@ -13,6 +13,13 @@ pub struct UnitSpec {
     pub requires: BTreeMap<String, String>,
 }
 
+#[derive(Debug)]
+pub struct InstallPlan {
+    pub order: Vec<String>,
+    // 已经装好的依赖也要检查入口和仓库登记。
+    pub targets: Vec<String>,
+}
+
 /// 求解本次 `apply` / `install` 最终要安装/升级的单元顺序（被依赖者在前）。
 ///
 /// - `requested`：用户本次请求安装/升级的单元 ID 列表（可含 `"core"`）。
@@ -24,7 +31,7 @@ pub fn resolve_install(
     available: &BTreeMap<String, UnitSpec>,
     installed: &BTreeMap<String, UnitSpec>,
     force: bool,
-) -> Result<Vec<String>> {
+) -> Result<InstallPlan> {
     // 1. 递归扩展传递依赖，确定最终目标版本表 `final_state`。
     let mut final_state: BTreeMap<String, UnitSpec> = installed.clone();
     let mut to_install: BTreeSet<String> = BTreeSet::new();
@@ -119,7 +126,14 @@ pub fn resolve_install(
     }
 
     // 3. 环检测与拓扑排序（被依赖者排前面，先装底层再装上层）。
-    topo_sort(&final_state, &to_install)
+    expanded.extend(to_install.iter().cloned());
+    let targets = topo_sort(&final_state, &expanded)?;
+    let order = targets
+        .iter()
+        .filter(|id| to_install.contains(*id))
+        .cloned()
+        .collect();
+    Ok(InstallPlan { order, targets })
 }
 
 fn select_unit(
@@ -257,51 +271,6 @@ pub fn resolve_remove(
     Ok(order)
 }
 
-/// 校验把某个插件切换（如 `rollback`）到目标版本后，是否会破坏其余已装插件的版本约束。
-pub fn check_switch_compatible(
-    id: &str,
-    next_spec: &UnitSpec,
-    installed: &BTreeMap<String, UnitSpec>,
-) -> Result<()> {
-    for (dep, req) in &next_spec.requires {
-        let Some(actual) = installed.get(dep) else {
-            return err(
-                "missing_dependency",
-                format!(
-                    "目标版本 {id} ({}) 依赖未安装的 {dep} ({req})",
-                    next_spec.version
-                ),
-            );
-        };
-        if !version_matches(&actual.version, req)? {
-            return err(
-                "dependency_conflict",
-                format!(
-                    "目标版本 {id} ({}) 要求 {dep} 满足 {req}，但当前为 {}",
-                    next_spec.version, actual.version
-                ),
-            );
-        }
-    }
-    for (other_id, other) in installed {
-        if other_id == id {
-            continue;
-        }
-        if let Some(req) = other.requires.get(id)
-            && !version_matches(&next_spec.version, req)?
-        {
-            return err(
-                "dependency_conflict",
-                format!(
-                    "已装插件 {other_id} ({}) 要求 {id} 满足 {req}，与目标版本 {} 不兼容",
-                    other.version, next_spec.version
-                ),
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,7 +297,7 @@ mod tests {
         ]);
         let installed = BTreeMap::new();
         let order = resolve_install(&["web".into()], &avail, &installed, false).unwrap();
-        assert_eq!(order, vec!["card", "web"]);
+        assert_eq!(order.order, vec!["card", "web"]);
 
         // 单独把 card 升到不兼容的 0.5.0：被已装 web 拦住。
         let cur = avail.clone();
@@ -344,16 +313,20 @@ mod tests {
         assert!(
             resolve_install(&["card".into()], &rebuild, &installed, false)
                 .unwrap()
+                .order
                 .is_empty()
         );
         let older = BTreeMap::from([unit("card", "0.4.1", &[])]);
         assert!(
             resolve_install(&["card".into()], &older, &installed, false)
                 .unwrap()
+                .order
                 .is_empty()
         );
         assert_eq!(
-            resolve_install(&["card".into()], &older, &installed, true).unwrap(),
+            resolve_install(&["card".into()], &older, &installed, true)
+                .unwrap()
+                .order,
             vec!["card"]
         );
 

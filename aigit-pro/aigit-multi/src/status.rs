@@ -70,7 +70,8 @@ fn collect_uninstalled(
         .remote
         .as_deref()
         .and_then(|r| state.and_then(|s| s.offline_since_for(r)));
-    let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
+    let (version, daemon_version, daemon_outdated, daemon_verified) =
+        daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
         "fact_aliases": true,
@@ -86,6 +87,8 @@ fn collect_uninstalled(
         "version": version,
         "daemon_version": daemon_version,
         "daemon_outdated": daemon_outdated,
+        "daemon_verified": daemon_verified,
+        "pid": state.filter(|_| running).and_then(|s| s.daemon_pid),
         "last_round": last_round.map(last_round_json),
         "current_round": current_round_json(state, round_busy, cfg.remote_timeout, now_secs),
         "offline_since": offline_since,
@@ -217,7 +220,8 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
     .map(alarms::Alarm::to_json)
     .collect();
 
-    let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
+    let (version, daemon_version, daemon_outdated, daemon_verified) =
+        daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
         "fact_aliases": true,
@@ -233,6 +237,8 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "version": version,
         "daemon_version": daemon_version,
         "daemon_outdated": daemon_outdated,
+        "daemon_verified": daemon_verified,
+        "pid": state.filter(|_| running).and_then(|s| s.daemon_pid),
         "last_round": last_round.map(last_round_json),
         "current_round": current_round_json(state, snap.round_busy, cfg.remote_timeout, now_secs),
         "offline_since": state.and_then(|s| s.offline_since_for(remote_name)),
@@ -562,13 +568,23 @@ fn last_round_json(lr: &LastRound) -> Value {
     })
 }
 
-fn daemon_version_fields(running: bool, state: Option<&State>) -> (String, Option<String>, bool) {
+fn daemon_version_fields(
+    running: bool,
+    state: Option<&State>,
+) -> (String, Option<String>, bool, bool) {
+    use aigit_plugin_kit::platform::ExeStatus;
     let current = crate::current_version();
     let daemon = running
         .then(|| state.and_then(|s| s.daemon_version.clone()))
         .flatten();
-    let outdated = daemon.as_deref().is_some_and(|v| v != current);
-    (current, daemon, outdated)
+    let identity = state
+        .filter(|_| running)
+        .and_then(|s| s.daemon_exe)
+        .map(|exe| exe.check_current());
+    let outdated =
+        daemon.as_deref().is_some_and(|v| v != current) || identity == Some(ExeStatus::Changed);
+    let verified = matches!(identity, Some(ExeStatus::Same | ExeStatus::Changed));
+    (current, daemon, outdated, verified)
 }
 
 fn current_round_json(

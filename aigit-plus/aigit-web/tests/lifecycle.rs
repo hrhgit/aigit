@@ -365,6 +365,7 @@ fn install_uninstall_and_status_installed_field() {
     assert_eq!(before["ok"], true, "{before}");
     assert_eq!(before["installed"], false, "{before}");
     assert_eq!(before["running"], false, "{before}");
+    assert_eq!(before["daemon_outdated"], false);
 
     let i1 = lab.web(&["install"]);
     assert_eq!(i1["ok"], true, "{i1}");
@@ -382,7 +383,9 @@ fn install_uninstall_and_status_installed_field() {
 
     // 启动服务后 uninstall：必须先停掉服务，再撤掉 aigit.status 登记。
     let _addr = lab.start();
-    assert_eq!(lab.web(&["status"])["running"], true);
+    let running = lab.web(&["status"]);
+    assert_eq!(running["running"], true);
+    assert_eq!(running["daemon_outdated"], false);
 
     let u1 = lab.web(&["uninstall"]);
     assert_eq!(u1["ok"], true, "{u1}");
