@@ -51,6 +51,8 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
             eprintln!("任务卡 {id}：{error}");
             let flag = if error.is_code("repair_abandoned") {
                 "--dropped"
+            } else if error.is_code("no_result") {
+                "--blocked"
             } else {
                 "--error"
             };
@@ -216,7 +218,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
     let mut why = None;
     let slot = if card["state"] == "active" {
         let slot = slot::hold(files, text(card, "dir"))?;
-        why = if card["result"].is_null() {
+        why = if !has_result(card) {
             Some(match (&card["order"], card["order"]["say"].as_str()) {
                 (Value::Null, _) => "上一轮没做完就断了，可能是电脑重启或程序被关掉".into(),
                 (_, None) => "上一轮停下了，现在继续".into(),
@@ -304,6 +306,11 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
                         return err("repair_unfinished", "复验发现主干仍有原来的失败");
                     }
                     repair::clear(files, &slot.dir)?;
+                    return Ok(());
+                }
+                if !has_result(&current) {
+                    let said = last_said(&current, &log);
+                    return err("no_result", format!("agent 正常退出但没有写结果：{said}"));
                 }
                 return Ok(());
             };
@@ -435,6 +442,18 @@ fn follow_up(id: &str, why: &str) -> String {
     format!(
         "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。做完才运行 `aigit card done {id} --result \"<一句结果>\"`。"
     )
+}
+
+fn has_result(card: &Value) -> bool {
+    card["result"].is_string() && card["result_from"].is_null()
+}
+
+fn last_said(card: &Value, log: &Path) -> String {
+    card["reply"]
+        .as_str()
+        .and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()))
+        .map(|line| line.trim().chars().take(300).collect())
+        .unwrap_or_else(|| last_line(log))
 }
 
 /// 出错的原因一般在最后一行。

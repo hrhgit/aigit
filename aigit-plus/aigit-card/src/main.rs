@@ -127,8 +127,10 @@ enum Action {
         id: String,
         #[arg(long)]
         error: Option<String>,
-        #[arg(long, conflicts_with = "error")]
+        #[arg(long, conflicts_with_all = ["error", "blocked"])]
         dropped: Option<String>,
+        #[arg(long, conflicts_with = "error")]
+        blocked: Option<String>,
         #[arg(long)]
         order_at: Option<i64>,
     },
@@ -195,6 +197,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         {
             facts::load(&root, &mut cards)?;
         }
+        cards.prepare_prerequisites(&git, &start, None)?;
         return status(global, &git, &cards, all_machines);
     }
     if let Action::FollowUp { agent, key, text } = action {
@@ -205,6 +208,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if matches!(action, Action::Tick) {
         let mut cards = Cards::checked(&root, &start)?;
         facts::load(&root, &mut cards)?;
+        cards.prepare_prerequisites(&git, &start, None)?;
         let told = assign::notify(&git, &start, &cards, &[])?;
         if told.iter().any(|v| v["ok"] != true) {
             return err("dispatch", format!("派工失败：{}", json!(told)));
@@ -331,6 +335,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
         let done = matches!(action, Action::Done { .. });
+        if matches!(action, Action::Start { .. }) {
+            cards.prepare_prerequisites(&git, work, Some(&history))?;
+        }
         let index = write(&git, &root, &mut cards, action, agent, work)?;
         if done {
             cards.finish_manual(&root, work)?;
@@ -587,11 +594,19 @@ fn write(
                 Action::End {
                     error,
                     dropped,
+                    blocked,
                     order_at,
                     ..
                 } => {
                     if order_at.is_none_or(|at| at == cards.items[index].ordered_at()) {
-                        assign::end(&mut cards.items[index], error, dropped);
+                        if let Some(reason) = blocked {
+                            let card = &mut cards.items[index];
+                            if card.here() && !card.closed() && !card.paused() {
+                                card.pause(Pause::Blocked, Some(reason));
+                            }
+                        } else {
+                            assign::end(&mut cards.items[index], error, dropped);
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -600,6 +615,7 @@ fn write(
         }
     };
     cards.items[index].save(root)?;
+    cards.invalidate_collected();
     Ok(index)
 }
 

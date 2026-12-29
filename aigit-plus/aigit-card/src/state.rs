@@ -1,9 +1,20 @@
 //! 状态和原因只有这一份。等待条件每次用现有的卡重新核对。
 use crate::card::{Card, Cards, Order};
-use aigit_plugin_kit::{Result, center, fsutil, git, now};
+use crate::history::{History, LandingState, TrunkState};
+use aigit_plugin_kit::{Result, fsutil, git::Git, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prerequisite {
+    Ready,
+    Waiting,
+    Dropped,
+    Replaced,
+    Reverted,
+    Parked,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "reason", rename_all = "lowercase")]
@@ -113,14 +124,30 @@ impl Card {
 }
 
 impl Cards {
-    // 自己做的卡没有派工进程收场。只有确实在等落地时才重读、在写锁内核对。
+    // 自己做的卡没有派工进程收场。只有确实在等落地或等前置卡可结算时才拿写锁核对。
     pub fn checked(root: &Path, work: &Path) -> Result<Self> {
         let mut cards = Self::load(root)?;
-        if cards.items.iter().any(Card::awaiting_landing) {
+        let awaiting = cards.items.iter().any(Card::awaiting_landing);
+        let settle_needed = if awaiting {
+            true
+        } else if cards
+            .items
+            .iter()
+            .any(|c| c.machine.is_none() && c.waiting() && !c.plan.after.is_empty())
+        {
+            let mut probe = Self::load(root)?;
+            crate::facts::load(root, &mut probe)?;
+            probe.needs_settle(root, work)?
+        } else {
+            false
+        };
+        if settle_needed {
             let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+            let mut working = Self::load(root)?;
+            crate::facts::load(root, &mut working)?;
+            working.finish_manual(root, work)?;
+            working.settle(root)?;
             cards = Self::load(root)?;
-            cards.finish_manual(root, work)?;
-            cards.settle(root)?;
         }
         Ok(cards)
     }
@@ -129,32 +156,26 @@ impl Cards {
         if !self.items.iter().any(Card::awaiting_landing) {
             return Ok(());
         }
-        let open = center::changes_open(work, false)?;
+        if !self.collected {
+            let git = Self::git_from_root(root)
+                .map(Ok)
+                .unwrap_or_else(|| Git::discover(work, false))?;
+            let history = History::read(work);
+            history.collect_landings(&git, work, self)?;
+        }
+        let mut finished = false;
         for card in self.items.iter_mut().filter(|c| c.awaiting_landing()) {
-            let pending = open["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|change| change["dir"]["path"] == card.dir && change["latest_landed"] != true);
-            if pending {
+            if !card.pending.is_empty() {
                 continue;
             }
-            let status = git::output(
-                git::command(Path::new(&card.dir)).args(["status", "--porcelain"]),
-                None,
-            );
-            match status
-                .and_then(|out| out.checked(|| format!("核对任务卡 {} 的工作目录", card.id)))
-            {
-                Ok(out) if out.stdout.is_empty() => {
-                    let result = card.result.take();
-                    let lessons = std::mem::take(&mut card.lessons);
-                    card.finish(Close::Done, result, lessons);
-                    card.save(root)?;
-                }
-                Ok(_) => (),
-                Err(error) => self.errors.push(format!("{}：{error}", card.dir)),
-            }
+            let result = card.result.take();
+            let lessons = std::mem::take(&mut card.lessons);
+            card.finish(Close::Done, result, lessons);
+            card.save(root)?;
+            finished = true;
+        }
+        if finished {
+            self.collected = false;
         }
         Ok(())
     }
@@ -163,13 +184,153 @@ impl Cards {
         self.items.iter().find(|c| c.id == id && self.visible(c))
     }
 
+    pub fn prepare_prerequisites(
+        &mut self,
+        git: &Git,
+        work: &Path,
+        history: Option<&History>,
+    ) -> Result<()> {
+        let done_prereqs: Vec<bool> = self
+            .items
+            .iter()
+            .filter(|c| c.waiting() && !c.plan.after.is_empty())
+            .flat_map(|c| c.plan.after.iter())
+            .filter_map(|id| self.prerequisite(id))
+            .filter(|p| p.done())
+            .map(|p| {
+                let w = self.worker(p);
+                w.machine.is_none() && w.plan.on.is_none()
+            })
+            .collect();
+        if done_prereqs.is_empty() {
+            return Ok(());
+        }
+        if !self.collected && done_prereqs.iter().any(|&local| local) {
+            match history {
+                Some(h) => h.collect_landings(git, work, self)?,
+                None => History::read(work).collect_landings(git, work, self)?,
+            }
+        }
+        if self.trunk.is_none() {
+            self.trunk = Some(TrunkState::read(git)?);
+        }
+        Ok(())
+    }
+
+    fn prerequisite_status(
+        &self,
+        id: &str,
+        git: Option<&Git>,
+        trunk: Option<&TrunkState>,
+    ) -> Prerequisite {
+        let Some(prev) = self.prerequisite(id) else {
+            return Prerequisite::Waiting;
+        };
+        match prev.state {
+            State::Closed(Close::Dropped) => return Prerequisite::Dropped,
+            State::Closed(Close::Replaced) => return Prerequisite::Replaced,
+            State::Closed(Close::Done) => {}
+            _ => return Prerequisite::Waiting,
+        }
+        let worker = self.worker(prev);
+        if !worker.pending.is_empty() {
+            if let Some(trunk) = trunk {
+                if worker.landed.iter().any(|c| trunk.is_reverted(c)) {
+                    return Prerequisite::Reverted;
+                }
+                if worker.landed.iter().any(|c| trunk.is_parked(c)) {
+                    return Prerequisite::Parked;
+                }
+            }
+            return Prerequisite::Waiting;
+        }
+        if worker.landed.is_empty() {
+            return Prerequisite::Ready;
+        }
+        let (Some(git), Some(trunk)) = (git, trunk) else {
+            return Prerequisite::Waiting;
+        };
+        if worker.landed.iter().any(|c| trunk.is_parked(c)) {
+            return Prerequisite::Parked;
+        }
+        if worker.live_landings.is_empty() {
+            let mut missing = false;
+            for commit in &worker.landed {
+                match trunk.status(git, commit) {
+                    Ok(LandingState::Reverted) => return Prerequisite::Reverted,
+                    Ok(LandingState::Parked) => return Prerequisite::Parked,
+                    Ok(LandingState::Missing) => missing = true,
+                    Ok(LandingState::Live) | Err(_) => {}
+                }
+            }
+            return if missing {
+                Prerequisite::Waiting
+            } else {
+                Prerequisite::Reverted
+            };
+        }
+        let mut missing = false;
+        for commit in &worker.live_landings {
+            match trunk.status(git, commit) {
+                Ok(LandingState::Reverted) => return Prerequisite::Reverted,
+                Ok(LandingState::Parked) => return Prerequisite::Parked,
+                Ok(LandingState::Missing) => missing = true,
+                Ok(LandingState::Live) => {}
+                Err(_) => return Prerequisite::Waiting,
+            }
+        }
+        if missing {
+            Prerequisite::Waiting
+        } else {
+            Prerequisite::Ready
+        }
+    }
+
+    fn evaluate_prerequisite(&self, id: &str) -> Prerequisite {
+        let Some(prev) = self.prerequisite(id) else {
+            return Prerequisite::Waiting;
+        };
+        if !prev.done() {
+            return self.prerequisite_status(id, None, None);
+        }
+        let worker = self.worker(prev);
+        let needs_local = worker.machine.is_none() && worker.plan.on.is_none();
+        if self.trunk.is_some() && (self.collected || !needs_local) {
+            let git = self.git();
+            return self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref());
+        }
+        let Some(root) = self.root.as_deref() else {
+            return self.prerequisite_status(id, None, self.trunk.as_ref());
+        };
+        let Some(git) = Self::git_from_root(root) else {
+            return Prerequisite::Waiting;
+        };
+        if !self.collected && needs_local {
+            let Ok(mut fresh) = Self::load(root) else {
+                return Prerequisite::Waiting;
+            };
+            if crate::facts::load(root, &mut fresh).is_err()
+                || fresh
+                    .prepare_prerequisites(&git, &git.common_dir, None)
+                    .is_err()
+            {
+                return Prerequisite::Waiting;
+            }
+            return fresh.prerequisite_status(id, Some(&git), fresh.trunk.as_ref());
+        }
+        let Ok(trunk) = TrunkState::read(&git) else {
+            return Prerequisite::Waiting;
+        };
+        self.prerequisite_status(id, Some(&git), Some(&trunk))
+    }
+
     pub fn ready(&self, card: &Card) -> bool {
         card.waiting()
             && card
                 .plan
                 .after
                 .iter()
-                .all(|id| self.prerequisite(id).is_some_and(Card::done))
+                .all(|id| self.evaluate_prerequisite(id) == Prerequisite::Ready)
     }
 
     pub fn observe(&self, card: &Card, row: &mut Value) {
@@ -178,7 +339,7 @@ impl Cards {
                 .plan
                 .after
                 .iter()
-                .filter(|id| !self.prerequisite(id).is_some_and(Card::done))
+                .filter(|id| self.evaluate_prerequisite(id) != Prerequisite::Ready)
                 .collect();
             row["waiting_for"] = json!(after);
         }
@@ -186,31 +347,63 @@ impl Cards {
         crate::relay::observe(self, card, row);
     }
 
+    fn needs_settle(&mut self, root: &Path, work: &Path) -> Result<bool> {
+        if let Some(git) = Self::git_from_root(root) {
+            self.prepare_prerequisites(&git, work, None)?;
+        }
+        let git = Self::git_from_root(root);
+        for card in &self.items {
+            if card.machine.is_some() || !card.waiting() {
+                continue;
+            }
+            let blocked = card.plan.after.iter().any(|id| {
+                block_reason(
+                    id,
+                    self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref()),
+                )
+                .is_some()
+            });
+            if blocked {
+                return Ok(true);
+            }
+            if card.plan.to.is_none()
+                && card.plan.after.iter().all(|id| {
+                    self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref())
+                        == Prerequisite::Ready
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// 在写卡和收卡的写锁内更新。派出去的卡由 start 认领，自己做的卡直接恢复。
     pub fn settle(&mut self, root: &Path) -> Result<()> {
+        if !self.items.iter().any(|c| c.machine.is_none() && c.waiting()) {
+            return Ok(());
+        }
+        let git = Self::git_from_root(root);
+        if let Some(git) = git.as_ref() {
+            self.prepare_prerequisites(git, &git.common_dir, None)?;
+        }
         for i in 0..self.items.len() {
             let card = &self.items[i];
             if card.machine.is_some() || !card.waiting() {
                 continue;
             }
-            let impossible = card
-                .plan
-                .after
-                .iter()
-                .filter_map(|id| self.prerequisite(id))
-                .find(|c| c.closed() && !c.done());
-            if let Some(prev) = impossible {
-                let why = format!(
-                    "前置任务卡 {} 已经{}，请改用其他前置卡或放弃本卡",
-                    prev.id,
-                    if prev.state == State::Closed(Close::Dropped) {
-                        "放弃"
-                    } else {
-                        "被替换"
-                    }
-                );
+            let blocked = card.plan.after.iter().find_map(|id| {
+                let status = self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref());
+                block_reason(id, status)
+            });
+            if let Some(why) = blocked {
                 self.items[i].pause(Pause::Blocked, Some(why));
-            } else if card.plan.to.is_none() && self.ready(card) {
+            } else if card.plan.to.is_none()
+                && card.plan.after.iter().all(|id| {
+                    self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref())
+                        == Prerequisite::Ready
+                })
+            {
                 self.items[i].state = State::Active;
             } else {
                 continue;
@@ -218,5 +411,23 @@ impl Cards {
             self.items[i].save(root)?;
         }
         Ok(())
+    }
+}
+
+fn block_reason(id: &str, status: Prerequisite) -> Option<String> {
+    match status {
+        Prerequisite::Dropped => Some(format!(
+            "前置任务卡 {id} 已经放弃，请改用其他前置卡或放弃本卡"
+        )),
+        Prerequisite::Replaced => Some(format!(
+            "前置任务卡 {id} 已经被替换，请改用其他前置卡或放弃本卡"
+        )),
+        Prerequisite::Reverted => Some(format!(
+            "前置任务卡 {id} 的落地已被撤回，请重新落地、改用其他前置卡或放弃本卡"
+        )),
+        Prerequisite::Parked => Some(format!(
+            "前置任务卡 {id} 的落地已被停放，请等放回后继续、改用其他前置卡或放弃本卡"
+        )),
+        Prerequisite::Ready | Prerequisite::Waiting => None,
     }
 }

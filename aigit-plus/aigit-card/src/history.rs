@@ -1,9 +1,107 @@
 use crate::card::{Card, Cards, Plan};
 use crate::state::{Close, State};
-use aigit_plugin_kit::{Error, Result, aigit, center, git::Git, hash::sha256_hex};
+use aigit_plugin_kit::{
+    Error, Result, aigit, center,
+    git::{self, Git},
+    hash::sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LandingState {
+    Live,
+    Missing,
+    Reverted,
+    Parked,
+}
+
+#[derive(Default)]
+pub struct TrunkState {
+    main: Option<String>,
+    reverted: HashSet<String>,
+    parked: HashSet<String>,
+}
+
+impl TrunkState {
+    pub fn read(git: &Git) -> Result<Self> {
+        let Some(main) = git.commit(git::MAIN_REF)? else {
+            return Ok(Self::default());
+        };
+        let out = git.checked(&[
+            "log",
+            "--topo-order",
+            "--reverse",
+            "-z",
+            "--format=%B",
+            "--extended-regexp",
+            "--grep=^Aigit-(Park|Unpark|Revert): ",
+            &main,
+        ])?;
+        let mut reverted = HashSet::new();
+        let mut active_parks: HashMap<String, Vec<String>> = HashMap::new();
+        for msg in out.records() {
+            for oid in git::trailers(&msg, "Aigit-Revert") {
+                reverted.insert(oid);
+            }
+            if let Some(id) = git::trailers(&msg, "Aigit-Park").pop() {
+                let oids = git::trailers(&msg, "Aigit-Parked");
+                if !oids.is_empty() {
+                    active_parks.insert(id, oids);
+                }
+            }
+            if let Some(id) = git::trailers(&msg, "Aigit-Unpark").pop() {
+                active_parks.remove(&id);
+            }
+        }
+        let parked = active_parks.into_values().flatten().collect();
+        Ok(Self {
+            main: Some(main),
+            reverted,
+            parked,
+        })
+    }
+
+    pub fn is_parked(&self, commit: &str) -> bool {
+        self.parked.contains(commit)
+    }
+
+    pub fn is_reverted(&self, commit: &str) -> bool {
+        self.reverted.contains(commit)
+    }
+
+    pub fn status(&self, git: &Git, commit: &str) -> Result<LandingState> {
+        let Some(main) = self.main.as_deref() else {
+            return Ok(LandingState::Missing);
+        };
+        if !git.is_reachable_ancestor(commit, main)? {
+            return Ok(LandingState::Missing);
+        }
+        if self.reverted.contains(commit) {
+            return Ok(LandingState::Reverted);
+        }
+        if self.parked.contains(commit) {
+            return Ok(LandingState::Parked);
+        }
+        Ok(LandingState::Live)
+    }
+}
+
+enum Scope {
+    Full,
+    LandingsOnly,
+    Opening(usize, i64),
+}
+
+enum Attribution {
+    Card(usize),
+    Ambiguous,
+    Unclaimed,
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct Turn {
@@ -65,7 +163,7 @@ impl History {
     }
 
     pub fn collect(&self, git: &Git, dir: &Path, cards: &mut Cards) -> Result<()> {
-        self.changes(git, dir, cards, None)?;
+        self.changes_impl(git, dir, cards, Scope::Full)?;
         for card in &mut cards.items {
             if card.machine.is_some() {
                 continue;
@@ -91,6 +189,11 @@ impl History {
         Ok(())
     }
 
+    /// 只算各卡名下的未落地改动与落地提交（跳过文件差异和临时自动卡），供收场与放行共用。
+    pub fn collect_landings(&self, git: &Git, dir: &Path, cards: &mut Cards) -> Result<()> {
+        self.changes_impl(git, dir, cards, Scope::LandingsOnly)
+    }
+
     // 请求开头只对当前卡和新开的卡算文件，跳过自动卡、落地和老卡的差异。
     pub fn changes(
         &self,
@@ -99,6 +202,31 @@ impl History {
         cards: &mut Cards,
         opening: Option<(usize, i64)>,
     ) -> Result<()> {
+        let scope = match opening {
+            Some((current, since)) => Scope::Opening(current, since),
+            None => Scope::Full,
+        };
+        self.changes_impl(git, dir, cards, scope)
+    }
+
+    fn changes_impl(&self, git: &Git, dir: &Path, cards: &mut Cards, scope: Scope) -> Result<()> {
+        let opening = match scope {
+            Scope::Opening(current, since) => Some((current, since)),
+            Scope::Full | Scope::LandingsOnly => None,
+        };
+        if opening.is_none() {
+            cards.items.retain(|c| !c.ephemeral);
+            for card in &mut cards.items {
+                if card.machine.is_none() {
+                    card.actual.clear();
+                    card.actual_total = 0;
+                    card.pending.clear();
+                    card.landed.clear();
+                    card.live_landings.clear();
+                    card.last = card.start;
+                }
+            }
+        }
         let fields = if opening.is_some() {
             json!(["dir", "versions"])
         } else {
@@ -106,6 +234,12 @@ impl History {
         };
         let answer = center::request(dir, &json!({"op":"changes","all":true,"with":fields}))?;
         let changes: Vec<Change> = serde_json::from_value(answer["changes"].clone())?;
+        if opening.is_none()
+            && cards.trunk.is_none()
+            && changes.iter().any(|c| !c.landings.is_empty())
+        {
+            cards.trunk = Some(TrunkState::read(git)?);
+        }
         let mut batches = HashMap::new();
         let mut auto = HashMap::new();
         for change in &changes {
@@ -125,17 +259,14 @@ impl History {
                 {
                     continue;
                 }
-                let index = cards
-                    .owned(agent, path, |c| {
-                        c.start <= at && self.closes(c).is_none_or(|end| at <= end)
-                    })
-                    .or_else(|| {
-                        if opening.is_none() {
-                            self.automatic(cards, &mut auto, agent, path, at, &version.base)
-                        } else {
-                            None
-                        }
-                    });
+                let index = match self.attribute(cards, agent, path, at) {
+                    Attribution::Card(i) => Some(i),
+                    Attribution::Ambiguous => None,
+                    Attribution::Unclaimed if matches!(scope, Scope::Full) => {
+                        self.automatic(cards, &mut auto, agent, path, at, &version.base)
+                    }
+                    Attribution::Unclaimed => None,
+                };
                 let Some(index) = index else { continue };
                 if let Some((current, since)) = opening
                     && current != index
@@ -143,52 +274,195 @@ impl History {
                 {
                     continue;
                 }
-                let card = &mut cards.items[index];
-                card.last = card.last.max(at);
+                let parked_commits = cards.trunk.as_ref();
                 let mut landed = false;
-                for landing in change
-                    .landings
-                    .iter()
-                    .filter(|l| l.version == version.commit)
-                {
-                    card.landed.push(landing.main_commit.clone());
-                    if landing.live {
-                        card.live_landings.push(landing.main_commit.clone());
-                        landed = true;
+                let mut landed_commits = Vec::new();
+                let mut live_commits = Vec::new();
+                if opening.is_none() {
+                    for landing in change
+                        .landings
+                        .iter()
+                        .filter(|l| l.version == version.commit)
+                    {
+                        landed_commits.push(landing.main_commit.clone());
+                        let parked = parked_commits
+                            .is_some_and(|trunk| trunk.is_parked(&landing.main_commit));
+                        if landing.live && !parked {
+                            live_commits.push(landing.main_commit.clone());
+                            landed = true;
+                        }
                     }
                 }
-                if !landed
-                    && change.state == "open"
-                    && change
-                        .versions
-                        .last()
-                        .is_some_and(|v| v.commit == version.commit)
-                {
-                    card.pending.push(change.id.clone());
+                let card = &mut cards.items[index];
+                card.last = card.last.max(at);
+                if opening.is_none() {
+                    for commit in landed_commits {
+                        if !card.landed.contains(&commit) {
+                            card.landed.push(commit);
+                        }
+                    }
+                    for commit in live_commits {
+                        if !card.live_landings.contains(&commit) {
+                            card.live_landings.push(commit);
+                        }
+                    }
+                    if !landed
+                        && change.state == "open"
+                        && change
+                            .versions
+                            .last()
+                            .is_some_and(|v| v.commit == version.commit)
+                        && !card.pending.contains(&change.id)
+                    {
+                        card.pending.push(change.id.clone());
+                    }
                 }
-                batches.insert(version.commit.as_str(), (index, version.base.as_str()));
+                if !matches!(scope, Scope::LandingsOnly) {
+                    batches.insert(version.commit.as_str(), (index, version.base.as_str()));
+                }
             }
         }
-        diff(git, &batches, cards)?;
-        for card in &mut cards.items {
-            card.actual.sort();
-            card.actual.dedup();
-            if card.machine.is_none() {
-                card.actual_total = card.actual.len()
+        if !matches!(scope, Scope::LandingsOnly) {
+            diff(git, &batches, cards)?;
+            for card in &mut cards.items {
+                card.actual.sort();
+                card.actual.dedup();
+                if card.machine.is_none() {
+                    card.actual_total = card.actual.len()
+                }
             }
+        }
+        if opening.is_none() {
+            cards.collected = true;
         }
         Ok(())
+    }
+
+    /// 唯一一处决定某个版本归哪张卡的规则。查询、收场和放行都走这里。
+    fn attribute(&self, cards: &Cards, agent: Option<&str>, dir: &str, at: i64) -> Attribution {
+        let local = |c: &Card| !c.ephemeral && c.machine.is_none() && c.plan.on.is_none();
+        if let Some(id) = agent {
+            if let Some((i, _)) = cards
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    local(c)
+                        && c.agent.as_deref() == Some(id)
+                        && c.start <= at
+                        && self.closes(c).is_none_or(|end| at <= end)
+                })
+                .max_by_key(|(_, c)| (c.start, c.end.is_none(), c.end.unwrap_or(i64::MAX)))
+            {
+                return Attribution::Card(i);
+            }
+            if dir.is_empty() {
+                return Attribution::Unclaimed;
+            }
+            let mut dir_only = cards.items.iter().enumerate().filter(|(_, c)| {
+                local(c)
+                    && c.agent.is_none()
+                    && !c.dir.is_empty()
+                    && c.dir == dir
+                    && c.start <= at
+                    && self.closes(c).is_none_or(|end| at <= end)
+            });
+            let Some((first, _)) = dir_only.next() else {
+                return Attribution::Unclaimed;
+            };
+            return if dir_only.next().is_none() {
+                Attribution::Card(first)
+            } else {
+                Attribution::Ambiguous
+            };
+        }
+
+        // 没有会话标识的版本：同目录只有一张开着的卡时归它，分不清时不归任何卡，不能算到已结束的旧卡。
+        if dir.is_empty() {
+            return Attribution::Unclaimed;
+        }
+        let open: Vec<usize> = cards
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                local(c)
+                    && !c.dir.is_empty()
+                    && c.dir == dir
+                    && c.start <= at
+                    && c.end.is_none_or(|end| at <= end)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if open.len() == 1 {
+            return Attribution::Card(open[0]);
+        }
+        if open.len() > 1 {
+            // 同秒内旧卡刚结束、新卡已开启且唯一仍在开着时归新卡；其余情形分不清，不归任何卡。
+            let still_open: Vec<usize> = open
+                .into_iter()
+                .filter(|&i| cards.items[i].end.is_none_or(|end| end > at))
+                .collect();
+            return if still_open.len() == 1 {
+                Attribution::Card(still_open[0])
+            } else {
+                Attribution::Ambiguous
+            };
+        }
+        // 写完结果后同一轮才落地的仍归原卡（仅当原卡那一轮在 at 时仍未结束且唯一）。
+        let same_turn: Vec<usize> = cards
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                local(c)
+                    && !c.dir.is_empty()
+                    && c.dir == dir
+                    && self.in_same_turn_after_end(c, at)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match same_turn.as_slice() {
+            [only] => Attribution::Card(*only),
+            [] => Attribution::Unclaimed,
+            _ => Attribution::Ambiguous,
+        }
+    }
+
+    fn card_session(&self, card: &Card) -> Option<String> {
+        card.agent.clone().or_else(|| self.worker(card))
+    }
+
+    fn in_same_turn_after_end(&self, card: &Card, at: i64) -> bool {
+        let Some(end) = card.end.filter(|_| card.done()) else {
+            return false;
+        };
+        if at <= end || card.start > at {
+            return false;
+        }
+        let Some(session) = self.card_session(card) else {
+            return false;
+        };
+        self.turns
+            .iter()
+            .rev()
+            .find(|t| t.identity() == session && t.start <= end)
+            .is_some_and(|t| t.until.is_none_or(|u| at <= u))
+            && self.closes(card).is_none_or(|limit| at <= limit)
     }
 
     /// 卡名下的改动算到什么时候。写完结果，这一轮收尾时才落地，落地的那一版比回合结束还晚，
     /// 所以算到这个会话的下一次请求之前。同一轮里又开了新卡的，新卡排在前面，先归它。
     fn closes(&self, card: &Card) -> Option<i64> {
         let end = card.end?;
+        let Some(session) = self.card_session(card) else {
+            return Some(end);
+        };
         let mut later = self
             .turns
             .iter()
             .rev()
-            .filter(|t| card.owns(Some(&t.identity()), &t.dir))
+            .filter(|t| t.identity() == session)
             .peekable();
         let mut next = None;
         while let Some(t) = later.next_if(|t| t.start > end) {
@@ -207,11 +481,20 @@ impl History {
         at: i64,
         base: &str,
     ) -> Option<usize> {
-        let (i, t) = self.turns.iter().enumerate().rev().find(|(_, t)| {
-            t.start <= at
-                && t.until.is_none_or(|end| at <= end)
-                && agent.map_or(t.dir == dir, |id| t.identity() == id)
-        })?;
+        let (i, t) = if let Some(id) = agent {
+            self.turns.iter().enumerate().rev().find(|(_, t)| {
+                t.start <= at && t.until.is_none_or(|end| at <= end) && t.identity() == id
+            })?
+        } else {
+            let mut matches = self.turns.iter().enumerate().filter(|(_, t)| {
+                t.start <= at && t.until.is_none_or(|end| at <= end) && t.dir == dir
+            });
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            first
+        };
         Some(*auto.entry(i).or_insert_with(|| {
             let ordinal = self.turns[..i]
                 .iter()

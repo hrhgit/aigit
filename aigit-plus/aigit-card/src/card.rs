@@ -1,10 +1,13 @@
 use crate::state::State;
-use aigit_plugin_kit::{Error, Result, err, fsutil, now};
+use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, now};
 use clap::Args;
 
 pub const FORMAT: u32 = 2;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Args, Clone, Serialize, Deserialize, Default)]
 pub struct Plan {
@@ -269,11 +272,17 @@ pub struct Cards {
     unreadable: Vec<String>,
     pub mail: std::collections::BTreeMap<String, crate::relay::Mail>,
     pub outgoing: crate::relay::Mail,
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) collected: bool,
+    pub(crate) trunk: Option<crate::history::TrunkState>,
 }
 
 impl Cards {
     pub fn load(root: &Path) -> Result<Self> {
-        let mut cards = Self::default();
+        let mut cards = Self {
+            root: Some(root.to_path_buf()),
+            ..Self::default()
+        };
         if !root.exists() {
             return Ok(cards);
         }
@@ -341,6 +350,21 @@ impl Cards {
             .iter()
             .position(|c| c.agent.is_some() && mine(c))
             .or_else(|| self.items.iter().position(mine))
+    }
+    pub(crate) fn git(&self) -> Option<Git> {
+        Self::git_from_root(self.root.as_deref()?)
+    }
+    pub(crate) fn git_from_root(root: &Path) -> Option<Git> {
+        let data_dir = root.parent()?.to_path_buf();
+        let common_dir = data_dir.parent()?.to_path_buf();
+        Some(Git {
+            data_dir,
+            common_dir,
+            config_error: Some("config"),
+        })
+    }
+    pub(crate) fn invalidate_collected(&mut self) {
+        self.collected = false;
     }
     pub fn id(&self) -> Result<String> {
         loop {
