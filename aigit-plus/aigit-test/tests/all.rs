@@ -24,6 +24,8 @@ mod per_item_flow;
 mod pipe;
 mod records;
 mod regressions;
+#[cfg(unix)]
+mod remote;
 mod repair;
 mod round_and_gone;
 mod run_history;

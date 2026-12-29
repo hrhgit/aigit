@@ -5,7 +5,7 @@ mod transfer;
 
 use crate::git::{Repo, short_id};
 use crate::records::{Attempt, valid_id};
-use crate::{Error, Result, err, now, shared, worker};
+use crate::{Error, Result, err, schedule, shared, worker};
 use aigit_plugin_kit::{aigit, fsutil, machines};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,6 +59,10 @@ struct Job {
     on: String,
     commit: String,
     created: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     all: bool,
     fresh: bool,
     stop_requested: bool,
@@ -70,6 +74,28 @@ struct Job {
 }
 
 impl Job {
+    fn submitted_at_ms(&self) -> u64 {
+        self.submitted_at_ms
+            .unwrap_or_else(|| (self.created.max(0) as u64).saturating_mul(1000))
+    }
+
+    // 旧版请求或回执可能少两个可选字段。双方都记录了的内容必须一致。
+    fn same_request(&self, other: &Self) -> bool {
+        fn compatible<T: PartialEq>(left: &Option<T>, right: &Option<T>) -> bool {
+            left.is_none() || right.is_none() || left == right
+        }
+
+        self.id == other.id
+            && self.from == other.from
+            && self.on == other.on
+            && self.commit == other.commit
+            && self.created == other.created
+            && self.all == other.all
+            && self.fresh == other.fresh
+            && compatible(&self.agent, &other.agent)
+            && compatible(&self.submitted_at_ms, &other.submitted_at_ms)
+    }
+
     fn text(&self) -> String {
         let state = if self.stop_requested && !self.state.done() {
             "正在请求停止"
@@ -182,6 +208,7 @@ fn target(repo: &Repo, name: &str) -> Result<String> {
 }
 
 pub fn submit(repo: &Repo, name: &str, all: bool, fresh: bool) -> Result<(Value, String)> {
+    let submitted_at_ms = schedule::now_ms();
     let on = target(repo, name)?;
     let from = shared::own_machine(repo)?;
     register(repo, true)?;
@@ -209,7 +236,9 @@ pub fn submit(repo: &Repo, name: &str, all: bool, fresh: bool) -> Result<(Value,
         from,
         on,
         commit,
-        created: now(),
+        created: (submitted_at_ms / 1000) as i64,
+        submitted_at_ms: Some(submitted_at_ms),
+        agent: aigit::identity::current_agent(&std::env::current_dir()?, None),
         all,
         fresh,
         stop_requested: false,
@@ -251,7 +280,7 @@ pub fn status(repo: &Repo, id: Option<&str>, on: Option<&str>) -> Result<(Value,
         .values()
         .filter(|j| machine.as_ref().is_none_or(|m| m == &j.on))
         .collect();
-    jobs.sort_by_key(|j| std::cmp::Reverse(j.created));
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.submitted_at_ms()));
     let text = jobs.iter().map(|j| j.text()).collect::<Vec<_>>().join("\n");
     Ok((json!({"ok":true,"jobs":jobs}), text))
 }
@@ -282,7 +311,7 @@ fn merge(data: &mut Inbox, me: &str, from: &str, incoming: Inbox) {
         }
         if job.from == from && job.on == me {
             if let Some(existing) = data.jobs.get_mut(&id) {
-                if existing.from == from {
+                if existing.same_request(&job) {
                     existing.stop_requested |= job.stop_requested;
                 }
             } else if !job.state.done() {
@@ -292,12 +321,17 @@ fn merge(data: &mut Inbox, me: &str, from: &str, incoming: Inbox) {
         } else if job.from == me
             && job.on == from
             && let Some(existing) = data.jobs.get_mut(&id)
-            && existing.on == from
+            && existing.same_request(&job)
             && !existing.state.done()
+            && job.state != State::Pending
             && (existing.state != State::Running || job.state != State::Queued)
         {
-            job.stop_requested |= existing.stop_requested;
-            *existing = job;
+            // 回执只更新运行机负责的字段，保留发起时的信息和本地停止请求。
+            existing.state = job.state;
+            existing.started = job.started;
+            existing.ended = job.ended;
+            existing.result = job.result;
+            existing.attempts = job.attempts;
         }
     }
     transfer::merge(data, me, from, incoming.logs);
@@ -354,4 +388,88 @@ fn wake(repo: &Repo, me: &str) -> Result<()> {
         worker::spawn_background(repo, &logs, "_remote-logs")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn legacy() -> Job {
+        serde_json::from_value(json!({
+            "id": ID, "from": "client", "on": "runner", "commit": "base",
+            "created": 1700000000, "all": true, "fresh": false,
+            "stop_requested": false, "state": "pending", "attempts": []
+        }))
+        .unwrap()
+    }
+
+    fn request() -> Job {
+        Job {
+            agent: Some("codex/client".into()),
+            submitted_at_ms: Some(1_700_000_000_123),
+            ..legacy()
+        }
+    }
+
+    fn inbox(job: Job) -> Inbox {
+        let mut data = Inbox::default();
+        data.jobs.insert(job.id.clone(), job);
+        data
+    }
+
+    #[test]
+    fn duplicate_requests_keep_the_original_submission_and_stop() {
+        assert_eq!(legacy().submitted_at_ms(), 1_700_000_000_000);
+        assert_eq!(legacy().agent, None);
+        let mut runner = Inbox::default();
+        merge(&mut runner, "runner", "client", inbox(request()));
+        let job = runner.jobs.get_mut(ID).unwrap();
+        assert!(job.state == State::Queued);
+        job.state = State::Running;
+
+        let mut stop = request();
+        stop.stop_requested = true;
+        let mut other_scope = stop.clone();
+        other_scope.fresh = true;
+        merge(&mut runner, "runner", "client", inbox(other_scope));
+        let mut other_agent = stop.clone();
+        other_agent.agent = Some("codex/other".into());
+        merge(&mut runner, "runner", "client", inbox(other_agent));
+        assert!(!runner.jobs[ID].stop_requested);
+        merge(&mut runner, "runner", "client", inbox(stop));
+        merge(&mut runner, "runner", "client", inbox(legacy()));
+        let job = &runner.jobs[ID];
+        assert!(job.stop_requested && job.state == State::Running);
+        assert_eq!(job.agent, request().agent);
+        assert_eq!(job.submitted_at_ms(), 1_700_000_000_123);
+    }
+
+    #[test]
+    fn only_the_matching_receipt_updates_progress_even_from_an_older_runner() {
+        let mut client = inbox(request());
+        client.jobs.get_mut(ID).unwrap().stop_requested = true;
+        let mut reply = legacy();
+        reply.state = State::Stopped;
+        reply.ended = Some(reply.created + 1);
+        reply.result = Some(json!({"error":"stopped"}));
+        let mut other = reply.clone();
+        other.commit = "different".into();
+        merge(&mut client, "client", "runner", inbox(other));
+        let mut other_time = reply.clone();
+        other_time.submitted_at_ms = Some(1_700_000_000_456);
+        merge(&mut client, "client", "runner", inbox(other_time));
+        assert!(client.jobs[ID].state == State::Pending);
+        merge(&mut client, "client", "runner", inbox(reply.clone()));
+        let mut late = request();
+        late.state = State::Queued;
+        merge(&mut client, "client", "runner", inbox(late));
+        let job = &client.jobs[ID];
+        assert!(job.stop_requested && job.state == State::Stopped);
+        assert_eq!(job.ended, reply.ended);
+        assert_eq!(job.result, reply.result);
+        assert_eq!(job.agent, request().agent);
+        assert_eq!(job.submitted_at_ms, request().submitted_at_ms);
+    }
 }

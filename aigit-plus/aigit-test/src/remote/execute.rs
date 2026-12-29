@@ -37,7 +37,14 @@ pub(crate) fn check_stop() -> Result<()> {
 }
 
 fn execute(repo: &Repo, job: &mut Job) -> Result<RunReport> {
-    let _slot = match schedule::enter(&repo.common_dir, "remote", Some(&job.commit), None)? {
+    let _slot = match schedule::enter_remote(
+        &repo.common_dir,
+        &job.commit,
+        job.agent.clone(),
+        job.submitted_at_ms(),
+        job.all,
+        job.fresh,
+    )? {
         schedule::Admission::Ready(slot) => slot,
         schedule::Admission::Interrupted(signal) => return Err(schedule::interrupted(signal)),
     };
@@ -126,7 +133,7 @@ pub fn work(repo: &Repo) -> Result<()> {
                 .jobs
                 .values()
                 .filter(|j| j.on == me && j.state == State::Queued)
-                .min_by_key(|j| j.created)
+                .min_by_key(|j| j.submitted_at_ms())
                 .cloned())
         })?;
         let Some(job) = next else { break };
