@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "已推送到 GitHub 的版本标签（如 v0.4.1）；留空仅执行全平台编译打包自检，不发布 Release"
+        description: "已推送到 GitHub 的版本标签（如 v0.4.1）；留空则按提交编出开发版安装包（如 0.4.1-dev.122+46127e97），不发布 Release"
         required: false
         default: ""
         type: string
@@ -106,7 +106,7 @@ jobs:
             fi
           else
             version="${tag#v}"
-            echo "未指定 tag，本次仅执行全平台编译与打包自检，不发布 GitHub Release。" >> "$GITHUB_STEP_SUMMARY"
+            echo "未指定 tag，本次只编出开发版安装包，不发布 GitHub Release。" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           if [[ "$version" == *-* ]]; then
@@ -170,6 +170,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
+          # 开发版版本号要数上个稳定标签之后的提交。
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -205,10 +207,16 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           TARGET: ${{ matrix.target }}
           WITH_MULTI: ${{ needs.prepare.outputs.with_multi }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
           OUT_DIR: ${{ runner.temp }}/release-out
         run: |
           set -euo pipefail
-          args=(--target "$TARGET" --version "$VERSION" --out "$OUT_DIR")
+          args=(--target "$TARGET" --out "$OUT_DIR")
+          if [ "$PUBLISH" = "true" ]; then
+            args+=(--version "$VERSION")
+          else
+            args+=(--dev)
+          fi
           if [ "$WITH_MULTI" = "true" ]; then
             args+=(--with-multi)
           fi
@@ -220,12 +228,23 @@ jobs:
           TARGET: ${{ matrix.target }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
           NATIVE_SMOKE: ${{ matrix.native_smoke }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
           WITH_MULTI: ${{ needs.prepare.outputs.with_multi }}
           OUT_DIR: ${{ runner.temp }}/release-out
         run: |
           set -euo pipefail
-          pkg_root="aigit-${VERSION}-${TARGET}"
-          archive="${pkg_root}.${ARCHIVE_EXT}"
+          # 开发版的包版本号由打包脚本算，程序自己仍报 Cargo.toml 的版本（VERSION）。
+          archives=("$OUT_DIR"/aigit-*-"${TARGET}.${ARCHIVE_EXT}")
+          if [ "${#archives[@]}" -ne 1 ] || [ ! -f "${archives[0]}" ]; then
+            echo "::error::应当只有一个 ${TARGET} 安装包：${archives[*]}"
+            exit 1
+          fi
+          archive="$(basename "${archives[0]}")"
+          pkg_root="${archive%".${ARCHIVE_EXT}"}"
+          if [ "$PUBLISH" = "true" ] && [ "$pkg_root" != "aigit-${VERSION}-${TARGET}" ]; then
+            echo "::error::安装包版本与标签不一致：${archive}"
+            exit 1
+          fi
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then

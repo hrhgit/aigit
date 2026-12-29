@@ -178,7 +178,7 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 
 1. **版本校验**：核对标签号符合 SemVer 且与根 `Cargo.toml` 的 `[workspace.package].version` 一致；带 `-` 预发布后缀的标签自动标为 Pre-release。
 2. **五平台并行打包与自检**：依次构建 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（均经 `cargo zigbuild` 锁定 glibc 2.28 基线）、`x86_64-pc-windows-gnu`、`aarch64-apple-darwin` 与 `x86_64-apple-darwin`（默认带 `--with-multi`），核对 `.sha256` 并对原生平台运行 `--version --json` 自检。
-3. **发布产物**：创建或更新对应标签的 GitHub Release（已有 Release 时仅覆盖上传产物，不覆写手写说明），附带各平台压缩包、同名 `.sha256`、汇总 `SHA256SUMS.txt` 以及 `install.sh` / `install.ps1`。也可在 GitHub Actions 页面手动触发 `workflow_dispatch`：留空 `tag` 仅做全平台编译打包演练，填入已有 `tag` 可补发或重传产物。
+3. **发布产物**：创建或更新对应标签的 GitHub Release（已有 Release 时仅覆盖上传产物，不覆写手写说明），附带各平台压缩包、同名 `.sha256`、汇总 `SHA256SUMS.txt` 以及 `install.sh` / `install.ps1`。也可在 GitHub Actions 页面手动触发 `workflow_dispatch`：留空 `tag` 会给所选提交编出全平台的[自用版](#自用版)安装包，不发布 Release，用 `gh run download <运行号> -n dist-<目标平台>` 下载后以 `aigit plugins apply --from <包>` 正常升级；填入已有 `tag` 可补发或重传产物。
 
 终端用户可直接从 GitHub Releases 在线安装（替换 `<版本>`，例如 `0.4.1`）：
 
