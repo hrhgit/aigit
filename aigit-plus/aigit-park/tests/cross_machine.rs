@@ -63,7 +63,7 @@ fn check_contents(lab: &Lab, dir: &Path, expected: &str) {
     assert_eq!(lab.git(dir, &["status", "--porcelain"]), "");
 }
 
-fn observe_before_advance(lab: &Lab, author: &Path) {
+pub(super) fn observe_before_advance(lab: &Lab, author: &Path) {
     // multi invokes hooks in name order. This one only reads the actual hold
     // and the old trunk after the real park hook has answered.
     lab.write_exec(
@@ -317,7 +317,7 @@ fn uninstalled_peer_no_longer_advertises_parking() {
     assert!(!beta.hold(&author));
 }
 
-fn remote_stop(name: &str, uninstall: bool) -> (Lab, Lab, std::path::PathBuf, String) {
+pub(super) fn remote_stop(name: &str, uninstall: bool) -> (Lab, Lab, std::path::PathBuf, String) {
     let (alpha, beta) = pair(name);
     beta.install();
     let author = beta.connect("author");

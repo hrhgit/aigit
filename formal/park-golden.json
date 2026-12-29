@@ -1,0 +1,36 @@
+{"receiver":
+ [{"hook": "missing", "held": false, "advance": false},
+  {"hook": "busy", "held": false, "advance": false},
+  {"hook": "busy", "held": false, "advance": false},
+  {"hook": "busy", "held": false, "advance": false},
+  {"hook": "installed", "held": true, "advance": true}],
+ "local":
+ [{"steps":
+   [{"stops": [], "restores": [], "op": "interrupt", "height": 0},
+    {"stops": [0], "restores": [], "op": "resume", "height": 1},
+    {"stops": [0], "restores": [], "op": "late", "height": 1},
+    {"stops": [0], "restores": [], "op": "publish", "height": 1},
+    {"stops": [0], "restores": [], "op": "interrupt", "height": 1},
+    {"stops": [0], "restores": [1], "op": "resume", "height": 2},
+    {"stops": [0], "restores": [1], "op": "late", "height": 2}],
+   "name": "restart"},
+  {"steps":
+   [{"stops": [0], "restores": [], "op": "check", "height": 1},
+    {"stops": [0], "restores": [], "op": "backfill", "height": 1},
+    {"stops": [0], "restores": [], "op": "check", "height": 1},
+    {"stops": [0], "restores": [], "op": "publish", "height": 1},
+    {"stops": [0], "restores": [1], "op": "check", "height": 2}],
+   "name": "draft"},
+  {"steps":
+   [{"stops": [], "restores": [], "op": "incompatible_caller", "height": 1}],
+   "name": "stop-race"},
+  {"steps":
+   [{"stops": [0], "restores": [], "op": "check", "height": 1},
+    {"stops": [0], "restores": [], "op": "publish", "height": 1},
+    {"stops": [0], "restores": [], "op": "incompatible_caller", "height": 2}],
+   "name": "restore-race"},
+  {"steps":
+   [{"stops": [0], "restores": [], "op": "check", "height": 1},
+    {"stops": [0], "restores": [], "op": "publish", "height": 1},
+    {"stops": [0], "restores": [2], "op": "independent_landing", "height": 3}],
+   "name": "new-parent"}]}

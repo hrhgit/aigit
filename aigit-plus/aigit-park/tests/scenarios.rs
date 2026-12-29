@@ -76,6 +76,17 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
     assert_eq!(lab.count("Aigit-Unpark"), 1);
 }
 
+pub(super) fn save_backfill(lab: &Lab, author: &std::path::Path) {
+    lab.write(author, "api.txt", FIXED);
+    lab.write(author, "unfinished.txt", "work in progress\n");
+    lab.config("aigit.recordAfter", "1");
+    lab.wait("background version", || {
+        lab.aigit(&lab.repo, &["queue", "run"]);
+        let status = lab.aigit(author, &["status", "--no-plugins"]);
+        status["status"]["version"]["labels"]["recorded-by"] == "backfill"
+    });
+}
+
 #[test]
 fn a_backfill_is_saved_but_must_not_restore_an_unfinished_draft() {
     let lab = Lab::new("backfill");
@@ -86,14 +97,7 @@ fn a_backfill_is_saved_but_must_not_restore_an_unfinished_draft() {
     lab.reconcile();
     assert!(lab.hold(&author));
     let parked = lab.main_commit();
-    lab.write(&author, "api.txt", FIXED);
-    lab.write(&author, "unfinished.txt", "work in progress\n");
-    lab.config("aigit.recordAfter", "1");
-    lab.wait("background version", || {
-        lab.aigit(&lab.repo, &["queue", "run"]);
-        let status = lab.aigit(&author, &["status", "--no-plugins"]);
-        status["status"]["version"]["labels"]["recorded-by"] == "backfill"
-    });
+    save_backfill(&lab, &author);
     lab.reconcile();
     assert_eq!(lab.main_commit(), parked);
     assert!(lab.hold(&author));
