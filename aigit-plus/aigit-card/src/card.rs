@@ -1,4 +1,5 @@
 use crate::state::State;
+use crate::wait::Wait;
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, now};
 use clap::Args;
 
@@ -130,6 +131,8 @@ pub struct Card {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Order>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
     /// 仅在查询时为无卡改动临时拼出的内存卡（未落盘）。
@@ -187,6 +190,7 @@ impl Card {
             running: None,
             message: None,
             order: None,
+            wait: None,
             auto: false,
             ephemeral: false,
             actual: vec![],
@@ -221,6 +225,7 @@ impl Card {
         card.start = at;
         card.end = None;
         card.state = State::Waiting;
+        card.wait = None;
         card.result = None;
         card.by_dir = None;
         card.report_pending = false;

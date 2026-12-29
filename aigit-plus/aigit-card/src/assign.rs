@@ -279,6 +279,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         let same = there.state == card.state
             && there.result == card.result
             && there.order == card.order
+            && there.wait == card.wait
             && there.start == card.start
             && there.end == card.end
             && there.lessons == card.lessons;
@@ -290,6 +291,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             || there.result != card.result
             || there.ordered_at() != card.ordered_at();
         let order = there.order.clone();
+        let wait = there.wait.clone();
         let (state, start, end) = (there.state, there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
         let card = &mut cards.items[i];
@@ -298,6 +300,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         }
         if !state_unchanged {
             card.order = order;
+            card.wait = wait;
             card.state = state;
             card.start = start;
             card.end = end;
@@ -419,6 +422,7 @@ pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Resu
         return err("dir", "继续时要使用原工作目录");
     }
     card.state = State::Active;
+    card.wait = None;
     card.log = log;
     Ok(())
 }

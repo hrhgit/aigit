@@ -7,6 +7,7 @@ use crate::{
     relay::{self, Operation},
     state::State,
     target,
+    wait::Wait,
 };
 use aigit_plugin_kit::{
     Error, Global, Result, aigit, center, err,
@@ -149,6 +150,7 @@ pub fn details(
 pub struct SavedMove {
     state: State,
     order: Option<Order>,
+    wait: Option<Wait>,
     result: Option<String>,
     report_pending: bool,
 }
@@ -244,6 +246,7 @@ pub fn route(
                     card.restore_after_move(
                         saved.state,
                         saved.order,
+                        saved.wait,
                         saved.result,
                         saved.report_pending,
                     );
@@ -308,6 +311,7 @@ pub fn prepare_move(
         let saved = SavedMove {
             state: worker.state,
             order: worker.order.clone(),
+            wait: worker.wait.clone(),
             result: worker.result.clone(),
             report_pending: worker.report_pending,
         };

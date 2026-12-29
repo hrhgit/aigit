@@ -74,6 +74,13 @@ impl Cards {
             row["agent"] = json!(worker.agent);
             row["last"] = json!(worker.last);
             row["turns_available"] = json!(false);
+            if worker.ordered_at() >= card.ordered_at() {
+                if let Some(wait) = &worker.wait {
+                    row["wait"] = json!(wait);
+                } else if let Some(fields) = row.as_object_mut() {
+                    fields.remove("wait");
+                }
+            }
         }
     }
 }

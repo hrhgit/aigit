@@ -6,6 +6,7 @@ use crate::{
     handoff,
     history::History,
     state::{Close, Pause, State},
+    wait::Wait,
 };
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, hash::sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,8 @@ struct Progress {
     previous_state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_order: Option<Order>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_wait: Option<Wait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_result: Option<String>,
     #[serde(default)]
@@ -287,6 +290,7 @@ pub fn receive(
             card.restore_after_move(
                 orphaned.previous_state,
                 orphaned.previous_order.clone(),
+                orphaned.previous_wait.clone(),
                 orphaned.previous_result.clone(),
                 orphaned.previous_report_pending,
             );
@@ -322,6 +326,7 @@ fn error_json(error: Error) -> Value {
 fn start_stopping(root: &Path, card: &mut Card) -> Result<Progress> {
     let previous_state = card.state;
     let previous_order = card.order.clone();
+    let previous_wait = card.wait.clone();
     let previous_result = card.result.clone();
     let previous_report_pending = card.report_pending;
     let generation = card.generation;
@@ -336,6 +341,7 @@ fn start_stopping(root: &Path, card: &mut Card) -> Result<Progress> {
         pause_order,
         previous_state,
         previous_order,
+        previous_wait,
         previous_result,
         previous_report_pending,
     })
@@ -370,6 +376,7 @@ fn continue_move(
             card.restore_after_move(
                 prog.previous_state,
                 prog.previous_order.clone(),
+                prog.previous_wait.clone(),
                 prog.previous_result.clone(),
                 prog.previous_report_pending,
             );
@@ -384,6 +391,7 @@ fn continue_move(
         card.restore_after_move(
             prog.previous_state,
             prog.previous_order.clone(),
+            prog.previous_wait.clone(),
             prog.previous_result.clone(),
             prog.previous_report_pending,
         );
@@ -410,6 +418,7 @@ fn continue_move(
             card.restore_after_move(
                 prog.previous_state,
                 prog.previous_order.clone(),
+                prog.previous_wait.clone(),
                 prog.previous_result.clone(),
                 prog.previous_report_pending,
             );
@@ -455,8 +464,8 @@ fn apply_first(
             }
         }
         Operation::Resume { say } => {
-            if !card.paused() {
-                return err("not_stopped", "这张卡没有暂停");
+            if !card.can_resume() {
+                return err("not_stopped", "这张卡没有暂停或定时等待");
             }
             card.resume(say.clone());
         }

@@ -452,3 +452,33 @@ fn blocked_history_is_not_stuck_and_repo_alarms_survive_dirs() {
             .any(|a| a["kind"] == "corrupt_state" && a.get("dir").is_none())
     );
 }
+
+#[test]
+fn dispatched_cards_preserve_wait_in_state_view() {
+    let mut raw = raw();
+    raw.plugins.insert(
+        "card".into(),
+        PluginState::Ok(json!({
+            "ok": true,
+            "installed": true,
+            "sent": [{
+                "id": "c81f03aa",
+                "goal": "等额度续做",
+                "state": "waiting",
+                "reason": null,
+                "to": "codex",
+                "model": "m1",
+                "effort": "high",
+                "start": 900,
+                "wait": {"reason": "quota", "check_at": 1600, "since": 950}
+            }],
+            "alarms": [],
+            "held": []
+        })),
+    );
+    let v = build(&raw, 1000);
+    let card = &v["cards"][0];
+    assert_eq!(card["wait"]["reason"], "quota");
+    assert_eq!(card["wait"]["check_at"], 1600);
+    assert_eq!(card["wait"]["since"], 950);
+}

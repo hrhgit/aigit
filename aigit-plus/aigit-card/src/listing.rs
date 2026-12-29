@@ -1,5 +1,5 @@
-use crate::{card::Cards, history::History};
-use aigit_plugin_kit::{Global, Result, center, git::Git, hash::sha256_hex};
+use crate::{card::Cards, history::History, wait};
+use aigit_plugin_kit::{Global, Result, center, git::Git, hash::sha256_hex, now};
 use serde_json::json;
 use std::path::Path;
 
@@ -28,13 +28,14 @@ pub fn run(
     history.collect(git, dir, cards)?;
     let mut rows = Vec::new();
     let mut lines = Vec::new();
+    let at = now();
     for card in cards
         .items
         .iter()
         .filter(|c| (all || !c.closed()) && cards.visible(c))
     {
         lines.push(format!(
-            "{} {} {} {}{}{}",
+            "{} {} {} {}{}{}{}",
             card.id,
             card.label(),
             card.agent
@@ -43,6 +44,7 @@ pub fn run(
                 .unwrap_or("会话未知"),
             if card.auto { "自动 " } else { "" },
             card.plan.headline().unwrap_or("原话未知"),
+            wait::line_tag(wait::effective(cards, card), at),
             card.location()
         ));
         let mut row = history.detail(card);

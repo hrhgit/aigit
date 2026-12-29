@@ -257,6 +257,24 @@ const CARD_STATE = {
   done: ["关闭 · 已完成", "ok"], dropped: ["关闭 · 已放弃", ""], replaced: ["关闭 · 已换卡", ""],
 };
 
+function waitAt(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000), now = new Date();
+  const hm = d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay ? hm : d.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" }) + " " + hm;
+}
+
+function waitText(w) {
+  if (!w) return "";
+  const parts = [`等 ${w.reason || "重试"}`];
+  if (w.check_at) {
+    const left = w.check_at - Math.floor(Date.now() / 1000);
+    parts.push(left > 0 ? `预计 ${waitAt(w.check_at)}` : `已到 ${waitAt(w.check_at)}`);
+  }
+  return parts.join(" · ");
+}
+
 function renderCards() {
   if (!Array.isArray(state.cards)) return NO_DATA;
   const cards = state.cards || [];
@@ -273,6 +291,7 @@ function renderCards() {
     const actions = [`<button class="act" data-progress="${esc(c.id)}">进度</button>`];
     if (active) {
       actions.push(button("card-say", "补话"), button("card-move", "换机器"));
+      if (c.state === "waiting" && c.wait) actions.push(button("card-continue", "提前继续"));
       actions.push(c.state === "paused" ? button("card-continue", "继续") : button("card-stop", "停止"));
     }
     const meta = [
@@ -281,6 +300,7 @@ function renderCards() {
         ((c.running ?? running.has(c.id)) ? "派工进程在运行" : "派工进程未运行"),
       c.confirmed == null ? "" : c.confirmed ? "对方已确认" : "待对方确认",
       c.waiting_for?.length && "等 " + c.waiting_for.join("、"),
+      waitText(c.wait),
       ago(c.end || c.start), short(c.id),
     ].filter(Boolean).join(" · ");
     return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(goal)}</b><div class="card-actions">${actions.join("")}</div>

@@ -1,6 +1,7 @@
 //! 状态和原因只有这一份。等待条件每次用现有的卡重新核对。
 use crate::card::{Card, Cards, Order};
 use crate::history::{History, LandingState, TrunkState};
+use crate::wait::Wait;
 use aigit_plugin_kit::{Result, fsutil, git::Git, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,6 +64,15 @@ impl Card {
     pub fn ordered_at(&self) -> i64 {
         self.order.as_ref().map_or(0, |o| o.at)
     }
+    pub fn wait_pending(&self, at: i64) -> bool {
+        self.wait.as_ref().is_some_and(|w| w.is_pending(at))
+    }
+    pub fn waiting_until(&self) -> bool {
+        self.waiting() && self.wait.is_some()
+    }
+    pub fn can_resume(&self) -> bool {
+        self.paused() || self.waiting_until()
+    }
 
     pub fn label(&self) -> &'static str {
         match self.state {
@@ -98,6 +108,7 @@ impl Card {
     pub fn finish(&mut self, reason: Close, result: Option<String>, lessons: Vec<String>) {
         self.end = Some(now());
         self.state = State::Closed(reason);
+        self.wait = None;
         self.result = result;
         self.lessons = lessons;
         self.mark_report();
@@ -113,11 +124,13 @@ impl Card {
     }
     pub fn pause(&mut self, reason: Pause, result: Option<String>) {
         self.state = State::Paused(reason);
+        self.wait = None;
         self.result = result;
         self.order(None);
     }
     pub fn resume(&mut self, say: Option<String>) {
         self.state = State::Waiting;
+        self.wait = None;
         self.result = None;
         self.order(say);
     }
@@ -126,10 +139,12 @@ impl Card {
         &mut self,
         state: State,
         order: Option<Order>,
+        wait: Option<Wait>,
         result: Option<String>,
         report_pending: bool,
     ) {
         self.state = state;
+        self.wait = wait;
         self.result = result;
         self.order = Some(Order {
             at: now().max(self.ordered_at() + 1),
@@ -340,6 +355,7 @@ impl Cards {
 
     pub fn ready(&self, card: &Card) -> bool {
         card.waiting()
+            && !card.wait_pending(now())
             && card
                 .plan
                 .after
@@ -381,6 +397,7 @@ impl Cards {
                 return Ok(true);
             }
             if card.plan.to.is_none()
+                && !card.wait_pending(now())
                 && card.plan.after.iter().all(|id| {
                     self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref())
                         == Prerequisite::Ready
@@ -418,12 +435,14 @@ impl Cards {
             if let Some(why) = blocked {
                 self.items[i].pause(Pause::Blocked, Some(why));
             } else if card.plan.to.is_none()
+                && !card.wait_pending(now())
                 && card.plan.after.iter().all(|id| {
                     self.prerequisite_status(id, git.as_ref(), self.trunk.as_ref())
                         == Prerequisite::Ready
                 })
             {
                 self.items[i].state = State::Active;
+                self.items[i].wait = None;
             } else {
                 continue;
             }

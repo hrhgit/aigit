@@ -329,6 +329,7 @@ fn build_card_task(
         "state": card["state"],
         "reason": card["reason"],
         "waiting_for": card["waiting_for"],
+        "wait": card["wait"],
         "confirmed": card["confirmed"],
         "live_landings": card["live_landings"],
         "machine": item.machine,
@@ -500,6 +501,7 @@ fn build_unclaimed_changes(
             "goal": goal,
             "state": state,
             "reason": (!c.open).then_some("done"),
+            "wait": Value::Null,
             "machine": machine,
             "agent": host,
             "session": session,
@@ -536,4 +538,56 @@ fn build_unclaimed_changes(
         out.push(row);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Changes, Commits, Input, build};
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn card_wait_is_preserved_in_work_tasks() {
+        let repo = json!("demo");
+        let decisions = json!([]);
+        let changes = Changes::default();
+        let commits = Commits::default();
+        let distance = HashMap::new();
+        let input = Input {
+            now: 1000,
+            since: 0,
+            repo: &repo,
+            decisions: &decisions,
+            errors: vec![],
+            local_machine: Some("m1"),
+            turns: None,
+            titles: Value::Null,
+            cards: vec![json!({
+                "id": "c81f03aa",
+                "auto": false,
+                "goal": "等额度续做",
+                "state": "waiting",
+                "reason": null,
+                "to": "codex",
+                "model": "m1",
+                "effort": "high",
+                "start": 900,
+                "last": 950,
+                "wait": {"reason": "quota", "check_at": 1600, "since": 950}
+            })],
+            reported: None,
+            machines: &[],
+            machine_names: BTreeMap::new(),
+            shared: None,
+            changes: &changes,
+            commits: &commits,
+            unshared: None,
+            distance: &distance,
+        };
+        let out = build(&input);
+        let task = &out["tasks"][0];
+        assert_eq!(task["wait"]["reason"], "quota");
+        assert_eq!(task["wait"]["check_at"], 1600);
+        assert_eq!(task["wait"]["since"], 950);
+    }
 }

@@ -13,6 +13,7 @@ mod relay;
 mod shared;
 mod state;
 mod target;
+mod wait;
 use aigit_plugin_kit::{
     Error, Global, Result, err, fsutil,
     git::{self, Git},
@@ -71,6 +72,12 @@ enum Action {
     #[command(hide = true)]
     Retry {
         id: String,
+        #[arg(long = "wait")]
+        wait_reason: Option<String>,
+        #[arg(long)]
+        check_at: Option<i64>,
+        #[arg(long)]
+        order_at: Option<i64>,
     },
     /// 让停着的或没做成的卡在原来的会话里接着做
     Continue {
@@ -343,7 +350,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     let mut lines = Vec::new();
     let created = matches!(action, Action::New { .. });
     if writing {
-        let ending = matches!(action, Action::End { .. });
+        let ending = matches!(action, Action::End { .. } | Action::Retry { .. });
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
         let done = matches!(action, Action::Done { .. });
@@ -375,10 +382,11 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         let told = assign::notify(&git, work, &cards, dropped.as_slice())?;
         let card = &cards.items[index];
         lines.push(format!(
-            "{} {} {}",
+            "{} {} {}{}",
             card.id,
             card.label(),
-            card.plan.headline().unwrap_or_default()
+            card.plan.headline().unwrap_or_default(),
+            wait::line_tag(wait::effective(&cards, card), now())
         ));
         answer["card"] = history.detail(card);
         cards.observe(card, &mut answer["card"]);
@@ -498,7 +506,7 @@ fn write(
                 | Action::Done { id, .. }
                 | Action::Drop { id, .. }
                 | Action::Stop { id, .. } => id.as_ref(),
-                Action::Retry { id }
+                Action::Retry { id, .. }
                 | Action::Continue { id, .. }
                 | Action::Start { id, .. }
                 | Action::End { id, .. } => Some(id),
@@ -528,7 +536,7 @@ fn write(
                         "任务卡已经结束，要接着改就发一张带 --follows 的新卡",
                     );
                 }
-                Action::Continue { .. } if !card.paused() => {
+                Action::Continue { .. } if !card.can_resume() => {
                     return err(
                         "not_stopped",
                         "任务卡没有停着，要改方向先用 aigit card stop",
@@ -593,12 +601,12 @@ fn write(
                     }
                 }
                 Action::Continue { say, .. } => cards.items[index].resume(say),
-                Action::Retry { .. } => {
-                    let card = &mut cards.items[index];
-                    if card.here() && card.active() {
-                        card.state = State::Waiting;
-                    }
-                }
+                Action::Retry {
+                    wait_reason,
+                    check_at,
+                    order_at,
+                    ..
+                } => wait::retry(&mut cards.items[index], wait_reason, check_at, order_at)?,
                 Action::Start { at, log, .. } => {
                     assign::start(git, &mut cards.items[index], &at, log)?
                 }

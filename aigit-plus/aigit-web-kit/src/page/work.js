@@ -5,6 +5,11 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 const hm = (t) => new Date(t * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const when = (t) => t < DAY ? new Date(t * 1000).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" }) + " " + hm(t) : hm(t);
+const waitTime = (t) => (t < DAY || t >= DAY + 86400) ? new Date(t * 1000).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" }) + " " + hm(t) : hm(t);
+const waitLabel = (w) => w ? [
+  `等 ${w.reason || "重试"}`,
+  w.check_at && (w.check_at > at() ? "预计 " + waitTime(w.check_at) : "已到 " + waitTime(w.check_at)),
+].filter(Boolean).join(" · ") : "";
 const span = (s) => s < 60 ? "不到 1 分钟" : s < 3600 ? Math.round(s / 60) + " 分钟" : s < 172800 ? (s / 3600).toFixed(1).replace(".0", "") + " 小时" : Math.round(s / 86400) + " 天";
 const plain = (s) => String(s || "").replace(/\*\*|`/g, "").replace(/^#+ /gm, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
 const HOST = { claude: "Claude", codex: "Codex", agy: "agy", dsh: "dsh" };
@@ -86,7 +91,7 @@ function load(data) {
       : Math.max(task.end || task.last || task.start, maxTurnStop, maxLand);
     if (task.state === "waiting") task.stop = Math.max(task.stop, NOW);
     task.words = [
-      task.id, task.goal, task.result, task.done_when, task.plan, ...(task.bounds || []), ...(task.lessons || []),
+      task.id, task.goal, task.result, task.done_when, task.plan, task.wait?.reason, ...(task.bounds || []), ...(task.lessons || []),
       ...task.allPaths, task.dir, m.name, host(task.agent),
       ...task.turns.flatMap((q) => [q.text, q.reply]),
       ...(task.landings || []).flatMap((l) => [l.subject, ...(l.files || [])]),
@@ -283,6 +288,7 @@ function applyPathHover(path) {
 function taskStateText(task) {
   const t = at(), ago = (x) => t - x < 60 ? "刚刚" : span(t - x) + "前";
   if (task.conflict?.length && task.state === "active") return [`${task.conflict.length} 处冲突`, "you"];
+  if (task.state === "waiting" && task.wait) return [waitLabel(task.wait), ""];
   if (task.state !== "active") return cardState(task);
   const current = task.turns.filter(doingTurn).at(-1);
   if (current) return [span(Math.max(0, t - current.start)), "run"];
@@ -506,6 +512,7 @@ function taskDetail(task) {
 
   const kvs = [
     ["正在等", task.waiting_for?.join("、")],
+    ["定时等待", task.wait && [waitLabel(task.wait), task.wait.since && `始于 ${waitTime(task.wait.since)}`].filter(Boolean).join(" · ")],
     ["对方机器", task.confirmed == null ? "" : task.confirmed ? "已确认" : "待确认"],
     ["仍在主干的提交", task.live_landings?.join("、")],
     ["怎样算做完", task.done_when],

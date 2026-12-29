@@ -170,8 +170,10 @@ async function refreshProgress(id) {
     return `${op} · ${machineName(request?.machine)} · ${result}`;
   });
   const machine = detail.worker_machine || detail.on || detail.machine || row?.worker_machine || row?.on || row?.machine;
+  const waiting = waitText(detail.wait || row?.wait);
   body.innerHTML = `<div class="muted">${esc(card)} · ${esc(machineName(machine))}</div>
     <div class="text">${esc(detail.goal || row?.goal)}</div>
+    ${waiting ? `<h3>定时等待</h3><div class="text">${esc(waiting)}</div>` : ""}
     ${operations.length ? `<h3>卡片操作</h3><div class="text">${esc(operations.join("\n"))}</div>` : ""}
     ${detail.details_error ? `<p class="warn">${esc(detail.details_error.message || "读取详细进度失败")}</p>` : ""}
     ${detail.details_pending ? '<p class="warn">对方的详细进度还没传齐，可以刷新重看。</p>' : ""}
