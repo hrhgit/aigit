@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub struct Slot {
     pub dir: PathBuf,
+    pub sync_dir: bool,
     _lock: FileLock,
 }
 
@@ -41,43 +42,44 @@ pub fn hold(files: &Files, dir: &str) -> Result<Slot> {
         .ok_or_else(|| Error::new("dir", format!("回不到原来的工作目录 {}", dir.display())))?;
     let lock = fsutil::try_lock_exclusive(&files.slot(n))?
         .ok_or_else(|| Error::new("busy", format!("工作目录 {} 正在使用", dir.display())))?;
-    Ok(Slot { dir, _lock: lock })
-}
-
-/// 没收场的卡占着的目录。它的进程可能已经不在，锁看不出来。
-fn claimed(cwd: &Path) -> Result<Vec<PathBuf>> {
-    let cards = center::command_json(cwd, &["card", "ls", "--json"])?;
-    let cards = cards["cards"].as_array().into_iter().flatten();
-    Ok(cards
-        .filter(|card| card["machine"].is_null() && !card["to"].is_null())
-        .filter_map(|card| card["dir"].as_str().filter(|dir| !dir.is_empty()))
-        .map(PathBuf::from)
-        .collect())
+    Ok(Slot {
+        dir,
+        sync_dir: false,
+        _lock: lock,
+    })
 }
 
 /// 找一个空着的，没有就新建。不设个数上限。
-pub fn take(git: &Git, cwd: &Path, files: &Files, deadline: Option<i64>) -> Result<Slot> {
+pub fn take(
+    git: &Git,
+    cwd: &Path,
+    files: &Files,
+    claimed: &fsutil::DirMap<()>,
+    deadline: Option<i64>,
+) -> Result<Slot> {
     let root = root(git)?;
-    let claimed = claimed(cwd)?;
     for n in 1.. {
         crate::repair::check_deadline(deadline)?;
         let Some(lock) = fsutil::try_lock_exclusive(&files.slot(n))? else {
             continue;
         };
         let dir = root.join(n.to_string());
+        if claimed.get(&dir).is_some() {
+            continue;
+        }
         let path = dir.to_string_lossy();
-        if !dir.exists() {
+        let sync_dir = dir.exists();
+        if !sync_dir {
             let name = format!("dispatch-{n}");
             center::command_json(cwd, &["connect", &path, "--name", &name, "--json"])?;
-        } else if claimed.iter().any(|used| fsutil::same_dir(used, &dir))
-            || unlanded_until(&dir, deadline)?.is_some()
-        {
+        } else if unlanded_until(&dir, deadline)?.is_some() {
             continue;
-        } else {
-            center::command_json(&dir, &["sync", "--json"])?;
         }
-        crate::repair::clear(files, &dir)?;
-        return Ok(Slot { dir, _lock: lock });
+        return Ok(Slot {
+            dir,
+            sync_dir,
+            _lock: lock,
+        });
     }
     unreachable!()
 }

@@ -34,6 +34,8 @@ aigit card install / uninstall / status [--all-machines]
 
 每张卡一个文件，`<公共 git 目录>/aigit/card/<卡号>.json`，整份原子替换。
 
+写文件前后查是否已有开着的卡，先按会话或目录从 `card/current/` 找卡号，再读对应卡文件核对状态和归属。提示缺失、损坏或过期时，在原有写锁内重查本机卡，补回提示或按需开卡。删除提示后可以重建。
+
 ```json
 {"format":2,"id":"c81f03aa","goal":"…","done_when":null,"plan":null,"bounds":["不改内核"],
  "files":["src/scan.rs"],"alters":["Input 不再带 state 字段"],"tests":[],"minutes":30,
@@ -142,7 +144,8 @@ aigit card install / uninstall / status [--all-machines]
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit card start <卡号> --dir <目录> [--log <文件>] [--expect <执行版本>]` | 认领后进入 `active`，写下新的执行号，并清掉上轮结果和 `wait`。从中断的 `active` 重新启动时必须带上查到的 `dispatch_revision` |
+| `aigit card dispatch-state <卡号>… --json` | 按输入卡号返回 `cards`，每项包含是否要开工或续做的 `wanted`、`dispatch_revision` 和本轮执行字段。查不到的卡单独报错。有待分配目录的卡时，`claimed` 一并给出本机尚未收场的派工目录 |
+| `aigit card start <卡号> --dir <目录> [--log <文件>] [--expect <执行版本>] [--sync-dir]` | 认领后进入 `active`，写下新的执行号，并清掉上轮结果和 `wait`。从中断的 `active` 重新启动时必须带上查到的 `dispatch_revision`。首次分配目录时，带 `--expect` 会再次核对占用，`--sync-dir` 让复用的目录在交接前跟上主干 |
 | `aigit card retry <卡号> --expect <执行版本> [--wait <原因码> --check-at <秒>]` | 回到 `waiting`，沿用目录、会话、模型和思考强度。到点前可以带上当前的 `dispatch_revision` 更新 `check_at`，同一原因保留 `since` |
 | `aigit card end <卡号> --expect <执行版本> [--error <原因> \| --blocked <原因> \| --dropped <原因>]` | 收场为 `closed/done`。出错记 `paused/failed`，未写结果退出记 `paused/blocked`，修复被放弃记 `closed/dropped` |
 

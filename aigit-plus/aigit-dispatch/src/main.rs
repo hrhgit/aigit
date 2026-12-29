@@ -40,6 +40,9 @@ enum Action {
         /// 也列出通过多机同步收到的派工卡和最后一次运行状态
         #[arg(long)]
         all_machines: bool,
+        /// 从标准输入读取同一轮的任务卡状态，供汇总显示时复用
+        #[arg(long)]
+        from_card: bool,
     },
     /// `aigit-card` 告诉有哪些卡能开工
     #[command(hide = true)]
@@ -110,7 +113,10 @@ fn act(global: &Global, action: Action) -> Result<()> {
     match action {
         Action::Install => register(global, &git, true),
         Action::Uninstall => register(global, &git, false),
-        Action::Status { all_machines } => status(global, &git, &cwd, &files, all_machines),
+        Action::Status {
+            all_machines,
+            from_card,
+        } => status(global, &git, &cwd, &files, all_machines, from_card),
         Action::CardsReady => cards_ready(global, &cwd, &files),
         Action::PreLand => {
             let entry = serde_json::from_reader(std::io::stdin().lock())?;
@@ -164,13 +170,14 @@ struct Ready {
     stop: Vec<String>,
 }
 
-/// 到点的额度等待一起复查，其他卡各起一个后台进程。重复通知由每张卡的锁去重。
+/// 同轮普通卡共用一次开工查询。到点的额度等待另起一批，慢查询不挡住普通卡。
 fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
     let ready: Ready = serde_json::from_reader(std::io::stdin().lock())?;
     if ready.protocol != 1 {
         return err("protocol", "需要 cards-ready v1");
     }
     let exe = platform::invoked_exe()?;
+    let mut fresh = vec!["run"];
     let mut due = vec!["run"];
     for id in &ready.cards {
         if files.running(id)? {
@@ -179,11 +186,13 @@ fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
         if files.quota(id).exists() {
             due.push(id);
         } else {
-            platform::spawn_detached(&exe, &["run", id], cwd, &files.log(id), &[])?;
+            fresh.push(id);
         }
     }
-    if due.len() > 1 {
-        platform::spawn_detached(&exe, &due, cwd, &files.log(due[1]), &[])?;
+    for batch in [fresh, due] {
+        if batch.len() > 1 {
+            platform::spawn_detached(&exe, &batch, cwd, &files.log(batch[1]), &[])?;
+        }
     }
     for id in &ready.stop {
         if files.running(id)? {
@@ -197,7 +206,34 @@ fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
     Ok(())
 }
 
-fn status(global: &Global, git: &Git, cwd: &Path, files: &Files, all_machines: bool) -> Result<()> {
+fn sent_cards(cwd: &Path, all_machines: bool, from_card: bool) -> Result<Vec<Value>> {
+    let mut cards = if from_card {
+        let input = serde_json::from_reader(std::io::stdin().lock())?;
+        center::checked(input, "aigit card status", &[])?
+    } else {
+        let mut args = vec!["card", "status", "--json"];
+        if all_machines {
+            args.push("--all-machines");
+        }
+        center::command_json(cwd, &args)?
+    };
+    let Value::Array(mut sent) = cards["sent"].take() else {
+        return err("protocol", "任务卡状态缺少 sent 列表");
+    };
+    if !all_machines {
+        sent.retain(|card| card["machine"].is_null());
+    }
+    Ok(sent)
+}
+
+fn status(
+    global: &Global,
+    git: &Git,
+    cwd: &Path,
+    files: &Files,
+    all_machines: bool,
+    from_card: bool,
+) -> Result<()> {
     let reg = check_registration(
         git,
         &RegistrationSpec {
@@ -212,19 +248,22 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files, all_machines: b
             fix: "aigit dispatch install",
         },
     )?;
-    let mut args = vec!["card", "status", "--json"];
-    if all_machines {
-        args.push("--all-machines");
-    }
-    let mut cards = center::command_json(cwd, &args)?;
-    let (mut running, mut held, mut interrupted) = (vec![], vec![], vec![]);
+    let mut answer = json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"alarms":[],"held":[]});
     let mut text = reg.format_status();
-    for card in cards["sent"].as_array_mut().into_iter().flatten() {
+    if !from_card && !all_machines && std::env::var_os("AIGIT_IN_PLUGIN_STATUS").is_some() {
+        global.say(answer, text);
+        return Ok(());
+    }
+    let mut cards = sent_cards(cwd, all_machines, from_card)?;
+    let (mut running, mut held, mut interrupted) = (vec![], vec![], vec![]);
+    for card in &mut cards {
         let remote = card["worker_machine"].is_string();
         if card["state"] == "closed" || remote && !all_machines {
             continue;
         }
-        let id = card["id"].as_str().unwrap_or_default().to_owned();
+        let Some(id) = card["id"].as_str().map(str::to_owned) else {
+            return err("protocol", "任务卡状态缺少卡号");
+        };
         if !remote {
             card["running"] = json!(files.running(&id)?);
         }
@@ -273,9 +312,10 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files, all_machines: b
             interrupted.push(row)
         }
     }
-    global.say(
-        json!({"ok":true,"installed":reg.complete,"registration":reg.to_json(),"cards":cards["sent"],"running":running,"stopped":held,"interrupted":interrupted,"alarms":[],"held":[]}),
-        text,
-    );
+    answer["cards"] = Value::Array(cards);
+    answer["running"] = Value::Array(running);
+    answer["stopped"] = Value::Array(held);
+    answer["interrupted"] = Value::Array(interrupted);
+    global.say(answer, text);
     Ok(())
 }

@@ -56,12 +56,8 @@ fn listeners(git: &Git) -> Result<Vec<String>> {
 /// 由派工插件核对，中断了就接着做。
 fn ready<'a>(git: &Git, cards: &'a Cards) -> Result<Vec<&'a str>> {
     let mut ids = Vec::new();
-    for card in cards
-        .items
-        .iter()
-        .filter(|c| c.here() && std::ptr::eq(cards.worker(c), *c))
-    {
-        if card.active() || (cards.ready(card) && crate::handoff::objects_ready(git, card)?) {
+    for card in cards.items.iter().filter(|c| cards.dispatch_wanted(c)) {
+        if card.active() || crate::handoff::objects_ready(git, card)? {
             ids.push(card.id.as_str());
         }
     }
@@ -131,12 +127,15 @@ pub fn follow_up(
 /// 把该做的和该停的告诉登记的插件。每次给出全部，已经在做、已经停下的由对方跳过。
 /// `dropped` 是刚放弃的，还在做的话也要停。
 pub fn notify(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Result<Vec<Value>> {
+    let sessions = std::cell::LazyCell::new(|| {
+        center::command_json(work, &["agent", "status", "--summary", "--json"])
+    });
     for card in cards
         .items
         .iter()
         .filter(|c| c.report_pending && c.machine.is_none())
     {
-        if let Err(error) = report(git, work, cards, card) {
+        if let Err(error) = report(git, &sessions, cards, card) {
             eprintln!("任务卡 {} 的结果待重试：{error}", card.id);
         }
     }
@@ -359,9 +358,9 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
 }
 
 /// 送话期间不持写锁。发卡人若也是派出去的，程序已经退出时走同一条后续消息路径。
-fn report(git: &Git, work: &Path, cards: &Cards, card: &Card) -> Result<()> {
+fn report(git: &Git, sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<()> {
     let root = git.data_dir.join("card");
-    send_result(work, cards, card)?;
+    send_result(sessions, cards, card)?;
     let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(&root)?;
     let index = cards.find(&card.id)?;
@@ -377,7 +376,7 @@ fn report(git: &Git, work: &Path, cards: &Cards, card: &Card) -> Result<()> {
     Ok(())
 }
 
-fn send_result(work: &Path, cards: &Cards, card: &Card) -> Result<()> {
+fn send_result(sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<()> {
     let again = format!("。要接着做用 `aigit card continue {}`", card.id);
     let follows = format!("。要接着改就发一张带 `--follows {}` 的新卡", card.id);
     let (outcome, next) = match card.state {
@@ -395,7 +394,7 @@ fn send_result(work: &Path, cards: &Cards, card: &Card) -> Result<()> {
     ) else {
         return Ok(());
     };
-    let status = center::command_json(work, &["agent", "status", "--json"])?;
+    let status = sessions.as_ref().map_err(Clone::clone)?;
     let gone = status["dirs"]
         .as_array()
         .into_iter()

@@ -8,6 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "cards/on_write.rs"]
+mod on_write;
+
 const SESSION: &str = "019c0000-0000-7000-8000-000000000001";
 const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
 struct Lab {

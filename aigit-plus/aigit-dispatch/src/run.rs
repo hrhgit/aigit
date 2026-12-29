@@ -34,18 +34,18 @@ fn run(
     files: &Files,
     id: &str,
     running: &FileLock,
-    mut card: Value,
+    mut state: batch::State,
     mut wait: quota::Wait,
 ) -> Result<()> {
     // 收场的同时可能有人叫继续，那时这边还占着锁，别人接不了，所以自己再看一眼。
-    while wanted(&card) {
-        let mut attempt = card.clone();
-        let error = work(git, cwd, files, running, &card, &mut attempt, &mut wait).err();
+    while state.card["wanted"] == true {
+        let mut attempt = state.card.clone();
+        let error = work(git, cwd, files, running, &state, &mut attempt, &mut wait).err();
         if error
             .as_ref()
             .is_some_and(|e| e.is_code("rescheduled") || e.is_code("changed"))
         {
-            card = show(cwd, id)?;
+            state = batch::read(cwd, id)?;
             continue;
         }
         if error.as_ref().is_some_and(|e| {
@@ -83,21 +83,9 @@ fn run(
         } else {
             remove(&files.quota(id))?;
         }
-        card = show(cwd, id)?;
+        state = batch::read(cwd, id)?;
     }
     Ok(())
-}
-
-fn wanted(card: &Value) -> bool {
-    if !card["on"].is_null() || !card["machine"].is_null() {
-        return false;
-    }
-    card["state"] == "active"
-        || (card["state"] == "waiting"
-            && card["waiting_for"].as_array().is_some_and(Vec::is_empty)
-            && card["wait"]["check_at"]
-                .as_i64()
-                .is_none_or(|check| check <= now()))
 }
 
 /// 停下正在做的一张卡，等它真的停了再返回。
@@ -172,7 +160,7 @@ fn wait(
 }
 
 fn show(cwd: &Path, id: &str) -> Result<Value> {
-    Ok(center::command_json(cwd, &["card", "show", id, "--json"])?["card"].clone())
+    Ok(batch::read(cwd, id)?.card)
 }
 
 /// A handed-off version is verified and adopted by the owner of the repair.
@@ -222,8 +210,14 @@ fn finish_repair(git: &Git, files: &Files, card: &str, id: &str, dir: &Path) -> 
     }
 }
 
-fn claim(cwd: &Path, card: &Value, dir: &Path, log: &Path, fresh_session: bool) -> Result<Value> {
-    let (dir, log) = (dir.to_string_lossy(), log.to_string_lossy());
+fn claim(
+    cwd: &Path,
+    card: &Value,
+    slot: &slot::Slot,
+    log: &Path,
+    fresh_session: bool,
+) -> Result<Value> {
+    let (dir, log) = (slot.dir.to_string_lossy(), log.to_string_lossy());
     let mut args = vec![
         "card",
         "start",
@@ -238,6 +232,9 @@ fn claim(cwd: &Path, card: &Value, dir: &Path, log: &Path, fresh_session: bool) 
     if fresh_session {
         args.push("--fresh-session");
     }
+    if slot.sync_dir && text(card, "dir").is_empty() {
+        args.push("--sync-dir");
+    }
     Ok(center::command_json(cwd, &args)?["card"].clone())
 }
 
@@ -247,10 +244,11 @@ fn work(
     cwd: &Path,
     files: &Files,
     running: &FileLock,
-    card: &Value,
+    state: &batch::State,
     attempt: &mut Value,
     quota: &mut quota::Wait,
 ) -> Result<()> {
+    let card = &state.card;
     let id = text(card, "id");
     let log = files.log(id);
     let repair_id = repair::id(card);
@@ -285,7 +283,7 @@ fn work(
         let slot = if !text(card, "dir").is_empty() {
             slot::hold(files, text(card, "dir"))?
         } else {
-            slot::take(git, cwd, files, deadline)?
+            slot::take(git, cwd, files, &state.claimed, deadline)?
         };
         if card["wait"]["reason"] == "quota" {
             why = Some("上一轮额度用完了，现在接着做".into());
@@ -304,7 +302,6 @@ fn work(
             let Some(verification) = repair::start(git, id)? else {
                 return Ok(());
             };
-            repair::mark(files, &slot.dir, id)?;
             Some(verification)
         } else {
             None
@@ -319,7 +316,12 @@ fn work(
             return err("launch_blocked", "找不到原会话，无法按新配置续做");
         }
         check_stop(files, id)?;
-        *attempt = claim(cwd, attempt, &slot.dir, &log, session.is_none())?;
+        *attempt = claim(cwd, attempt, &slot, &log, session.is_none())?;
+        if let Some(id) = repair_id {
+            repair::mark(files, &slot.dir, id)?;
+        } else if text(card, "dir").is_empty() {
+            repair::clear(files, &slot.dir)?;
+        }
         let started = now();
         let previous_turn = latest_turn(cwd, attempt, started, session.as_deref())?;
         let mut output = files.open_log(id)?;
@@ -434,7 +436,9 @@ fn work(
                 thread::sleep(POLL);
             }
             let waiting = show(cwd, id)?;
-            if !wanted(&waiting) || waiting["dispatch_revision"] != attempt["dispatch_revision"] {
+            if waiting["wanted"] != true
+                || waiting["dispatch_revision"] != attempt["dispatch_revision"]
+            {
                 return err("rescheduled", "等待期间任务卡已经重新安排");
             }
         }

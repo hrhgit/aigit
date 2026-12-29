@@ -1,6 +1,6 @@
 //! 写文件前/后的自动兜底建卡（`aigit-agent.onWrite.card = v1`）。
 //!
-//! 当前会话或目录已有开着的卡时立即无锁返回，零开销不打扰；
+//! 当前会话或目录的卡号提示核对成功时直接返回；
 //! 还没有卡时自动生成并落盘一张 `auto: true` 的任务卡，并把卡号与重合提醒带回上下文。
 
 use crate::{
@@ -41,10 +41,7 @@ pub fn run(git: &Git, root: &Path, work: &Path) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("{}/{s}", hook.agent));
-    if Cards::load(root)?
-        .current(who.as_deref(), &hook.dir)
-        .is_some()
-    {
+    if Cards::current_confirmed(root, who.as_deref(), &hook.dir) {
         println!("{}", json!({"ok":true,"protocol":1,"text":null}));
         return Ok(());
     }
@@ -52,7 +49,8 @@ pub fn run(git: &Git, root: &Path, work: &Path) -> Result<()> {
     fs::create_dir_all(root)?;
     let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
-    if cards.current(who.as_deref(), &hook.dir).is_some() {
+    if let Some(index) = cards.current(who.as_deref(), &hook.dir) {
+        cards.items[index].remember_current(root);
         println!("{}", json!({"ok":true,"protocol":1,"text":null}));
         return Ok(());
     }

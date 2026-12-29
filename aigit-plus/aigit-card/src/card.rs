@@ -1,3 +1,5 @@
+mod current;
+
 use crate::state::State;
 use crate::wait::Wait;
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, now};
@@ -346,6 +348,7 @@ impl Card {
             durable,
             durable,
         )?;
+        self.remember_current(root);
         Ok(())
     }
     pub fn dispatch_revision(&self) -> String {

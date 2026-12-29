@@ -2,6 +2,7 @@ mod actions;
 mod assign;
 mod card;
 mod delivery;
+mod dispatch;
 mod facts;
 mod handoff;
 mod history;
@@ -125,6 +126,12 @@ enum Action {
         #[arg(long)]
         on: String,
     },
+    /// 派工用的本机执行状态和已占用目录，一次查询多张卡
+    #[command(hide = true)]
+    DispatchState {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// 派工插件认领一张排着的卡
     #[command(hide = true)]
     Start {
@@ -138,6 +145,8 @@ enum Action {
         expect: Option<String>,
         #[arg(long)]
         fresh_session: bool,
+        #[arg(long, requires = "expect")]
+        sync_dir: bool,
     },
     /// 派工插件报告 agent 已退出
     #[command(hide = true)]
@@ -221,6 +230,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         }
         cards.prepare_prerequisites(&git, &start, None)?;
         return status(global, &git, &cards, all_machines);
+    }
+    if let Action::DispatchState { ids } = action {
+        return dispatch::state(global, &git, &root, &start, &ids);
     }
     if let Action::FollowUp { agent, key, text } = action {
         let answer = assign::follow_up(&git, &start, &root, &agent, &key, &text)?;
@@ -732,8 +744,13 @@ fn write(
                     at,
                     log,
                     fresh_session,
+                    expect,
+                    sync_dir,
                     ..
                 } => {
+                    if expect.is_some() && cards.items[index].dir.is_empty() {
+                        dispatch::prepare_dir(cards, Path::new(&at), sync_dir)?;
+                    }
                     let card = &mut cards.items[index];
                     if let Err(error) = assign::start(git, card, &at, log, fresh_session) {
                         if handoff::progress::rejected(card) {
