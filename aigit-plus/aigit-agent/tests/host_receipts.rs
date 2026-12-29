@@ -3,6 +3,8 @@
 
 use crate::common;
 
+#[path = "host_receipts/golden.rs"]
+mod golden;
 #[path = "host_receipts/mod.rs"]
 mod repro;
 

@@ -8,6 +8,8 @@ const REF: &str = "refs/aigit/facts/card";
 
 #[path = "handoff/delivery.rs"]
 mod delivery;
+#[path = "handoff/golden.rs"]
+mod golden;
 
 fn install(repo: &mut TestRepo) {
     repo.set_env("AIGIT_NO_RUNNER", "1");
