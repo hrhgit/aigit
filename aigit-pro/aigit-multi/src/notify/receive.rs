@@ -1,4 +1,5 @@
 //! 读线程只存 Git 对象。验完一整批才把引用变化交给同步程序。
+use crate::manifest::ParsedManifest;
 use crate::{Repo, Result, err, manifest, refs};
 use aigit_multi_kit::notify::{Batch, Event, PROTOCOL, Selection, Signal, Subscribe, Tips};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -97,6 +98,7 @@ pub(super) fn read(
 fn accept(repo: &Repo, want: &Selection, batch: &Batch, reader: &mut impl Read) -> Result<()> {
     let mut commits = Vec::new();
     let mut sheets = Vec::new();
+    let mut machines = Vec::new();
     for (name, change) in &batch.changes {
         if !want.includes(name) || change.old == change.new {
             return err("notify", "订阅引用或旧值不符");
@@ -109,8 +111,9 @@ fn accept(repo: &Repo, want: &Selection, batch: &Batch, reader: &mut impl Read) 
                 return err("notify", "订阅提交号不符");
             }
             commits.push(oid.clone());
-            if refs::parse_machine_ref(name).is_some() {
-                sheets.push(oid.clone());
+            if let Some(machine) = refs::parse_machine_ref(name) {
+                machines.push(machine);
+                sheets.push(oid.as_str());
             }
         }
     }
@@ -128,8 +131,18 @@ fn accept(repo: &Repo, want: &Selection, batch: &Batch, reader: &mut impl Read) 
         )?
         .checked(|| "核对订阅包".into())?;
     }
-    for sheet in manifest::read_commits_map(repo, &sheets)?.into_values() {
-        if let manifest::ParsedManifest::Active(record) = sheet? {
+    let records = manifest::read_commits_batch(repo, &sheets)?;
+    for (machine, sheet) in machines.into_iter().zip(records) {
+        let sheet = sheet?;
+        let owner = match &sheet {
+            ParsedManifest::Active(record) => &record.machine,
+            ParsedManifest::Forgotten(record) => &record.machine,
+            ParsedManifest::UnsupportedFormat { .. } => continue,
+        };
+        if owner != machine {
+            return err("notify", "现状单的机器号与订阅引用不符");
+        }
+        if let ParsedManifest::Active(record) = sheet {
             for name in record.facts.keys() {
                 record.read_fact(repo, name)?;
             }

@@ -35,9 +35,18 @@ while True:
         sys.exit(server.wait())
     header = json.loads(line)
     data = server.stdout.read(header['pack_bytes'])
+    if 'refs/heads/main' in header['changes'] and (root / 'hold').exists():
+        (root / 'held').touch()
+        while (root / 'hold').exists():
+            time.sleep(.01)
     if data and (root / 'omit').exists():
         data = b''
         header['pack_bytes'] = 0
+        line = (json.dumps(header) + '\n').encode()
+    if 'refs/heads/main' in header['changes'] and (root / 'wrong-machine').exists():
+        have = json.loads(request)['have']
+        sheet = next(oid for name, oid in have.items() if name.startswith('refs/aigit/machines/'))
+        header['changes']['refs/aigit/machines/wrong'] = {'old': None, 'new': sheet}
         line = (json.dumps(header) + '\n').encode()
     time.sleep(.1)
     out.write(line + data)
@@ -156,6 +165,41 @@ fn push_to_applied_with_200ms_round_trip_needs_no_remote_reads() {
 }
 
 #[test]
+fn delayed_echo_of_two_local_pushes_keeps_the_subscription() {
+    let c = connected("echo");
+    let b = &c.machines[1];
+    let hold = c.root.join("hold");
+    fs::write(&hold, "").unwrap();
+    b.manual_commit_on_main("first", "one", "first");
+    crate::common::wait_for("first push on the wire", || c.root.join("held").exists());
+    let second = b.manual_commit_on_main("second", "two", "second");
+    crate::common::wait_for("second push completed", || {
+        c.remote_refs()["refs/heads/main"] == second
+    });
+    fs::remove_file(hold).unwrap();
+    let a = &c.machines[0];
+    a.run_once_ok();
+    let target = push_main(&c);
+    wait_for_ok("next server change after delayed echoes", || {
+        let status = b.status_json();
+        assert_eq!(status["notification"], "listening", "{status}");
+        if b.main_commit() == target {
+            Ok(())
+        } else {
+            Err(status.to_string())
+        }
+    });
+    let trace = collect_git_trace(&c.root.join("trace"));
+    assert!(
+        !trace
+            .iter()
+            .any(|cmd| matches!(cmd.as_str(), "ls-remote" | "fetch")),
+        "{trace:?}"
+    );
+    stop(c);
+}
+
+#[test]
 fn missing_objects_discard_the_batch_and_pull() {
     let c = connected("omit");
     fs::write(c.root.join("omit"), "").unwrap();
@@ -171,6 +215,31 @@ fn missing_objects_discard_the_batch_and_pull() {
     for cmd in ["ls-remote", "fetch"] {
         assert!(trace.iter().any(|s| s == cmd), "{trace:?}");
     }
+    stop(c);
+}
+
+#[test]
+fn an_existing_sheet_under_another_machine_discards_the_whole_batch() {
+    let c = connected("wrong-machine-ref");
+    fs::write(c.root.join("wrong-machine"), "").unwrap();
+    let target = push_main(&c);
+    let b = &c.machines[1];
+    wait_main(b, &target);
+    assert!(
+        b.local_refs("refs/aigit/remote/origin/seen/machines/wrong")
+            .is_empty()
+    );
+    assert!(
+        b.local_refs("refs/aigit/remote/origin/machines/wrong")
+            .is_empty()
+    );
+    wait_mode(b, "unavailable");
+    assert_eq!(
+        b.status_json()["subscriptions"]["origin"]["invalid_batch"],
+        true
+    );
+    let trace = collect_git_trace(&c.root.join("trace"));
+    assert!(trace.iter().any(|cmd| cmd == "fetch"), "{trace:?}");
     stop(c);
 }
 
@@ -201,6 +270,38 @@ fn server_restart_catches_up_from_commits_even_when_git_is_offline() {
         1
     );
     stop(c);
+}
+
+#[test]
+fn a_git_only_transport_polls_without_a_subscription() {
+    let mut c = Cluster::new("git-only", &["alpha", "beta"]);
+    let b = &mut c.machines[1];
+    b.install_origin();
+    // 临时 Git 传输只提供 upload-pack / receive-pack，整个测试只访问本地裸仓库。
+    b.inner.write_exec(
+        b.inner.bin_dir.join("git-remote-plain"),
+        r#"#!/bin/sh
+exec git remote-ext "$1" "%S $LOCAL_BARE"
+"#,
+    );
+    let bare = c
+        .remote
+        .to_str()
+        .unwrap()
+        .replace('%', "%%")
+        .replace(' ', "% ");
+    b.inner.set_env("LOCAL_BARE", bare);
+    b.set_remote_url("plain://local");
+    b.config("aigit-multi.notify", "true");
+    b.start_sync();
+    wait_mode(b, "poll");
+    let status = b.status_json();
+    assert_eq!(status["last_round"]["ok"], true, "{status}");
+    let target = push_main(&c);
+    let b = &c.machines[1];
+    wait_main(b, &target);
+    assert_eq!(b.status_json()["notification"], "poll");
+    c.stop_and_assert_clean();
 }
 
 #[test]

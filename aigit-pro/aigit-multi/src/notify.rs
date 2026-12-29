@@ -103,7 +103,7 @@ impl Notifications {
                     connection: None,
                     tips: Tips::new(),
                     before: BTreeMap::new(),
-                    pushed: Tips::new(),
+                    pushed: BTreeMap::new(),
                     status: ConnectionStatus {
                         mode: Mode::Connecting,
                         ..Default::default()
@@ -206,13 +206,21 @@ impl Notifications {
             && let Ok(Some(oid)) =
                 repo.read_ref(&refs::local_shared_main_ref(&primary.name, branch))
         {
-            primary.pushed.insert(refs::remote_main_ref(branch), oid);
+            primary
+                .pushed
+                .entry(refs::remote_main_ref(branch))
+                .or_default()
+                .push(oid);
         }
         if outcome.pushed_manifest
             && let Ok(Some(oid)) =
                 repo.read_ref(&refs::local_seen_machine_ref(&primary.name, &self.machine))
         {
-            primary.pushed.insert(refs::machine_ref(&self.machine), oid);
+            primary
+                .pushed
+                .entry(refs::machine_ref(&self.machine))
+                .or_default()
+                .push(oid);
         }
     }
 
@@ -238,7 +246,8 @@ struct Stream {
     connection: Option<Connection>,
     tips: Tips,
     before: BTreeMap<String, Option<String>>,
-    pushed: Tips,
+    // 每个引用已推成、尚未在订阅中看到的提交，按推送顺序排列。
+    pushed: BTreeMap<String, Vec<String>>,
     status: ConnectionStatus,
 }
 
@@ -313,8 +322,7 @@ impl Stream {
             match connection.events.try_recv() {
                 Ok(Message::Update(batch)) if self.matches(&batch) => {
                     for (name, change) in batch.changes {
-                        self.pushed.remove(&name);
-                        self.before.entry(name.clone()).or_insert(change.old);
+                        self.observe(&name, change.old, change.new.as_ref());
                         if let Some(oid) = change.new {
                             self.tips.insert(name, oid);
                         } else {
@@ -354,6 +362,22 @@ impl Stream {
             .all(|(name, change)| self.tips.get(name) == change.old.as_ref())
     }
 
+    fn observe(&mut self, name: &str, old: Option<String>, new: Option<&String>) {
+        let mut previous = old;
+        if let Some(pending) = self.pushed.get_mut(name) {
+            if let Some(index) = pending.iter().position(|oid| Some(oid) == new) {
+                // 服务器可能合并多次推送。旧回信只推进连接上的基线，不能覆盖新回执。
+                pending.drain(..=index);
+                if !pending.is_empty() {
+                    return;
+                }
+                previous = new.cloned();
+            }
+            self.pushed.remove(name);
+        }
+        self.before.entry(name.to_owned()).or_insert(previous);
+    }
+
     // 拿到轮锁后再查一次。手动同步可能已经改了主干跟踪或本机回执；
     // 其它机器的 seen 可能来自不同来源，由原有的选单和序号检查处理。
     fn tracking_matches(&self, repo: &Repo, machine: &str) -> Result<bool> {
@@ -363,7 +387,11 @@ impl Stream {
         let local = repo.list_refs_many(&[&main, &own])?;
         let matches = |name: String, path: &str| {
             let current = local.get(path);
-            let next = self.pushed.get(&name).or_else(|| self.tips.get(&name));
+            let next = self
+                .pushed
+                .get(&name)
+                .and_then(|pending| pending.last())
+                .or_else(|| self.tips.get(&name));
             current == next
                 || self
                     .before
@@ -384,7 +412,11 @@ impl Stream {
         }
         let mut remote = RemoteRefs::default();
         let mut drafts = Vec::new();
-        for (name, oid) in self.tips.iter().chain(&self.pushed) {
+        let pushed = self
+            .pushed
+            .iter()
+            .filter_map(|(name, pending)| Some((name, pending.last()?)));
+        for (name, oid) in self.tips.iter().chain(pushed) {
             if let Some(branch) = refs::parse_head_ref(name) {
                 remote.heads.insert(branch.into(), oid.clone());
             } else if let Some(machine) = refs::parse_machine_ref(name) {
