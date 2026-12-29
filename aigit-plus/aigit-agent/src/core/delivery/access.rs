@@ -210,7 +210,8 @@ pub(super) fn settle(state: &mut DirState) {
 }
 
 /// Only supplement lines already accepted by Message::add. Resolve what the
-/// commits were for, and titles for the rest, in one batch after the caller has released the worktree lock.
+/// commits were for, and titles for the rest, in one batch after the caller
+/// has released the worktree lock.
 #[derive(Default)]
 pub(in crate::core) struct Context {
     pub(super) message: Message,
