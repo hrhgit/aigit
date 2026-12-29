@@ -127,7 +127,8 @@ fn write_edit_finish_and_read() {
     );
     let done = lab.card("codex/a", &["done", "--result", "结果", "--lesson", "教训"]);
     let show = lab.show(id);
-    assert_eq!(show["state"], "done");
+    assert_eq!(show["state"], "closed");
+    assert_eq!(show["reason"], "done");
     assert_eq!(show["goal"], "目标");
     assert_eq!(show["files"], json!(["src/a.rs"]));
     assert_eq!(show["tests"], json!(["测试"]));
@@ -138,7 +139,8 @@ fn write_edit_finish_and_read() {
     let unknown = lab.repo.aigit(&lab.b, &["card", "new", "--goal", "未知"]);
     assert!(unknown["card"]["agent"].is_null());
     lab.repo.aigit(&lab.b, &["card", "drop"]);
-    assert_eq!(lab.show(&unknown["card"]["id"])["state"], "dropped");
+    assert_eq!(lab.show(&unknown["card"]["id"])["state"], "closed");
+    assert_eq!(lab.show(&unknown["card"]["id"])["reason"], "dropped");
 }
 
 #[test]
@@ -175,7 +177,8 @@ fn git_dir_reads_and_writes_by_id_without_selecting_a_current_card() {
     let shown = lab.show(&b["card"]["id"]);
     assert_eq!(shown["goal"], "改名");
     assert_eq!(shown["agent"], "codex/b");
-    assert_eq!(shown["state"], "done");
+    assert_eq!(shown["state"], "closed");
+    assert_eq!(shown["reason"], "done");
     assert_eq!(lab.show(&a["card"]["id"]), a["card"]);
 }
 
@@ -188,7 +191,7 @@ fn directory_matches_file_only_for_later_writer() {
     assert_eq!(b["related"][0]["id"], a["card"]["id"]);
     assert_eq!(b["related"][0]["why"], "files");
     assert_eq!(b["related"][0]["file"], "src/a.rs");
-    assert_eq!(lab.show(&a["card"]["id"])["state"], "open");
+    assert_eq!(lab.show(&a["card"]["id"])["state"], "active");
 }
 
 #[test]
@@ -270,7 +273,8 @@ fn replaced_card_uses_last_reply() {
     lab.hook("Stop");
     lab.card("codex/a", &["new", "--goal", "新任务"]);
     let show = lab.show(&a["card"]["id"]);
-    assert_eq!(show["state"], "replaced");
+    assert_eq!(show["state"], "closed");
+    assert_eq!(show["reason"], "replaced");
     assert_eq!(show["result_from"], "reply");
     assert_eq!(show["result"], "最后回复");
     assert_eq!(show["requests"][0]["text"], "用户原话");
@@ -379,7 +383,14 @@ fn concurrent_writes_and_bad_files() {
     });
     let root = lab.repo.data_dir().join("card");
     fs::write(root.join("aaaaaaaa.json"), "{").unwrap();
-    fs::write(root.join("bbbbbbbb.json"), r#"{"format":2}"#).unwrap();
+    let path = root.join("bbbbbbbb.json");
+    let old = r#"{"format":1,"state":"open","id":"bbbbbbbb"}"#;
+    fs::write(&path, old).unwrap();
+    let refused = lab
+        .repo
+        .aigit_raw(&lab.a, &["card", "drop", "bbbbbbbb"], &[], None);
+    assert_eq!(refused.json["error"], "format");
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
     let list = lab.repo.aigit(&lab.a, &["card", "ls"]);
     assert_eq!(list["cards"].as_array().unwrap().len(), 2);
     assert_eq!(list["errors"].as_array().unwrap().len(), 2);
@@ -597,7 +608,7 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
     let card = &cards[0];
     let id = card["id"].as_str().unwrap().to_owned();
     assert_eq!(card["auto"], true);
-    assert_eq!(card["state"], "open");
+    assert_eq!(card["state"], "active");
     assert_eq!(card["goal"], "用户原话");
     assert_eq!(card["files"], json!(["src/a.rs"]));
     assert!(
@@ -655,7 +666,8 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
         None,
     );
     assert_eq!(done.code, 0, "{done:?}");
-    assert_eq!(done.json["card"]["state"], "done");
+    assert_eq!(done.json["card"]["state"], "closed");
+    assert_eq!(done.json["card"]["reason"], "done");
 
     // 2. 通过 shell 工具改文件（无 PreToolUse 写路径）时，PostToolUse 自动兜底建卡。
     lab.repo.write(&lab.b, "src/c.rs", "shell\n");
@@ -687,4 +699,62 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
         .unwrap_or_else(|| panic!("应为 shell 改动自动建卡：{all:?}"));
     assert_eq!(shell_card["auto"], true);
     assert_eq!(shell_card["goal"], "修改 src/c.rs");
+}
+
+#[test]
+fn paused_work_resumes_and_only_done_releases_dependents() {
+    let lab = Lab::new();
+    let a = lab.card("codex/a", &["new", "--goal", "前置"]);
+    let id = a["card"]["id"].as_str().unwrap();
+    let b = lab.card("codex/b", &["new", "--goal", "后续"]);
+    let bid = &b["card"]["id"];
+    let waiting = lab.card("codex/b", &["edit", "--after", id]);
+    assert_eq!(waiting["card"]["state"], "waiting");
+    assert_eq!(waiting["card"]["waiting_for"], json!([id]));
+    let blocked = lab.card("codex/a", &["stop", "--blocked", "缺决定"]);
+    assert_eq!(blocked["card"]["state"], "paused");
+    assert_eq!(blocked["card"]["reason"], "blocked");
+    assert_eq!(blocked["card"]["result"], "缺决定");
+    assert_eq!(lab.show(bid)["state"], "waiting");
+    let resumed = lab.card("codex/a", &["continue", id]);
+    assert_eq!(resumed["card"]["state"], "active");
+    assert!(resumed["card"]["reason"].is_null());
+    lab.card("codex/a", &["done", "--result", "完成"]);
+    assert_eq!(lab.show(bid)["state"], "active");
+    let closed = lab
+        .repo
+        .aigit_raw(&lab.a, &["card", "continue", id], &[], None);
+    assert_eq!(closed.json["error"], "closed");
+}
+
+#[test]
+fn dropped_or_replaced_prerequisite_pauses_instead_of_starting() {
+    let lab = Lab::new();
+    for action in [&["drop"][..], &["new", "--goal", "替代"]] {
+        let a = lab.card("codex/a", &["new", "--goal", "前置"]);
+        let id = a["card"]["id"].as_str().unwrap();
+        let b = lab.card("codex/b", &["new", "--goal", "后续", "--after", id]);
+        lab.card("codex/a", action);
+        let card = lab.show(&b["card"]["id"]);
+        assert_eq!(card["state"], "paused");
+        assert_eq!(card["reason"], "blocked");
+        assert!(card["result"].as_str().unwrap().contains(id));
+    }
+}
+
+#[test]
+fn a_manual_result_waits_for_the_recorded_change_to_land() {
+    let lab = Lab::new();
+    let a = lab.card("codex/a", &["new", "--goal", "前置"]);
+    let id = a["card"]["id"].as_str().unwrap();
+    let b = lab.card("codex/b", &["new", "--goal", "后续", "--after", id]);
+    lab.change(false);
+    let done = lab.card("codex/a", &["done", "--result", "改好了"]);
+    assert_eq!(done["card"]["state"], "active");
+    assert_eq!(done["card"]["result"], "改好了");
+    assert_eq!(lab.show(&b["card"]["id"])["state"], "waiting");
+    lab.change(true);
+    lab.card("codex/a", &["_tick"]);
+    assert_eq!(lab.show(&a["card"]["id"])["reason"], "done");
+    assert_eq!(lab.show(&b["card"]["id"])["state"], "active");
 }

@@ -136,7 +136,7 @@ impl Sheet {
                         .flatten()
                         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
                     match data
-                        .and_then(|mut v| (v["format"] == 1).then(|| v["cards"].take()))
+                        .and_then(|mut v| (v["format"] == 2).then(|| v["cards"].take()))
                         .and_then(|v| v.as_array().cloned())
                     {
                         Some(rows) => {
@@ -150,7 +150,9 @@ impl Sheet {
                                 })
                                 .collect()
                         }
-                        None => sheet.errors.push("读不懂 fact-card".into()),
+                        None => sheet
+                            .errors
+                            .push("读不懂 fact-card，需要任务卡格式 2".into()),
                     }
                 }
                 sheet.manifest = Some(m);

@@ -214,7 +214,7 @@ fn unchanged_refresh_and_bad_sources_keep_previous_snapshot() {
     };
     assert_eq!(receive(json!({(&a):oid})).code, 0);
     let bad = receive(
-        json!({(&a):blob(&repo,"{"),(&b):blob(&repo,r#"{"format":2,"cards":[]}"#),(&c):oid}),
+        json!({(&a):blob(&repo,"{"),(&b):blob(&repo,r#"{"format":1,"cards":[]}"#),(&c):oid}),
     );
     assert_ne!(bad.code, 0);
     assert!(bad.out.contains(&a) && bad.out.contains(&b), "{bad:?}");
@@ -248,7 +248,7 @@ fn opening_and_new_use_fresh_remote_cards_even_for_same_session() {
         rows.push(card.clone());
     }
     let machine = "a".repeat(32);
-    let oid = blob(&repo, &json!({"format":1,"cards":rows}).to_string());
+    let oid = blob(&repo, &json!({"format":2,"cards":rows}).to_string());
     assert_eq!(
         call(
             &repo,
@@ -353,7 +353,7 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     assert_eq!(taken.len(), 1, "{taken:?}");
     let there = &taken[0];
     assert_eq!(there["follows"], id);
-    assert_eq!(there["state"], "queued");
+    assert_eq!(there["state"], "waiting");
     assert_eq!(there["goal"], goal);
     assert!(there["on"].is_null());
 
@@ -365,12 +365,15 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     let state = || a.aigit(&a.repo, &["card", "show", id])["card"].clone();
     sync(&b);
     sync(&a);
-    assert_eq!(state()["state"], "open");
+    assert_eq!(state()["state"], "active");
     // 发卡的这边叫停、叫继续，那边照办。
     let relay = |args: &[&str]| {
         a.aigit(&a.repo, &[&["card"][..], args].concat());
         sync(&a);
         sync(&b);
+        // 接单方刚刚执行指令，主动走一次定时刷新才会把确认发回去。
+        let refresh = call(&b, "multi-facts", json!({"protocol":1,"op":"refresh"}));
+        assert_eq!(refresh.code, 0, "{refresh:?}");
         sync(&b);
         sync(&a);
         (
@@ -382,22 +385,42 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     assert_eq!(here["order"], over["order"], "{over}");
     assert_eq!(
         (&over["state"], &over["order"]["stopped"]),
-        (&json!("open"), &json!(true))
+        (&json!("paused"), &json!(true))
     );
+    assert_eq!(over["reason"], "stopped");
+    assert_eq!(here["confirmed"], true);
     let (here, over) = relay(&["continue", id, "--say", "换个做法"]);
     assert_eq!(over["order"]["say"], "换个做法", "{over}");
     assert_eq!(
         (&here["state"], &here["order"]["stopped"]),
-        (&json!("open"), &json!(false))
+        (&json!("waiting"), &json!(false))
     );
+    assert_eq!(over["state"], "waiting");
+    let resumed = b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
+    assert_eq!(resumed["card"]["start"], over["start"]);
+    b.aigit(&b.repo, &["card", "stop", there, "--blocked", "需要确认"]);
+    sync(&b);
+    sync(&a);
+    assert_eq!(state()["reason"], "blocked");
+    assert_eq!(state()["result"], "需要确认");
+    relay(&["continue", id]);
+    b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
+    let retry = b.aigit(&b.repo, &["card", "retry", there]);
+    assert_eq!(retry["card"]["state"], "waiting");
+    assert_eq!(retry["card"]["dir"], over["dir"]);
+    let restarted = b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
+    assert_eq!(restarted["card"]["state"], "active");
+    let late = b.aigit(&b.repo, &["card", "end", there, "--order-at", "0"]);
+    assert_eq!(late["card"]["state"], "active");
     // 写了结果还不算完，派工插件看到改动落了地才收场。
     let wrote = b.aigit(&b.repo, &["card", "done", there, "--result", "那边做完"]);
-    assert_eq!(wrote["card"]["state"], "open", "{wrote}");
+    assert_eq!(wrote["card"]["state"], "active", "{wrote}");
     b.aigit(&b.repo, &["card", "end", there]);
     b.aigit(&b.repo, &["card", "end", there, "--error", "迟到"]);
     sync(&b);
     sync(&a);
-    assert_eq!(state()["state"], "done");
+    assert_eq!(state()["state"], "closed");
+    assert_eq!(state()["reason"], "done");
     assert_eq!(state()["result"], "那边做完");
 
     // 还排着就放弃的，那边也不再做。
@@ -410,5 +433,29 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     sync(&b);
     let rows = list(&b);
     let taken = rows.as_array().unwrap().iter().find(|c| c["follows"] == id);
-    assert_eq!(taken.unwrap()["state"], "dropped", "{rows}");
+    assert_eq!(taken.unwrap()["state"], "closed", "{rows}");
+    assert_eq!(taken.unwrap()["reason"], "dropped");
+}
+
+#[test]
+fn old_received_snapshot_is_kept_on_replace_and_forget() {
+    let repo = solo();
+    new(&repo, "甲");
+    let oid = repo.git(&repo.repo, &["rev-parse", REF]);
+    let machine = "a".repeat(32);
+    let received = repo.data_dir().join("card/received");
+    fs::create_dir_all(&received).unwrap();
+    let path = received.join(format!("{machine}.json"));
+    let old = br#"{"format":1,"cards":[]}"#;
+    fs::write(&path, old).unwrap();
+    for sources in [json!({(&machine):oid}), json!({})] {
+        let answer = call(
+            &repo,
+            "multi-facts",
+            json!({"protocol":1,"op":"receive","sources":sources}),
+        );
+        assert_ne!(answer.code, 0);
+        assert!(answer.out.contains(&machine));
+        assert_eq!(fs::read(&path).unwrap(), old);
+    }
 }

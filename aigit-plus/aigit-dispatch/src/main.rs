@@ -196,15 +196,18 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
     let (mut running, mut held, mut interrupted) = (vec![], vec![], vec![]);
     let mut text = reg.format_status();
     for card in cards["sent"].as_array().into_iter().flatten() {
-        if card["state"] != "open" || !card["on"].is_null() {
+        if card["state"] == "closed" || !card["on"].is_null() {
             continue;
         }
         let id = card["id"].as_str().unwrap_or_default();
         let alive = files.running(id)?;
-        let stopped = card["order"]["stopped"] == true;
+        let stopped = card["state"] == "paused";
+        let waiting = card["state"] == "waiting";
         text.push_str(&format!(
             "\n{id} {} {} {}",
-            if alive {
+            if waiting {
+                "等待"
+            } else if alive {
                 "在跑"
             } else if stopped {
                 "停着"
@@ -217,12 +220,12 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files) -> Result<()> {
                 .and_then(|goal| goal.trim().lines().next())
                 .unwrap_or_default(),
         ));
-        let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"]});
+        let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"],"state":card["state"],"reason":card["reason"],"running":alive});
         if alive {
             running.push(row)
         } else if stopped {
             held.push(row)
-        } else {
+        } else if !waiting {
             interrupted.push(row)
         }
     }

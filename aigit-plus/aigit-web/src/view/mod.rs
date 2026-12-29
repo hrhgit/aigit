@@ -62,6 +62,7 @@ pub fn build(raw: &Raw, now: i64) -> Value {
             "running":m["running"],"paused":m["paused"],"offline_since":m["offline_since"],"notification":m["notification"]
         })),
         "cards": ctx.plugin("card").map(|card| &card["sent"]),
+        "dispatch_running": ctx.plugin("dispatch").map(|dispatch| &dispatch["running"]),
         "conflicts": conflicts,
         "crosscheck": dirs::crosscheck(&ctx),
         "main": main,

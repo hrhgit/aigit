@@ -79,7 +79,7 @@ fn relation<'a>(current: &Card, other: &'a Card) -> Option<Related<'a>> {
         text: None,
         priority: 0,
     };
-    if other.open() {
+    if other.active() {
         if !other.fresh()
             || (other.machine.is_none()
                 && current.machine.is_none()
@@ -153,7 +153,7 @@ pub fn opening(cards: &Cards, index: usize, since: i64) -> String {
     if let Some(row) = cards
         .items
         .iter()
-        .filter(|other| other.start > since && other.open())
+        .filter(|other| other.start > since && other.active())
         .filter_map(|other| relation(card, other))
         .find(|row| row.why == "files")
     {

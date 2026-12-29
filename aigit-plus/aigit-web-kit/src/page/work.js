@@ -78,13 +78,13 @@ function load(data) {
     });
     const maxTurnStop = task.turns.length ? Math.max(...task.turns.map((q) => q.stop)) : 0;
     const maxLand = (task.landings || []).length ? Math.max(...task.landings.map((l) => l.time || 0)) : 0;
-    const ongoing = task.state === "open" || task.state === "queued";
+    const ongoing = task.state !== "closed";
     task.first = Math.min(task.start || Infinity, ...task.turns.map((q) => q.start));
     if (!Number.isFinite(task.first)) task.first = task.start || NOW;
     task.stop = ongoing
       ? Math.max(task.last || task.start, maxTurnStop, maxLand, task.turns.some((q) => q.on) ? (NOW - m.seen < STALE ? NOW : m.seen) : 0)
       : Math.max(task.end || task.last || task.start, maxTurnStop, maxLand);
-    if (task.state === "queued") task.stop = Math.max(task.stop, NOW);
+    if (task.state === "waiting") task.stop = Math.max(task.stop, NOW);
     task.words = [
       task.id, task.goal, task.result, task.done_when, task.plan, ...(task.bounds || []), ...(task.lessons || []),
       ...task.allPaths, task.dir, m.name, host(task.agent),
@@ -108,11 +108,11 @@ const doingTurn = (q) => q.start <= at() && at() <= q.stop && (T !== null || q.s
 const isLive = (task) => {
   const t = at();
   if (task.turns.some(doingTurn)) return true;
-  if (task.state === "open" && task.start <= t && (task.end == null || t <= task.end)) return T !== null || !task.order?.stopped;
+  if (task.state === "active" && task.start <= t && (task.end == null || t <= task.end)) return true;
   return false;
 };
-const isQueued = (task) => task.state === "queued" && task.start <= at();
-const isBad = (task) => (task.conflict?.length > 0 && task.state === "open") || task.state === "failed";
+const isQueued = (task) => task.state === "waiting" && task.start <= at();
+const isBad = (task) => (task.conflict?.length > 0 && task.state === "active") || task.reason === "failed" || task.reason === "blocked";
 
 function taskIntervals(task) {
   if (task.turns.length) return task.turns.map((q) => [q.start, q.stop, doingTurn(q)]);
@@ -124,7 +124,7 @@ function taskIntervals(task) {
 function visibleByTime() {
   const f = from(), t = at();
   return TASKS.filter((task) => {
-    const active = task.state === "open" || task.state === "queued";
+    const active = task.state !== "closed";
     return task.first <= t && (active || task.stop >= f);
   });
 }
@@ -132,10 +132,10 @@ function visibleByTime() {
 function sortedTasks(list) {
   const rank = (task) => {
     if (task.turns.some(doingTurn)) return 0;
-    if (task.conflict?.length && task.state === "open") return 1;
-    if (task.state === "open" && !task.order?.stopped) return 2;
-    if (task.state === "queued") return 3;
-    if (task.state === "failed") return 4;
+    if (task.conflict?.length && task.state === "active") return 1;
+    if (task.state === "active") return 2;
+    if (task.state === "waiting") return 3;
+    if (task.state === "paused") return 4;
     return 5;
   };
   return [...list].sort((a, b) => rank(a) - rank(b) || b.stop - a.stop || b.start - a.start);
@@ -161,7 +161,12 @@ const pc = (n) => (n * 100).toFixed(3) + "%";
 const icon = (d, c = "") => `<svg class="${c}" viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
 const CHEV = "m6 3 5 5-5 5";
 const HOSTS = { claude: "M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4", codex: "m3 4.5 3.5 3.5L3 11.5M8.5 12H13", agy: "m3 12.5 5-9 5 9M5 9.5h6", dsh: "M4.5 3.5H7a4.5 4.5 0 0 1 0 9H4.5z", "": "M4 8h8M8 4v8" };
-const CARD_STATE = { queued: ["排队中", ""], open: ["进行中", "run"], done: ["已完成", ""], failed: ["没做成", "you"], dropped: ["已放弃", ""], replaced: ["已换卡", ""] };
+const CARD_STATE = {
+  waiting: ["等待", ""], active: ["正在做", "run"],
+  stopped: ["暂停 · 已叫停", ""], blocked: ["暂停 · 做不下去", "you"], failed: ["暂停 · 派工失败", "you"],
+  done: ["关闭 · 已完成", ""], dropped: ["关闭 · 已放弃", ""], replaced: ["关闭 · 已换卡", ""],
+};
+const cardState = (task) => CARD_STATE[task.reason || task.state] || [task.state, ""];
 
 // 活跃目录树：只聚合当前时间范围里被任务触及过的目录和文件，并自动压缩单子目录链。
 function buildTree(tasks) {
@@ -277,20 +282,11 @@ function applyPathHover(path) {
 
 function taskStateText(task) {
   const t = at(), ago = (x) => t - x < 60 ? "刚刚" : span(t - x) + "前";
-  if (task.conflict?.length && task.state === "open") return [`${task.conflict.length} 处冲突`, "you"];
-  if (task.state === "queued") return [task.order?.stopped ? "已暂停" : "排队中", ""];
-  if (task.turns.some(doingTurn)) {
-    const q = task.turns.filter(doingTurn).at(-1);
-    return [span(Math.max(0, t - q.start)), "run"];
-  }
-  if (task.state === "open") {
-    if (task.order?.stopped) return ["已停下", ""];
-    return ["进行中 · " + ago(Math.min(task.stop, t)), "run"];
-  }
-  if (task.state === "failed") return ["没做成", "you"];
-  if (task.state === "dropped") return ["已放弃 · " + ago(Math.min(task.stop, t)), ""];
-  if (task.state === "replaced") return ["已换卡 · " + ago(Math.min(task.stop, t)), ""];
-  return [ago(Math.min(task.stop, t)), ""];
+  if (task.conflict?.length && task.state === "active") return [`${task.conflict.length} 处冲突`, "you"];
+  if (task.state !== "active") return cardState(task);
+  const current = task.turns.filter(doingTurn).at(-1);
+  if (current) return [span(Math.max(0, t - current.start)), "run"];
+  return ["正在做 · " + ago(Math.min(task.stop, t)), "run"];
 }
 
 function areaPills(task) {
@@ -345,8 +341,8 @@ function taskLane(task) {
   const staleBar = task.m.seen < NOW - STALE ? `<span class="dark" style="left:${pc(X(task.m.seen))}"></span>` : "";
 
   let inner = "";
-  if (task.state === "queued") {
-    const label = X(spanB) * W - X(spanA) * W >= 60 ? "排队等待" : "";
+  if (task.state === "waiting") {
+    const label = X(spanB) * W - X(spanA) * W >= 60 ? "等待" : "";
     inner = `<button type="button" class="span queue${sel === task.key ? " sel" : ""}${spanA > at() ? " later" : ""}" data-id="${esc(task.key)}" style="left:${pc(X(spanA))};width:max(18px,calc(${pc(X(spanB) - X(spanA))} - 2px))">${label}</button>`;
   } else if (turns.length) {
     inner = `<button type="button" class="span${sel === task.key ? " sel" : ""}${spanA > at() ? " later" : ""}" data-id="${esc(task.key)}" aria-label="查看任务 ${esc(task.title)}" style="left:${pc(X(spanA))};width:max(8px,calc(${pc(X(spanB) - X(spanA))} - 2px))"></button>`
@@ -375,7 +371,7 @@ function drawLine(tasks) {
   const key = [
     ["正在做", "blk run"],
     ["已完成", "blk"],
-    ["排队等待", "span queue", any((t) => t.state === "queued")],
+    ["等待", "span queue", any((t) => t.state === "waiting")],
     ["冲突或失败", "blk bad", any(isBad)],
     ["中断或没看到结束", "blk cut", any((t) => t.turns.some((q) => q.state === "failed" || q.state === "lost"))],
     ["落地", "land"],
@@ -417,7 +413,7 @@ function drawTop(timeTasks) {
   const land = `${range === "day" ? "今天" : "两周"}落地 ${commits.size} 次`;
   const partsTop = [];
   if (liveCount) partsTop.push(`${liveCount} 个任务在做`);
-  if (queuedCount) partsTop.push(`${queuedCount} 个排队`);
+  if (queuedCount) partsTop.push(`${queuedCount} 个等待`);
   $("sum").innerHTML = partsTop.length ? `${partsTop.join("，")}<span>，${land}</span>` : `没有进行中的任务<span>，${land}</span>`;
   $("when").textContent = T === null ? hm(t) : "正在看 " + when(t);
   $("back").hidden = T === null; $("live").hidden = T !== null;
@@ -440,7 +436,7 @@ function drawTop(timeTasks) {
 
   const h = [], row = (tag, title, note) => `<${tag}><i></i><b>${esc(title)}</b><span class="soft">${esc(note)}</span></${tag.split(" ")[0]}>`;
   if (T === null && D.has_overview !== false) (D.decisions || []).forEach((d) => h.push(row('a href="/overview#sec-decisions"', d.title, d.since ? span(NOW - d.since) : "")));
-  const stuck = timeTasks.filter((task) => task.state === "open" && task.conflict?.length && t - task.stop > LEFT && !task.turns.some(doingTurn));
+  const stuck = timeTasks.filter((task) => task.state === "active" && task.conflict?.length && t - task.stop > LEFT && !task.turns.some(doingTurn));
   if (stuck.length) h.push(row(`button type="button" data-id="${esc(stuck[0].key)}"`, `${stuck.length} 个冲突任务没人接手`, span(t - Math.max(...stuck.map((x) => x.stop)))));
   $("wait").innerHTML = h.join("");
 }
@@ -478,9 +474,7 @@ const PILL = { running: ["进行中", "run"], waiting: ["后台还在跑", "run"
 const period = (a, b) => when(a) + (hm(a) === hm(b) ? "" : " – " + (new Date(a * 1000).getDate() === new Date(b * 1000).getDate() ? hm(b) : when(b)));
 
 function taskDetail(task) {
-  const [word, pillCls] = isBad(task) ? [task.conflict?.length ? "有冲突" : "没做成", "you"]
-    : task.order?.stopped && (task.state === "open" || task.state === "queued") ? ["已停下", ""]
-    : CARD_STATE[task.state] || [task.state, ""];
+  const [word, pillCls] = cardState(task);
   const restGoal = linesOf(task.goal).slice(1).join("\n");
   const sub = [
     M.length > 1 && task.m.name,
@@ -511,6 +505,9 @@ function taskDetail(task) {
   }
 
   const kvs = [
+    ["正在等", task.waiting_for?.join("、")],
+    ["对方机器", task.confirmed == null ? "" : task.confirmed ? "已确认" : "待确认"],
+    ["仍在主干的提交", task.live_landings?.join("、")],
     ["怎样算做完", task.done_when],
     ["打算", task.plan],
     ["边界", (task.bounds || []).join("；")],
@@ -632,7 +629,7 @@ function pick(id, go) {
   if (id !== sel) $("detail").scrollTop = 0;
   sel = id;
   const task = nodes[id].task;
-  if (task && task.stop < DAY && task.state !== "open" && task.state !== "queued") range = "all";
+  if (task && task.stop < DAY && task.state === "closed") range = "all";
   draw();
   if (go && matchMedia("(max-width:1020px)").matches) $("detail").scrollIntoView({ block: "start" });
 }

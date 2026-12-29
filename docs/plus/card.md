@@ -1,6 +1,6 @@
 # 任务卡（`aigit-card`）
 
-**状态：第一步已实现并装上，第二步（跨机器、网页）已实现，2026-12-27。** 为什么做、哪些内容值得写、协作约定，见[任务卡设想](../ideas/task-card.md)。
+**2026-12-29，任务卡格式 2。** 为什么做、哪些内容值得写、协作约定，见[任务卡设想](../ideas/task-card.md)。
 
 agent 只做两件事：一件事开头写卡，结尾写结果。中间不要求它做任何协作的事，由程序从观察里补。
 
@@ -16,13 +16,14 @@ aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
 aigit card edit [<卡号>] …       # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
 aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]]
-aigit card stop <卡号> / continue <卡号> [--say <补充>]   # 派出去的卡，见 dispatch.md
+aigit card stop [<卡号>] [--blocked <原因>]
+aigit card continue <卡号> [--say <补充>]
 aigit card install / uninstall / status
 ```
 
 都有 `--json`。只有 `--goal` 和 `--result` 必填。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张卡做。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
 
-新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
+新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
 
 `aigit card ls --all --json` 附带 `revision`。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录和中心事件位置都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。有变化时返回完整列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
@@ -33,17 +34,29 @@ aigit card install / uninstall / status
 每张卡一个文件，`<公共 git 目录>/aigit/card/<卡号>.json`，整份原子替换。
 
 ```json
-{"format":1,"id":"c81f03aa","goal":"…","done_when":null,"plan":null,"bounds":["不改内核"],
+{"format":2,"id":"c81f03aa","goal":"…","done_when":null,"plan":null,"bounds":["不改内核"],
  "files":["src/scan.rs"],"alters":["Input 不再带 state 字段"],"tests":[],"minutes":30,
  "after":[],"follows":null,
  "agent":"codex/01a2…","dir":"/w/a","main":"<提交号>","start":1798384000,
- "end":null,"state":"open","result":null,"lessons":[]}
+ "end":null,"state":"active","result":null,"lessons":[]}
 ```
 
-- 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`（谁发的）、`by_dir`（发卡的会话在哪个目录）、`published`（发出时间，`start` 是开工时间）和 `log`，状态多了 `queued`（排着）和 `failed`（没做成）。停过或继续过的有 `order`：`at`、`stopped`、`say`。
-- `state`：`open`、`done`、`dropped`，或 `replaced`（同一会话开了新卡，旧的没写结果）。一个会话同时只有一张开着的卡。
+`state` 由下一步谁推动决定。暂停和关闭时同时记 `reason`。说明写在 `result`，程序只读固定取值判断。
+
+| `state` | 谁推动 | `reason` |
+|---|---|---|
+| `waiting` 等待 | 条件到了程序自动开工，包括等前置卡、等派工和等自动重试 | 空 |
+| `active` 正在做 | 做卡的 agent，已写结果还有改动待落地也算 | 空 |
+| `paused` 暂停 | 人或其他 agent 决定是否继续 | `stopped` 被叫停、`blocked` 做不下去、`failed` 启动失败或续跑用尽 |
+| `closed` 关闭 | 无需继续 | `done` 做完、`dropped` 放弃、`replaced` 同一会话开新卡替换了旧卡 |
+
+- 做不下去用 `aigit card stop --blocked "缺少接口约定"`。所有暂停的卡都能 `continue`。派出去的先回到 `waiting`，保留已有目录和会话。关闭的卡要接着改，用 `new --follows <卡号>`。
+- `--after` 只认 `closed` 且 `reason` 为 `done`。前置卡暂停时继续等。前置卡被放弃或替换时，后续卡暂停为 `blocked`，结果写明卡号和原因。可先 `edit --after` 换掉前置卡再继续。中途需要等别的卡也用 `edit --after`。`waiting_for` 由查询当场列出尚未完成的前置卡。
+- 自己做的卡写了结果后，程序核对工作目录和未落地的改动。还有改动时保持 `active`，下次查询、写卡或定时核对时再检查。派出去的由派工程序收场。
+- 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`、`by_dir`、`published`（发出时间）和 `log`。`start` 是首次开工时间。`order` 存指令时间 `at` 和补充的话 `say`。输出中的 `order.stopped` 由暂停状态计算。
+- 进程是否在跑见 `aigit dispatch status`。发到别的机器的卡用 `confirmed` 表示对方是否已接到最新指令。`landed` 列出落地记录，`live_landings` 列出仍然生效的提交。这三项独立显示。
 - **会话由观察得到。** 先看 `AIGIT_AGENT`。没有时问 [`aigit agent whoami`](agent/identity.md)，由宿主报出会话号，报不出就记 `null`。记 `null` 的卡按目录对，同一处还有会话对得上的卡时先归那张。
-- 认不得的 `format` 不读也不改，照实报出是哪个文件。
+- 卡文件和跨机快照的 `format` 均为 2。旧格式报错并保留原文件。换版前先清点旧卡，由负责人安排旧卡和 received 里的旧快照归档，几台机器一起换版。旧快照留在原位会阻止同一来源的替换和注销。
 
 ## 算出来的，不另存
 
@@ -111,8 +124,8 @@ aigit card install / uninstall / status
 怎么用、怎么启动 agent，见[派工](dispatch.md)。这里只讲卡这一边和给派工插件的接口。
 
 - `new --to` 不会换掉发卡人现在开着的卡。没开工前 `dir` 是空的，`edit` 可以改派给谁，开工后不能改。
-- 能开工的是：在本机排着、没指定别的机器、`--after` 的卡都是 `done`。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。
-- agent 运行 `done` 只写下结果，卡仍是 `open`。改动落到主干后由派工插件运行 `end`，这时才是 `done`，等它的卡也才开工。
+- 能开工的是：在本机排着、没指定别的机器、`--after` 的卡都是 `closed/done`。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。
+- agent 运行 `done` 只写下结果，卡仍是 `active`。改动落到主干后由派工插件运行 `end`，这时才是 `closed/done`，等它的卡也才开工。
 - 本机没有登记派工插件时，`new --to` 报 `no_dispatcher`，不留下没人管的卡。
 - 会话在 agent 的第一次请求开头认上。请求开头没有 hook 的宿主（agy）按目录对。
 
@@ -120,12 +133,13 @@ aigit card install / uninstall / status
 |---|---|---|
 | `aigit-card.ready.<名字>` | `v1` | 写完卡、收到请求或多机刷新以后，有该做的就运行 `aigit-<名字> cards-ready --json` |
 
-标准输入是 `{"protocol":1,"cards":["c81f03aa"],"stop":[]}`，每次给出全部该做的卡，可能重复，在做的由插件跳过。`stop` 是停着的和刚放弃的，还在做的由插件停下，停住了再回答。插件起好后台进程就回答 `{"ok":true}`。没接下的写在标准错误和 `new` 回答的 `told` 里，卡继续排着，下次写卡时再告诉。
+标准输入是 `{"protocol":1,"cards":["c81f03aa"],"stop":[]}`，每次给出全部该做的卡，可能重复，在做的由插件跳过。`stop` 是被叫停和刚放弃的，还在做的由插件停下，停住了再回答。插件起好后台进程就回答 `{"ok":true}`。没接下的写在标准错误和 `new` 回答的 `told` 里，卡继续排着，下次写卡时再告诉。
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit card start <卡号> --dir <目录> [--log <文件>]` | 认领，`queued` 变成 `open`。只有一次能成，之后得到 `not_queued` |
-| `aigit card end <卡号> [--error <原因>]` | 收场，记成 `done`。带 `--error` 时记成 `failed`，原因接在已有结果后面 |
+| `aigit card start <卡号> --dir <目录> [--log <文件>]` | 认领，`waiting` 变成 `active`。只有一次能成，之后得到 `not_queued` |
+| `aigit card retry <卡号>` | 自动续跑前回到 `waiting`，再次开工用 `start` |
+| `aigit card end <卡号> [--error <原因> 或 --dropped <原因>] [--order-at <时间>]` | 收场为 `closed/done`。出错记 `paused/failed`，修复被放弃记 `closed/dropped`。指令时间已变就忽略旧回执 |
 
 **指定别的机器时**，那台机器收到后开一张 `follows` 它的新卡，在那边排队开工。这边的卡跟着那张的状态和结果走，每张卡仍然只有一台机器写。跨机器的往返靠定时同步，通常要等一两轮。
 
@@ -151,7 +165,7 @@ aigit card install / uninstall / status
 - **只发自己机器的卡，不转发收来的。** 每张卡只有一个来源，不用合并。
 
 ```json
-{"format":1,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
+{"format":2,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
 ```
 
 **发哪些：** 14 天内动过的卡，和还开着的卡（均含自动建卡）。最多 200 张，先留最近动过的。每张带卡上写的全部，加上算出来的 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。单个文字字段最多 1000 个字符，`actual` 最多 100 个文件，另记 `actual_total`。不带请求原话的列表。远端 `show` 给出这份摘要，`requests` 为空，`turns_available` 为 `false`。
@@ -201,7 +215,7 @@ aigit card install / uninstall / status
 3. 甲没写卡但已经改了 `src/a.rs`，乙写卡时看到一张自动的卡，目标是甲的原话。
 4. 甲写了 `alters`，在同一模块但文件不重合，乙写卡时看得到。在别的模块时只算进末尾的数，`ls --related` 能列出。有关的超过 3 张时只列 3 张。
 5. 卡上写了一个文件，实际动了两个并落地一次，`show` 列出实际的两个文件和那次落地。
-6. 同一会话开新卡，旧卡变成 `replaced`，结果用最后说的话顶上。
+6. 同一会话开新卡，旧卡变成 `closed/replaced`，结果用最后说的话顶上。
 7. 请求开头：没卡、有卡、有新的相关卡三种话。插件超时、出错、协议不对时，hook 照常回复和记版本。没登记时不起进程。
 8. 宿主带不了话、子 agent 开始时，不问插件。
 9. 两个会话同时写卡，两张都在。卡文件损坏或格式不认识，照实报出，别的卡照常。

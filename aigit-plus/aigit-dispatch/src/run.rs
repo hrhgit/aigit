@@ -37,6 +37,10 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
     // 收场的同时可能有人叫继续，那时这边还占着锁，别人接不了，所以自己再看一眼。
     while wanted(&card) {
         let error = work(git, cwd, files, &running, &card).err();
+        if error.as_ref().is_some_and(|e| e.is_code("rescheduled")) {
+            card = show(cwd, id)?;
+            continue;
+        }
         if error
             .as_ref()
             .is_some_and(|e| e.is_code("busy") || e.is_code("stopped"))
@@ -44,7 +48,8 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
             // 另一张卡正在用原目录，保留就绪状态，等它收场或下次定时核对。叫停的也留着，等人叫继续。
             return Ok(());
         }
-        let mut args = vec!["card", "end", id, "--json"];
+        let order = card["order"]["at"].as_i64().unwrap_or(0).to_string();
+        let mut args = vec!["card", "end", id, "--json", "--order-at", &order];
         if let Some(error) = &error {
             eprintln!("任务卡 {id}：{error}");
             let flag = if error.is_code("repair_abandoned") {
@@ -61,7 +66,8 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
 }
 
 fn wanted(card: &Value) -> bool {
-    (card["state"] == "queued" || card["state"] == "open") && card["order"]["stopped"] != true
+    card["state"] == "active"
+        || (card["state"] == "waiting" && card["waiting_for"].as_array().is_some_and(Vec::is_empty))
 }
 
 /// 停下正在做的一张卡，等它真的停了再返回。
@@ -186,6 +192,15 @@ fn finish_repair(git: &Git, files: &Files, card: &str, id: &str, dir: &Path) -> 
     }
 }
 
+fn claim(cwd: &Path, id: &str, dir: &Path, log: &Path) -> Result<()> {
+    let (dir, log) = (dir.to_string_lossy(), log.to_string_lossy());
+    center::command_json(
+        cwd,
+        &["card", "start", id, "--dir", &dir, "--log", &log, "--json"],
+    )?;
+    Ok(())
+}
+
 /// 一直做到 agent 正常退出、改动都落了地。没到这一步就给同一个会话发后续消息。
 fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) -> Result<()> {
     let id = text(card, "id");
@@ -199,7 +214,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         None => None,
     };
     let mut why = None;
-    let slot = if card["state"] == "open" {
+    let slot = if card["state"] == "active" {
         let slot = slot::hold(files, text(card, "dir"))?;
         why = if card["result"].is_null() {
             Some(match (&card["order"], card["order"]["say"].as_str()) {
@@ -224,11 +239,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         } else {
             slot::take(git, cwd, files, deadline)?
         };
-        let (dir, log) = (slot.dir.to_string_lossy(), log.to_string_lossy());
-        center::command_json(
-            cwd,
-            &["card", "start", id, "--dir", &dir, "--log", &log, "--json"],
-        )?;
+        claim(cwd, id, &slot.dir, &log)?;
         slot
     };
     let retry = git.config("aigit-dispatch.retry")?;
@@ -247,7 +258,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         // 刚领到的新卡尚无会话，空闲目录里可能还留着上一张卡的同秒请求。
         let session = if fresh {
             turn(cwd, &show(cwd, id)?)?
-        } else if card["state"] == "queued" && card["agent"].is_null() && why.is_none() {
+        } else if card["state"] == "waiting" && text(card, "dir").is_empty() && why.is_none() {
             None
         } else {
             session(cwd, id)?
@@ -262,6 +273,11 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
             session.as_deref(),
             verified.as_ref(),
         )?;
+        // 本轮可以主动报阻塞或改为等另一张卡。即使正常退出也不能替它收场。
+        let current = show(cwd, id)?;
+        if current["state"] != "active" || current["order"] != card["order"] {
+            return err("rescheduled", "任务卡已经重新安排");
+        }
         // A rejected resume with no turn and no edits leaves the same repair
         // card free to open a fresh session. A running author is never replaced here.
         if verified.is_some()
@@ -295,9 +311,6 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         } else {
             format!("{} {status}：{}", text(card, "to"), last_line(&log))
         };
-        if !wanted(&show(cwd, id)?) {
-            return err("stopped", "被叫停了");
-        }
         // 连会话都没有，多半是程序或模型写错了，再试也一样。
         let known = status.success()
             || if fresh {
@@ -314,12 +327,18 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
                 .trim()
                 .parse()
                 .map_err(|_| Error::new("config", "aigit-dispatch.retry 要是逗号隔开的秒数"))?;
+            center::command_json(cwd, &["card", "retry", id, "--json"])?;
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(pause) {
                 check_stop(files, id)?;
                 repair::check_deadline(deadline)?;
                 thread::sleep(POLL);
             }
+            let waiting = show(cwd, id)?;
+            if !wanted(&waiting) || waiting["order"] != card["order"] {
+                return err("rescheduled", "等待期间任务卡已经重新安排");
+            }
+            claim(cwd, id, &slot.dir, &log)?;
         }
         why = Some(reason);
     }
@@ -386,7 +405,7 @@ fn stdin(running: &FileLock) -> Result<Stdio> {
 /// 这张卡最近用的会话。从请求记录里按目录找，四家都有。
 fn session(cwd: &Path, id: &str) -> Result<Option<String>> {
     let card = show(cwd, id)?;
-    if card["message"].is_string() && card["agent"].is_string() {
+    if card["agent"].is_string() {
         return Ok(text(&card, "agent")
             .split_once('/')
             .map(|(_, session)| session.to_owned()));
@@ -414,7 +433,7 @@ fn text<'a>(card: &'a Value, key: &str) -> &'a str {
 
 fn follow_up(id: &str, why: &str) -> String {
     format!(
-        "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。最后再运行一次 `aigit card done {id} --result \"<一句结果>\"`。"
+        "任务卡 {id} 还没完：{why}。\n接着做完，不要停下来提问。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。做完才运行 `aigit card done {id} --result \"<一句结果>\"`。"
     )
 }
 
@@ -474,9 +493,10 @@ fn prompt(card: &Value, goal: Option<&str>) -> String {
             "接着任务卡 {from} 做，先用 `aigit card show {from}` 看它。\n"
         ));
     }
+    let id = card["id"].as_str().unwrap_or_default();
     // 写明卡号：宿主报不出会话号时，`done` 也认得是哪张。
     text.push_str(&format!(
-        "\n这张卡已经是你当前的任务卡，不用另写。做完后运行 `aigit card done {} --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上。",
+        "\n这张卡已经是你当前的任务卡，不用另写。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。中途要等另一张卡就运行 `aigit card edit {id} --after <卡号>` 后退出。做完才运行 `aigit card done {} --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上。",
         card["id"].as_str().unwrap_or_default(),
     ));
     text

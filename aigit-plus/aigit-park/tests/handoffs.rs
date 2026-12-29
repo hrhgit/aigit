@@ -179,7 +179,7 @@ impl HandoffLab {
         fs::write(self.file("finish"), "").unwrap();
         self.wait("original dispatch card ends", || {
             let cards = self.repair_cards(origin);
-            cards.len() == 1 && cards[0]["state"] == "done"
+            cards.len() == 1 && cards[0]["state"] == "closed" && cards[0]["reason"] == "done"
         });
         assert_eq!(self.jobs().as_object().unwrap().len(), 1);
         assert_eq!(
@@ -391,11 +391,12 @@ fi"#,
     lab.wait("verifying", || lab.root.join("verifying").exists());
     lab.wait("worker done", || lab.file("done").exists());
     let check = lab.aigit(&lab.repo, &["test", "repair-check", &origin]);
-    assert_eq!(lab.repair_cards(&origin)[0]["state"], "open");
+    assert_eq!(lab.repair_cards(&origin)[0]["state"], "active");
     fs::write(lab.root.join("verified"), "").unwrap();
     assert_eq!(check["state"], "verifying", "{check}");
     lab.wait("original card completes", || {
-        lab.repair_cards(&origin)[0]["state"] == "done"
+        let card = &lab.repair_cards(&origin)[0];
+        card["state"] == "closed" && card["reason"] == "done"
     });
     assert_eq!(
         lab.read(&lab.bin_dir, "aigit-agent.starts").lines().count(),
@@ -486,7 +487,8 @@ fn dropping_a_park_ends_the_original_repair_card_as_dropped() {
     fs::write(lab.file("abandoned"), "").unwrap();
     fs::write(lab.file("go"), id).unwrap();
     lab.wait("dispatch records abandonment", || {
-        lab.repair_cards(&origin)[0]["state"] == "dropped"
+        let card = &lab.repair_cards(&origin)[0];
+        card["state"] == "closed" && card["reason"] == "dropped"
     });
     assert_eq!(lab.repair_cards(&origin)[0]["id"], card);
     assert_eq!(lab.count("Aigit-Unpark"), 0);

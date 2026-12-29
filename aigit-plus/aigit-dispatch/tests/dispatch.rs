@@ -58,6 +58,12 @@ native)
   runsout) begin "$3"
     [ -e "$0.go" ] || { echo 没有额度了; exit 1; }
     aigit card done "$4" --result 有额度了 ;;
+  blocked) begin "$3"
+    if [ -z "$3" ]; then aigit card stop "$4" --blocked 等决定
+    else aigit card done "$4" --result 已解决; fi ;;
+  depends) begin "$3"
+    if [ -z "$3" ]; then aigit card edit "$4" --after "$(cat "$0.after")"
+    else aigit card done "$4" --result 接着完成; fi ;;
   breaks) echo 没有额度了; exit 3 ;;
   esac ;;
 esac
@@ -119,8 +125,12 @@ impl Lab {
     fn wait(&self, id: &str, state: &str) -> Value {
         wait_for(&format!("{id} 变成 {state}"), || {
             let card = self.show(id);
-            assert!(card["state"] != "failed" || state == "failed", "{card}");
-            card["state"] == state
+            assert!(card["reason"] != "failed" || state == "failed", "{card}");
+            match state {
+                "done" => card["state"] == "closed" && card["reason"] == "done",
+                "failed" | "blocked" => card["state"] == "paused" && card["reason"] == state,
+                _ => card["state"] == state,
+            }
         });
         self.show(id)
     }
@@ -162,8 +172,9 @@ fn a_published_card_starts_the_named_agent_and_ends_with_its_result() {
     assert_eq!(card["by"], "codex/boss");
     assert_eq!(card["actual"], json!(["made.txt"]), "{card}");
     assert_eq!(card["landed"].as_array().unwrap().len(), 1, "{card}");
+    assert_eq!(card["live_landings"], card["landed"]);
     assert_eq!(lab.repo.on_main("made.txt"), "done");
-    assert_eq!(lab.show(mine.as_str().unwrap())["state"], "open");
+    assert_eq!(lab.show(mine.as_str().unwrap())["state"], "active");
 
     let request = &lab.requests()[0];
     assert_eq!(request["model"], "writes");
@@ -171,6 +182,7 @@ fn a_published_card_starts_the_named_agent_and_ends_with_its_result() {
     assert_eq!(request["unattended"], true);
     let prompt = request["prompt"].as_str().unwrap();
     assert!(prompt.contains(&id) && prompt.contains("made.txt"));
+    assert!(prompt.contains("--blocked"), "{prompt}");
     assert!(prompt.contains("- 不推送\n- 不改内核"), "{prompt}");
     assert_eq!(card["bounds"], json!(["不推送", "不改内核"]));
     // 发卡会话的身份不能带给干活的。
@@ -243,7 +255,7 @@ fn a_late_message_resumes_only_the_dispatched_session_once() {
         log.with_extension("lock").exists()
             && !aigit_plugin_kit::fsutil::probe_lock_busy(&log.with_extension("lock")).unwrap()
     });
-    assert_eq!(lab.show(id)["state"], "queued");
+    assert_eq!(lab.show(id)["state"], "waiting");
     drop(held);
     lab.card(&["_tick"]);
     assert_eq!(lab.wait(id, "done")["dir"], card["dir"]);
@@ -299,7 +311,9 @@ fn cards_run_side_by_side_and_reuse_free_directories() {
     let lab = Lab::new("slots");
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let ids = [lab.send("waits", &[]), lab.send("waits", &[])];
-    let dirs = ids.each_ref().map(|id| lab.wait(id, "open")["dir"].clone());
+    let dirs = ids
+        .each_ref()
+        .map(|id| lab.wait(id, "active")["dir"].clone());
     assert_ne!(dirs[0], dirs[1]);
     let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
     assert_eq!(status["running"].as_array().unwrap().len(), 2, "{status}");
@@ -307,7 +321,7 @@ fn cards_run_side_by_side_and_reuse_free_directories() {
 
     // 等两张都做完才开工。
     let after = lab.send("quiet", &["--after", &ids[0], "--after", &ids[1]]);
-    assert_eq!(lab.show(&after)["state"], "queued");
+    assert_eq!(lab.show(&after)["state"], "waiting");
     fs::write(format!("{}.go", lab.host.display()), "").unwrap();
     for id in &ids {
         lab.wait(id, "done");
@@ -328,7 +342,7 @@ fn a_service_without_the_user_path_still_finds_the_agent() {
     let path = format!("{}:/usr/bin:/bin", tools.display());
     lab.repo.config("aigit-dispatch.path", &path);
     let id = lab.send("finds", &[]);
-    assert_eq!(lab.wait(&id, "done")["state"], "done");
+    assert_eq!(lab.wait(&id, "done")["state"], "closed");
     let log = fs::read_to_string(lab.show(&id)["log"].as_str().unwrap()).unwrap();
     assert!(log.contains("找到了"), "{log}");
 }
@@ -345,7 +359,7 @@ fn a_broken_run_is_reported_and_holds_back_what_waits_for_it() {
         result.contains("没有额度了") && result.contains(".log"),
         "{card}"
     );
-    assert_eq!(lab.show(&waiting)["state"], "queued");
+    assert_eq!(lab.show(&waiting)["state"], "waiting");
     assert_eq!(lab.requests().len(), 1);
 
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "uninstall"]);
@@ -354,7 +368,7 @@ fn a_broken_run_is_reported_and_holds_back_what_waits_for_it() {
         "no_dispatcher"
     );
     assert_eq!(
-        lab.card(&["drop", &waiting]).json["card"]["state"],
+        lab.card(&["drop", &waiting]).json["card"]["reason"],
         "dropped"
     );
 }
@@ -420,7 +434,7 @@ fn git_dir_drop_still_notifies_the_sender_with_an_inherited_agent() {
     assert_eq!(out.code, 0, "{out:?}");
     let status = lab.repo.aigit(repo, &["agent", "status"]);
     assert_eq!(status["held"][0]["key"], format!("card-{id}"));
-    assert_eq!(lab.show(first.as_str().unwrap())["state"], "open");
+    assert_eq!(lab.show(first.as_str().unwrap())["state"], "active");
 }
 
 #[test]
@@ -435,7 +449,7 @@ fn git_dir_tick_starts_a_queued_card() {
     let done = lab.card(&["done", "--result", "完成"]);
     assert_eq!(done.code, 0, "{done:?}");
     lab.repo.aigit(repo, &["dispatch", "install"]);
-    assert_eq!(lab.show(&id)["state"], "queued");
+    assert_eq!(lab.show(&id)["state"], "waiting");
     assert!(lab.requests().is_empty());
 
     lab.repo.aigit(&repo.join(".git"), &["card", "_tick"]);
@@ -628,7 +642,9 @@ fn a_dispatched_sender_is_brought_back_when_its_own_card_ends() {
         cards().into_iter().filter(of).collect::<Vec<_>>()
     };
     wait_for("发卡的会话接着做完", || {
-        again().first().is_some_and(|c| c["state"] == "done")
+        again()
+            .first()
+            .is_some_and(|c| c["state"] == "closed" && c["reason"] == "done")
     });
     for _ in 0..3 {
         let resumed = lab.card(&["_tick"]);
@@ -675,7 +691,7 @@ fn a_stopped_card_stays_stopped_until_it_is_continued() {
     let status = lab.repo.aigit(&lab.repo.repo, &["dispatch", "status"]);
     assert_eq!(status["stopped"][0]["id"], *id, "{status}");
     assert_eq!(status["interrupted"], json!([]), "{status}");
-    assert_eq!(lab.show(&after)["state"], "queued");
+    assert_eq!(lab.show(&after)["state"], "waiting");
     assert_eq!(lab.requests().len(), 1);
 
     let out = lab.card(&["continue", &id, "--say", "换个做法"]);
@@ -718,4 +734,43 @@ fn a_failed_card_can_be_continued() {
     assert!(requests.last().unwrap()["session"].is_string());
     let closed = lab.card(&["continue", &id]);
     assert_eq!(closed.json["error"], "closed", "{closed:?}");
+}
+
+#[test]
+fn blocked_exit_never_releases_the_next_card_until_resumed_and_done() {
+    let lab = Lab::new("blocked");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("blocked", &[]);
+    let after = lab.send("mail", &["--after", &id]);
+    let paused = lab.wait(&id, "blocked");
+    assert_eq!(paused["result"], "等决定");
+    lab.card(&["_tick"]);
+    assert_eq!(lab.show(&after)["state"], "waiting");
+    assert_eq!(lab.requests().len(), 1);
+    let resumed = lab.card(&["continue", &id]);
+    assert_eq!(resumed.json["card"]["state"], "waiting");
+    let done = lab.wait(&id, "done");
+    assert_eq!(done["dir"], paused["dir"]);
+    assert_eq!(done["result"], "已解决");
+    lab.wait(&after, "done");
+    assert!(lab.requests()[1]["session"].is_string());
+}
+
+#[test]
+fn waiting_mid_task_keeps_the_original_session_and_directory() {
+    let lab = Lab::new("depends");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let first = lab.card(&["new", "--goal", "前置任务"]).json["card"]["id"].clone();
+    fs::write(lab.host.with_extension("after"), first.as_str().unwrap()).unwrap();
+    let id = lab.send("depends", &[]);
+    wait_for("开工后等待", || {
+        lab.show(&id)["waiting_for"] == json!([first])
+    });
+    let waiting = lab.show(&id);
+    assert_eq!(waiting["state"], "waiting");
+    lab.card(&["done", "--result", "完成"]);
+    let done = lab.wait(&id, "done");
+    assert_eq!(done["dir"], waiting["dir"]);
+    assert_eq!(done["result"], "接着完成");
+    assert!(lab.requests()[1]["session"].is_string());
 }

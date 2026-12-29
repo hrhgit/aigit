@@ -28,12 +28,11 @@ pub fn run(
     history.collect(git, dir, cards)?;
     let mut rows = Vec::new();
     let mut lines = Vec::new();
-    for card in cards.items.iter().filter(|c| all || !c.ended()) {
+    for card in cards.items.iter().filter(|c| all || !c.closed()) {
         lines.push(format!(
-            "{} {}{} {} {}{}{}",
+            "{} {} {} {}{}{}",
             card.id,
-            card.state,
-            if card.stopped() { " 停着" } else { "" },
+            card.label(),
             card.agent
                 .as_deref()
                 .or(card.plan.to.as_deref())
@@ -42,7 +41,9 @@ pub fn run(
             card.plan.headline().unwrap_or("原话未知"),
             card.location()
         ));
-        rows.push(history.detail(card));
+        let mut row = history.detail(card);
+        cards.observe(card, &mut row);
+        rows.push(row);
     }
     answer["cards"] = json!(rows);
     global.say(answer, lines.join("\n"));

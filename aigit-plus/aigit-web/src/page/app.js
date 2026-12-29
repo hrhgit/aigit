@@ -248,16 +248,27 @@ function renderEvents() {
   for (const e of events) e.fresh = false;
 }
 
-const CARD_STATE = { queued: ["排着", ""], open: ["在做", "ok"], done: ["做完了", "ok"], failed: ["没做成", "bad"], dropped: ["不做了", ""], replaced: ["换了卡", ""] };
+const CARD_STATE = {
+  waiting: ["等待", ""], active: ["正在做", "ok"],
+  stopped: ["暂停 · 已叫停", ""], blocked: ["暂停 · 做不下去", "bad"], failed: ["暂停 · 派工失败", "bad"],
+  done: ["关闭 · 已完成", "ok"], dropped: ["关闭 · 已放弃", ""], replaced: ["关闭 · 已换卡", ""],
+};
 
 function renderCards() {
   const cards = state.cards || [];
+  const running = state.dispatch_running && new Set(state.dispatch_running.map((job) => job.id));
   const place = (id) => (state.machines || []).find((m) => m.machine === id)?.name || short(id);
   return cards.map((c) => {
-    const going = c.state === "queued" || c.state === "open", stopped = going && c.order?.stopped;
-    const [text, kind] = stopped ? ["停着", ""] : CARD_STATE[c.state] || [c.state, ""], goal = c.goal.trim().split("\n")[0];
-    const act = c.machine ? "" : stopped || c.state === "failed" ? ["card-continue", "继续"] : going ? ["card-stop", "停止"] : "";
-    const meta = [`${c.to} ${c.model} ${c.effort}`, c.on && `在 ${place(c.on)}`, ago(c.end || c.start), short(c.id)].filter(Boolean).join(" · ");
+    const [text, kind] = CARD_STATE[c.reason || c.state] || [c.state, ""];
+    const goal = c.goal.trim().split("\n")[0];
+    const act = c.machine || c.state === "closed" ? "" : c.state === "paused" ? ["card-continue", "继续"] : ["card-stop", "停止"];
+    const meta = [
+      [c.to, c.model, c.effort].filter(Boolean).join(" "), c.on && place(c.on),
+      running && !c.on && c.state !== "closed" && (running.has(c.id) ? "派工进程在运行" : "派工进程未运行"),
+      c.confirmed == null ? "" : c.confirmed ? "对方已确认" : "待对方确认",
+      c.waiting_for?.length && "等 " + c.waiting_for.join("、"),
+      ago(c.end || c.start), short(c.id),
+    ].filter(Boolean).join(" · ");
     return `<div class="item"><span class="chip ${kind}">${esc(text)}</span><b>${esc(goal)}</b>${act && ` <button class="act" data-act="${act[0]}" data-card="${esc(c.id)}" data-goal="${esc(goal)}">${act[1]}</button>`}
       <div class="muted">${esc(meta)}</div>${c.result ? `<div class="text">${esc(c.result)}</div>` : ""}</div>`;
   }).join("") || NONE("这一天没有派出去的卡");

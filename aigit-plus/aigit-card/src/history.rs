@@ -1,4 +1,5 @@
 use crate::card::{Card, Cards, Plan};
+use crate::state::{Close, State};
 use aigit_plugin_kit::{Error, Result, aigit, center, git::Git, hash::sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,7 +139,7 @@ impl History {
                 let Some(index) = index else { continue };
                 if let Some((current, since)) = opening
                     && current != index
-                    && (!cards.items[index].open() || cards.items[index].start <= since)
+                    && (!cards.items[index].active() || cards.items[index].start <= since)
                 {
                     continue;
                 }
@@ -151,7 +152,10 @@ impl History {
                     .filter(|l| l.version == version.commit)
                 {
                     card.landed.push(landing.main_commit.clone());
-                    landed |= landing.live;
+                    if landing.live {
+                        card.live_landings.push(landing.main_commit.clone());
+                        landed = true;
+                    }
                 }
                 if !landed
                     && change.state == "open"
@@ -229,7 +233,7 @@ impl History {
             card.ephemeral = true;
             card.turns.push(i);
             if !t.open() {
-                card.state = "done".into();
+                card.state = State::Closed(Close::Done);
                 card.end = t.until;
             }
             cards.items.push(card);
@@ -250,7 +254,7 @@ impl History {
     }
 
     pub fn detail(&self, card: &Card) -> Value {
-        let mut value = json!(card);
+        let mut value = card.public();
         let turns = card
             .turns
             .iter()
@@ -264,6 +268,7 @@ impl History {
         value["actual"] = json!(card.actual);
         value["pending"] = json!(card.pending);
         value["landed"] = json!(card.landed);
+        value["live_landings"] = json!(card.live_landings);
         value["requests"] = json!(
             turns
                 .iter()

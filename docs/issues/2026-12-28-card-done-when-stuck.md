@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-28 windows-wsl e4f96277
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-28 windows-wsl e4f96277
 **影响：** 后面的卡白跑一遍，还各自往同一份设计稿里写同一件事。绕过办法：在卡的边界里写明做不成时运行 aigit card stop，不写 done。
 
 **已知原因：** aigit card done 只有做完这一种含义，failed 只由派工程序在起不来时写。
+
+**处理：** 做不下去时用 card stop --blocked 记为 paused/blocked。只有 closed/done 才放行后续卡，派工核对状态后收场。

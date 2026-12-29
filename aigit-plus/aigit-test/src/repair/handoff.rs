@@ -184,7 +184,10 @@ pub(super) fn update_card(repo: &Repo, job: &mut Repair, key: &str) -> Result<()
     let handoff = job.handoff.as_ref().unwrap();
     let id = job.card.as_deref().unwrap();
     let card = read_card(repo, id)?;
-    if !matches!(card["state"].as_str(), Some("open" | "queued")) {
+    if !matches!(
+        card["state"].as_str(),
+        Some("active" | "waiting" | "paused")
+    ) {
         return Ok(());
     }
     if card["goal"].as_str() != Some(&handoff.text) {
@@ -193,7 +196,7 @@ pub(super) fn update_card(repo: &Repo, job: &mut Repair, key: &str) -> Result<()
             &["card", "edit", id, "--goal", &handoff.text],
         )?;
     }
-    if card["state"] == "open"
+    if card["state"] == "active"
         && job.told_handoff.as_ref() != Some(&handoff.text)
         && let Some(dir) = card["dir"].as_str()
         && let Some((host, session)) = worker(repo, &card, dir)?

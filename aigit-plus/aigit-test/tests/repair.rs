@@ -333,7 +333,8 @@ fn a_repair_times_out_and_is_reported_by_status() {
         .wait_until("agent starts", || lab.agent_file("starts").exists());
     lab.0.wait_until_ok("repair process ended", || {
         let actual = lab.only_card();
-        if actual["state"] == "failed" && actual["id"] == card["id"] {
+        if actual["state"] == "paused" && actual["reason"] == "failed" && actual["id"] == card["id"]
+        {
             Ok(())
         } else {
             Err(actual)
@@ -366,8 +367,10 @@ fn a_queued_repair_checks_latest_main_before_starting() {
     lab.only_card();
     let good = lab.land(&author, "demo/author", &[("a/file.txt", "fixed\n")]);
     lab.pause(false);
-    lab.0
-        .wait_until("obsolete card ends", || lab.only_card()["state"] == "done");
+    lab.0.wait_until("obsolete card ends", || {
+        let card = lab.only_card();
+        card["state"] == "closed" && card["reason"] == "done"
+    });
     assert!(!lab.agent_file("starts").exists());
     assert_eq!(lab.0.main(), good);
 }
@@ -406,8 +409,10 @@ fn dispatch_checks_and_lands_a_candidate_that_repairs_the_failure() {
     assert_eq!(lab.0.test_run(false)["passed"], true);
     let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
     assert_eq!(lab.0.test_run(false)["passed"], false);
-    lab.0
-        .wait_until("repair card ends", || lab.only_card()["state"] == "done");
+    lab.0.wait_until("repair card ends", || {
+        let card = lab.only_card();
+        card["state"] == "closed" && card["reason"] == "done"
+    });
     let landed: Value =
         serde_json::from_slice(&fs::read(lab.agent_file("landed")).unwrap()).unwrap();
     let entry = &landed["entry"];

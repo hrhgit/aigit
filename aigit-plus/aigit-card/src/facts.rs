@@ -1,6 +1,6 @@
 use crate::{
     assign,
-    card::{Card, Cards},
+    card::{Card, Cards, FORMAT},
     history::History,
 };
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, now};
@@ -29,6 +29,9 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             fs::create_dir_all(root)?;
             let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
             let mut cards = Cards::load(root)?;
+            load(root, &mut cards)?;
+            cards.finish_manual(root, work)?;
+            cards.settle(root)?;
             let history = History::read(work);
             history.collect(git, work, &mut cards)?;
             let result = publish(git, &cards, &history)?;
@@ -66,7 +69,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
     let mut local = cards
         .items
         .iter()
-        .filter(|c| c.machine.is_none() && (!c.ended() || c.last >= cutoff))
+        .filter(|c| c.machine.is_none() && (!c.closed() || c.last >= cutoff))
         .collect::<Vec<_>>();
     local.sort_by_key(|c| (std::cmp::Reverse(c.last), std::cmp::Reverse(c.start), &c.id));
     let rows = local
@@ -85,13 +88,13 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
                 .unwrap()
                 .truncate(100);
             // 要在别的机器上做的卡，那边照它写提示，不能截断。
-            if card.ended() || card.plan.on.is_none() {
+            if card.closed() || card.plan.on.is_none() {
                 limit(&mut row);
             }
             row
         })
         .collect::<Vec<_>>();
-    let bytes = serde_json::to_vec(&json!({"format":1,"cards":rows}))?;
+    let bytes = serde_json::to_vec(&json!({"format":FORMAT,"cards":rows}))?;
     let oid = git
         .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
         .checked(|| "写任务卡事实".into())?
@@ -104,12 +107,6 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
 }
 
 #[derive(Deserialize)]
-struct Snapshot {
-    format: u32,
-    cards: Vec<Remote>,
-}
-
-#[derive(Deserialize)]
 struct Remote {
     #[serde(flatten)]
     card: Card,
@@ -118,21 +115,21 @@ struct Remote {
     actual: Vec<String>,
     actual_total: usize,
     landed: Vec<String>,
+    live_landings: Vec<String>,
     pending: Vec<String>,
     result_from: Option<String>,
 }
 
 fn parse(bytes: &[u8], machine: &str) -> Result<Vec<Card>> {
-    let snapshot: Snapshot = serde_json::from_slice(bytes)?;
-    if snapshot.format != 1 {
+    let mut snapshot: Value = serde_json::from_slice(bytes)?;
+    if snapshot["format"] != FORMAT {
         return err("format", "不支持的任务卡事实格式");
     }
-    snapshot
-        .cards
+    serde_json::from_value::<Vec<Remote>>(snapshot["cards"].take())?
         .into_iter()
         .map(|row| {
             let mut card = row.card;
-            if card.format != 1
+            if card.format != FORMAT
                 || card.id.len() != 8
                 || !card.id.bytes().all(|b| b.is_ascii_hexdigit())
             {
@@ -144,11 +141,27 @@ fn parse(bytes: &[u8], machine: &str) -> Result<Vec<Card>> {
             card.actual = row.actual;
             card.actual_total = row.actual_total;
             card.landed = row.landed;
+            card.live_landings = row.live_landings;
             card.pending = row.pending;
             card.from_reply = row.result_from.as_deref() == Some("reply");
             Ok(card)
         })
         .collect()
+}
+
+// 同一机器的旧快照也属于旧数据。替换和注销都先核对磁盘格式。
+fn check_snapshot(path: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: u32,
+    }
+    if path.try_exists()? && serde_json::from_slice::<Header>(&fs::read(path)?)?.format != FORMAT {
+        return err(
+            "format",
+            format!("任务卡快照需要格式 {FORMAT}，已保留 {}", path.display()),
+        );
+    }
+    Ok(())
 }
 
 fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<Value> {
@@ -161,7 +174,9 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
             }
             let data = git.checked(&["cat-file", "blob", oid])?.stdout;
             parse(&data, machine)?;
-            fsutil::write_atomic(&dir.join(format!("{machine}.json")), &data, false, false)?;
+            let path = dir.join(format!("{machine}.json"));
+            check_snapshot(&path)?;
+            fsutil::write_atomic(&path, &data, false, false)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -174,7 +189,10 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
             && let Some(id) = path.file_stem().and_then(|s| s.to_str())
             && !sources.contains_key(id)
         {
-            fs::remove_file(path)?;
+            match check_snapshot(&path) {
+                Ok(()) => fs::remove_file(path)?,
+                Err(error) => errors.push(format!("{id}：{error}")),
+            }
         }
     }
     if !errors.is_empty() {

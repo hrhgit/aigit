@@ -6,6 +6,7 @@ mod listing;
 mod on_write;
 mod register;
 mod related;
+mod state;
 use aigit_plugin_kit::{
     Error, Global, Result, err, fsutil,
     git::{self, Git},
@@ -16,6 +17,7 @@ use clap::{Parser, Subcommand};
 use history::History;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use state::{Close, Pause, State};
 use std::{fs, path::Path};
 
 #[derive(Parser)]
@@ -53,8 +55,15 @@ enum Action {
         #[arg(long)]
         result: Option<String>,
     },
-    /// 停下派出去的卡，在做的 agent 会被结束。改动和会话都留着
+    /// 暂停任务。做不下去时用 --blocked 写明原因
     Stop {
+        id: Option<String>,
+        #[arg(long)]
+        blocked: Option<String>,
+    },
+    /// 派工程序等待自动续跑
+    #[command(hide = true)]
+    Retry {
         id: String,
     },
     /// 让停着的或没做成的卡在原来的会话里接着做
@@ -97,6 +106,8 @@ enum Action {
         error: Option<String>,
         #[arg(long, conflicts_with = "error")]
         dropped: Option<String>,
+        #[arg(long)]
+        order_at: Option<i64>,
     },
     /// 有编号的消息，给宿主时开新会话，给宿主/会话号时接着做。
     #[command(hide = true)]
@@ -149,7 +160,15 @@ fn run(global: &Global, action: Action) -> Result<()> {
         return register::register(global, &git, matches!(action, Action::Install));
     }
     if matches!(action, Action::Status) {
-        return status(global, &git, &Cards::load(&root)?);
+        let mut cards = Cards::checked(&root, &start)?;
+        if cards
+            .items
+            .iter()
+            .any(|c| c.plan.on.is_some() || !c.plan.after.is_empty())
+        {
+            facts::load(&root, &mut cards)?;
+        }
+        return status(global, &git, &cards);
     }
     if let Action::FollowUp { agent, key, text } = action {
         let answer = assign::follow_up(&git, &start, &root, &agent, &key, &text)?;
@@ -157,7 +176,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
         return Ok(());
     }
     if matches!(action, Action::Tick) {
-        let mut cards = Cards::load(&root)?;
+        let mut cards = Cards::checked(&root, &start)?;
         facts::load(&root, &mut cards)?;
         let told = assign::notify(&git, &start, &cards, &[])?;
         if told.iter().any(|v| v["ok"] != true) {
@@ -179,6 +198,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             | Action::New { .. }
             | Action::Edit { id: None, .. }
             | Action::Done { id: None, .. }
+            | Action::Stop { id: None, .. }
             | Action::Drop { id: None, .. },
         ) => return err("not_a_worktree", "请在工作目录中运行"),
         (None, _) => &start,
@@ -198,6 +218,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             | Action::Drop { .. }
             | Action::Stop { .. }
             | Action::Continue { .. }
+            | Action::Retry { .. }
             | Action::Start { .. }
             | Action::End { .. }
     );
@@ -227,7 +248,13 @@ fn run(global: &Global, action: Action) -> Result<()> {
     } else {
         None
     };
-    let mut cards = Cards::load(&root)?;
+    let mut cards = if writing {
+        let mut cards = Cards::load(&root)?;
+        cards.finish_manual(&root, work)?;
+        cards
+    } else {
+        Cards::checked(&root, work)?
+    };
     facts::load(&root, &mut cards)?;
     if let Action::Ls {
         all,
@@ -252,7 +279,12 @@ fn run(global: &Global, action: Action) -> Result<()> {
         let ending = matches!(action, Action::End { .. });
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
+        let done = matches!(action, Action::Done { .. });
         let index = write(&git, &root, &mut cards, action, agent, work)?;
+        if done {
+            cards.finish_manual(&root, work)?;
+        }
+        cards.settle(&root)?;
         if ending {
             let card = &mut cards.items[index];
             if card.agent.is_none()
@@ -275,10 +307,11 @@ fn run(global: &Global, action: Action) -> Result<()> {
         lines.push(format!(
             "{} {} {}",
             card.id,
-            card.state,
+            card.label(),
             card.plan.headline().unwrap_or_default()
         ));
         answer["card"] = history.detail(card);
+        cards.observe(card, &mut answer["card"]);
         if (stopping || dropping)
             && let Some(note) = told.iter().find_map(|t| t["message"].as_str())
         {
@@ -290,7 +323,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             answer["note"] = json!(note);
             lines.push(note);
         }
-        if card.plan.to.is_some() && card.open() && card.result.is_some() {
+        if card.active() && card.result.is_some() {
             let note = "结果已记下。改动落到主干后，这张卡自动结束，不用再处理";
             answer["note"] = json!(note);
             lines.push(note.into());
@@ -306,6 +339,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
             Action::Show { id, recent } => {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
+                cards.observe(card, &mut answer["card"]);
                 if let Some(last) = recent {
                     answer["card"]["recent"] = assign::recent(work, &history, card, last)?;
                 }
@@ -366,9 +400,12 @@ fn write(
                 return Ok(0);
             }
             let current = cards.current(agent.as_deref(), dir);
-            let card = Card::new(id, plan, agent, dir.into(), main, now());
+            let mut card = Card::new(id, plan, agent, dir.into(), main, now());
+            if !card.plan.after.is_empty() {
+                card.state = State::Waiting;
+            }
             if let Some(old) = current {
-                cards.items[old].finish("replaced", None, vec![]);
+                cards.items[old].finish(Close::Replaced, None, vec![]);
                 cards.items[old].save(root)?;
             }
             cards.items.insert(0, card);
@@ -376,10 +413,11 @@ fn write(
         }
         action => {
             let id = match &action {
-                Action::Edit { id, .. } | Action::Done { id, .. } | Action::Drop { id, .. } => {
-                    id.as_ref()
-                }
-                Action::Stop { id }
+                Action::Edit { id, .. }
+                | Action::Done { id, .. }
+                | Action::Drop { id, .. }
+                | Action::Stop { id, .. } => id.as_ref(),
+                Action::Retry { id }
                 | Action::Continue { id, .. }
                 | Action::Start { id, .. }
                 | Action::End { id, .. } => Some(id),
@@ -399,33 +437,30 @@ fn write(
             }
             let card = &cards.items[index];
             match &action {
-                Action::Start { .. } | Action::End { .. } => {}
-                Action::Stop { .. } | Action::Continue { .. } if card.plan.to.is_none() => {
-                    return err("not_dispatched", "这张卡不是派出去的，没有程序可停");
+                Action::Start { .. } if !card.here() || !cards.ready(card) => {
+                    return err("not_queued", format!("任务卡 {} 还不能在本机开工", card.id));
                 }
-                Action::Continue { .. } if card.state == "failed" => {}
-                Action::Continue { .. } if card.ended() => {
+                Action::End { .. } => {}
+                _ if card.closed() => {
                     return err(
                         "closed",
                         "任务卡已经结束，要接着改就发一张带 --follows 的新卡",
                     );
                 }
-                Action::Continue { .. } if !card.stopped() => {
+                Action::Continue { .. } if !card.paused() => {
                     return err(
                         "not_stopped",
                         "任务卡没有停着，要改方向先用 aigit card stop",
                     );
                 }
-                Action::Continue { .. } => {}
-                _ if card.ended() => return err("closed", "任务卡已经结束"),
-                Action::Stop { .. } | Action::Drop { .. } => {}
+                Action::Continue { .. } | Action::Stop { .. } | Action::Drop { .. } => {}
                 _ if card.away() => {
                     return err("remote", "任务卡正在别的机器上做，只能在那边修改");
                 }
-                Action::Done { .. } if card.queued() => {
-                    return err("queued", "任务卡还没开工，不做了用 aigit card drop");
+                Action::Done { .. } if !card.active() => {
+                    return err("queued", "只有正在做的任务卡可以写完成结果");
                 }
-                Action::Edit { plan, .. } if plan.assigns() && !card.queued() => {
+                Action::Edit { plan, .. } if plan.assigns() && !card.dir.is_empty() => {
                     return err("started", "已经开工，不能再改派给谁");
                 }
                 _ => {}
@@ -442,6 +477,10 @@ fn write(
                         || !plan.alters.is_empty()
                         || !plan.tests.is_empty();
                     let mut merged = cards.items[index].plan.clone();
+                    if !plan.after.is_empty() && cards.items[index].active() {
+                        cards.items[index].state = State::Waiting;
+                        cards.items[index].result = None;
+                    }
                     merged.update(plan);
                     if assigns {
                         assign::check(git, work, &mut merged)?;
@@ -453,33 +492,45 @@ fn write(
                 }
                 Action::Done { result, lesson, .. } => {
                     let card = &mut cards.items[index];
-                    if card.plan.to.is_some() {
-                        // 派出去的卡等改动落了地，由派工插件收场。
-                        card.result = Some(result);
-                        card.lessons = lesson;
-                    } else {
-                        card.finish("done", Some(result), lesson)
-                    }
+                    card.result = Some(result);
+                    card.lessons = lesson;
                 }
                 Action::Drop { result, .. } => {
                     let card = &mut cards.items[index];
-                    card.finish("dropped", result, vec![]);
+                    card.finish(Close::Dropped, result, vec![]);
                     card.report_pending &= agent != card.by;
                 }
-                Action::Stop { .. } => {
+                Action::Stop { blocked, .. } => {
                     let card = &mut cards.items[index];
-                    if !card.stopped() {
-                        card.order(true, None);
-                        // 自己叫停的不用再告诉自己。
+                    if !card.paused() {
+                        if let Some(reason) = blocked {
+                            card.pause(Pause::Blocked, Some(reason));
+                        } else {
+                            let result = card.result.take();
+                            card.pause(Pause::Stopped, result);
+                        }
                         card.report_pending &= agent != card.by;
                     }
                 }
-                Action::Continue { say, .. } => cards.items[index].order(false, say),
+                Action::Continue { say, .. } => cards.items[index].resume(say),
+                Action::Retry { .. } => {
+                    let card = &mut cards.items[index];
+                    if card.here() && card.active() {
+                        card.state = State::Waiting;
+                    }
+                }
                 Action::Start { at, log, .. } => {
                     assign::start(git, &mut cards.items[index], &at, log)?
                 }
-                Action::End { error, dropped, .. } => {
-                    assign::end(&mut cards.items[index], error, dropped)
+                Action::End {
+                    error,
+                    dropped,
+                    order_at,
+                    ..
+                } => {
+                    if order_at.is_none_or(|at| at == cards.items[index].ordered_at()) {
+                        assign::end(&mut cards.items[index], error, dropped);
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -499,7 +550,11 @@ fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
 
 fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
     let reg = register::check(git)?;
-    let open = cards.items.iter().filter(|c| c.open()).collect::<Vec<_>>();
+    let open = cards
+        .items
+        .iter()
+        .filter(|c| c.machine.is_none() && c.active())
+        .collect::<Vec<_>>();
     let at = now();
     let overdue = open
         .iter()
@@ -510,8 +565,21 @@ fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
         })
         .map(|c| &c.id)
         .collect::<Vec<_>>();
-    let queued = cards.items.iter().filter(|c| c.queued()).count();
-    let mut text = format!("{}，开着 {} 张", reg.format_status(), open.len());
+    let queued = cards
+        .items
+        .iter()
+        .filter(|c| c.machine.is_none() && c.waiting())
+        .count();
+    let paused = cards
+        .items
+        .iter()
+        .filter(|c| c.machine.is_none() && c.paused())
+        .count();
+    let mut text = format!(
+        "{}，正在做 {} 张，暂停 {paused} 张",
+        reg.format_status(),
+        open.len()
+    );
     if queued > 0 {
         text.push_str(&format!("，排着 {queued} 张"))
     }
@@ -521,9 +589,16 @@ fn status(global: &Global, git: &Git, cards: &Cards) -> Result<()> {
     let sent = cards
         .items
         .iter()
-        .filter(|c| c.plan.to.is_some() && c.end.is_none_or(|end| end > at - 86400))
+        .filter(|c| {
+            c.machine.is_none() && c.plan.to.is_some() && c.end.is_none_or(|end| end > at - 86400)
+        })
+        .map(|c| {
+            let mut row = c.public();
+            cards.observe(c, &mut row);
+            row
+        })
         .collect::<Vec<_>>();
-    global.say(json!({"ok":true,"sent":sent,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"queued":queued,"overdue":overdue,"errors":cards.errors,"alarms":[],"held":[]}),text);
+    global.say(json!({"ok":true,"paused":paused,"sent":sent,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"queued":queued,"overdue":overdue,"errors":cards.errors,"alarms":[],"held":[]}),text);
     Ok(())
 }
 
@@ -541,7 +616,7 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
     if start.protocol != 1 {
         return err("protocol", "不支持的请求开头协议");
     }
-    let mut cards = Cards::load(root)?;
+    let mut cards = Cards::checked(root, work)?;
     let agent = format!("{}/{}", start.agent, start.session);
     let text = if let Some(mut index) = cards.current(Some(&agent), &start.dir) {
         // 派出去的卡开工时还不知道会话，由它的第一次请求认上。
@@ -551,7 +626,7 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
             cards = Cards::load(root)?;
             index = cards.find(&id)?;
             let card = &mut cards.items[index];
-            if card.open() {
+            if card.active() {
                 card.agent = Some(agent.clone());
                 card.save(root)?;
             }

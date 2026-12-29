@@ -1,5 +1,8 @@
+use crate::state::State;
 use aigit_plugin_kit::{Error, Result, err, fsutil, now};
 use clap::Args;
+
+pub const FORMAT: u32 = 2;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
@@ -81,7 +84,6 @@ impl Plan {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Order {
     pub at: i64,
-    pub stopped: bool,
     /// 继续时补充的话。
     pub say: Option<String>,
 }
@@ -97,7 +99,8 @@ pub struct Card {
     pub main: String,
     pub start: i64,
     pub end: Option<i64>,
-    pub state: String,
+    #[serde(flatten)]
+    pub state: State,
     pub result: Option<String>,
     pub lessons: Vec<String>,
     /// 派出去的卡是谁发的，人发的或不知道是 `None`。
@@ -127,6 +130,8 @@ pub struct Card {
     #[serde(skip)]
     pub landed: Vec<String>,
     #[serde(skip)]
+    pub live_landings: Vec<String>,
+    #[serde(skip)]
     pub turns: Vec<usize>,
     #[serde(skip)]
     pub machine: Option<String>,
@@ -148,7 +153,7 @@ impl Card {
         start: i64,
     ) -> Self {
         Self {
-            format: 1,
+            format: FORMAT,
             id,
             plan,
             agent,
@@ -156,7 +161,7 @@ impl Card {
             main,
             start,
             end: None,
-            state: "open".into(),
+            state: State::Active,
             result: None,
             lessons: vec![],
             by: None,
@@ -171,6 +176,7 @@ impl Card {
             actual: vec![],
             pending: vec![],
             landed: vec![],
+            live_landings: vec![],
             turns: vec![],
             machine: None,
             last: start,
@@ -182,65 +188,26 @@ impl Card {
     pub fn queue(id: String, plan: Plan, by: Option<String>, main: String) -> Self {
         let at = now();
         let mut card = Self::new(id, plan, None, String::new(), main, at);
-        card.state = "queued".into();
+        card.state = State::Waiting;
         card.by = by;
         card.published = Some(at);
         card
     }
-    pub fn queued(&self) -> bool {
-        self.state == "queued"
-    }
-    pub fn ended(&self) -> bool {
-        !self.open() && !self.queued()
-    }
-    /// 停着的卡还没做完，工作目录给它留着。
-    pub fn stopped(&self) -> bool {
-        !self.ended() && self.order.as_ref().is_some_and(|o| o.stopped)
-    }
-    pub fn ordered_at(&self) -> i64 {
-        self.order.as_ref().map_or(0, |o| o.at)
-    }
-    pub fn order(&mut self, stopped: bool, say: Option<String>) {
-        // 两台机器的钟不一样，后一条总要比看到的那条晚。
-        let at = now().max(self.ordered_at() + 1);
-        self.obey(Order { at, stopped, say });
-    }
-    pub fn obey(&mut self, order: Order) {
-        if !order.stopped {
-            if self.state == "failed" {
-                let state = if self.dir.is_empty() {
-                    "queued"
-                } else {
-                    "open"
-                };
-                self.state = state.into();
-                self.end = None;
-                self.result = None;
-            } else if order.say.is_some() {
-                self.result = None;
-            }
-        }
-        self.order = Some(order);
-        self.mark_report();
-    }
     /// 正在别的机器上做，那边另有一张接着它的卡。
     pub fn away(&self) -> bool {
-        self.open() && self.plan.on.is_some()
+        !self.closed() && self.plan.on.is_some()
     }
     /// 派给本机的 agent 做的。
     pub fn here(&self) -> bool {
         self.machine.is_none() && self.plan.to.is_some() && self.plan.on.is_none()
     }
     pub fn fresh(&self) -> bool {
-        self.open() && self.last >= now() - 86400
+        self.active() && self.last >= now() - 86400
     }
     pub fn location(&self) -> String {
         self.machine.as_ref().map_or_else(String::new, |id| {
             format!(" 在 {} 上", aigit_plugin_kit::short_id(id))
         })
-    }
-    pub fn open(&self) -> bool {
-        self.state == "open"
     }
     pub fn owns(&self, agent: Option<&str>, dir: &str) -> bool {
         if self.machine.is_some() {
@@ -250,19 +217,6 @@ impl Card {
             Some(id) => Some(id) == agent,
             None => !self.dir.is_empty() && self.dir == dir,
         }
-    }
-    pub fn mark_report(&mut self) {
-        self.report_pending = (self.stopped()
-            || matches!(self.state.as_str(), "done" | "failed" | "dropped"))
-            && self.by_dir.is_some()
-            && self.by.as_deref().is_some_and(|by| by.contains('/'));
-    }
-    pub fn finish(&mut self, state: &str, result: Option<String>, lessons: Vec<String>) {
-        self.end = Some(now());
-        self.state = state.into();
-        self.result = result;
-        self.lessons = lessons;
-        self.mark_report();
     }
     pub fn save(&self, root: &Path) -> Result<()> {
         fsutil::write_atomic(
@@ -284,8 +238,8 @@ impl Card {
 
 fn read(path: &Path) -> Result<Card> {
     let value: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    if value["format"] != 1 {
-        return err("format", "不支持的任务卡格式");
+    if value["format"] != FORMAT {
+        return err("format", "不支持的任务卡格式，需要格式 2，原文件已保留");
     }
     let mut card: Card = serde_json::from_value(value)?;
     card.last = card.start;
@@ -299,6 +253,7 @@ fn read(path: &Path) -> Result<Card> {
 pub struct Cards {
     pub items: Vec<Card>,
     pub errors: Vec<String>,
+    unreadable: Vec<String>,
 }
 
 impl Cards {
@@ -318,6 +273,9 @@ impl Cards {
                     let report = format!("{}：{}", path.display(), e);
                     eprintln!("{report}");
                     cards.errors.push(report);
+                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                        cards.unreadable.push(id.to_owned());
+                    }
                 }
             }
         }
@@ -327,6 +285,12 @@ impl Cards {
         Ok(cards)
     }
     pub fn find(&self, id: &str) -> Result<usize> {
+        if self.unreadable.iter().any(|bad| bad.starts_with(id)) {
+            return err(
+                "format",
+                format!("无法读取任务卡 {id}，请检查文件和格式版本（需要格式 2）"),
+            );
+        }
         let mut matches = self
             .items
             .iter()
@@ -348,7 +312,7 @@ impl Cards {
         Ok(index)
     }
     pub fn current(&self, agent: Option<&str>, dir: &str) -> Option<usize> {
-        self.owned(agent, dir, Card::open)
+        self.owned(agent, dir, |card| !card.closed())
     }
     /// 落盘的卡（含手写与写前自动建的）里归这个会话的那张。同一个目录里还可能有没主人的卡，会话对得上的先认。
     pub fn owned(
@@ -369,7 +333,7 @@ impl Cards {
                 "{:08x}",
                 getrandom::u32().map_err(|e| Error::new("random", e.to_string()))?
             );
-            if !self.items.iter().any(|c| c.id == id) {
+            if !self.items.iter().any(|c| c.id == id) && !self.unreadable.contains(&id) {
                 return Ok(id);
             }
         }

@@ -95,7 +95,8 @@ pub(super) fn build(lanes: &Lanes, input: &Input, local: &str) -> Vec<Value> {
     tasks.append(&mut fallback);
 
     tasks.sort_by(|a, b| {
-        let active = |v: &Value| matches!(v["state"].as_str(), Some("open" | "queued"));
+        let active =
+            |v: &Value| matches!(v["state"].as_str(), Some("active" | "waiting" | "paused"));
         active(b)
             .cmp(&active(a))
             .then_with(|| b["last"].as_i64().cmp(&a["last"].as_i64()))
@@ -129,7 +130,10 @@ fn collect_cards<'a>(lanes: &Lanes, input: &'a Input, local: &str) -> Vec<CardIt
         let last = card["last"]
             .as_i64()
             .unwrap_or_else(|| end.unwrap_or(start));
-        let active = matches!(card["state"].as_str(), Some("open" | "queued"));
+        let active = matches!(
+            card["state"].as_str(),
+            Some("active" | "waiting" | "paused")
+        );
         if !active && last < input.since && start < input.since {
             continue;
         }
@@ -322,7 +326,11 @@ fn build_card_task(
         "id": item.id,
         "auto": card["auto"] == true,
         "goal": card["goal"],
-        "state": card["state"].as_str().unwrap_or("open"),
+        "state": card["state"],
+        "reason": card["reason"],
+        "waiting_for": card["waiting_for"],
+        "confirmed": card["confirmed"],
+        "live_landings": card["live_landings"],
         "machine": item.machine,
         "agent": host,
         "session": session,
@@ -478,7 +486,7 @@ fn build_unclaimed_changes(
 
         let short = &cid[..cid.len().min(8)];
         let dir = lane.map(|l| l.dir.clone()).unwrap_or(Value::Null);
-        let state = if c.open { "open" } else { "done" };
+        let state = if c.open { "active" } else { "closed" };
         let end = (!c.open).then_some(c.last);
         let changes = if c.open {
             vec![change_row(cid, c)]
@@ -491,6 +499,7 @@ fn build_unclaimed_changes(
             "auto": true,
             "goal": goal,
             "state": state,
+            "reason": (!c.open).then_some("done"),
             "machine": machine,
             "agent": host,
             "session": session,
