@@ -1,6 +1,6 @@
 ---
 name: aigit
-description: 并行开发、多智能体或多工作目录协作、或仓库启用/涉及 aigit（如共用 Git 目录下存在 `aigit/` 或收到 `aigit 提示`）时使用。指导多会话并行协作方式（接纳并发改动、只做定向验证）、未接入时建议接入、已接入时按是否有 hook 协作，以及常用与按需协作命令。
+description: 并行开发、多智能体或多工作目录协作、或仓库启用/涉及 aigit（如共用 Git 目录下存在 `aigit/` 或收到 `aigit 提示`）时使用。指导多会话并行协作、统一安排编译和定向测试、仓库接入、宿主 hook 与常用协作命令。
 ---
 
 # aigit
@@ -42,7 +42,23 @@ aigit connect <目录路径> [--name <名字>]
 
 查看各目录进度与冲突：`aigit dirs --status`
 
-## 4. 常用命令
+## 4. 统一安排编译和测试
+
+装有 `aigit-test` 时，把每条耗资源的编译或定向测试单独交给 `aigit test exec --`。它在当前工作目录执行，沿用命令输出和退出码，结束后收回该次进程组和临时目录。主干整套验证由汇合方统一安排。
+
+```sh
+aigit test exec -- cargo check -p api
+aigit test exec -- cargo test -p api --test orders create -- --exact
+RUST_BACKTRACE=1 aigit test exec -- cargo test -p api --lib
+aigit test exec -C backend -- pytest -k 'create or update'
+```
+
+- 第一个 `--` 后写原程序和参数。环境变量放在 `aigit` 前，保留引号、原命令自己的 `--` 和外层输出重定向。`cargo build`、`cargo clippy`、`go test`、`npm test`、`lake build` 等也用同一写法。一次只提交一条，避免在同一个脚本里并发启动多条重任务。
+- 宿主拦截直调命令时，若提示重试，按提示在原目录运行给出的完整命令。若已自动改写，等这次结果即可。普通终端和复杂脚本也要主动使用 `exec`。
+- 仓库已按路径划分测试时，可用 `aigit test local --plan` 预览范围，再用 `aigit test local` 执行。范围无法缩小时用 `exec` 指定相关用例。`local` 和后台快检会自行排队。
+- 等候时用 `aigit test jobs` 看本机当前账号跨仓库的运行和排队情况，程序读取加 `--json`。已有同一版本、同一环境的检查覆盖本次需求时，等它完成。只在需要调整整台机器上本账号的并发数时用 `aigit test jobs --limit 2` 设置两路，`--limit 0` 恢复默认不限。
+
+## 5. 常用命令
 
 | 目的 | 命令 |
 |---|---|
@@ -68,13 +84,12 @@ aigit connect <目录路径> [--name <名字>]
 |---|---|
 | 查文件最近是谁/哪个会话改的 | `aigit who <文件>` |
 | 本机查活跃会话、发消息或读写共享约定 | `aigit agent sessions` / `steer` / `queue` / `note` / `context` |
-| 带进程组与临时目录回收运行定向测试 | `aigit test exec -- <命令>` |
 
 其他可选插件按需运行 `--help` 查看：多机与跨机协作 `aigit multi` / `board` / `message`，相似逻辑自查 `aigit review`，磁盘清理 `aigit disk`。
 
 参数不确定时运行 `aigit --help` 或 `aigit <子命令> --help`；需要程序解析输出时统一加 `--json`，不要解析给人看的中文文本。
 
-## 5. 硬边界
+## 6. 硬边界
 
 - 主干只往前加，且 `main` 分支与主干自动对齐。**不要用 `git reset --hard` 或强推改写主干**；要回退就用 `aigit revert`，放弃本目录未落地修改用 `aigit abandon`。
 - 遇到冲突、被拒或警报，先运行 `aigit status`（必要时 `aigit show <改动>`）按提示处理，不跳过冲突、不静默覆盖他人独有改动。

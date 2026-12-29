@@ -20,6 +20,8 @@
 
 ## 命令
 
+装有 `aigit-test` 时，下面每条编译或测试都用 `aigit test exec --` 排队。例如 `aigit test exec -- cargo test -p aigit-test --test all scheduling::`。环境变量仍写在最前面，例如 `AIGIT_NO_LIB=1 aigit test exec -- cargo test -p aigit --bin aigit`。用 `aigit test jobs` 看本机队列。各任务只跑自己的范围，落地后由主持方集中安排整套验证。详见[统一安排编译和测试](skills/aigit/SKILL.md#4-统一安排编译和测试)。
+
 - 构建：`cargo build`
 - 单元级测试（纯内存、秒级）：`cargo test --lib --bins`
 - 默认级测试（平时开发，覆盖全部核心功能与验收编号）：`cargo test`
