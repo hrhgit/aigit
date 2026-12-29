@@ -248,19 +248,17 @@ pub fn receive(
                 answers.insert(key.clone(), done.response.clone());
                 continue;
             }
-            if let Some(on) = &card.plan.on
-                && card.moving.as_ref().is_some_and(|moving| {
-                    moving.offered_stop(card, request.generation, request.order)
-                })
+            if let Some((on, order)) =
+                progress::stop_destination(card, request.generation, request.order)
             {
                 // 发停卡时仍能看到原机等退出。现在只能由目标决定接手与叫停的先后。
                 if !local.requests.contains_key(key) {
                     local.requests.insert(
                         key.clone(),
                         Request {
-                            machine: on.clone(),
+                            machine: on.to_owned(),
                             generation: card.generation,
-                            order: card.ordered_at(),
+                            order,
                             ..request.clone()
                         },
                     );

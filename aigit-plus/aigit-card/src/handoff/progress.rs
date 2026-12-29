@@ -19,12 +19,33 @@ pub struct Moving {
 }
 
 impl Moving {
-    pub fn offered_stop(&self, card: &Card, generation: u64, order: i64) -> bool {
-        card.plan.on.as_deref() == Some(&self.on)
-            && card.generation == self.previous.generation + 1
-            && ((generation == self.previous.generation && order == self.pause_order)
-                || (generation == card.generation && order == card.ordered_at()))
+    fn orders(&self, card: &Card) -> HandoffOrders {
+        HandoffOrders {
+            pause: self.pause_order,
+            offer: card.ordered_at(),
+        }
     }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct HandoffOrders {
+    pause: i64,
+    offer: i64,
+}
+
+pub fn stop_destination(card: &Card, generation: u64, order: i64) -> Option<(&str, i64)> {
+    let on = card.plan.on.as_deref()?;
+    let orders = match &card.moving {
+        Some(moving) if moving.on == on && card.generation == moving.previous.generation + 1 => {
+            moving.orders(card)
+        }
+        Some(_) => return None,
+        // 原机可以跟到接手机更新后的指令，转送时仍用交出时的指令号。
+        None => card.handoff_orders?,
+    };
+    ((card.generation.checked_sub(1) == Some(generation) && order == orders.pause)
+        || (generation == card.generation && order == orders.offer))
+        .then_some((on, orders.offer))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -212,6 +233,7 @@ fn settle_offer(card: &mut Card, moving: &Moving, receipt: Option<Receipt>) -> b
     };
     let response = match receipt {
         Receipt::Accepted => {
+            card.handoff_orders = Some(moving.orders(card));
             card.handoff = None;
             json!({"ok":true,"generation":card.generation,"state":"active"})
         }

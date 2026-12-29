@@ -159,6 +159,9 @@ pub struct Card {
     /// 本机受理的交接和已答复的请求。快照不发布原执行目录或本地进度。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moving: Option<crate::handoff::progress::Moving>,
+    /// 成功交接后本机保留的两条指令号，用于转送途中发出的停卡。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_orders: Option<crate::handoff::progress::HandoffOrders>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub move_results: std::collections::BTreeMap<String, serde_json::Value>,
     /// 接手机在真实文件核对或拒绝后落盘。下一轮也保留本机的先前结论。
@@ -237,6 +240,7 @@ impl Card {
             local_delivery: None,
             manual_record_clean: None,
             moving: None,
+            handoff_orders: None,
             move_results: Default::default(),
             handoff_receipts: Default::default(),
             running: None,
@@ -288,6 +292,7 @@ impl Card {
         card.launch = None;
         card.resume_only = false;
         card.moving = None;
+        card.handoff_orders = None;
         card.move_results.clear();
         card.handoff_receipts.clear();
         card.running = None;

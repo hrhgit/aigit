@@ -91,6 +91,7 @@ impl Card {
         let mut value = json!(self);
         let fields = value.as_object_mut().unwrap();
         fields.remove("moving");
+        fields.remove("handoff_orders");
         fields.remove("move_results");
         if !self.paused() && !self.closed() {
             value["reason"] = Value::Null;
