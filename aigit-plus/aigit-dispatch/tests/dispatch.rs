@@ -6,7 +6,7 @@ mod quota;
 #[path = "dispatch/switch.rs"]
 mod switch;
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, copy_bin, wait_for};
+use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, wait_for, wait_for_ok};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -25,8 +25,18 @@ models) cat "$0.models" ;;
 launch)
   read -r line
   printf '%s\n' "$line" >> "$0.requests"
-  model=$(printf '%s' "$line" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
-  session=$(printf '%s' "$line" | sed -n 's/.*"session":"\([^"]*\)".*/\1/p')
+  # 请求是单行紧凑 JSON，测试模型和会话号都不含引号。缺字段或 null 时传空串。
+  model= session=
+  case "$line" in
+    *'"model":"'*)
+      model=${line##*'"model":"'}
+      model=${model%%'"'*} ;;
+  esac
+  case "$line" in
+    *'"session":"'*)
+      session=${line##*'"session":"'}
+      session=${session%%'"'*} ;;
+  esac
   card=$(printf '%s' "$line" | sed -n 's/.*aigit card done \([0-9a-f]\{8\}\) .*/\1/p')
   printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s","%s","%s"]}}\n' "$0" "$model" "$session" "$card" ;;
 native)
@@ -114,17 +124,12 @@ struct Lab {
 impl Lab {
     fn new(name: &str) -> Self {
         let mut repo = TestRepo::new("dispatch", name, BIN);
-        copy_bin(
-            &repo.aigit,
-            repo.bin_dir.join(repo.aigit.file_name().unwrap()),
-        );
+        // 只读程序共用，替身脚本先移走本仓库的链接再写，不能原地改程序。
+        repo.link_bin(&repo.aigit, "aigit");
         for package in ["aigit-card", "aigit-agent"] {
-            copy_bin(
-                build_bin(Path::new(BIN), package, package),
-                repo.bin_dir.join(package),
-            );
+            repo.link_bin(build_bin(Path::new(BIN), package, package), package);
         }
-        copy_bin(BIN, repo.bin_dir.join("aigit-dispatch"));
+        repo.link_bin(BIN, "aigit-dispatch");
         repo.set_env("AIGIT_NO_RUNNER", "0");
         let main = repo.repo.to_string_lossy().into_owned();
         repo.set_env("LAB_REPO", &main);
@@ -160,16 +165,29 @@ impl Lab {
     }
 
     fn wait(&self, id: &str, state: &str) -> Value {
-        wait_for(&format!("{id} 变成 {state}"), || {
+        self.wait_matching(id, state, |_| true)
+    }
+
+    // 收场时可能先写完成状态，再从请求记录补上会话号。
+    fn done_with_agent(&self, id: &str) -> Value {
+        self.wait_matching(id, "done", |card| card["agent"].is_string())
+    }
+
+    fn wait_matching(&self, id: &str, state: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        wait_for_ok(&format!("{id} 变成 {state}"), || {
             let card = self.show(id);
             assert!(card["reason"] != "failed" || state == "failed", "{card}");
-            match state {
+            let reached = match state {
                 "done" => card["state"] == "closed" && card["reason"] == "done",
                 "failed" | "blocked" => card["state"] == "paused" && card["reason"] == state,
                 _ => card["state"] == state,
+            };
+            if reached && ready(&card) {
+                Ok(card)
+            } else {
+                Err(card)
             }
-        });
-        self.show(id)
+        })
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -270,7 +288,7 @@ fn a_late_message_resumes_only_the_dispatched_session_once() {
     lab.repo.aigit(&lab.repo.repo, &["card", "install"]);
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let first = lab.send("mail", &[]);
-    let card = lab.wait(&first, "done");
+    let card = lab.done_with_agent(&first);
     let agent = card["agent"].as_str().unwrap_or_else(|| panic!("{card}"));
     let held =
         aigit_plugin_kit::fsutil::lock_exclusive(&lab.repo.data_dir().join("dispatch/slot-1.lock"))
@@ -319,7 +337,7 @@ fn a_todo_after_session_end_reaches_the_original_dispatched_agent() {
     lab.repo.aigit(&lab.repo.repo, &["card", "install"]);
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let first = lab.send("late", &[]);
-    let card = lab.wait(&first, "done");
+    let card = lab.done_with_agent(&first);
     let dir = Path::new(card["dir"].as_str().unwrap());
     let session = card["agent"].as_str().unwrap().split_once('/').unwrap().1;
     let args = [
@@ -381,8 +399,9 @@ fn a_service_without_the_user_path_still_finds_the_agent() {
     // A service can repeat the installation without the user's tool directory.
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let id = lab.send("finds", &[]);
-    assert_eq!(lab.wait(&id, "done")["state"], "closed");
-    let log = fs::read_to_string(lab.show(&id)["log"].as_str().unwrap()).unwrap();
+    let card = lab.wait(&id, "done");
+    assert_eq!(card["state"], "closed");
+    let log = fs::read_to_string(card["log"].as_str().unwrap()).unwrap();
     assert!(log.contains("找到了"), "{log}");
 }
 
@@ -662,7 +681,7 @@ fn a_dispatched_sender_is_brought_back_when_its_own_card_ends() {
     let lab = Lab::new("leads");
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let first = lab.send("leads", &[]);
-    let agent = lab.wait(&first, "done")["agent"].clone();
+    let agent = lab.done_with_agent(&first)["agent"].clone();
     let cards = || {
         lab.card(&["ls", "--all"]).json["cards"]
             .as_array()
@@ -802,10 +821,14 @@ fn waiting_mid_task_keeps_the_original_session_and_directory() {
     let first = lab.card(&["new", "--goal", "前置任务"]).json["card"]["id"].clone();
     fs::write(lab.host.with_extension("after"), first.as_str().unwrap()).unwrap();
     let id = lab.send("depends", &[]);
-    wait_for("开工后等待", || {
-        lab.show(&id)["waiting_for"] == json!([first])
+    let waiting = wait_for_ok("开工后等待", || {
+        let card = lab.show(&id);
+        if card["waiting_for"] == json!([first]) {
+            Ok(card)
+        } else {
+            Err(card)
+        }
     });
-    let waiting = lab.show(&id);
     assert_eq!(waiting["state"], "waiting");
     lab.card(&["done", "--result", "完成"]);
     let done = lab.wait(&id, "done");

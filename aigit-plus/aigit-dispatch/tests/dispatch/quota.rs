@@ -57,7 +57,7 @@ impl Lab {
         self.repo.aigit(&self.repo.repo, &["dispatch", "status"])
     }
 
-    fn waiting_quota(&self, id: &str) -> Value {
+    fn waiting_quota(&self, id: &str) {
         wait_for("等额度并放开派工进程", || {
             let status = self.status();
             let card = status["cards"]
@@ -71,7 +71,6 @@ impl Lab {
                 && card["wait"]["reason"] == "quota"
                 && card["running"] == false
         });
-        self.show(id)
     }
 
     // 只提前下次检查时间。重新登记派工后从底座的入口统一叫起。
@@ -104,7 +103,8 @@ fn restart_resumes_original_session_and_directory_and_explains_missing_daemon() 
     let reset = now() + 3600;
     lab.stop_reason("quota", Some(reset));
     let id = lab.send("runsout", &[]);
-    let waiting = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let waiting = lab.show(&id);
     assert_eq!(waiting["wait"]["check_at"], reset);
     assert!(
         waiting["wait_hint"]
@@ -147,7 +147,8 @@ fn exhausted_without_session_opens_a_new_session_when_available() {
     fs::write(&flag, "").unwrap();
     let before = now();
     let id = lab.send("runsout", &[]);
-    let waiting = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let waiting = lab.show(&id);
     assert!(waiting["agent"].is_null());
     assert!(
         (before + 1234..=now() + 1234).contains(&waiting["wait"]["check_at"].as_i64().unwrap())
@@ -209,7 +210,8 @@ fn unknown_after_reset_only_tries_once_even_after_another_restart() {
     // 首轮退出时可能已过重置点，派工此时会按复查间隔安排下一次检查。
     lab.tick_due(&[&id]);
     wait_for("试一次原会话", || lab.requests().len() == 2);
-    let waiting = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let waiting = lab.show(&id);
     assert!(waiting["wait"]["check_at"].as_i64().unwrap() > reset);
     lab.tick_due(&[&id]);
     wait_for("只延长等待", || {
@@ -256,14 +258,16 @@ fn unknown_without_a_reset_keeps_polling_without_launching() {
     lab.quota("unknown", None);
     let before = now();
     let id = lab.send("runsout", &[]);
-    let waiting = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let waiting = lab.show(&id);
     let check = waiting["wait"]["check_at"].as_i64().unwrap();
     assert!((before + 300..=now() + 300).contains(&check));
     lab.tick_due(&[&id]);
     wait_for("无重置点，继续等", || {
         lab.show(&id)["wait"]["check_at"].as_i64().unwrap() > 1
     });
-    let renewed = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let renewed = lab.show(&id);
     assert_eq!(renewed["wait"]["since"], waiting["wait"]["since"]);
     assert_eq!(lab.requests().len(), 1);
 }
