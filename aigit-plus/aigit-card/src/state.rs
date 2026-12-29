@@ -215,11 +215,10 @@ impl Cards {
         history.collect_landings(&git, work, self)?;
         let mut finished = false;
         for card in self.items.iter_mut().filter(|c| c.awaiting_landing()) {
-            let recorded = card.manual_record_clean.unwrap_or_else(|| {
-                card.local_delivery
-                    .as_ref()
-                    .is_some_and(|delivery| !delivery.is_empty())
-            });
+            let Some(delivery) = &card.local_delivery else {
+                continue;
+            };
+            let recorded = card.manual_record_clean.unwrap_or(!delivery.is_empty());
             if !recorded || !card.pending.is_empty() {
                 continue;
             }

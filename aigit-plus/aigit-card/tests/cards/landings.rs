@@ -47,6 +47,81 @@ fn a_peers_newer_version_does_not_hide_the_cards_unlanded_work() {
 }
 
 #[test]
+fn manual_card_waits_after_a_peer_drops_its_work_until_it_lands_again() {
+    let lab = Lab::new();
+    let in_same_dir = |agent: &str, args: &[&str]| {
+        let out = lab
+            .repo
+            .aigit_raw(&lab.a, args, &[("AIGIT_AGENT", agent)], None);
+        assert_eq!(out.code, 0, "{out:?}");
+        out.json
+    };
+    let mine = lab.card("codex/a", &["new", "--goal", "交付我的文件"])["card"]["id"].clone();
+    let peer =
+        in_same_dir("codex/peer", &["card", "new", "--goal", "交付独立文件"])["card"]["id"].clone();
+    let next = lab.card(
+        "codex/b",
+        &[
+            "new",
+            "--goal",
+            "使用我的文件",
+            "--after",
+            mine.as_str().unwrap(),
+        ],
+    )["card"]["id"]
+        .clone();
+
+    lab.repo.write(&lab.a, "mine.txt", "my change");
+    in_same_dir("codex/a", &["publish"]);
+    let wrote = lab.card("codex/a", &["done", "--result", "我的文件写好了"]);
+    assert_eq!(wrote["card"]["state"], "active", "{wrote}");
+
+    std::fs::remove_file(lab.a.join("mine.txt")).unwrap();
+    lab.repo.write(&lab.a, "peer.txt", "peer change");
+    in_same_dir("codex/peer", &["land", "-m", "交付独立文件"]);
+    assert_eq!(
+        lab.repo
+            .git(&lab.a, &["ls-tree", "--name-only", "refs/aigit/main"]),
+        "peer.txt"
+    );
+    in_same_dir(
+        "codex/peer",
+        &["card", "done", "--result", "独立文件已经交付"],
+    );
+    assert_eq!(lab.show(&peer)["reason"], "done");
+    let waiting = lab.show(&mine);
+    assert_eq!(waiting["state"], "active", "{waiting}");
+    assert_eq!(waiting["result"], "我的文件写好了");
+    assert!(waiting["delivery"].is_null());
+    assert_eq!(lab.show(&next)["state"], "waiting");
+
+    // 本卡后来落地的无关文件也不能证明丢掉的内容已交付。
+    lab.repo.write(&lab.a, "extra.txt", "another change");
+    in_same_dir("codex/a", &["land", "-m", "另一个改动"]);
+    assert_eq!(lab.show(&mine)["state"], "active");
+    assert_eq!(lab.show(&next)["state"], "waiting");
+
+    lab.repo.write(&lab.a, "mine.txt", "my change");
+    in_same_dir("codex/a", &["publish"]);
+    assert_eq!(lab.show(&mine)["state"], "active");
+    assert_eq!(lab.show(&next)["state"], "waiting");
+    in_same_dir("codex/a", &["land", "-m", "补交我的文件"]);
+    assert_eq!(lab.repo.on_main("mine.txt"), "my change");
+    let delivered = lab.show(&mine);
+    assert_eq!(delivered["reason"], "done", "{delivered}");
+    assert_eq!(delivered["result"], "我的文件写好了");
+    assert!(
+        delivered["delivery"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|landing| { landing["commit"] == lab.repo.main_commit() }),
+        "{delivered}"
+    );
+    assert_eq!(lab.show(&next)["state"], "active");
+}
+
+#[test]
 fn partial_revert_blocks_until_the_same_version_lands_again() {
     let lab = Lab::new();
     let prev = lab.card("codex/a", &["new", "--goal", "交付两项"]);

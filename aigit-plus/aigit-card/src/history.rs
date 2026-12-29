@@ -268,6 +268,7 @@ impl History {
         }
         let mut batches = HashMap::new();
         let mut auto = HashMap::new();
+        let mut missing_manual = Vec::new();
         for change in &changes {
             let mut latest_owned = HashMap::new();
             let path = change
@@ -347,10 +348,15 @@ impl History {
                     continue;
                 }
                 let successors = &change.versions[position + 1..];
+                let successor_landings = change
+                    .landings
+                    .iter()
+                    .filter(|landing| successors.iter().any(|v| v.commit == landing.version));
                 let mut covered = false;
-                for landing in &change.landings {
-                    if successors.iter().any(|v| v.commit == landing.version)
-                        && version.in_landing(git, dir, landing).unwrap_or(false)
+                for landing in successor_landings.clone() {
+                    if version
+                        .in_landing(git, dir, &landing.main_commit)
+                        .unwrap_or(false)
                     {
                         covered = true;
                         if let Some(delivery) = &mut card.local_delivery {
@@ -362,9 +368,30 @@ impl History {
                     if change.state == "open" {
                         card.pending.push(change.id.clone());
                     } else if !successors.is_empty() && !change.landings.is_empty() {
-                        card.local_delivery = None;
+                        if card.plan.to.is_none() {
+                            let superseded_by = successor_landings
+                                .map(|landing| landing.main_commit.as_str())
+                                .collect::<Vec<_>>();
+                            missing_manual.push((index, version, superseded_by));
+                        } else {
+                            card.local_delivery = None;
+                        }
                     }
                 }
+            }
+        }
+        // 先收齐本卡各次落地，再核对丢掉的版本。补交可能另开一笔改动，
+        // 必须在丢掉它的落地之后，并且实际含有原版差异。
+        for (index, version, superseded_by) in missing_manual {
+            let card = &mut cards.items[index];
+            let recovered = !superseded_by.is_empty()
+                && card.landed.iter().any(|commit| {
+                    superseded_by.iter().all(|prior| {
+                        *prior != commit && git.is_ancestor(prior, commit).unwrap_or(false)
+                    }) && version.in_landing(git, dir, commit).unwrap_or(false)
+                });
+            if !recovered {
+                card.local_delivery = None;
             }
         }
         if !matches!(scope, Scope::LandingsOnly) {
@@ -664,8 +691,8 @@ struct Version {
 
 impl Version {
     /// 后续版本可能由同目录的另一个会话记下。只有主干落地确实保留本版差异才算交付。
-    fn in_landing(&self, git: &Git, dir: &Path, landing: &Landing) -> Result<bool> {
-        crate::delivery::in_landing(git, dir, &self.base, &self.commit, &landing.main_commit)
+    fn in_landing(&self, git: &Git, dir: &Path, commit: &str) -> Result<bool> {
+        crate::delivery::in_landing(git, dir, &self.base, &self.commit, commit)
     }
 }
 #[derive(Deserialize)]
