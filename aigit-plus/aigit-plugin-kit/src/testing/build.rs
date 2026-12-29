@@ -1,11 +1,11 @@
 //! 按构建输入的时间戳判断目标二进制是否已最新，最新时跳过 `cargo build`，
 //! 避免集成测试与并发的 `cargo clippy` 在 `target/.cargo-lock` 上互等（followups #84）。
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// 和 `plugin_bin`（通常是 `env!("CARGO_BIN_EXE_<插件>")`）在同一个构建目录里的 `aigit`。
@@ -30,17 +30,49 @@ pub fn use_built_aigit(plugin_bin: impl AsRef<Path>) -> &'static Path {
 /// 若目标二进制已存在且修改时间严格晚于工作区根清单、`Cargo.lock`、版本信息所用的 Git 文件，
 /// 以及 `package` 及其全部工作区内路径依赖的 `Cargo.toml`、`build.rs` 和 `src/`（含目录时间戳），
 /// 则直接复用，不再调用 `cargo build`（设 `AIGIT_TEST_REBUILD=1` 可强制重编）。
+/// 同一进程里同时准备同一个目标的普通调用共用一次检查和构建，下一轮重新检查。
 pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
     let dir = plugin_bin.parent().expect("bin dir");
     let exe = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
     let force_rebuild =
         std::env::var("AIGIT_TEST_REBUILD").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
-    if !force_rebuild
-        && let Some(root) = workspace_root()
-        && is_bin_fresh(&exe, &root, package)
-    {
-        return exe;
+    prepare_bin(&exe, package, force_rebuild, || {
+        cargo_build(dir, package, bin);
+        assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
+    });
+    exe
+}
+
+fn prepare_bin(exe: &Path, package: &str, force: bool, build: impl FnOnce()) {
+    if force {
+        return build();
     }
+    build_round(exe, package).get_or_init(|| {
+        if let Some(root) = workspace_root()
+            && is_bin_fresh(exe, &root, package)
+        {
+            return;
+        }
+        build();
+    });
+}
+
+// 工作区由本程序编入的 CARGO_MANIFEST_DIR 确定，目标路径区分构建目录和程序。
+// 只在登记时锁表。OnceLock::get 不等待构建，构建失败时下一位可重试。
+fn build_round(exe: &Path, package: &str) -> Arc<OnceLock<()>> {
+    type Rounds = BTreeMap<(PathBuf, String), Arc<OnceLock<()>>>;
+    static ROUNDS: Mutex<Rounds> = Mutex::new(BTreeMap::new());
+
+    let key = (exe.to_path_buf(), package.to_owned());
+    let mut rounds = ROUNDS.lock().unwrap();
+    let round = rounds.entry(key).or_default();
+    if round.get().is_some() {
+        *round = Arc::default();
+    }
+    Arc::clone(round)
+}
+
+fn cargo_build(dir: &Path, package: &str, bin: &str) {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.args(["build", "-q", "-p", package, "--bin", bin]);
@@ -58,8 +90,6 @@ pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
         status.success(),
         "cargo build -p {package} --bin {bin} 失败"
     );
-    assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
-    exe
 }
 
 fn workspace_root() -> Option<PathBuf> {
@@ -121,8 +151,10 @@ fn newest_input_mtime(workspace_root: &Path, package: &str) -> Option<SystemTime
             newest = newest.max(mtime(&build_rs)?);
         }
         let src_dir = crate_dir.join("src");
-        if src_dir.is_dir() {
-            newest = newest.max(newest_in_tree(&src_dir)?);
+        if let Ok(meta) = fs::metadata(&src_dir)
+            && meta.is_dir()
+        {
+            newest = newest_in_tree(&src_dir, newest.max(meta.modified().ok()?))?;
         }
         let text = fs::read_to_string(&manifest).ok()?;
         for rel in parse_path_deps(&text) {
@@ -305,19 +337,21 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-fn newest_in_tree(dir: &Path) -> Option<SystemTime> {
-    let mut newest = mtime(dir)?;
+fn newest_in_tree(dir: &Path, mut newest: SystemTime) -> Option<SystemTime> {
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let path = entry.path();
         let meta = fs::metadata(&path).ok()?;
         newest = newest.max(meta.modified().ok()?);
         if meta.is_dir() {
-            newest = newest.max(newest_in_tree(&path)?);
+            newest = newest_in_tree(&path, newest)?;
         }
     }
     Some(newest)
 }
+
+#[cfg(test)]
+mod concurrent;
 
 #[cfg(test)]
 mod tests {

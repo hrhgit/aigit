@@ -108,10 +108,15 @@ pub fn link_bin(bin_dir: &Path, src: impl AsRef<Path>, name: &str) -> PathBuf {
 
 /// 复制一个随后要运行的程序。需要独立副本时用它，否则用 `link_bin`。
 ///
-/// Unix 上由 `cp` 写文件。若由本进程写，别的测试线程恰好在这时启动子进程，
-/// 子进程会短暂继承写句柄，运行副本时系统就报“文件正忙”。
+/// macOS 上优先克隆独立文件。其余 Unix 复制交给 `cp`。若由本进程写，
+/// 别的测试线程恰好在这时启动子进程，子进程会短暂继承写句柄，
+/// 运行副本时系统就报“文件正忙”。
 pub fn copy_bin(src: impl AsRef<Path>, dst: impl AsRef<Path>) {
     let (src, dst) = (src.as_ref(), dst.as_ref());
+    #[cfg(target_os = "macos")]
+    if clone_bin(src, dst) {
+        return;
+    }
     let done = if cfg!(unix) {
         Command::new("cp")
             .arg(src)
@@ -129,13 +134,50 @@ pub fn copy_bin(src: impl AsRef<Path>, dst: impl AsRef<Path>) {
     );
 }
 
+// clonefile 不打开可继承的写句柄。目标已存在、跨卷或不支持克隆时仍由 cp 复制。
+#[cfg(target_os = "macos")]
+fn clone_bin(src: &Path, dst: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    if !src.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let (Ok(src), Ok(dst)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(dst.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: 两个路径均以 NUL 结尾，且在调用期间有效。
+    unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) == 0 }
+}
+
 /// 在隔离的测试 `PATH` 中放入一个可用的 Python 3.10+，供带 Python shebang 的测试宿主使用。
 pub fn link_python3(bin_dir: &Path) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    let mut candidates = Vec::new();
-    for dir in std::env::split_paths(&path) {
+    let Some(target) = find_python3(std::env::split_paths(&path)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        let quoted = format!("'{}'", target.to_string_lossy().replace('\'', "'\\''"));
+        write_exec(
+            bin_dir.join("python3"),
+            &format!("#!/bin/sh\nexec {quoted} \"$@\"\n"),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        link_bin(bin_dir, target, "python3");
+    }
+    true
+}
+
+fn find_python3(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -153,43 +195,32 @@ pub fn link_python3(bin_dir: &Path) -> bool {
             })
             .collect();
         names.sort_by_key(|name| name != "python3");
-        candidates.extend(
-            names
-                .into_iter()
-                .filter_map(|name| crate::platform::find_in_dir(&dir, &name)),
-        );
-    }
-    for candidate in candidates {
-        let works = std::process::Command::new(&candidate)
-            .args([
-                "-c",
-                "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if works {
-            let Ok(target) = candidate.canonicalize() else {
-                continue;
-            };
-            #[cfg(unix)]
-            {
-                let quoted = format!("'{}'", target.to_string_lossy().replace('\'', "'\\''"));
-                write_exec(
-                    bin_dir.join("python3"),
-                    &format!("#!/bin/sh\nexec {quoted} \"$@\"\n"),
-                );
-            }
-            #[cfg(not(unix))]
-            {
-                link_bin(bin_dir, target, "python3");
-            }
-            return true;
+        let mut candidates = names
+            .into_iter()
+            .filter_map(|name| crate::platform::find_in_dir(&dir, &name));
+        if let Some(target) = candidates.find_map(usable_python3) {
+            return Some(target);
         }
     }
-    false
+    None
+}
+
+fn usable_python3(candidate: PathBuf) -> Option<PathBuf> {
+    let status = Command::new(&candidate)
+        .args([
+            "-c",
+            "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if status.success() {
+        candidate.canonicalize().ok()
+    } else {
+        None
+    }
 }
 
 /// 写入脚本并设为可执行（Unix `0o755`，Windows 无操作）。
@@ -410,6 +441,44 @@ pub fn assert_doc_matches_install_config(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    #[test]
+    fn copied_programs_are_independent_and_can_be_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("program");
+        let first = root.path().join("first copy");
+        let second = root.path().join("second");
+        super::write_exec(&src, "#!/bin/sh\nexit 0\n");
+        super::copy_bin(&src, &first);
+        super::copy_bin(&src, &second);
+        #[cfg(unix)]
+        assert!(std::process::Command::new(&first).status().unwrap().success());
+
+        fs::write(&first, "changed").unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"#!/bin/sh\nexit 0\n");
+        assert_eq!(fs::read(&second).unwrap(), fs::read(&src).unwrap());
+        super::copy_bin(&first, &second);
+        assert_eq!(fs::read(&second).unwrap(), b"changed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_search_checks_candidates_in_path_order_until_one_works() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        super::write_exec(first.join("python3"), "#!/bin/sh\nexit 1\n");
+        super::write_exec(first.join("python3.12"), "#!/bin/sh\nexit 0\n");
+        super::write_exec(second.join("python3"), "#!/bin/sh\nexit 0\n");
+        let mut dirs = [first.clone(), second.clone()].into_iter();
+        assert_eq!(
+            super::find_python3(&mut dirs).unwrap(),
+            first.join("python3.12").canonicalize().unwrap()
+        );
+        assert_eq!(dirs.next(), Some(second));
+    }
+
     #[test]
     fn extract_doc_install_keys_checks_tables_codeblocks_and_catches_missing_keys() {
         let doc =
