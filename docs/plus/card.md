@@ -166,12 +166,12 @@ aigit card install / uninstall / status [--all-machines]
 | `aigit-multi.fact.card` | `v1:both` |
 | `aigit-multi.factRefresh.card` | `60` |
 
-- **发。** `aigit card multi-facts --json` 答 `refresh`：把本机要发的卡写成一个 blob，引用是 `refs/aigit/facts/card`。内容没变就不动引用。`new`、`edit`、`done`、`drop` 写完卡也更新一次，别的机器不用等满一分钟。更新失败只写标准错误，卡照样写成。
-- **收。** 答 `receive`：把每个来源的 blob 存成 `<AIGIT_DIR>/card/received/<机器号>.json`，这次没列出的来源就删掉。某一家读不懂时在 `result.peer_errors` 报出机器号和原因，留着它上一份，别家照收。同步继续收尾，`aigit multi status` 报 `peer_error`，收到可用的新快照后撤掉警报。
+- **发。** `aigit card multi-facts --json` 答 `refresh`：把本机要发的卡写成一个 blob，引用是 `refs/aigit/facts/card`。本机每发一份不同内容就递增 `revision`。内容没变就不动引用。`new`、`edit`、`done`、`drop` 写完卡也更新一次，别的机器不用等满一分钟。更新失败只写标准错误，卡照样写成。
+- **收。** 答 `receive`：把每个来源的 blob 存成 `<AIGIT_DIR>/card/received/<机器号>.json`，拒收缺少序号或序号回退的快照。缺席的来源保留最后一份快照供核对执行去向，隐藏它的普通卡和待处理请求，派工卡标记执行机事实暂缺。某一家读不懂时在 `result.peer_errors` 报出机器号和原因，留着它上一份，别家照收。同步继续收尾，`aigit multi status` 报 `peer_error`，收到可用的新快照后撤掉警报。
 - **只发自己机器的卡，不转发收来的。** 同一卡号由各端各自上报本地记录。额外请求和答复放在 `relay` 里。
 
 ```json
-{"format":2,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
+{"format":2,"revision":1,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
 ```
 
 未关闭的卡、派工卡、仍被依赖的卡以及最近 14 天的其他卡都参加同步。每张带上 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`，有定时等待时带上可选的 `wait`（不升格式号）。普通卡摘要中单段文字最多 1000 字，文件摘要列前 100 个，另记 `actual_total`。派工目标和结果保留全文。`card show`、`card ls` 和网页上的派工卡均显示等待原因与到点时间。

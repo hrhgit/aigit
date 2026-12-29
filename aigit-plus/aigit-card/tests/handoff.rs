@@ -291,14 +291,25 @@ fn source_machine_snapshot_drops_handoff_and_shrinks_after_takeover() {
         .unwrap();
     assert!(before_card.get("handoff").is_some(), "{before_card}");
 
-    assert_eq!(claim(&trio.c, &id, &trio.c.repo).code, 0);
+    let started = claim(&trio.c, &id, &trio.c.repo);
+    assert_eq!(started.code, 0, "{started:?}");
     assert_eq!(
         fs::read(trio.c.repo.join("big.bin")).unwrap().len(),
         100_000
     );
+    let wrote = trio.c.aigit_raw(
+        &trio.c.repo,
+        &["card", "done", &id, "--result", "做完了"],
+        &[(
+            "AIGIT_CARD_EXECUTION",
+            started.json["card"]["execution"].as_str().unwrap(),
+        )],
+        None,
+    );
+    assert_eq!(wrote.code, 0, "{wrote:?}");
+    let revision = started.json["card"]["dispatch_revision"].as_str().unwrap();
     trio.c
-        .aigit(&trio.c.repo, &["card", "done", &id, "--result", "做完了"]);
-    trio.c.aigit(&trio.c.repo, &["card", "end", &id]);
+        .aigit(&trio.c.repo, &["card", "end", &id, "--expect", revision]);
     sync(&trio.c);
     sync(&trio.b);
     refresh(&trio.b);
@@ -464,4 +475,116 @@ fn receiver_waits_for_missing_version_and_reports_conflict_files_without_startin
         fs::read_to_string(clean_c.join("shared.txt")).unwrap(),
         "from beta\n"
     );
+}
+
+#[test]
+fn old_directory_and_session_cannot_finish_after_returning_to_the_same_machine() {
+    let trio = Trio::new("old-execution", &[], true);
+    let (b, c) = (&trio.b, &trio.c);
+    let id = trio.dispatch_to_beta("换回原机之后拒收旧结果");
+    let old_dir = b.connect("first");
+    let first = claim(b, &id, &old_dir);
+    assert_eq!(first.code, 0, "{first:?}");
+    b.aigit(&b.repo, &["card", "move", &id, "--on", "gamma"]);
+    sync(b);
+    sync(c);
+    assert_eq!(claim(c, &id, &c.repo).code, 0);
+    c.aigit(&c.repo, &["card", "move", &id, "--on", "beta"]);
+    sync(c);
+    sync(b);
+    let new_dir = b.connect("second");
+    let second = claim(b, &id, &new_dir);
+    assert_eq!(second.code, 0, "{second:?}");
+    let first_token = first.json["card"]["execution"].as_str().unwrap();
+    let token = second.json["card"]["execution"].as_str().unwrap();
+    assert_ne!(token, first_token);
+
+    let late = b.aigit_raw(
+        &old_dir,
+        &["card", "done", &id, "--result", "旧会话迟到"],
+        &[
+            ("AIGIT_AGENT", "demo/old"),
+            ("AIGIT_CARD_EXECUTION", first_token),
+        ],
+        None,
+    );
+    assert_eq!(late.json["error"], "changed", "{late:?}");
+    let wrong_dir = b.aigit_raw(
+        &old_dir,
+        &["card", "done", &id, "--result", "目录已过期"],
+        &[("AIGIT_CARD_EXECUTION", token)],
+        None,
+    );
+    assert_eq!(wrong_dir.json["error"], "changed", "{wrong_dir:?}");
+    let late_block = b.aigit_raw(
+        &old_dir,
+        &["card", "stop", &id, "--blocked", "旧轮次报告阻塞"],
+        &[("AIGIT_CARD_EXECUTION", first_token)],
+        None,
+    );
+    assert_eq!(late_block.json["error"], "changed", "{late_block:?}");
+    let current = show(b, &id);
+    assert_eq!(current["state"], "active");
+    assert!(current["result"].is_null(), "{current}");
+}
+
+#[test]
+fn old_snapshot_cannot_route_a_request_back_to_the_previous_machine() {
+    let trio = Trio::new("replay-execution", &[], true);
+    let (a, b, c) = (&trio.a, &trio.b, &trio.c);
+    let id = trio.dispatch_to_beta("重放旧的执行机状态");
+    assert_eq!(claim(b, &id, &b.repo).code, 0);
+    sync(b);
+    sync(a);
+    let bid = b.aigit(&b.repo, &["status"])["machine"].clone();
+    let cid = c.aigit(&c.repo, &["status"])["machine"].clone();
+    let old = b.git(&b.repo, &["rev-parse", REF]);
+
+    b.aigit(&b.repo, &["card", "stop", &id]);
+    sync(b);
+    sync(a);
+    let replay = |source: &str| {
+        let result = a.aigit_raw(
+            &a.repo,
+            &["card", "multi-facts"],
+            &[],
+            Some(
+                json!({
+                    "protocol": 1, "op": "receive",
+                    "machine": a.aigit(&a.repo, &["status"])["machine"],
+                    "sources": { (bid.as_str().unwrap()): source },
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+        );
+        assert_eq!(result.code, 0, "{result:?}");
+        assert_eq!(
+            result.json["result"]["peer_errors"][0]["error"], "stale_snapshot",
+            "{result:?}"
+        );
+    };
+    replay(&old);
+    let paused = show(a, &id);
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["worker_machine"], bid);
+
+    b.aigit(&b.repo, &["card", "move", &id, "--on", "gamma"]);
+    sync(b);
+    sync(c);
+    assert_eq!(claim(c, &id, &c.repo).code, 0);
+    sync(c);
+    sync(a);
+    assert_eq!(show(a, &id)["worker_machine"], cid);
+    replay(&old);
+    assert_eq!(show(a, &id)["worker_machine"], cid);
+    let drop = a.aigit_raw(&a.repo, &["card", "drop", &id], &[], None);
+    assert_eq!(drop.json["error"], "worker_unavailable", "{drop:?}");
+
+    sync(a);
+    assert_eq!(show(a, &id)["worker_available"], true);
+    let drop = a.aigit(&a.repo, &["card", "drop", &id]);
+    assert_eq!(drop["machine"], cid, "{drop}");
+    relay(a, c, a);
+    assert_eq!(show(c, &id)["reason"], "dropped");
 }

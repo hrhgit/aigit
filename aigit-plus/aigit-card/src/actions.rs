@@ -26,6 +26,7 @@ pub fn say(
     text: &str,
 ) -> Result<()> {
     let worker = cards.worker(&cards.items[cards.find(id)?]);
+    require_worker(worker)?;
     let agent = if worker.machine.is_none() {
         history.worker(worker)
     } else {
@@ -81,7 +82,7 @@ pub fn details(
     else {
         unreachable!()
     };
-    if !full && !log && recent.is_none() {
+    if worker.unavailable || !full && !log && recent.is_none() {
         return Ok(());
     }
     let data = if let Some(machine) = worker.machine.as_ref().or(worker.plan.on.as_ref()) {
@@ -202,6 +203,7 @@ pub fn route(
     if matches!(operation, Operation::Drop { .. }) && worker.plan.to.is_none() {
         return Ok(false);
     }
+    require_worker(worker)?;
     let remote = worker.plan.on.as_ref().or(worker.machine.as_ref());
     if !matches!(operation, Operation::Move { .. }) && remote.is_none() {
         return Ok(false);
@@ -286,6 +288,7 @@ pub fn prepare_move(
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
     let worker = cards.worker(&cards.items[cards.find(id)?]);
+    require_worker(worker)?;
     if worker.closed() || worker.plan.to.is_none() {
         return err("not_dispatched", "只能交接未关闭的派工卡");
     }
@@ -321,4 +324,14 @@ pub fn prepare_move(
         None
     };
     Ok(PreparedMove { note, restore })
+}
+
+fn require_worker(worker: &Card) -> Result<()> {
+    if worker.unavailable {
+        return err(
+            "worker_unavailable",
+            "当前执行机的任务卡事实暂缺，等同步后再操作",
+        );
+    }
+    Ok(())
 }

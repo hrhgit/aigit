@@ -36,13 +36,10 @@ impl Cards {
         })
     }
     pub fn worker<'a>(&'a self, card: &'a Card) -> &'a Card {
-        if card.plan.on.is_none() {
-            return card;
-        }
         self.items
             .iter()
             .filter(|c| c.accepted(card) || (c.id == card.id && c.generation > card.generation))
-            .max_by_key(|c| (c.generation, c.plan.on.is_none()))
+            .max_by_key(|c| (c.generation, c.plan.on.is_none(), c.ordered_at()))
             .unwrap_or(card)
     }
     pub fn observe_worker(&self, card: &Card, row: &mut Value) {
@@ -54,11 +51,14 @@ impl Cards {
         row["worker_machine"] = json!(machine);
         row["worker_id"] = json!(worker.id);
         row["running"] = json!(worker.running);
+        row["worker_available"] = json!(!worker.unavailable);
         if card.plan.on.is_some() {
             row["confirmed"] = json!(
                 !crate::relay::has_pending_operation(self, &card.id)
+                    && !worker.unavailable
                     && worker.plan.on.is_none()
-                    && worker.ordered_at() >= card.ordered_at()
+                    && (worker.generation, worker.ordered_at())
+                        >= (card.generation, card.ordered_at())
                     && (!card.closed() || worker.state == card.state)
             );
             row["on"] = json!(machine);
@@ -74,7 +74,7 @@ impl Cards {
             row["agent"] = json!(worker.agent);
             row["last"] = json!(worker.last);
             row["turns_available"] = json!(false);
-            if worker.ordered_at() >= card.ordered_at() {
+            if (worker.generation, worker.ordered_at()) >= (card.generation, card.ordered_at()) {
                 if let Some(wait) = &worker.wait {
                     row["wait"] = json!(wait);
                 } else if let Some(fields) = row.as_object_mut() {

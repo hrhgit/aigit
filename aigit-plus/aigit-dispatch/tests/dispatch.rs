@@ -57,6 +57,10 @@ native)
     aigit card done "$4" --result "第${3:+二}轮"
     printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
       aigit-agent host hook demo "$0" ;;
+  dirty_no_result) begin "$3"; echo mine > left.txt; echo 无法再做 ;;
+  stale_result) begin "$3"
+    if [ -z "$3" ]; then echo mine > left.txt; aigit card done "$4" --result 第一轮
+    else aigit land -m next; echo 第二轮未写结果; fi ;;
   stubborn) begin "$3"; echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
   killed) begin "$3"
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done
@@ -827,4 +831,44 @@ fn exit_without_result_blocks_card_with_last_message_and_holds_dependents() {
         "{paused2}"
     );
     assert_eq!(lab.show(&after2)["state"], "waiting");
+}
+
+#[test]
+fn normal_exit_without_result_blocks_even_with_unlanded_files() {
+    let lab = Lab::new("dirty-no-result");
+    lab.repo.config("aigit-dispatch.retry", "0");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("dirty_no_result", &[]);
+    let card = lab.wait(&id, "blocked");
+    assert!(
+        card["result"].as_str().unwrap().contains("无法再做"),
+        "{card}"
+    );
+    assert_eq!(lab.requests().len(), 1);
+    assert!(
+        Path::new(card["dir"].as_str().unwrap())
+            .join("left.txt")
+            .exists()
+    );
+}
+
+#[test]
+fn auto_retry_requires_a_result_from_the_new_execution() {
+    let lab = Lab::new("stale-result");
+    lab.repo.config("aigit-dispatch.retry", "0");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("stale_result", &[]);
+    let after = lab.send("mail", &["--after", &id]);
+    let card = lab.wait(&id, "blocked");
+    assert!(
+        card["result"].as_str().unwrap().contains("第二轮未写结果"),
+        "{card}"
+    );
+    assert_eq!(lab.requests().len(), 2);
+    assert_eq!(card["execution_results"][0]["result"], "第一轮");
+    assert_eq!(lab.show(&after)["state"], "waiting");
+    assert_eq!(
+        fs::read_to_string(lab.repo.repo.join("left.txt")).unwrap(),
+        "mine\n"
+    );
 }

@@ -61,7 +61,9 @@ pub fn line_tag(wait: Option<&Wait>, at: i64) -> String {
 /// 展示这张卡当前有效的等待信息（远端派工卡优先取执行机上的最新记录）。
 pub fn effective<'a>(cards: &'a Cards, card: &'a Card) -> Option<&'a Wait> {
     let worker = cards.worker(card);
-    if !std::ptr::eq(card, worker) && worker.ordered_at() >= card.ordered_at() {
+    if !std::ptr::eq(card, worker)
+        && (worker.generation, worker.ordered_at()) >= (card.generation, card.ordered_at())
+    {
         worker.wait.as_ref()
     } else {
         card.wait.as_ref()
@@ -98,6 +100,8 @@ pub fn retry(
     }
     if card.active() {
         card.state = State::Waiting;
+        card.result = None;
+        card.lessons.clear();
         card.wait = spec.map(|(reason, check_at)| Wait {
             reason,
             check_at,

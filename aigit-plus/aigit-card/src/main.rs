@@ -77,6 +77,8 @@ enum Action {
         #[arg(long)]
         check_at: Option<i64>,
         #[arg(long)]
+        expect: String,
+        #[arg(long)]
         order_at: Option<i64>,
     },
     /// 让停着的或没做成的卡在原来的会话里接着做
@@ -128,6 +130,10 @@ enum Action {
         at: String,
         #[arg(long)]
         log: Option<String>,
+        #[arg(long)]
+        expect: Option<String>,
+        #[arg(long)]
+        fresh_session: bool,
     },
     /// 派工插件报告 agent 已退出
     #[command(hide = true)]
@@ -140,7 +146,7 @@ enum Action {
         #[arg(long, conflicts_with = "error")]
         blocked: Option<String>,
         #[arg(long)]
-        order_at: Option<i64>,
+        expect: String,
     },
     /// 有编号的消息，给宿主时开新会话，给宿主/会话号时接着做。
     #[command(hide = true)]
@@ -315,6 +321,17 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if let Action::Say { id, text } = &action {
         return actions::say(global, work, &cards, &history, id, text);
     }
+    if let Action::Stop {
+        id: Some(id),
+        blocked: Some(_),
+    } = &action
+        && let Ok(execution) = std::env::var("AIGIT_CARD_EXECUTION")
+    {
+        let card = &cards.items[cards.find(id)?];
+        if card.plan.to.is_some() {
+            card.expect_executor(Some(&execution), &work.to_string_lossy(), agent.as_deref())?;
+        }
+    }
     if writing
         && actions::route(
             global,
@@ -475,6 +492,7 @@ fn write(
     work: &Path,
 ) -> Result<usize> {
     let dir = &*work.to_string_lossy();
+    let execution = std::env::var("AIGIT_CARD_EXECUTION").ok();
     let index = match action {
         Action::New { mut plan, by } => {
             if plan.goal.is_none() {
@@ -528,8 +546,31 @@ fn write(
                 );
             }
             let card = &cards.items[index];
+            if matches!(
+                action,
+                Action::Start { .. }
+                    | Action::End { .. }
+                    | Action::Retry { .. }
+                    | Action::Done { .. }
+            ) && card.plan.to.is_some()
+                && !std::ptr::eq(cards.worker(card), card)
+            {
+                return err("changed", "任务卡已交给更新的执行轮次");
+            }
             match &action {
-                Action::Start { .. } if !card.here() || !cards.ready(card) => {
+                Action::End { expect, .. }
+                | Action::Retry { expect, .. }
+                | Action::Start {
+                    expect: Some(expect),
+                    ..
+                } => card.expect_dispatch(expect)?,
+                _ => {}
+            }
+            match &action {
+                Action::Start { expect, .. }
+                    if !card.here()
+                        || !(cards.ready(card) || card.active() && expect.is_some()) =>
+                {
                     return err("not_queued", format!("任务卡 {} 还不能在本机开工", card.id));
                 }
                 Action::End { .. } => {}
@@ -569,7 +610,15 @@ fn write(
                         || !plan.tests.is_empty();
                     let mut merged = cards.items[index].plan.clone();
                     if !plan.after.is_empty() && cards.items[index].active() {
+                        if cards.items[index].here() && execution.is_some() {
+                            cards.items[index].expect_executor(
+                                execution.as_deref(),
+                                dir,
+                                agent.as_deref(),
+                            )?;
+                        }
                         cards.items[index].state = State::Waiting;
+                        cards.items[index].execution = None;
                         cards.items[index].result = None;
                     }
                     merged.update(plan);
@@ -583,8 +632,13 @@ fn write(
                 }
                 Action::Done { result, lesson, .. } => {
                     let card = &mut cards.items[index];
-                    card.result = Some(result);
-                    card.lessons = lesson;
+                    if card.plan.to.is_some() {
+                        card.expect_executor(execution.as_deref(), dir, agent.as_deref())?;
+                        if card.agent.is_none() {
+                            card.agent = agent;
+                        }
+                    }
+                    card.record_result(result, lesson);
                 }
                 Action::Drop { result, .. } => {
                     let card = &mut cards.items[index];
@@ -610,25 +664,25 @@ fn write(
                     order_at,
                     ..
                 } => wait::retry(&mut cards.items[index], wait_reason, check_at, order_at)?,
-                Action::Start { at, log, .. } => {
-                    assign::start(git, &mut cards.items[index], &at, log)?
-                }
+                Action::Start {
+                    at,
+                    log,
+                    fresh_session,
+                    ..
+                } => assign::start(git, &mut cards.items[index], &at, log, fresh_session)?,
                 Action::End {
                     error,
                     dropped,
                     blocked,
-                    order_at,
                     ..
                 } => {
-                    if order_at.is_none_or(|at| at == cards.items[index].ordered_at()) {
-                        if let Some(reason) = blocked {
-                            let card = &mut cards.items[index];
-                            if card.here() && !card.closed() && !card.paused() {
-                                card.pause(Pause::Blocked, Some(reason));
-                            }
-                        } else {
-                            assign::end(&mut cards.items[index], error, dropped);
+                    let card = &mut cards.items[index];
+                    if let Some(reason) = blocked {
+                        if !card.closed() && !card.paused() {
+                            card.pause(Pause::Blocked, Some(reason));
                         }
+                    } else {
+                        assign::end(card, error, dropped);
                     }
                 }
                 _ => unreachable!(),
@@ -733,7 +787,14 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
             cards = Cards::load(root)?;
             index = cards.find(&id)?;
             let card = &mut cards.items[index];
-            if card.active() {
+            if card
+                .expect_executor(
+                    std::env::var("AIGIT_CARD_EXECUTION").ok().as_deref(),
+                    &start.dir,
+                    Some(&agent),
+                )
+                .is_ok()
+            {
                 card.agent = Some(agent.clone());
                 card.save(root)?;
             }

@@ -92,6 +92,13 @@ pub struct Order {
     pub say: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionResult {
+    execution: String,
+    result: String,
+    lessons: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Card {
     pub format: u32,
@@ -120,6 +127,11 @@ pub struct Card {
     /// 接受派工的机器沿用原卡号。换机时递增，用来排除前一个工作目录的迟到结果。
     #[serde(default)]
     pub generation: u64,
+    /// 每次实际启动都换号，恢复同一会话也一样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_results: Vec<ExecutionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +162,8 @@ pub struct Card {
     pub turns: Vec<usize>,
     #[serde(skip)]
     pub machine: Option<String>,
+    #[serde(skip)]
+    pub unavailable: bool,
     #[serde(skip)]
     pub last: i64,
     #[serde(skip)]
@@ -185,6 +199,8 @@ impl Card {
             published: None,
             log: None,
             generation: 0,
+            execution: None,
+            execution_results: vec![],
             assigned_by: None,
             handoff: None,
             running: None,
@@ -199,6 +215,7 @@ impl Card {
             live_landings: vec![],
             turns: vec![],
             machine: None,
+            unavailable: false,
             last: start,
             actual_total: 0,
             from_reply: false,
@@ -231,6 +248,7 @@ impl Card {
         card.report_pending = false;
         card.log = None;
         card.assigned_by = source;
+        card.execution = None;
         card.running = None;
         card.ephemeral = false;
         card.actual.clear();
@@ -239,6 +257,7 @@ impl Card {
         card.live_landings.clear();
         card.turns.clear();
         card.machine = None;
+        card.unavailable = false;
         card.last = at;
         card.actual_total = 0;
         card.from_reply = false;
@@ -278,6 +297,68 @@ impl Card {
         )?;
         Ok(())
     }
+    pub fn dispatch_revision(&self) -> String {
+        format!(
+            "{}:{}:{}:{:?}",
+            self.generation,
+            self.ordered_at(),
+            self.execution.as_deref().unwrap_or_default(),
+            self.state
+        )
+    }
+
+    pub fn expect_dispatch(&self, revision: &str) -> Result<()> {
+        if !self.here() || revision != self.dispatch_revision() {
+            return err("changed", "任务卡已有更新的执行轮次或指令");
+        }
+        Ok(())
+    }
+
+    pub fn expect_executor(
+        &self,
+        execution: Option<&str>,
+        dir: &str,
+        agent: Option<&str>,
+    ) -> Result<()> {
+        let dir = aigit_plugin_kit::platform::normalize_windows_verbatim(dir);
+        if !self.here()
+            || !self.active()
+            || execution.is_none()
+            || self.execution.as_deref() != execution
+            || self.dir != dir
+            || agent.is_some_and(|agent| {
+                self.agent
+                    .as_deref()
+                    .is_some_and(|expected| expected != agent)
+                    || agent.split_once('/').map(|(host, _)| host) != self.plan.to.as_deref()
+            })
+        {
+            return err("changed", "结果或操作来自旧的或不同的执行轮次、目录或会话");
+        }
+        Ok(())
+    }
+
+    pub fn record_result(&mut self, result: String, lessons: Vec<String>) {
+        if let Some(execution) = &self.execution {
+            let record = ExecutionResult {
+                execution: execution.clone(),
+                result: result.clone(),
+                lessons: lessons.clone(),
+            };
+            if let Some(last) = self
+                .execution_results
+                .last_mut()
+                .filter(|last| last.execution == *execution)
+            {
+                *last = record;
+            } else {
+                self.execution_results.push(record);
+            }
+        }
+        self.result = Some(result);
+        self.lessons = lessons;
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.plan
             .files

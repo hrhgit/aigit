@@ -290,7 +290,10 @@ fn opening_and_new_use_fresh_remote_cards_even_for_same_session() {
         rows.push(card.clone());
     }
     let machine = "a".repeat(32);
-    let oid = blob(&repo, &json!({"format":2,"cards":rows}).to_string());
+    let oid = blob(
+        &repo,
+        &json!({"format":2,"revision":1,"cards":rows}).to_string(),
+    );
     assert_eq!(
         call(
             &repo,
@@ -467,18 +470,66 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     assert_eq!(state()["result"], "需要确认");
     relay(&["continue", id]);
     b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
-    let retry = b.aigit(&b.repo, &["card", "retry", there]);
+    let before = b.aigit(&b.repo, &["card", "show", there]);
+    let old = before["card"]["dispatch_revision"].as_str().unwrap();
+    let retry = b.aigit(&b.repo, &["card", "retry", there, "--expect", old]);
     assert_eq!(retry["card"]["state"], "waiting");
     assert_eq!(retry["card"]["dir"], over["dir"]);
     let restarted = b.aigit(&b.repo, &["card", "start", there, "--dir", dir]);
     assert_eq!(restarted["card"]["state"], "active");
-    let late = b.aigit(&b.repo, &["card", "end", there, "--order-at", "0"]);
-    assert_eq!(late["card"]["state"], "active");
+    assert_eq!(restarted["card"]["order"], before["card"]["order"]);
+    let expect = restarted["card"]["dispatch_revision"].as_str().unwrap();
+    assert_ne!(old, expect);
+    for action in ["end", "retry"] {
+        let late = b.aigit_raw(
+            &b.repo,
+            &["card", action, there, "--expect", old],
+            &[],
+            None,
+        );
+        assert_eq!(late.json["error"], "changed", "{late:?}");
+    }
+    let late = b.aigit_raw(
+        &b.repo,
+        &["card", "done", there, "--result", "过期的结果"],
+        &[(
+            "AIGIT_CARD_EXECUTION",
+            before["card"]["execution"].as_str().unwrap(),
+        )],
+        None,
+    );
+    assert_eq!(late.json["error"], "changed", "{late:?}");
+
     // 写了结果还不算完，派工插件看到改动落了地才收场。
-    let wrote = b.aigit(&b.repo, &["card", "done", there, "--result", "那边做完"]);
-    assert_eq!(wrote["card"]["state"], "active", "{wrote}");
-    b.aigit(&b.repo, &["card", "end", there]);
-    b.aigit(&b.repo, &["card", "end", there, "--error", "迟到"]);
+    let execution = restarted["card"]["execution"].as_str().unwrap();
+    let wrote = b.aigit_raw(
+        &b.repo,
+        &["card", "done", there, "--result", "那边做完"],
+        &[
+            ("AIGIT_CARD_EXECUTION", execution),
+            ("AIGIT_AGENT", "codex/current"),
+        ],
+        None,
+    );
+    assert_eq!(wrote.json["card"]["state"], "active", "{wrote:?}");
+    let wrong_session = b.aigit_raw(
+        &b.repo,
+        &["card", "done", there, "--result", "另一个会话"],
+        &[
+            ("AIGIT_CARD_EXECUTION", execution),
+            ("AIGIT_AGENT", "codex/previous"),
+        ],
+        None,
+    );
+    assert_eq!(wrong_session.json["error"], "changed", "{wrong_session:?}");
+    b.aigit(&b.repo, &["card", "end", there, "--expect", expect]);
+    let late = b.aigit_raw(
+        &b.repo,
+        &["card", "end", there, "--expect", expect, "--error", "迟到"],
+        &[],
+        None,
+    );
+    assert_eq!(late.json["error"], "changed", "{late:?}");
     sync(&b);
     sync(&a);
     assert_eq!(state()["state"], "closed");

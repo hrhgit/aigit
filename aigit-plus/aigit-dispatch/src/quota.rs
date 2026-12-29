@@ -140,8 +140,8 @@ impl Wait {
                 "quota",
                 "--check-at",
                 &check_at.to_string(),
-                "--order-at",
-                &self.order_at.to_string(),
+                "--expect",
+                card["dispatch_revision"].as_str().unwrap_or_default(),
                 "--json",
             ],
         )?;

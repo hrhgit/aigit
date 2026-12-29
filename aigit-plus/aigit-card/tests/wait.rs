@@ -70,7 +70,10 @@ impl Lab {
         let out = self.repo.aigit_raw(
             &self.dir,
             &["card", "agent-turn-start"],
-            &[],
+            &[(
+                "AIGIT_CARD_EXECUTION",
+                started["card"]["execution"].as_str().unwrap(),
+            )],
             Some(input.to_string().as_bytes()),
         );
         assert_eq!(out.code, 0, "{out:?}");
@@ -112,7 +115,17 @@ fn wait_blocks_start_until_check_at_then_notifies_via_tick_write_and_turn_start(
 
     // 1. 普通 retry 不带 --wait/--check-at 时行为不变：立刻回到 waiting 并通知派工。
     lab.clear_ready_log();
-    let plain = lab.repo.aigit(&lab.repo.repo, &["card", "retry", &id]);
+    let expected = lab.show(&id);
+    let plain = lab.repo.aigit(
+        &lab.repo.repo,
+        &[
+            "card",
+            "retry",
+            &id,
+            "--expect",
+            expected["dispatch_revision"].as_str().unwrap(),
+        ],
+    );
     assert_eq!(plain["card"]["state"], "waiting");
     assert!(plain["card"]["wait"].is_null());
     assert!(lab.ready_has(&id), "普通 retry 应立刻通知派工");
@@ -131,6 +144,8 @@ fn wait_blocks_start_until_check_at_then_notifies_via_tick_write_and_turn_start(
             "card",
             "retry",
             &id,
+            "--expect",
+            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -252,6 +267,8 @@ fn stop_drop_and_early_continue_handle_wait() {
             "card",
             "retry",
             &id,
+            "--expect",
+            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -290,6 +307,8 @@ fn stop_drop_and_early_continue_handle_wait() {
             "card",
             "retry",
             &id,
+            "--expect",
+            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -317,6 +336,8 @@ fn stop_drop_and_early_continue_handle_wait() {
             "card",
             "retry",
             &id,
+            "--expect",
+            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -336,7 +357,8 @@ fn stop_drop_and_early_continue_handle_wait() {
 fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
     let lab = Lab::new("stale-retry");
     let id = lab.new_dispatched("防迟到重试");
-    lab.start_with_session(&id, "s1");
+    let started = lab.start_with_session(&id, "s1");
+    let initial = started["dispatch_revision"].as_str().unwrap();
 
     let future = (now() + 600).to_string();
     let later = now() + 1200;
@@ -348,6 +370,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "card",
             "retry",
             &id,
+            "--expect",
+            initial,
             "--wait",
             "quota",
             "--check-at",
@@ -363,6 +387,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "card",
             "retry",
             &id,
+            "--expect",
+            first["card"]["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -382,6 +408,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "card",
             "retry",
             &id,
+            "--expect",
+            initial,
             "--wait",
             "quota",
             "--check-at",
@@ -402,6 +430,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "card",
             "retry",
             &id,
+            "--expect",
+            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -425,6 +455,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "card",
             "retry",
             &id,
+            "--expect",
+            initial,
             "--wait",
             "quota",
             "--check-at",
@@ -449,6 +481,8 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "card",
             "retry",
             &id,
+            "--expect",
+            lab.show(&id)["dispatch_revision"].as_str().unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -556,6 +590,10 @@ fn cross_machine_facts_show_wait_support_remote_continue_and_clear_on_move() {
             "card",
             "retry",
             &id,
+            "--expect",
+            b.aigit(&b.repo, &["card", "show", &id])["card"]["dispatch_revision"]
+                .as_str()
+                .unwrap(),
             "--wait",
             "quota",
             "--check-at",
@@ -618,6 +656,10 @@ fn cross_machine_facts_show_wait_support_remote_continue_and_clear_on_move() {
             "card",
             "retry",
             &id,
+            "--expect",
+            b.aigit(&b.repo, &["card", "show", &id])["card"]["dispatch_revision"]
+                .as_str()
+                .unwrap(),
             "--wait",
             "quota",
             "--check-at",

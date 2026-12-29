@@ -39,8 +39,12 @@ fn run(
 ) -> Result<()> {
     // 收场的同时可能有人叫继续，那时这边还占着锁，别人接不了，所以自己再看一眼。
     while wanted(&card) {
-        let error = work(git, cwd, files, running, &card, &mut wait).err();
-        if error.as_ref().is_some_and(|e| e.is_code("rescheduled")) {
+        let mut attempt = card.clone();
+        let error = work(git, cwd, files, running, &card, &mut attempt, &mut wait).err();
+        if error
+            .as_ref()
+            .is_some_and(|e| e.is_code("rescheduled") || e.is_code("changed"))
+        {
             card = show(cwd, id)?;
             continue;
         }
@@ -53,8 +57,14 @@ fn run(
             // 另一张卡正在用原目录、交接版本尚未同步到本机，或被叫停时保留原状等待。
             return Ok(());
         }
-        let order = card["order"]["at"].as_i64().unwrap_or(0).to_string();
-        let mut args = vec!["card", "end", id, "--json", "--order-at", &order];
+        let mut args = vec![
+            "card",
+            "end",
+            id,
+            "--json",
+            "--expect",
+            text(&attempt, "dispatch_revision"),
+        ];
         if let Some(error) = &error {
             writeln!(files.open_log(id)?, "任务卡 {id}：{error}")?;
             let flag = if error.is_code("repair_abandoned") {
@@ -66,8 +76,13 @@ fn run(
             };
             args.extend([flag, &error.message]);
         }
-        center::command_json(cwd, &args)?;
-        remove(&files.quota(id))?;
+        if let Err(error) = center::command_json(cwd, &args) {
+            if !error.is_code("changed") {
+                return Err(error);
+            }
+        } else {
+            remove(&files.quota(id))?;
+        }
         card = show(cwd, id)?;
     }
     Ok(())
@@ -207,13 +222,23 @@ fn finish_repair(git: &Git, files: &Files, card: &str, id: &str, dir: &Path) -> 
     }
 }
 
-fn claim(cwd: &Path, id: &str, dir: &Path, log: &Path) -> Result<()> {
+fn claim(cwd: &Path, card: &Value, dir: &Path, log: &Path, fresh_session: bool) -> Result<Value> {
     let (dir, log) = (dir.to_string_lossy(), log.to_string_lossy());
-    center::command_json(
-        cwd,
-        &["card", "start", id, "--dir", &dir, "--log", &log, "--json"],
-    )?;
-    Ok(())
+    let mut args = vec![
+        "card",
+        "start",
+        text(card, "id"),
+        "--dir",
+        &dir,
+        "--log",
+        &log,
+        "--expect",
+        text(card, "dispatch_revision"),
+    ];
+    if fresh_session {
+        args.push("--fresh-session");
+    }
+    Ok(center::command_json(cwd, &args)?["card"].clone())
 }
 
 /// 一直做到 agent 正常退出、改动都落了地。没到这一步就给同一个会话发后续消息。
@@ -223,6 +248,7 @@ fn work(
     files: &Files,
     running: &FileLock,
     card: &Value,
+    attempt: &mut Value,
     quota: &mut quota::Wait,
 ) -> Result<()> {
     let id = text(card, "id");
@@ -261,8 +287,6 @@ fn work(
         } else {
             slot::take(git, cwd, files, deadline)?
         };
-        check_stop(files, id)?;
-        claim(cwd, id, &slot.dir, &log)?;
         if card["wait"]["reason"] == "quota" {
             why = Some("上一轮额度用完了，现在接着做".into());
         }
@@ -285,20 +309,32 @@ fn work(
         } else {
             None
         };
-        // 刚领到的新卡尚无会话，空闲目录里可能还留着上一张卡的同秒请求。
-        let session = if fresh {
-            turn(cwd, &show(cwd, id)?)?
-        } else if card["state"] == "waiting" && text(card, "dir").is_empty() && why.is_none() {
+        // 新卡的空闲目录里可能还留着上一张卡的请求。
+        let session = if fresh || text(attempt, "dir").is_empty() {
             None
         } else {
             session(cwd, id)?
         };
+        check_stop(files, id)?;
+        *attempt = claim(cwd, attempt, &slot.dir, &log, session.is_none())?;
         let started = now();
+        let previous_turn = latest_turn(cwd, attempt, started, session.as_deref())?;
+        let mut output = files.open_log(id)?;
+        writeln!(
+            output,
+            "任务卡 {id} 开始执行 {}，换机代次 {}{}",
+            text(attempt, "execution"),
+            attempt["generation"],
+            session
+                .as_ref()
+                .map_or_else(String::new, |s| format!("，续做会话 {s}")),
+        )?;
+        let log_offset = output.metadata()?.len();
         let status = launch(
             git,
             files,
             running,
-            card,
+            attempt,
             &slot.dir,
             why.as_deref(),
             session.as_deref(),
@@ -306,15 +342,16 @@ fn work(
         )?;
         // 本轮可以主动报阻塞或改为等另一张卡。即使正常退出也不能替它收场。
         let current = show(cwd, id)?;
-        if current["state"] != "active" || current["order"] != card["order"] {
+        if current["dispatch_revision"] != attempt["dispatch_revision"] {
             return err("rescheduled", "任务卡已经重新安排");
         }
+        let this_turn = latest_turn(cwd, &current, started, session.as_deref())?
+            .filter(|turn| Some(turn) != previous_turn.as_ref());
         if !status.success() {
-            let turn = latest_turn(cwd, &current, started, session.as_deref())?;
             let model = card["model"]
                 .as_str()
                 .or(verified.as_ref().and_then(|r| r.model.as_deref()));
-            if quota.interrupted(git, files, &current, turn.as_ref(), model)? {
+            if quota.interrupted(git, files, &current, this_turn.as_ref(), model)? {
                 return err("quota_wait", "等待额度恢复");
             }
         }
@@ -325,7 +362,7 @@ fn work(
             && !status.success()
             && card["agent"].is_string()
             && session.is_some()
-            && turn(cwd, &show(cwd, id)?)?.is_none()
+            && this_turn.is_none()
             && slot::unlanded_until(&slot.dir, deadline)?.is_none()
         {
             fresh = true;
@@ -338,6 +375,10 @@ fn work(
             {
                 return Ok(());
             }
+            if repair_id.is_none() && !has_result(&current) {
+                let said = last_said(this_turn.as_ref(), &log, log_offset);
+                return err("no_result", format!("agent 正常退出但没有写结果：{said}"));
+            }
             let Some(reason) = slot::unlanded_until(&slot.dir, deadline)? else {
                 if let Some(repair_id) = repair_id {
                     if repair::start(git, repair_id)?.is_some() {
@@ -346,23 +387,18 @@ fn work(
                     repair::clear(files, &slot.dir)?;
                     return Ok(());
                 }
-                if !has_result(&current) {
-                    let said = last_said(&current, &log);
-                    return err("no_result", format!("agent 正常退出但没有写结果：{said}"));
-                }
                 return Ok(());
             };
             reason
         } else {
-            format!("{} {status}：{}", text(card, "to"), last_line(&log))
+            format!(
+                "{} {status}：{}",
+                text(card, "to"),
+                last_said(this_turn.as_ref(), &log, log_offset)
+            )
         };
         // 连会话都没有，多半是程序或模型写错了，再试也一样。
-        let known = status.success()
-            || if fresh {
-                turn(cwd, &show(cwd, id)?)?.is_some()
-            } else {
-                self::session(cwd, id)?.is_some()
-            };
+        let known = status.success() || session.is_some() || this_turn.is_some();
         let Some(pause) = pauses.next().filter(|_| known) else {
             return err("agent", format!("{reason}。完整输出在 {}", log.display()));
         };
@@ -373,7 +409,17 @@ fn work(
                 .trim()
                 .parse()
                 .map_err(|_| Error::new("config", "aigit-dispatch.retry 要是逗号隔开的秒数"))?;
-            center::command_json(cwd, &["card", "retry", id, "--json"])?;
+            *attempt = center::command_json(
+                cwd,
+                &[
+                    "card",
+                    "retry",
+                    id,
+                    "--expect",
+                    text(attempt, "dispatch_revision"),
+                ],
+            )?["card"]
+                .clone();
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(pause) {
                 check_stop(files, id)?;
@@ -381,11 +427,11 @@ fn work(
                 thread::sleep(POLL);
             }
             let waiting = show(cwd, id)?;
-            if !wanted(&waiting) || waiting["order"] != card["order"] {
+            if !wanted(&waiting) || waiting["dispatch_revision"] != attempt["dispatch_revision"] {
                 return err("rescheduled", "等待期间任务卡已经重新安排");
             }
-            claim(cwd, id, &slot.dir, &log)?;
         }
+        fresh = false;
         why = Some(reason);
     }
 }
@@ -422,6 +468,7 @@ fn launch(
         .args(["--unattended", "--prompt", &prompt])
         // 发卡的可能是另一个会话，它的身份不能带给干活的。
         .env_remove("AIGIT_AGENT")
+        .env("AIGIT_CARD_EXECUTION", text(card, "execution"))
         .env("PATH", aigit_plugin_kit::card::search_path(git)?)
         .stdin(stdin(running)?);
     if let Some(model) = card["model"]
@@ -504,27 +551,32 @@ fn follow_up(id: &str, why: &str) -> String {
 }
 
 fn has_result(card: &Value) -> bool {
-    card["result"].is_string() && card["result_from"].is_null()
+    card["execution"].is_string() && card["result"].is_string() && card["result_from"].is_null()
 }
 
-fn last_said(card: &Value, log: &Path) -> String {
-    card["reply"]
-        .as_str()
-        .and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()))
-        .map(|line| line.trim().chars().take(300).collect())
-        .unwrap_or_else(|| last_line(log))
+fn last_said(turn: Option<&Value>, log: &Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let reply = turn.and_then(|turn| turn["reply"].as_str());
+    if let Some(line) = reply.and_then(last_nonempty_line) {
+        return line.into();
+    }
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = fs::File::open(log)
+        && file.seek(SeekFrom::Start(offset)).is_ok()
+    {
+        let _ = file.read_to_end(&mut bytes);
+    }
+    last_nonempty_line(&String::from_utf8_lossy(&bytes))
+        .unwrap_or("没有输出")
+        .into()
 }
 
-/// 出错的原因一般在最后一行。
-fn last_line(log: &Path) -> String {
-    let text = fs::read(log).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let line = text.lines().rev().find(|line| !line.trim().is_empty());
-    line.unwrap_or("没有输出")
-        .trim()
-        .chars()
-        .take(300)
-        .collect()
+fn last_nonempty_line(text: &str) -> Option<&str> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
 }
 
 fn prompt(card: &Value, goal: Option<&str>) -> String {

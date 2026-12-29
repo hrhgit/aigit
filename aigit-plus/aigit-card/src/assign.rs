@@ -7,7 +7,7 @@ use crate::{
     state::{Close, Pause, State},
 };
 use aigit_plugin_kit::{
-    Result, aigit, center, err, fsutil,
+    Error, Result, aigit, center, err, fsutil,
     git::{self, Git},
     now,
 };
@@ -52,7 +52,11 @@ fn listeners(git: &Git) -> Result<Vec<String>> {
 /// 由派工插件核对，中断了就接着做。
 fn ready<'a>(git: &Git, cards: &'a Cards) -> Result<Vec<&'a str>> {
     let mut ids = Vec::new();
-    for card in cards.items.iter().filter(|c| c.here()) {
+    for card in cards
+        .items
+        .iter()
+        .filter(|c| c.here() && std::ptr::eq(cards.worker(c), *c))
+    {
         if card.active() || (cards.ready(card) && crate::handoff::objects_ready(git, card)?) {
             ids.push(card.id.as_str());
         }
@@ -215,6 +219,8 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<bool> {
                     || c.plan.follows.as_ref() == Some(&card.id))
         };
         if card.machine.is_some()
+            && !card.unavailable
+            && std::ptr::eq(cards.worker(card), card)
             && card.waiting()
             && card.plan.on.as_deref() == Some(me)
             && !cards.items.iter().any(taken)
@@ -282,8 +288,9 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             && there.wait == card.wait
             && there.start == card.start
             && there.end == card.end
-            && there.lessons == card.lessons;
-        let state_unchanged = !there.closed() && (stale_peer || same);
+            && there.lessons == card.lessons
+            && there.execution_results == card.execution_results;
+        let state_unchanged = stale_peer || same;
         if state_unchanged && !clear_handoff {
             continue;
         }
@@ -294,6 +301,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         let wait = there.wait.clone();
         let (state, start, end) = (there.state, there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
+        let execution_results = there.execution_results.clone();
         let card = &mut cards.items[i];
         if clear_handoff {
             card.handoff = None;
@@ -306,6 +314,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             card.end = end;
             card.result = result;
             card.lessons = lessons;
+            card.execution_results = execution_results;
             if notify_change {
                 card.mark_report();
             }
@@ -410,7 +419,14 @@ pub fn recent(work: &Path, history: &History, card: &Card, last: usize) -> Resul
 }
 
 /// 派工插件认领一张排着的卡。只有一个能成，别的得到 `not_queued`。
-pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Result<()> {
+pub fn start(
+    git: &Git,
+    card: &mut Card,
+    dir: &str,
+    log: Option<String>,
+    fresh_session: bool,
+) -> Result<()> {
+    let execution = getrandom::u64().map_err(|e| Error::new("random", e.to_string()))?;
     let dir = fs::canonicalize(dir)?;
     crate::handoff::restore(git, card, &dir)?;
     let dir = aigit_plugin_kit::platform::normalize_windows_verbatim(&dir.to_string_lossy());
@@ -420,6 +436,12 @@ pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Resu
         card.start = now();
     } else if card.dir != dir {
         return err("dir", "继续时要使用原工作目录");
+    }
+    card.execution = Some(format!("{execution:016x}"));
+    card.result = None;
+    card.lessons.clear();
+    if fresh_session {
+        card.agent = None;
     }
     card.state = State::Active;
     card.wait = None;

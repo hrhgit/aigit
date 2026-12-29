@@ -57,11 +57,14 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             result
         }
         "receive" => {
-            let received = receive(git, &root.join("received"), &request.sources);
+            fs::create_dir_all(root)?;
+            let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+            let received = receive(git, &root.join("received"), &request.sources)?;
+            drop(lock);
             if let Some(me) = &request.machine {
                 assign::exchange(git, work, root, me)?;
             }
-            received?
+            received
         }
         _ => return err("protocol", "需要 refresh 或 receive"),
     };
@@ -116,7 +119,13 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
                 );
             }
             let fields = row.as_object_mut().unwrap();
-            for key in ["requests", "reply", "turns_available", "machine"] {
+            for key in [
+                "requests",
+                "reply",
+                "turns_available",
+                "machine",
+                "dispatch_revision",
+            ] {
                 fields.remove(key);
             }
             fields
@@ -133,16 +142,45 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mail = relay::Outbox::read(&git.data_dir.join("card"))?.snapshot();
-    let bytes = serde_json::to_vec(&json!({"format":FORMAT,"cards":rows,"relay":mail}))?;
+    let mut snapshot = json!({"format":FORMAT,"cards":rows,"relay":mail});
+    let sequence_file = git.data_dir.join("card/published-revision");
+    let reserved: u64 = match fs::read(&sequence_file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    let mut revision = reserved;
+    if let Some(previous) = git.read_ref(REF)? {
+        let bytes = git.checked(&["cat-file", "blob", &previous])?.stdout;
+        let mut old: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let previous_revision = old
+            .as_object_mut()
+            .and_then(|fields| fields.remove("revision"))
+            .and_then(|revision| revision.as_u64())
+            .unwrap_or_default();
+        revision = revision.max(previous_revision);
+        if previous_revision > 0 && previous_revision == revision && old == snapshot {
+            return Ok(json!({"oid":previous,"changed":false,"count":rows.len()}));
+        }
+    }
+    let revision = revision
+        .checked_add(1)
+        .ok_or_else(|| Error::new("format", "任务卡快照序号已用尽"))?;
+    snapshot["revision"] = json!(revision);
+    let bytes = serde_json::to_vec(&snapshot)?;
     let oid = git
         .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
         .checked(|| "写任务卡事实".into())?
         .text();
-    let changed = git.read_ref(REF)?.as_deref() != Some(&oid);
-    if changed {
-        git.update_ref(REF, &oid)?
-    }
-    Ok(json!({"oid":oid,"changed":changed,"count":rows.len()}))
+    // 先留序号。事实引用被替换或回退时也可以继续递增。
+    fsutil::write_atomic(
+        &sequence_file,
+        &serde_json::to_vec(&revision)?,
+        false,
+        false,
+    )?;
+    git.update_ref(REF, &oid)?;
+    Ok(json!({"oid":oid,"changed":true,"count":rows.len()}))
 }
 
 #[derive(Deserialize)]
@@ -160,7 +198,13 @@ struct Remote {
     running: Option<bool>,
 }
 
-fn parse(bytes: &[u8], machine: &str) -> Result<(Vec<Card>, relay::Mail)> {
+struct Snapshot {
+    revision: u64,
+    rows: Vec<Card>,
+    mail: relay::Mail,
+}
+
+fn parse(bytes: &[u8], machine: &str) -> Result<Snapshot> {
     let mut snapshot: Value = serde_json::from_slice(bytes)?;
     if snapshot["format"] != FORMAT {
         return err("format", "不支持的任务卡事实格式");
@@ -193,24 +237,14 @@ fn parse(bytes: &[u8], machine: &str) -> Result<(Vec<Card>, relay::Mail)> {
             Ok(card)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok((rows, mail))
+    Ok(Snapshot {
+        revision: snapshot["revision"].as_u64().unwrap_or_default(),
+        rows,
+        mail,
+    })
 }
 
-// 同一机器的旧快照也属于旧数据。替换和注销都先核对磁盘格式。
-fn check_snapshot(path: &Path) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Header {
-        format: u32,
-    }
-    if path.try_exists()? && serde_json::from_slice::<Header>(&fs::read(path)?)?.format != FORMAT {
-        return err(
-            "format",
-            format!("任务卡快照需要格式 {FORMAT}，已保留 {}", path.display()),
-        );
-    }
-    Ok(())
-}
-
+// 缺席的来源也留下最后见过的事实，供下次核对快照顺序和执行去向。
 fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<Value> {
     fs::create_dir_all(dir)?;
     let mut errors = vec![];
@@ -220,9 +254,21 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
         }
         let result = (|| -> Result<()> {
             let data = git.checked(&["cat-file", "blob", oid])?.stdout;
-            parse(&data, machine)?;
+            let incoming = parse(&data, machine)?;
+            if incoming.revision == 0 {
+                return err("format", "任务卡快照缺少有效的 revision");
+            }
             let path = dir.join(format!("{machine}.json"));
-            check_snapshot(&path)?;
+            if path.try_exists()? {
+                let previous = fs::read(&path)?;
+                if previous == data {
+                    return Ok(());
+                }
+                let current = parse(&previous, machine)?;
+                if current.revision > 0 && incoming.revision <= current.revision {
+                    return err("stale_snapshot", "任务卡快照早于或重复使用了已收到的版本号");
+                }
+            }
             fsutil::write_atomic(&path, &data, false, false)?;
             Ok(())
         })();
@@ -233,17 +279,22 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "json")
-            && let Some(id) = path.file_stem().and_then(|s| s.to_str())
-            && !sources.contains_key(id)
+            && let Some(machine) = path.file_stem().and_then(|s| s.to_str())
+            && !sources.contains_key(machine)
+            && let Err(error) = fs::read(&path)
+                .map_err(Error::from)
+                .and_then(|bytes| parse(&bytes, machine))
         {
-            match check_snapshot(&path) {
-                Ok(()) => fs::remove_file(path)?,
-                Err(error) => {
-                    errors.push(json!({"machine":id,"error":error.code,"text":error.message}))
-                }
-            }
+            errors.push(json!({"machine":machine,"error":error.code,"text":error.message}));
         }
     }
+    let present = sources.keys().collect::<BTreeSet<_>>();
+    fsutil::write_atomic(
+        &dir.join("present"),
+        &serde_json::to_vec(&present)?,
+        false,
+        false,
+    )?;
     Ok(json!({"sources":sources.len(),"peer_errors":errors}))
 }
 
@@ -253,6 +304,11 @@ pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
+    let present: Option<BTreeSet<String>> = match fs::read(dir.join("present")) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -263,9 +319,26 @@ pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
             .map_err(Error::from)
             .and_then(|bytes| parse(&bytes, &id))
         {
-            Ok((rows, mail)) => {
-                cards.items.extend(rows);
-                cards.mail.insert(id.to_string(), mail);
+            Ok(snapshot) => {
+                if present
+                    .as_ref()
+                    .is_none_or(|present| present.contains(id.as_ref()))
+                {
+                    cards.items.extend(snapshot.rows);
+                    cards.mail.insert(id.to_string(), snapshot.mail);
+                } else {
+                    cards.items.extend(
+                        snapshot
+                            .rows
+                            .into_iter()
+                            .filter(|card| card.plan.to.is_some())
+                            .map(|mut card| {
+                                card.unavailable = true;
+                                card.running = None;
+                                card
+                            }),
+                    );
+                }
             }
             Err(error) => {
                 let report = format!("{id}：{error}");

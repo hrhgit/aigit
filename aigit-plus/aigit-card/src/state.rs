@@ -93,6 +93,9 @@ impl Card {
             value["reason"] = Value::Null;
         }
         // 对外保留原有字段，存卡和执行指令只认状态。
+        if self.here() {
+            value["dispatch_revision"] = json!(self.dispatch_revision());
+        }
         if self.order.is_some() {
             value["order"]["stopped"] = json!(self.paused());
         }
@@ -123,12 +126,14 @@ impl Card {
         self.mark_report();
     }
     pub fn pause(&mut self, reason: Pause, result: Option<String>) {
+        self.execution = None;
         self.state = State::Paused(reason);
         self.wait = None;
         self.result = result;
         self.order(None);
     }
     pub fn resume(&mut self, say: Option<String>) {
+        self.execution = None;
         self.state = State::Waiting;
         self.wait = None;
         self.result = None;
