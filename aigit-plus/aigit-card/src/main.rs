@@ -423,6 +423,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
                 cards.observe(card, &mut answer["card"]);
+                if let Some(hint) = wait::hint(&git, card, &mut None) {
+                    answer["card"]["wait_hint"] = json!(hint);
+                }
                 actions::details(
                     &git,
                     work,
@@ -683,6 +686,7 @@ fn status(global: &Global, git: &Git, cards: &Cards, all_machines: bool) -> Resu
     for id in &overdue {
         text.push_str(&format!("\n{id} 已超过预计用时两倍"))
     }
+    let mut daemon = None;
     let sent = cards
         .items
         .iter()
@@ -695,6 +699,9 @@ fn status(global: &Global, git: &Git, cards: &Cards, all_machines: bool) -> Resu
             let mut row = c.public();
             row["machine"] = json!(c.machine);
             cards.observe(c, &mut row);
+            if let Some(hint) = wait::hint(git, c, &mut daemon) {
+                row["wait_hint"] = json!(hint);
+            }
             row
         })
         .collect::<Vec<_>>();

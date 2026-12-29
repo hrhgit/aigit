@@ -1,3 +1,4 @@
+mod quota;
 mod repair;
 mod run;
 mod slot;
@@ -45,10 +46,11 @@ enum Action {
     CardsReady,
     #[command(hide = true)]
     PreLand,
-    /// 做一张卡，直到 agent 退出
+    /// 做一张卡或一批到点的卡，直到 agent 退出
     #[command(hide = true)]
     Run {
-        id: String,
+        #[arg(required = true)]
+        ids: Vec<String>,
     },
 }
 
@@ -116,7 +118,7 @@ fn act(global: &Global, action: Action) -> Result<()> {
             Ok(())
         }
         Action::Settings => unreachable!("上面已经答完"),
-        Action::Run { id } => run::card(&git, &cwd, &files, &id),
+        Action::Run { ids } => run::cards(&git, &cwd, &files, &ids),
     }
 }
 
@@ -162,18 +164,26 @@ struct Ready {
     stop: Vec<String>,
 }
 
-/// 没有在做的，每张起一个后台进程就返回。两边同时起了也只有一个占得到这张卡。
+/// 到点的额度等待一起复查，其他卡各起一个后台进程。重复通知由每张卡的锁去重。
 fn cards_ready(global: &Global, cwd: &Path, files: &Files) -> Result<()> {
     let ready: Ready = serde_json::from_reader(std::io::stdin().lock())?;
     if ready.protocol != 1 {
         return err("protocol", "需要 cards-ready v1");
     }
     let exe = platform::invoked_exe()?;
+    let mut due = vec!["run"];
     for id in &ready.cards {
         if files.running(id)? {
             continue;
         }
-        platform::spawn_detached(&exe, &["run", id], cwd, &files.log(id), &[])?;
+        if files.quota(id).exists() {
+            due.push(id);
+        } else {
+            platform::spawn_detached(&exe, &["run", id], cwd, &files.log(id), &[])?;
+        }
+    }
+    if due.len() > 1 {
+        platform::spawn_detached(&exe, &due, cwd, &files.log(due[1]), &[])?;
     }
     for id in &ready.stop {
         if files.running(id)? {
@@ -245,6 +255,15 @@ fn status(global: &Global, git: &Git, cwd: &Path, files: &Files, all_machines: b
         let row: Value = json!({"id":id,"to":card["to"],"dir":card["dir"],"log":card["log"],"state":card["state"],"reason":card["reason"],"running":card["running"],"machine":card["worker_machine"]});
         if let Some(machine) = card["worker_machine"].as_str() {
             text.push_str(&format!(" 在 {} 上", aigit_plugin_kit::short_id(machine)));
+        }
+        if card["wait"]["reason"] == "quota" {
+            text.push_str(&format!(
+                "，等额度，下次检查 {}（Unix 秒）",
+                card["wait"]["check_at"]
+            ));
+        }
+        if let Some(hint) = card["wait_hint"].as_str() {
+            text.push_str(&format!("，{hint}"));
         }
         if alive {
             running.push(row)

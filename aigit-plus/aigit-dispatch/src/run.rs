@@ -1,16 +1,20 @@
 //! 做一张卡：认领、启动 agent、等它退出、收场。
 
-use crate::{Files, repair, slot};
+mod batch;
+
+use crate::{Files, quota, repair, slot};
 use aigit_plugin_kit::{
     Error, Result, aigit, center, err,
-    fsutil::{self, FileLock},
+    fsutil::FileLock,
     git::Git,
     now,
     platform::{self, ProcessGroupChild},
 };
+pub use batch::cards;
 use serde_json::Value;
 use std::{
     fs,
+    io::Write,
     path::Path,
     process::{ExitStatus, Stdio},
     thread,
@@ -24,23 +28,27 @@ const GRACE: Duration = Duration::from_secs(3);
 const STOP_WAIT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(200);
 
-pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
-    fs::create_dir_all(&files.0)?;
-    let Some(running) = fsutil::try_lock_exclusive(&files.card(id))? else {
-        return Ok(());
-    };
-    // 先清掉上次叫停的标记再读卡：这之后叫停的，标记和卡上总能看到一个。
-    remove(&files.stop(id))?;
-    let mut card = show(cwd, id)?;
+fn run(
+    git: &Git,
+    cwd: &Path,
+    files: &Files,
+    id: &str,
+    running: &FileLock,
+    mut card: Value,
+    mut wait: quota::Wait,
+) -> Result<()> {
     // 收场的同时可能有人叫继续，那时这边还占着锁，别人接不了，所以自己再看一眼。
     while wanted(&card) {
-        let error = work(git, cwd, files, &running, &card).err();
+        let error = work(git, cwd, files, running, &card, &mut wait).err();
         if error.as_ref().is_some_and(|e| e.is_code("rescheduled")) {
             card = show(cwd, id)?;
             continue;
         }
         if error.as_ref().is_some_and(|e| {
-            e.is_code("busy") || e.is_code("stopped") || e.is_code("handoff_waiting")
+            e.is_code("busy")
+                || e.is_code("stopped")
+                || e.is_code("handoff_waiting")
+                || e.is_code("quota_wait")
         }) {
             // 另一张卡正在用原目录、交接版本尚未同步到本机，或被叫停时保留原状等待。
             return Ok(());
@@ -48,7 +56,7 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
         let order = card["order"]["at"].as_i64().unwrap_or(0).to_string();
         let mut args = vec!["card", "end", id, "--json", "--order-at", &order];
         if let Some(error) = &error {
-            eprintln!("任务卡 {id}：{error}");
+            writeln!(files.open_log(id)?, "任务卡 {id}：{error}")?;
             let flag = if error.is_code("repair_abandoned") {
                 "--dropped"
             } else if error.is_code("no_result") {
@@ -59,6 +67,7 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
             args.extend([flag, &error.message]);
         }
         center::command_json(cwd, &args)?;
+        remove(&files.quota(id))?;
         card = show(cwd, id)?;
     }
     Ok(())
@@ -69,7 +78,11 @@ fn wanted(card: &Value) -> bool {
         return false;
     }
     card["state"] == "active"
-        || (card["state"] == "waiting" && card["waiting_for"].as_array().is_some_and(Vec::is_empty))
+        || (card["state"] == "waiting"
+            && card["waiting_for"].as_array().is_some_and(Vec::is_empty)
+            && card["wait"]["check_at"]
+                .as_i64()
+                .is_none_or(|check| check <= now()))
 }
 
 /// 停下正在做的一张卡，等它真的停了再返回。
@@ -204,7 +217,14 @@ fn claim(cwd: &Path, id: &str, dir: &Path, log: &Path) -> Result<()> {
 }
 
 /// 一直做到 agent 正常退出、改动都落了地。没到这一步就给同一个会话发后续消息。
-fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) -> Result<()> {
+fn work(
+    git: &Git,
+    cwd: &Path,
+    files: &Files,
+    running: &FileLock,
+    card: &Value,
+    quota: &mut quota::Wait,
+) -> Result<()> {
     let id = text(card, "id");
     let log = files.log(id);
     let repair_id = repair::id(card);
@@ -241,11 +261,19 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         } else {
             slot::take(git, cwd, files, deadline)?
         };
+        check_stop(files, id)?;
         claim(cwd, id, &slot.dir, &log)?;
+        if card["wait"]["reason"] == "quota" {
+            why = Some("上一轮额度用完了，现在接着做".into());
+        }
         slot
     };
     let retry = git.config("aigit-dispatch.retry")?;
-    let mut pauses = retry.as_deref().unwrap_or(RETRY).split(',');
+    let mut pauses = retry
+        .as_deref()
+        .unwrap_or(RETRY)
+        .split(',')
+        .skip(quota.retries);
     let mut fresh = false;
     loop {
         let verified = if let Some(id) = repair_id {
@@ -265,6 +293,7 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         } else {
             session(cwd, id)?
         };
+        let started = now();
         let status = launch(
             git,
             files,
@@ -279,6 +308,15 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         let current = show(cwd, id)?;
         if current["state"] != "active" || current["order"] != card["order"] {
             return err("rescheduled", "任务卡已经重新安排");
+        }
+        if !status.success() {
+            let turn = latest_turn(cwd, &current, started, session.as_deref())?;
+            let model = card["model"]
+                .as_str()
+                .or(verified.as_ref().and_then(|r| r.model.as_deref()));
+            if quota.interrupted(git, files, &current, turn.as_ref(), model)? {
+                return err("quota_wait", "等待额度恢复");
+            }
         }
         // A rejected resume with no turn and no edits leaves the same repair
         // card free to open a fresh session. A running author is never replaced here.
@@ -328,7 +366,8 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
         let Some(pause) = pauses.next().filter(|_| known) else {
             return err("agent", format!("{reason}。完整输出在 {}", log.display()));
         };
-        eprintln!("任务卡 {id}：{reason}，接着做");
+        quota.retries += 1;
+        writeln!(files.open_log(id)?, "任务卡 {id}：{reason}，接着做")?;
         if !status.success() {
             let pause = pause
                 .trim()
@@ -374,7 +413,11 @@ fn launch(
     let deadline = verified.map(|start| start.deadline);
     repair::check_deadline(deadline)?;
     let mut agent = aigit::command(dir);
+    // 一起复查的卡可以并行续做，但每个宿主的输出仍写回自己的日志。
+    let log = files.open_log(id)?;
     agent
+        .stdout(log.try_clone()?)
+        .stderr(log)
         .args(["agent", "start", text(card, "to")])
         .args(["--unattended", "--prompt", &prompt])
         // 发卡的可能是另一个会话，它的身份不能带给干活的。
@@ -421,7 +464,22 @@ fn session(cwd: &Path, id: &str) -> Result<Option<String>> {
 }
 
 fn turn(cwd: &Path, card: &Value) -> Result<Option<String>> {
-    let turns = center::command_json(cwd, &["agent", "turns", "--json"])?;
+    Ok(
+        latest_turn(cwd, card, card["start"].as_i64().unwrap_or_default(), None)?
+            .and_then(|t| t["session"].as_str().map(str::to_owned)),
+    )
+}
+
+fn latest_turn(
+    cwd: &Path,
+    card: &Value,
+    since: i64,
+    session: Option<&str>,
+) -> Result<Option<Value>> {
+    let turns = center::command_json(
+        cwd,
+        &["agent", "turns", "--since", &since.to_string(), "--json"],
+    )?;
     Ok(turns["turns"]
         .as_array()
         .into_iter()
@@ -429,9 +487,10 @@ fn turn(cwd: &Path, card: &Value) -> Result<Option<String>> {
         .rfind(|t| {
             t["dir"] == card["dir"]
                 && t["agent"] == card["to"]
-                && t["start"].as_i64() >= card["start"].as_i64()
+                && t["start"].as_i64() >= Some(since)
+                && session.is_none_or(|s| t["session"] == s)
         })
-        .and_then(|t| t["session"].as_str().map(str::to_owned)))
+        .cloned())
 }
 
 fn text<'a>(card: &'a Value, key: &str) -> &'a str {

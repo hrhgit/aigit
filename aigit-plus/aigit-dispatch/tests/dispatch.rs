@@ -1,6 +1,9 @@
 //! 用假宿主跑真的 aigit、aigit-card、aigit-agent 和 aigit-dispatch。
 #![cfg(unix)]
 
+#[path = "dispatch/quota.rs"]
+mod quota;
+
 use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, copy_bin, wait_for};
 use serde_json::{Value, json};
 use std::{fs, path::Path};

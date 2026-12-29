@@ -339,7 +339,7 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
     lab.start_with_session(&id, "s1");
 
     let future = (now() + 600).to_string();
-    let later = (now() + 1200).to_string();
+    let later = now() + 1200;
 
     // 1. 同一轮续延 check_at：允许更新并保留原始 since。
     let first = lab.repo.aigit(
@@ -366,12 +366,12 @@ fn stale_retry_is_rejected_and_renewing_wait_keeps_since() {
             "--wait",
             "quota",
             "--check-at",
-            &later,
+            &later.to_string(),
             "--order-at",
             "0",
         ],
     );
-    assert_eq!(renewed["card"]["wait"]["check_at"], now() + 1200);
+    assert_eq!(renewed["card"]["wait"]["check_at"], later);
     assert_eq!(renewed["card"]["wait"]["since"], since);
 
     // 2. 人提前 continue 后，旧一轮带旧 order-at 或不带 order-at 的迟到 retry 都应被拒且不改卡。

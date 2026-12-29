@@ -6,6 +6,31 @@ use crate::state::State;
 use aigit_plugin_kit::{Result, err, now, util::format_duration};
 use serde::{Deserialize, Serialize};
 
+/// 只在展示本机定时等待时查一次底座，安装后提示随即消失。
+pub fn hint(
+    git: &aigit_plugin_kit::git::Git,
+    card: &Card,
+    installed: &mut Option<bool>,
+) -> Option<&'static str> {
+    if !card.here() || !card.waiting_until() {
+        return None;
+    }
+    let enabled = installed.get_or_insert_with(|| {
+        let status = aigit_plugin_kit::center::command_json(
+            &git.common_dir,
+            &["daemon", "status", "--json"],
+        )
+        .unwrap_or_default();
+        status["running"] == true
+            && status["repos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|repo| repo["dir"].as_str() == git.common_dir.to_str())
+    });
+    (!*enabled).then_some("要到点自动续做，请在本仓库运行 aigit daemon install")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait {
     pub reason: String,
