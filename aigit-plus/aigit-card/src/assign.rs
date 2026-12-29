@@ -464,10 +464,13 @@ pub fn start(
     }
     let execution = getrandom::u64().map_err(|e| Error::new("random", e.to_string()))?;
     let dir = fs::canonicalize(dir)?;
-    if let Err(error) = crate::handoff::restore(git, card, &dir) {
-        crate::handoff::progress::claim_failed(card, &error);
-        return Err(error);
-    }
+    let received = match crate::handoff::restore(git, card, &dir) {
+        Ok(received) => received,
+        Err(error) => {
+            crate::handoff::progress::claim_failed(card, &error);
+            return Err(error);
+        }
+    };
     let incoming = crate::handoff::progress::awaiting_claim(card);
     let dir = aigit_plugin_kit::platform::normalize_windows_verbatim(&dir.to_string_lossy());
     if card.dir.is_empty() || card.message.is_some() && card.log.is_none() {
@@ -483,6 +486,11 @@ pub fn start(
     card.lessons.clear();
     if fresh_session {
         card.agent = None;
+    }
+    if let Some(received) = received
+        && let Some(transfer) = &mut card.handoff
+    {
+        transfer.received = Some(received);
     }
     if incoming {
         card.record_handoff(crate::handoff::progress::Receipt::Accepted);

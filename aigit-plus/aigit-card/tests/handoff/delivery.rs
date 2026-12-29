@@ -44,11 +44,15 @@ fn after(repo: &TestRepo, id: &str) -> Value {
         .clone()
 }
 
-fn move_to_gamma(trio: &Trio, id: &str) {
+fn offer_to_gamma(trio: &Trio, id: &str) {
     trio.b
         .aigit(&trio.b.repo, &["card", "move", id, "--on", "gamma"]);
     sync(&trio.b);
     sync(&trio.c);
+}
+
+fn move_to_gamma(trio: &Trio, id: &str) {
+    offer_to_gamma(trio, id);
     assert_eq!(claim(&trio.c, id, &trio.c.repo).code, 0);
 }
 
@@ -73,7 +77,18 @@ fn transferred_draft_is_not_an_empty_delivery() {
     let id = trio.dispatch_to_beta("交接草稿");
     assert_eq!(claim(&trio.b, &id, &trio.b.repo).code, 0);
     trio.b.write(&trio.b.repo, "draft.txt", "draft");
-    move_to_gamma(&trio, &id);
+    offer_to_gamma(&trio, &id);
+
+    // 模拟接手目录在认领完成前已记下同一份草稿。
+    trio.c.write(&trio.c.repo, "draft.txt", "draft");
+    let recorded = trio.c.aigit(&trio.c.repo, &["publish"]);
+    let early_version = recorded["carried_version"].as_str().unwrap();
+    let early_at = recorded["status"]["version"]["created"].as_i64().unwrap();
+    wait_for("先记下草稿，再认领任务", || now() > early_at);
+    let started = claim(&trio.c, &id, &trio.c.repo);
+    assert_eq!(started.code, 0, "{started:?}");
+    assert!(started.json["card"]["start"].as_i64().unwrap() > early_at);
+
     let peer = trio.c.connect("peer");
     trio.c.write(&peer, "peer.txt", "其他会话的交付");
     trio.c.aigit(&peer, &["land", "-m", "其他会话的交付"]);
@@ -88,10 +103,31 @@ fn transferred_draft_is_not_an_empty_delivery() {
     assert_eq!(dependent["state"], "waiting", "{dependent}");
     let end = show(&trio.c, &id)["end"].as_i64().unwrap();
     wait_for("落地晚于交接卡结束秒", || now() > end);
-    trio.c.aigit(&trio.c.repo, &["land", "-m", "交付草稿"]);
+    // 新主干带着另一目录的提交。先跟上它，让草稿形成接着早期版本的一版。
+    trio.c.aigit(&trio.c.repo, &["sync"]);
+    let landed = trio.c.aigit(&trio.c.repo, &["land", "-m", "交付草稿"]);
     assert_eq!(trio.c.on_main("draft.txt"), "draft");
+    let version = landed["entry"]["version"].as_str().unwrap();
+    assert_ne!(version, early_version);
+    let mut parent = version.to_owned();
+    while parent != early_version {
+        let message = trio
+            .c
+            .git(&trio.c.repo, &["show", "-s", "--format=%B", &parent]);
+        parent = aigit_plugin_kit::git::trailers(&message, "Aigit-Previous")
+            .pop()
+            .unwrap_or_else(|| panic!("版本 {parent} 缺少接手草稿的来源"));
+    }
+    let landed_at = trio
+        .c
+        .git(&trio.c.repo, &["show", "-s", "--format=%ct", version]);
+    assert!(landed_at.parse::<i64>().unwrap() > end);
     let delivered = show(&trio.c, &id);
     assert!(delivered["delivery"].is_array(), "{delivered}");
+    assert_eq!(
+        delivered["delivery"][0]["commit"],
+        landed["entry"]["candidate"]
+    );
     assert_eq!(
         show(&trio.c, dependent["id"].as_str().unwrap())["state"],
         "active"

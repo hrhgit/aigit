@@ -1,5 +1,6 @@
 use crate::card::{Card, Cards, Plan};
 use crate::delivery::Delivery;
+use crate::handoff::Transfer;
 use crate::state::{Close, State};
 use aigit_plugin_kit::{
     Error, Result, aigit, center,
@@ -410,13 +411,24 @@ impl History {
                 .iter_mut()
                 .filter(|card| card.here() && card.done())
             {
-                if let Some(transfer) = &card.handoff
-                    && let Some(version) = transfer.version.as_deref()
-                    && let Some(delivery) = &card.local_delivery
-                    && !delivery
-                        .covers_draft(git, dir, &transfer.base, version, &card.landed)
-                        .unwrap_or(false)
+                let Some(transfer) = &card.handoff else {
+                    continue;
+                };
+                let Some(version) = transfer.version.as_deref() else {
+                    continue;
+                };
+                let Some(delivery) = &mut card.local_delivery else {
+                    continue;
+                };
+                if delivery
+                    .covers_draft(git, dir, &transfer.base, version, &card.landed)
+                    .unwrap_or(false)
                 {
+                    continue;
+                }
+                if let Some(landing) = received_landing(git, dir, &changes, transfer, version) {
+                    delivery.add(&landing.version, &landing.main_commit);
+                } else {
                     card.local_delivery = None;
                 }
             }
@@ -704,6 +716,53 @@ struct Landing {
     version: String,
     main_commit: String,
     live: bool,
+}
+
+/// 交接确认时已核对过的草稿，可能在记结果之后才合到主干。
+/// 核对同一改动里从接手版本接续的落地，以及落地中的草稿内容。
+fn received_landing<'a>(
+    git: &Git,
+    dir: &Path,
+    changes: &'a [Change],
+    transfer: &Transfer,
+    draft: &str,
+) -> Option<&'a Landing> {
+    let received = transfer.received.as_ref()?;
+    let change = changes.iter().find(|change| change.id == received.change)?;
+    let anchor = change
+        .versions
+        .iter()
+        .position(|version| version.commit == received.version)?;
+    change.landings.iter().rev().find(|landing| {
+        change.follows_received(git, anchor, &landing.version)
+            && crate::delivery::in_landing(git, dir, &transfer.base, draft, &landing.main_commit)
+                .unwrap_or(false)
+    })
+}
+
+impl Change {
+    fn follows_received(&self, git: &Git, anchor: usize, version: &str) -> bool {
+        let Some(mut at) = self.versions.iter().position(|item| item.commit == version) else {
+            return false;
+        };
+        while at > anchor {
+            let Ok(message) = git.ok(&["show", "-s", "--format=%B", &self.versions[at].commit])
+            else {
+                return false;
+            };
+            let Some(previous) = git::trailers(&message, "Aigit-Previous").pop() else {
+                return false;
+            };
+            let Some(offset) = self.versions[anchor..at]
+                .iter()
+                .position(|item| item.commit == previous)
+            else {
+                return false;
+            };
+            at = anchor + offset;
+        }
+        at == anchor
+    }
 }
 
 fn diff(git: &Git, batches: &HashMap<&str, (usize, &str)>, cards: &mut Cards) -> Result<()> {

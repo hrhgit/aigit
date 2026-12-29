@@ -41,6 +41,14 @@ pub struct Transfer {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<ReceivedDraft>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedDraft {
+    pub change: String,
+    pub version: String,
 }
 
 pub fn running(git: &Git, card: &Card) -> Result<bool> {
@@ -227,6 +235,7 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
         base,
         version,
         history: records,
+        received: None,
     });
     let say = card.order.as_ref().and_then(|o| o.say.clone());
     card.generation += 1;
@@ -383,12 +392,12 @@ fn verify_blobs(git: &Git, dir: &Path, base_tree: &str, target_tree: &str) -> Re
 }
 
 /// 等版本对象到齐后按内核规则合并进接手目录，并核对真实文件与 git 对象。
-pub fn restore(git: &Git, card: &Card, dir: &Path) -> Result<()> {
+pub fn restore(git: &Git, card: &Card, dir: &Path) -> Result<Option<ReceivedDraft>> {
     let Some(transfer) = &card.handoff else {
-        return Ok(());
+        return Ok(None);
     };
     if !card.dir.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let main = git.ok(&["rev-parse", git::MAIN_REF])?;
     if !git.is_reachable_ancestor(&transfer.base, &main)? {
@@ -422,7 +431,7 @@ pub fn restore(git: &Git, card: &Card, dir: &Path) -> Result<()> {
         }
     }
     let Some(ver) = &transfer.version else {
-        return Ok(());
+        return Ok(None);
     };
     let parents = git.commit_parents(ver)?;
     if parents.as_slice() != [transfer.base.as_str()] {
@@ -450,7 +459,27 @@ pub fn restore(git: &Git, card: &Card, dir: &Path) -> Result<()> {
     };
     apply_tree(git, &card.id, dir, &ours_tree, &target_tree)?;
     verify_worktree(git, dir, &dir_base_tree, &target_tree)?;
-    Ok(())
+    if target_tree == dir_base_tree {
+        return Ok(None);
+    }
+
+    // 认领时留下接手目录自己的版本。草稿可能已在认领前记下。
+    let recorded = if target_tree == ours_tree && view["carried_version"].is_string() {
+        view
+    } else {
+        publish_dir(dir, None)?
+    };
+    let change = recorded["status"]["change"]["id"].as_str();
+    let version = recorded["carried_version"].as_str();
+    if let (Some(change), Some(version)) = (change, version)
+        && git.tree_of(version)? == target_tree
+    {
+        return Ok(Some(ReceivedDraft {
+            change: change.into(),
+            version: version.into(),
+        }));
+    }
+    err("handoff_verify", "接手目录记下的版本和核对过的文件不一致")
 }
 
 #[cfg(test)]
