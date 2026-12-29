@@ -180,7 +180,7 @@ pub fn receive(git: &Git, root: &Path, work: &Path) -> Result<Value> {
     let id = std::env::var("AIGIT_CARD_ID").map_err(|_| Error::new("changed", "缺少任务卡号"))?;
     let execution =
         std::env::var("AIGIT_CARD_EXECUTION").map_err(|_| Error::new("changed", "缺少执行号"))?;
-    let history = crate::history::History::read(work);
+    let history = crate::history::History::read(git, work);
     let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
     crate::facts::load(root, &mut cards)?;

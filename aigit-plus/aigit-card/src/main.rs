@@ -96,6 +96,9 @@ enum Action {
     Ls {
         #[arg(long)]
         all: bool,
+        /// 省去各卡的请求原话和回复明细
+        #[arg(long, conflicts_with = "related")]
+        summary: bool,
         #[arg(long, conflicts_with = "all")]
         related: Option<String>,
         /// 与上次的 revision 相同时只返回 unchanged，供反复读总览的程序使用
@@ -284,7 +287,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if matches!(action, Action::AgentOrigin) {
         return origin::run(&git, &root, work);
     }
-    let history = History::read(work);
+    let history = History::read(&git, work);
     let writing = matches!(
         action,
         Action::New { .. }
@@ -345,10 +348,10 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     };
     let mut cards = if writing {
         let mut cards = Cards::load(&root)?;
-        cards.finish_manual(&root, work)?;
+        cards.finish_manual(&root, work, &history)?;
         cards
     } else {
-        Cards::checked(&root, work)?
+        Cards::checked_with(&root, work, Some(&history))?
     };
     facts::load(&root, &mut cards)?;
     if let Action::Say { id, text } = &action {
@@ -381,6 +384,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     }
     if let Action::Ls {
         all,
+        summary,
         related: None,
         if_revision,
     } = &action
@@ -392,6 +396,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             &mut cards,
             &history,
             *all,
+            *summary,
             if_revision.as_deref(),
         );
     }
@@ -452,7 +457,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             Err(error) => return Err(error),
         };
         if done {
-            cards.finish_manual(&root, work)?;
+            cards.finish_manual(&root, work, &history)?;
         }
         cards.settle(&root)?;
         if ending {
@@ -888,7 +893,7 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
                 card.save(root)?;
             }
         }
-        let history = History::read(work);
+        let history = History::read(git, work);
         let mut turns = history
             .turns
             .iter()

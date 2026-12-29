@@ -1,17 +1,23 @@
+mod changes;
+mod owners;
+mod turns;
+
 use crate::card::{Card, Cards, Plan};
 use crate::delivery::Delivery;
 use crate::handoff::Transfer;
 use crate::state::{Close, State};
 use aigit_plugin_kit::{
-    Error, Result, aigit, center,
+    Error, Result,
     git::{self, Git},
     hash::sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     path::Path,
+    rc::Rc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +28,7 @@ pub enum LandingState {
     Parked,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct TrunkState {
     main: Option<String>,
     reverted: HashSet<String>,
@@ -34,6 +40,15 @@ impl TrunkState {
         let Some(main) = git.commit(git::MAIN_REF)? else {
             return Ok(Self::default());
         };
+        Self::at(git, &main)
+    }
+
+    fn at(git: &Git, main: &str) -> Result<Self> {
+        if let Some(state) = changes::cached::<Self>(git, "trunk")
+            && state.main.as_deref() == Some(main)
+        {
+            return Ok(state);
+        }
         let out = git.checked(&[
             "log",
             "--topo-order",
@@ -42,7 +57,7 @@ impl TrunkState {
             "--format=%B",
             "--extended-regexp",
             "--grep=^Aigit-(Park|Unpark|Revert): ",
-            &main,
+            main,
         ])?;
         let mut reverted = HashSet::new();
         let mut active_parks: HashMap<String, Vec<String>> = HashMap::new();
@@ -61,11 +76,13 @@ impl TrunkState {
             }
         }
         let parked = active_parks.into_values().flatten().collect();
-        Ok(Self {
-            main: Some(main),
+        let state = Self {
+            main: Some(main.to_owned()),
             reverted,
             parked,
-        })
+        };
+        changes::save(git, "trunk", &state);
+        Ok(state)
     }
 
     pub fn is_parked(&self, commit: &str) -> bool {
@@ -158,12 +175,16 @@ impl Turn {
 pub struct History {
     pub turns: Vec<Turn>,
     pub available: bool,
+    pub revision: String,
+    by_session: HashMap<String, Vec<usize>>,
+    by_dir: HashMap<String, Vec<usize>>,
+    snapshot: RefCell<Option<Rc<changes::Snapshot>>>,
 }
 
 /// 没看到结束的请求，到同一会话的下一次请求开始为止。`last_seen` 是整个会话最近的动静，只能当上限。
 fn settle(turns: &mut [Turn]) {
     let mut next = HashMap::new();
-    turns.sort_by_key(|t| t.start);
+    turns.sort_by(|a, b| (a.start, &a.agent, &a.session).cmp(&(b.start, &b.agent, &b.session)));
     for t in turns.iter_mut().rev() {
         let after = next.insert(t.identity(), t.start);
         t.until = t.end.or_else(|| {
@@ -174,20 +195,6 @@ fn settle(turns: &mut [Turn]) {
 }
 
 impl History {
-    pub fn read(dir: &Path) -> Self {
-        if let Some((true, answer)) = aigit::json(dir, &["agent", "turns", "--json"])
-            && let Ok(mut turns) = serde_json::from_value::<Vec<Turn>>(answer["turns"].clone())
-        {
-            settle(&mut turns);
-            return Self {
-                turns,
-                available: true,
-            };
-        }
-        eprintln!("请求记录不可用，无法补全原话和回复");
-        Self::default()
-    }
-
     pub fn collect(&self, git: &Git, dir: &Path, cards: &mut Cards) -> Result<()> {
         self.changes_impl(git, dir, cards, Scope::Full)?;
         for card in &mut cards.items {
@@ -195,16 +202,21 @@ impl History {
                 continue;
             }
             if !card.ephemeral {
-                card.turns = self
-                    .turns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| {
-                        card.owns(Some(&t.identity()), &t.dir)
+                let candidates = match &card.agent {
+                    Some(id) => self.by_session.get(id),
+                    None => self.by_dir.get(&card.dir),
+                };
+                card.turns = candidates
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&i| {
+                        let t = &self.turns[i];
+                        card.plan.on.is_none()
+                            && (card.agent.is_some() || !card.dir.is_empty())
                             && t.until.is_none_or(|end| end >= card.start)
                             && card.end.is_none_or(|end| t.start <= end)
                     })
-                    .map(|(i, _)| i)
                     .collect();
             }
             for &i in &card.turns {
@@ -254,23 +266,20 @@ impl History {
                 }
             }
         }
-        let fields = if opening.is_some() {
-            json!(["dir", "versions"])
-        } else {
-            json!(["dir", "versions", "landings"])
-        };
-        let answer = center::request(dir, &json!({"op":"changes","all":true,"with":fields}))?;
-        let changes: Vec<Change> = serde_json::from_value(answer["changes"].clone())?;
+        let snapshot = self.snapshot(git, dir)?;
+        let changes = &snapshot.changes;
         if opening.is_none()
             && cards.trunk.is_none()
             && changes.iter().any(|c| !c.landings.is_empty())
+            && let Some(main) = snapshot.main.as_deref()
         {
-            cards.trunk = Some(TrunkState::read(git)?);
+            cards.trunk = Some(TrunkState::at(git, main)?);
         }
+        let owners = owners::Owners::new(cards, self);
         let mut batches = HashMap::new();
         let mut auto = HashMap::new();
         let mut missing_manual = Vec::new();
-        for change in &changes {
+        for change in changes {
             let mut latest_owned = HashMap::new();
             let path = change
                 .dir
@@ -288,7 +297,7 @@ impl History {
                 {
                     continue;
                 }
-                let index = match self.attribute(cards, agent, path, at) {
+                let index = match owners.attribute(cards, agent, path, at) {
                     Attribution::Card(i) => Some(i),
                     Attribution::Ambiguous => None,
                     Attribution::Unclaimed if matches!(scope, Scope::Full) => {
@@ -426,7 +435,7 @@ impl History {
                 {
                     continue;
                 }
-                if let Some(landing) = received_landing(git, dir, &changes, transfer, version) {
+                if let Some(landing) = received_landing(git, dir, changes, transfer, version) {
                     delivery.add(&landing.version, &landing.main_commit);
                 } else {
                     card.local_delivery = None;
@@ -435,137 +444,6 @@ impl History {
             cards.collected = true;
         }
         Ok(())
-    }
-
-    /// 唯一一处决定某个版本归哪张卡的规则。查询、收场和放行都走这里。
-    fn attribute(&self, cards: &Cards, agent: Option<&str>, dir: &str, at: i64) -> Attribution {
-        let local = |c: &Card| !c.ephemeral && c.machine.is_none() && c.plan.on.is_none();
-        if let Some(id) = agent {
-            if let Some((i, _)) = cards
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| {
-                    local(c)
-                        && c.agent.as_deref() == Some(id)
-                        && c.start <= at
-                        && self.closes(c).is_none_or(|end| at <= end)
-                })
-                .max_by_key(|(_, c)| (c.start, c.end.is_none(), c.end.unwrap_or(i64::MAX)))
-            {
-                return Attribution::Card(i);
-            }
-            if dir.is_empty() {
-                return Attribution::Unclaimed;
-            }
-            let mut dir_only = cards.items.iter().enumerate().filter(|(_, c)| {
-                local(c)
-                    && c.agent.is_none()
-                    && !c.dir.is_empty()
-                    && c.dir == dir
-                    && c.start <= at
-                    && self.closes(c).is_none_or(|end| at <= end)
-            });
-            let Some((first, _)) = dir_only.next() else {
-                return Attribution::Unclaimed;
-            };
-            return if dir_only.next().is_none() {
-                Attribution::Card(first)
-            } else {
-                Attribution::Ambiguous
-            };
-        }
-
-        // 没有会话标识的版本：同目录只有一张开着的卡时归它，分不清时不归任何卡，不能算到已结束的旧卡。
-        if dir.is_empty() {
-            return Attribution::Unclaimed;
-        }
-        let open: Vec<usize> = cards
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                local(c)
-                    && !c.dir.is_empty()
-                    && c.dir == dir
-                    && c.start <= at
-                    && c.end.is_none_or(|end| at <= end)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if open.len() == 1 {
-            return Attribution::Card(open[0]);
-        }
-        if open.len() > 1 {
-            // 同秒内旧卡刚结束、新卡已开启且唯一仍在开着时归新卡；其余情形分不清，不归任何卡。
-            let still_open: Vec<usize> = open
-                .into_iter()
-                .filter(|&i| cards.items[i].end.is_none_or(|end| end > at))
-                .collect();
-            return if still_open.len() == 1 {
-                Attribution::Card(still_open[0])
-            } else {
-                Attribution::Ambiguous
-            };
-        }
-        // 写完结果后同一轮才落地的仍归原卡（仅当原卡那一轮在 at 时仍未结束且唯一）。
-        let same_turn: Vec<usize> = cards
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                local(c) && !c.dir.is_empty() && c.dir == dir && self.in_same_turn_after_end(c, at)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        match same_turn.as_slice() {
-            [only] => Attribution::Card(*only),
-            [] => Attribution::Unclaimed,
-            _ => Attribution::Ambiguous,
-        }
-    }
-
-    fn card_session(&self, card: &Card) -> Option<String> {
-        card.agent.clone().or_else(|| self.worker(card))
-    }
-
-    fn in_same_turn_after_end(&self, card: &Card, at: i64) -> bool {
-        let Some(end) = card.end.filter(|_| card.done()) else {
-            return false;
-        };
-        if at <= end || card.start > at {
-            return false;
-        }
-        let Some(session) = self.card_session(card) else {
-            return false;
-        };
-        self.turns
-            .iter()
-            .rev()
-            .find(|t| t.identity() == session && t.start <= end)
-            .is_some_and(|t| t.until.is_none_or(|u| at <= u))
-            && self.closes(card).is_none_or(|limit| at <= limit)
-    }
-
-    /// 卡名下的改动算到什么时候。写完结果，这一轮收尾时才落地，落地的那一版比回合结束还晚，
-    /// 所以算到这个会话的下一次请求之前。同一轮里又开了新卡的，新卡排在前面，先归它。
-    fn closes(&self, card: &Card) -> Option<i64> {
-        let end = card.end?;
-        let Some(session) = self.card_session(card) else {
-            return Some(end);
-        };
-        let mut later = self
-            .turns
-            .iter()
-            .rev()
-            .filter(|t| t.identity() == session)
-            .peekable();
-        let mut next = None;
-        while let Some(t) = later.next_if(|t| t.start > end) {
-            next = Some(t.start - 1);
-        }
-        // 没有请求记录的会话，只能信卡上的时间。
-        later.peek().map_or(Some(end), |_| next)
     }
 
     fn automatic(
@@ -577,25 +455,25 @@ impl History {
         at: i64,
         base: &str,
     ) -> Option<usize> {
-        let (i, t) = if let Some(id) = agent {
-            self.turns.iter().enumerate().rev().find(|(_, t)| {
-                t.start <= at && t.until.is_none_or(|end| at <= end) && t.identity() == id
-            })?
+        let active = |&i: &usize| {
+            let t = &self.turns[i];
+            t.start <= at && t.until.is_none_or(|end| at <= end)
+        };
+        let i = if let Some(id) = agent {
+            self.by_session.get(id)?.iter().copied().rfind(active)?
         } else {
-            let mut matches = self.turns.iter().enumerate().filter(|(_, t)| {
-                t.start <= at && t.until.is_none_or(|end| at <= end) && t.dir == dir
-            });
+            let mut matches = self.by_dir.get(dir)?.iter().copied().filter(active);
             let first = matches.next()?;
             if matches.next().is_some() {
                 return None;
             }
             first
         };
+        let t = &self.turns[i];
         Some(*auto.entry(i).or_insert_with(|| {
-            let ordinal = self.turns[..i]
-                .iter()
-                .filter(|other| other.start == t.start && other.identity() == t.identity())
-                .count();
+            let session = &self.by_session[&t.identity()];
+            let ordinal = session.partition_point(|&index| index < i)
+                - session.partition_point(|&index| self.turns[index].start < t.start);
             let id = sha256_hex(format!("{}/{}/{}", t.identity(), t.start, ordinal).as_bytes());
             let mut card = Card::new(
                 id[..8].into(),
@@ -625,21 +503,35 @@ impl History {
         card.agent.clone().or_else(|| {
             let to = card.plan.to.as_ref()?;
             let turn = self
-                .turns
+                .by_dir
+                .get(&card.dir)?
                 .iter()
-                .rfind(|t| t.dir == card.dir && t.agent == *to && t.start >= card.start)?;
+                .map(|&i| &self.turns[i])
+                .rfind(|t| t.agent == *to && t.start >= card.start)?;
             Some(turn.identity())
         })
     }
 
     pub fn detail(&self, card: &Card) -> Value {
+        let mut value = self.summary(card);
+        let turns = card.turns.iter().map(|&i| &self.turns[i]);
+        value["reply"] = json!(turns.clone().rev().find_map(|t| t.reply.as_ref()));
+        value["requests"] = json!(
+            turns
+                .map(|t| json!({"start":t.start,"text":t.text,"reply":t.reply}))
+                .collect::<Vec<_>>()
+        );
+        value["turns_available"] = json!(self.available && card.machine.is_none());
+        value
+    }
+
+    pub fn summary(&self, card: &Card) -> Value {
         let mut value = card.public();
-        let turns = card
+        let reply = card
             .turns
             .iter()
-            .map(|&i| &self.turns[i])
-            .collect::<Vec<_>>();
-        let reply = turns.iter().rev().find_map(|t| t.reply.as_ref());
+            .rev()
+            .find_map(|&i| self.turns[i].reply.as_ref());
         value["auto"] = json!(card.auto);
         value["last"] = json!(card.last);
         value["machine"] = json!(card.machine);
@@ -649,14 +541,6 @@ impl History {
         value["landed"] = json!(card.landed);
         value["live_landings"] = json!(card.live_landings);
         value["delivery"] = json!(card.complete_delivery());
-        value["requests"] = json!(
-            turns
-                .iter()
-                .map(|t| json!({"start":t.start,"text":t.text,"reply":t.reply}))
-                .collect::<Vec<_>>()
-        );
-        value["reply"] = json!(reply);
-        value["turns_available"] = json!(self.available && card.machine.is_none());
         if card.from_reply {
             value["result_from"] = json!("reply");
         }
@@ -668,16 +552,18 @@ impl History {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Change {
     id: String,
+    #[serde(default)]
+    created: i64,
     state: String,
     dir: Option<Directory>,
     versions: Vec<Version>,
     #[serde(default)]
     landings: Vec<Landing>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct Directory {
     // 同步无目录改动时，dir 只记录来源机器。
     path: Option<String>,
@@ -693,7 +579,7 @@ fn synced_change_without_a_worktree_has_no_path() {
     assert!(change.dir.unwrap().path.is_none());
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Version {
     commit: String,
     base: String,
@@ -707,11 +593,11 @@ impl Version {
         crate::delivery::in_landing(git, dir, &self.base, &self.commit, commit)
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Who {
     agent: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Landing {
     version: String,
     main_commit: String,
@@ -769,11 +655,35 @@ fn diff(git: &Git, batches: &HashMap<&str, (usize, &str)>, cards: &mut Cards) ->
     if batches.is_empty() {
         return Ok(());
     }
-    // diff-tree --stdin 把每个版本的提交号放在它的文件列表前。
-    let mut input = String::new();
-    for (commit, (_, base)) in batches {
-        input.push_str(&format!("{commit} {base}\n"));
+    #[derive(Serialize, Deserialize)]
+    struct Files {
+        base: String,
+        paths: Vec<String>,
     }
+    let mut cache: HashMap<String, Files> = changes::cached(git, "files").unwrap_or_default();
+    // 版本和基线都相同，两个 Git 对象的文件差异就相同。
+    let mut input = String::new();
+    let mut missing = HashMap::new();
+    for (&commit, &(index, base)) in batches {
+        if let Some(files) = cache.get(commit).filter(|f| f.base == base) {
+            cards.items[index]
+                .actual
+                .extend(files.paths.iter().cloned());
+        } else {
+            input.push_str(&format!("{commit} {base}\n"));
+            missing.insert(
+                commit,
+                Files {
+                    base: base.to_owned(),
+                    paths: Vec::new(),
+                },
+            );
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // diff-tree --stdin 把每个版本的提交号放在它的文件列表前。
     let out = git
         .run_input(
             &[
@@ -790,12 +700,20 @@ fn diff(git: &Git, batches: &HashMap<&str, (usize, &str)>, cards: &mut Cards) ->
     let mut current = None;
     for part in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let name = String::from_utf8_lossy(part);
-        if let Some(&(index, _)) = batches.get(name.as_ref()) {
-            current = Some(index);
+        if let Some((&key, _)) = missing.get_key_value(name.as_ref()) {
+            current = Some(key);
         } else {
-            let index = current.ok_or_else(|| Error::new("git", "版本差异缺少提交号"))?;
-            cards.items[index].actual.push(name.into_owned());
+            let key = current.ok_or_else(|| Error::new("git", "版本差异缺少提交号"))?;
+            missing.get_mut(key).unwrap().paths.push(name.into_owned());
         }
     }
+    for (commit, files) in missing {
+        let index = batches[commit].0;
+        cards.items[index]
+            .actual
+            .extend(files.paths.iter().cloned());
+        cache.insert(commit.to_owned(), files);
+    }
+    changes::save(git, "files", &cache);
     Ok(())
 }

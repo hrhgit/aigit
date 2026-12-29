@@ -1,5 +1,5 @@
 use crate::{card::Cards, history::History, wait};
-use aigit_plugin_kit::{Global, Result, center, git::Git, hash::sha256_hex, now};
+use aigit_plugin_kit::{Global, Result, git::Git, hash::sha256_hex, now};
 use serde_json::json;
 use std::path::Path;
 
@@ -10,13 +10,14 @@ pub fn run(
     cards: &mut Cards,
     history: &History,
     all: bool,
+    summary: bool,
     if_revision: Option<&str>,
 ) -> Result<()> {
     let mut answer = json!({
         "ok":true, "errors":cards.errors, "turns_available":history.available
     });
     if all {
-        let current = revision(dir, cards, history)?;
+        let current = revision(git, dir, cards, history, summary)?;
         let unchanged = if_revision == Some(current.as_str());
         answer["revision"] = json!(current);
         answer["unchanged"] = json!(unchanged);
@@ -47,25 +48,59 @@ pub fn run(
             wait::line_tag(wait::effective(cards, card), at),
             card.location()
         ));
-        let mut row = history.detail(card);
+        let mut row = if summary {
+            history.summary(card)
+        } else {
+            history.detail(card)
+        };
         cards.observe(card, &mut row);
         rows.push(row);
     }
-    answer["cards"] = json!(rows);
+    answer["cards"] = serde_json::Value::Array(rows);
     global.say(answer, lines.join("\n"));
     Ok(())
 }
 
-fn revision(dir: &Path, cards: &Cards, history: &History) -> Result<String> {
-    // Observe the event position before collecting changes. Events that arrive
-    // during collection invalidate this revision on the next query.
-    let head = center::request(dir, &json!({"op":"main"}))?;
-    let stored = History::default();
-    let rows: Vec<_> = cards.items.iter().map(|card| stored.detail(card)).collect();
-    let inputs = json!({
-        "version":1, "machine":head["machine"], "main":head["main"],
-        "event":head["last_event"], "cards":rows, "turns":history.turns,
-        "turns_available":history.available, "errors":cards.errors,
-    });
+fn revision(
+    git: &Git,
+    dir: &Path,
+    cards: &Cards,
+    history: &History,
+    summary: bool,
+) -> Result<String> {
+    // Stored local cards are directly serializable. Remote cards also carry
+    // derived fields from their originating machine and relay acknowledgements.
+    let remote = cards
+        .items
+        .iter()
+        .filter(|c| c.machine.is_some())
+        .map(|card| {
+            (
+                &card.machine,
+                card.unavailable,
+                card.running,
+                card.last,
+                card.auto,
+                &card.actual,
+                card.actual_total,
+                &card.landed,
+                &card.live_landings,
+                &card.pending,
+                card.from_reply,
+            )
+        })
+        .collect::<Vec<_>>();
+    let inputs = (
+        2,
+        summary,
+        history.changes_revision(git, dir)?,
+        &history.revision,
+        history.available,
+        &cards.items,
+        remote,
+        &cards.mail,
+        &cards.outgoing,
+        &cards.errors,
+    );
     Ok(sha256_hex(&serde_json::to_vec(&inputs)?))
 }

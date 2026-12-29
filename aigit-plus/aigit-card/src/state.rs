@@ -172,6 +172,10 @@ impl Card {
 impl Cards {
     // 自己做的卡没有派工进程收场。只有确实在等落地或等前置卡可结算时才拿写锁核对。
     pub fn checked(root: &Path, work: &Path) -> Result<Self> {
+        Self::checked_with(root, work, None)
+    }
+
+    pub fn checked_with(root: &Path, work: &Path, history: Option<&History>) -> Result<Self> {
         let mut cards = Self::load(root)?;
         let awaiting = cards.items.iter().any(Card::awaiting_landing);
         let settle_needed = if awaiting {
@@ -179,35 +183,56 @@ impl Cards {
         } else if cards.items.iter().any(|c| {
             c.machine.is_none() && c.plan.on.is_none() && c.waiting() && !c.plan.after.is_empty()
         }) {
-            let mut probe = Self::load(root)?;
+            let mut probe = Self::default();
+            probe.items.clone_from(&cards.items);
+            probe.root.clone_from(&cards.root);
             crate::facts::load(root, &mut probe)?;
-            probe.needs_settle(root, work)?
+            probe.needs_settle(root, work, history)?
         } else {
             false
         };
         if settle_needed {
+            let loaded;
+            let history = if let Some(history) = history {
+                history
+            } else {
+                let git = Self::git_from_root(root)
+                    .map(Ok)
+                    .unwrap_or_else(|| Git::discover(work, false))?;
+                loaded = History::read(&git, work);
+                &loaded
+            };
             let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
             let mut working = Self::load(root)?;
             crate::facts::load(root, &mut working)?;
-            working.finish_manual(root, work)?;
+            working.finish_manual(root, work, history)?;
             working.settle(root)?;
             cards = Self::load(root)?;
         }
         Ok(cards)
     }
 
-    pub fn finish_manual(&mut self, root: &Path, work: &Path) -> Result<()> {
+    pub fn finish_manual(&mut self, root: &Path, work: &Path, history: &History) -> Result<()> {
         if !self.items.iter().any(Card::awaiting_landing) {
             return Ok(());
         }
         // 先核对实际目录，再读版本。这样在两步之间新记下的版本也会被看见。
+        let mut by_dir = std::collections::HashMap::new();
         for card in self.items.iter_mut().filter(|c| c.awaiting_landing()) {
             let dir = Path::new(&card.dir);
-            let clean = match dir.try_exists() {
-                Ok(false) => continue,
-                Ok(true) => aigit::json(dir, &["status", "--record-only", "--json"])
-                    .is_some_and(|(ok, row)| ok && row["record"]["state"] == "clean"),
-                Err(_) => false,
+            let Some(clean) =
+                *by_dir
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| match dir.try_exists() {
+                        Ok(false) => None,
+                        Ok(true) => Some(
+                            aigit::json(dir, &["status", "--record-only", "--json"])
+                                .is_some_and(|(ok, row)| ok && row["record"]["state"] == "clean"),
+                        ),
+                        Err(_) => Some(false),
+                    })
+            else {
+                continue;
             };
             if card.manual_record_clean != Some(clean) {
                 card.manual_record_clean = Some(clean);
@@ -217,7 +242,8 @@ impl Cards {
         let git = Self::git_from_root(root)
             .map(Ok)
             .unwrap_or_else(|| Git::discover(work, false))?;
-        let history = History::read(work);
+        history.invalidate_changes();
+        self.trunk = None;
         history.collect_landings(&git, work, self)?;
         let mut finished = false;
         for card in self.items.iter_mut().filter(|c| c.awaiting_landing()) {
@@ -269,7 +295,7 @@ impl Cards {
         if !self.collected && done_prereqs.iter().any(|&local| local) {
             match history {
                 Some(h) => h.collect_landings(git, work, self)?,
-                None => History::read(work).collect_landings(git, work, self)?,
+                None => History::read(git, work).collect_landings(git, work, self)?,
             }
         }
         if self.trunk.is_none() {
@@ -373,9 +399,14 @@ impl Cards {
         crate::relay::observe(self, card, row);
     }
 
-    fn needs_settle(&mut self, root: &Path, work: &Path) -> Result<bool> {
+    fn needs_settle(
+        &mut self,
+        root: &Path,
+        work: &Path,
+        history: Option<&History>,
+    ) -> Result<bool> {
         if let Some(git) = Self::git_from_root(root) {
-            self.prepare_prerequisites(&git, work, None)?;
+            self.prepare_prerequisites(&git, work, history)?;
         }
         let git = Self::git_from_root(root);
         for card in &self.items {

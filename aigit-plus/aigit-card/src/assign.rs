@@ -187,7 +187,7 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
             .iter()
             .any(|card| card.machine.is_none() && card.moving.is_some())
     {
-        let h = History::read(work);
+        let h = History::read(git, work);
         h.collect(git, work, &mut cards)?;
         let (dropped, relay_changed) = crate::relay::receive(git, work, root, &mut cards, me, &h)?;
         dirty |= relay_changed;
@@ -206,7 +206,7 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
         let h = match history {
             Some(h) => h,
             None => {
-                let h = History::read(work);
+                let h = History::read(git, work);
                 h.collect(git, work, &mut cards)?;
                 h
             }

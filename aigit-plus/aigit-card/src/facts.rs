@@ -32,11 +32,11 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
     let result = match request.op.as_str() {
         "refresh" => {
             fs::create_dir_all(root)?;
+            let history = History::read(git, work);
             let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
             let mut cards = Cards::load(root)?;
             load(root, &mut cards)?;
-            cards.finish_manual(root, work)?;
-            let history = History::read(work);
+            cards.finish_manual(root, work, &history)?;
             history.collect(git, work, &mut cards)?;
             let me = request.machine.clone().or_else(|| {
                 aigit_plugin_kit::center::request(work, &json!({"op":"main"}))
@@ -58,9 +58,7 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
         }
         "receive" => {
             fs::create_dir_all(root)?;
-            let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
-            let received = receive(git, &root.join("received"), &request.sources)?;
-            drop(lock);
+            let received = receive(git, root, &request.sources)?;
             if let Some(me) = &request.machine {
                 assign::exchange(git, work, root, me)?;
             }
@@ -107,7 +105,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
     let rows = local
         .into_iter()
         .map(|card| {
-            let mut row = history.detail(card);
+            let mut row = history.summary(card);
             if card.here() && !card.closed() {
                 row["running"] = json!(
                     fsutil::probe_lock_busy(
@@ -119,13 +117,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
                 );
             }
             let fields = row.as_object_mut().unwrap();
-            for key in [
-                "requests",
-                "reply",
-                "turns_available",
-                "machine",
-                "dispatch_revision",
-            ] {
+            for key in ["machine", "dispatch_revision"] {
                 fields.remove(key);
             }
             fields
@@ -245,16 +237,34 @@ fn parse(bytes: &[u8], machine: &str) -> Result<Snapshot> {
 }
 
 // 缺席的来源也留下最后见过的事实，供下次核对快照顺序和执行去向。
-fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<Value> {
-    fs::create_dir_all(dir)?;
+fn receive(git: &Git, root: &Path, sources: &BTreeMap<String, String>) -> Result<Value> {
+    if sources
+        .keys()
+        .any(|id| id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return err("machine", "机器号有误");
+    }
+    // Immutable blobs can be read together before taking the card lock. Keep
+    // revision checks and replacement of the local copies under that lock.
+    let ids: BTreeSet<_> = sources
+        .values()
+        .map(String::as_str)
+        .filter(|oid| !oid.contains(['\r', '\n']))
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    let data = aigit_plugin_kit::git::cat_file_batch_cmd(git.command(), &ids)?;
+    let blobs: BTreeMap<_, _> = ids.into_iter().zip(data).collect();
+    let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
+    let dir = root.join("received");
+    fs::create_dir_all(&dir)?;
     let mut errors = vec![];
     for (machine, oid) in sources {
-        if machine.len() != 32 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return err("machine", "机器号有误");
-        }
         let result = (|| -> Result<()> {
-            let data = git.checked(&["cat-file", "blob", oid])?.stdout;
-            let incoming = parse(&data, machine)?;
+            let data = blobs
+                .get(oid.as_str())
+                .and_then(Option::as_deref)
+                .ok_or_else(|| Error::new("git", format!("找不到任务卡快照 {oid}")))?;
+            let incoming = parse(data, machine)?;
             if incoming.revision == 0 {
                 return err("format", "任务卡快照缺少有效的 revision");
             }
@@ -269,14 +279,14 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
                     return err("stale_snapshot", "任务卡快照早于或重复使用了已收到的版本号");
                 }
             }
-            fsutil::write_atomic(&path, &data, false, false)?;
+            fsutil::write_atomic(&path, data, false, false)?;
             Ok(())
         })();
         if let Err(error) = result {
             errors.push(json!({"machine":machine,"error":error.code,"text":error.message}))
         }
     }
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "json")
             && let Some(machine) = path.file_stem().and_then(|s| s.to_str())
@@ -288,13 +298,11 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
             errors.push(json!({"machine":machine,"error":error.code,"text":error.message}));
         }
     }
-    let present = sources.keys().collect::<BTreeSet<_>>();
-    fsutil::write_atomic(
-        &dir.join("present"),
-        &serde_json::to_vec(&present)?,
-        false,
-        false,
-    )?;
+    let path = dir.join("present");
+    let present = serde_json::to_vec(&sources.keys().collect::<Vec<_>>())?;
+    if fs::read(&path).ok().as_deref() != Some(present.as_slice()) {
+        fsutil::write_atomic(&path, &present, false, false)?;
+    }
     Ok(json!({"sources":sources.len(),"peer_errors":errors}))
 }
 

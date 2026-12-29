@@ -4,7 +4,7 @@ use crate::{card::Cards, facts, history::History};
 use aigit_plugin_kit::{Result, err, git::Git};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 #[derive(Deserialize)]
 struct Request {
@@ -19,16 +19,19 @@ pub fn run(git: &Git, root: &Path, work: &Path) -> Result<()> {
     }
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
-    History::read(work).collect_landings(git, work, &mut cards)?;
+    History::read(git, work).collect_landings(git, work, &mut cards)?;
+    let mut by_commit = HashMap::new();
+    // 自动卡的目标只是当时的原话，留给提交标题。与原查询一样优先取排在前面的卡。
+    for card in cards.items.iter().filter(|c| !c.auto) {
+        for commit in &card.landed {
+            by_commit.entry(commit.as_str()).or_insert(card);
+        }
+    }
     let commits: Map<String, Value> = request
         .commits
         .into_iter()
         .filter_map(|commit| {
-            // 自动卡的目标只是当时的原话，说不清这件事，留给提交标题。
-            let card = cards
-                .items
-                .iter()
-                .find(|c| !c.auto && c.landed.contains(&commit))?;
+            let card = by_commit.get(commit.as_str())?;
             let goal = card.plan.headline()?;
             let alters = card.plan.alters.iter();
             let answer = json!({

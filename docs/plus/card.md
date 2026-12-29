@@ -26,7 +26,7 @@ aigit card install / uninstall / status [--all-machines]
 
 新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
 
-`aigit card ls --all --json` 附带 `revision`。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录和中心事件位置都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。有变化时返回完整列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
+`aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录和中心事件位置都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。有变化时返回完整列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
 写了 `--to` 就是派给别的 agent 做，见[派出去的卡](#派出去的卡)。
 
@@ -89,7 +89,7 @@ aigit card install / uninstall / status [--all-machines]
 
 `show` 的 JSON 在 `card` 里给出整张卡，`actual` 是文件，`landed` 是主干提交，`pending` 是还开着且最新版未落地的改动号。按时间列出 `requests`，每项有 `start`、`text`、`reply`，顶层 `reply` 是最后一次回复。请求记录不可用时 `turns_available` 为 `false`，缺少的原话或回复留空。自动卡的号码按会话、开始时间和该秒内的顺序算，基线取首次归入的版本。
 
-按版本的 `who.agent` 和 `created` 对卡，时间精度为秒。起止都算在内，同秒换卡时优先归给新卡。目录取改动记录里的路径。查询一次取齐改动、版本和落地，再批量比较版本和基线。卡文件出错时在标准错误和 JSON 的 `errors` 里列出文件，其他卡照常可用。
+按版本的 `who.agent` 和 `created` 对卡，时间精度为秒。起止都算在内，同秒换卡时优先归给新卡。目录取改动记录里的路径。首次从中心建立版本和落地索引，之后一次取开着的改动所在目录和新事件，按改动号批量补齐变化。查询过程中主干改写或几批回答的事件位置不同，就用同一份中心快照重建。会话按各自版本更新，文件差异按版本与基线复用。`card/cache/` 只存能从中心、Git 和会话记录重算的数据。卡文件出错时在标准错误和 JSON 的 `errors` 里列出文件，其他卡照常可用。
 
 ## 请求开头的一句话
 
@@ -202,7 +202,7 @@ aigit card install / uninstall / status [--all-machines]
 
 ### 网页
 
-`aigit-web` 问 `aigit card ls --all --json`，没装 `aigit-card` 就没有卡，不算出错。`aigit-site` 从每张现状单的 `fact-card` 读，只取那台机器自己的。两边都交给 `aigit-web-kit` 整理，`/api/work` 的每个会话多一个 `cards`，只放手写的卡，按开始时间排。两边都按事实摘要的文字和文件上限展示。对不上会话的卡按机器和目录找会话，找不到就不显示。
+`aigit-web` 问 `aigit card ls --all --summary --json`，没装 `aigit-card` 就没有卡，不算出错。`aigit-site` 从每张现状单的 `fact-card` 读，只取那台机器自己的。两边都交给 `aigit-web-kit` 整理，`/api/work` 的每个会话多一个 `cards`，只放手写的卡，按开始时间排。两边都按事实摘要的文字和文件上限展示。对不上会话的卡按机器和目录找会话，找不到就不显示。
 
 页面只加三处，不加新页：
 

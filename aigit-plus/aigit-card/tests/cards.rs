@@ -307,6 +307,22 @@ fn all_cards_revision_tracks_turns_card_text_and_recorded_versions() {
     let with_reply = list(Some(revision));
     assert_ne!(with_reply["revision"], revision);
     assert_eq!(with_reply["cards"][0]["result"], "最后回复", "{with_reply}");
+    let summary = lab.repo.aigit(
+        &lab.a,
+        &[
+            "card",
+            "ls",
+            "--all",
+            "--summary",
+            "--if-revision",
+            with_reply["revision"].as_str().unwrap(),
+        ],
+    );
+    let mut expected = with_reply["cards"][0].clone();
+    for key in ["requests", "reply", "turns_available"] {
+        expected.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(summary["cards"][0], expected);
 
     lab.card("codex/a", &["edit", id, "--goal", "甲更新"]);
     let edited = list(with_reply["revision"].as_str());
@@ -320,6 +336,14 @@ fn all_cards_revision_tracks_turns_card_text_and_recorded_versions() {
         "{recorded}"
     );
     assert_eq!(recorded["cards"], list(None)["cards"]);
+    lab.change(true);
+    let landed = list(recorded["revision"].as_str());
+    assert_eq!(
+        landed["cards"][0]["landed"],
+        json!([lab.repo.main_commit()])
+    );
+    assert_eq!(landed["cards"][0]["pending"], json!([]));
+    assert_eq!(landed["cards"], list(None)["cards"]);
 }
 
 #[test]

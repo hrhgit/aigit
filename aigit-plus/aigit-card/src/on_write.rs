@@ -46,6 +46,7 @@ pub fn run(git: &Git, root: &Path, work: &Path) -> Result<()> {
         return Ok(());
     }
 
+    let history = History::read(git, work);
     fs::create_dir_all(root)?;
     let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
@@ -55,7 +56,6 @@ pub fn run(git: &Git, root: &Path, work: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let history = History::read(work);
     let active_turn = history.turns.iter().rev().find(|t| {
         t.start <= hook.at
             && t.end.is_none_or(|end| hook.at <= end)

@@ -52,9 +52,22 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path, mut accept: impl FnMut(T)) 
 
 /// Read backwards in blocks, ignoring an incomplete or invalid final row.
 pub(super) fn last<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let mut last = None;
+    backwards(path, |row| {
+        last = Some(row);
+        false
+    })?;
+    Ok(last)
+}
+
+/// Visit complete rows from newest to oldest until the caller has enough.
+pub(super) fn backwards<T: DeserializeOwned>(
+    path: &Path,
+    mut keep_reading: impl FnMut(T) -> bool,
+) -> io::Result<()> {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     let mut offset = file.metadata()?.len();
@@ -69,8 +82,10 @@ pub(super) fn last<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         for &byte in block[..size].iter().rev() {
             if byte == b'\n' {
                 line.reverse();
-                if let Ok(row) = serde_json::from_slice(&line) {
-                    return Ok(Some(row));
+                if let Ok(row) = serde_json::from_slice(&line)
+                    && !keep_reading(row)
+                {
+                    return Ok(());
                 }
                 line.clear();
                 terminated = true;
@@ -80,5 +95,8 @@ pub(super) fn last<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
         }
     }
     line.reverse();
-    Ok(serde_json::from_slice(&line).ok())
+    if let Ok(row) = serde_json::from_slice(&line) {
+        keep_reading(row);
+    }
+    Ok(())
 }

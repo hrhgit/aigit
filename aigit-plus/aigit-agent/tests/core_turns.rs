@@ -273,6 +273,104 @@ fn unusable_directory_state_does_not_prevent_start_or_end() {
 }
 
 #[test]
+fn scoped_turns_and_revision_follow_session_logs_and_last_hook() {
+    let scene = Scene::new("turn-query", &["a", "b"]);
+    scene.prompt("a", "session-1");
+    scene.prompt("b", "another-session");
+    let dir = scene.dir("a").canonicalize().unwrap();
+    let args = [
+        "--agent",
+        "claude/session-1",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--last",
+        "1",
+    ];
+    let query = |revision: Option<&str>| {
+        let mut command = vec!["turns", "--json"];
+        command.extend(args);
+        if let Some(rev) = revision {
+            command.extend(["--if-revision", rev]);
+        }
+        scene.agent(&scene.repo, &command)
+    };
+    let initial = query(None);
+    assert_eq!(initial["turns"].as_array().unwrap().len(), 1);
+    let rev = initial["revision"].as_str().unwrap();
+    let same = query(Some(rev));
+    assert_eq!(same["unchanged"], true);
+    assert!(same.get("turns").is_none());
+    let mut state = scene.state("a");
+    let at = now() + 60;
+    state["session"]["last_hook"] = json!(at);
+    fs::write(scene.state_file("a"), state.to_string()).unwrap();
+    let updated = query(Some(rev));
+    assert_eq!(updated["turns"][0]["last_seen"], at);
+    assert_ne!(updated["revision"], rev);
+    native(
+        &scene,
+        "claude",
+        "UserPromptSubmit",
+        json!({"prompt":"最后一条"}),
+    );
+    let latest = query(updated["revision"].as_str());
+    assert_eq!(latest["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["turns"][0]["text"], "最后一条");
+    assert!(
+        turns(
+            &scene,
+            &["--agent", "claude/session-1", "--dir", "elsewhere"]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn delta_only_replaces_changed_sessions_and_removes_missing_logs() {
+    use crate::common::{bin_dir, write_stdin};
+    use std::process::{Command, Stdio};
+
+    let scene = Scene::new("turn-delta", &["a", "b"]);
+    let delta = |known: &Value| -> Value {
+        let mut cmd = Command::new(bin_dir().join("aigit"));
+        scene.env(&mut cmd);
+        let mut child = cmd
+            .current_dir(&scene.repo)
+            .args(["agent", "turns", "--delta", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write_stdin(&mut child, known.to_string().as_bytes(), false);
+        let out = child.wait_with_output().unwrap();
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer
+    };
+    scene.prompt("a", "session-1");
+    scene.prompt("b", "session-2");
+    let first = delta(&json!({}));
+    assert_eq!(first["updates"].as_object().unwrap().len(), 2);
+    let same = delta(&first["sources"]);
+    assert_eq!(same["revision"], first["revision"]);
+    assert_eq!(same["updates"], json!({}));
+    let mut state = scene.state("a");
+    state["session"]["last_hook"] = json!(now() + 60);
+    fs::write(scene.state_file("a"), state.to_string()).unwrap();
+    let updated = delta(&first["sources"]);
+    let updates = updated["updates"].as_object().unwrap();
+    assert_eq!(updates.len(), 1, "{updated}");
+    let (key, rows) = updates.iter().next().unwrap();
+    assert_eq!(rows[0]["session"], "session-1");
+    assert_eq!(rows[0]["last_seen"], state["session"]["last_hook"]);
+    fs::remove_file(scene.data().join("agent/turns").join(key)).unwrap();
+    let removed = delta(&updated["sources"]);
+    assert_eq!(removed["updates"], json!({}));
+    assert_eq!(removed["sources"].as_object().unwrap().len(), 1);
+    assert!(removed["sources"].get(key).is_none());
+}
+
+#[test]
 fn since_filters_each_request_and_skips_old_log_files() {
     let scene = Scene::new("turn-since", &["a"]);
     scene.prompt("a", "session-1");
