@@ -6,6 +6,9 @@ use std::{fs, path::Path};
 const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
 const REF: &str = "refs/aigit/facts/card";
 
+#[path = "handoff/delivery.rs"]
+mod delivery;
+
 fn install(repo: &mut TestRepo) {
     repo.set_env("AIGIT_NO_RUNNER", "1");
     copy_bin(

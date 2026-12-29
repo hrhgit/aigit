@@ -2,7 +2,7 @@
 use crate::card::{Card, Cards, Order};
 use crate::history::{History, LandingState, TrunkState};
 use crate::wait::Wait;
-use aigit_plugin_kit::{Result, fsutil, git::Git, now};
+use aigit_plugin_kit::{Result, aigit, fsutil, git::Git, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -190,21 +190,39 @@ impl Cards {
         if !self.items.iter().any(Card::awaiting_landing) {
             return Ok(());
         }
-        if !self.collected {
-            let git = Self::git_from_root(root)
-                .map(Ok)
-                .unwrap_or_else(|| Git::discover(work, false))?;
-            let history = History::read(work);
-            history.collect_landings(&git, work, self)?;
+        // 先核对实际目录，再读版本。这样在两步之间新记下的版本也会被看见。
+        for card in self.items.iter_mut().filter(|c| c.awaiting_landing()) {
+            let dir = Path::new(&card.dir);
+            let clean = match dir.try_exists() {
+                Ok(false) => continue,
+                Ok(true) => aigit::json(dir, &["status", "--record-only", "--json"])
+                    .is_some_and(|(ok, row)| ok && row["record"]["state"] == "clean"),
+                Err(_) => false,
+            };
+            if card.manual_record_clean != Some(clean) {
+                card.manual_record_clean = Some(clean);
+                card.save(root)?;
+            }
         }
+        let git = Self::git_from_root(root)
+            .map(Ok)
+            .unwrap_or_else(|| Git::discover(work, false))?;
+        let history = History::read(work);
+        history.collect_landings(&git, work, self)?;
         let mut finished = false;
         for card in self.items.iter_mut().filter(|c| c.awaiting_landing()) {
-            if !card.pending.is_empty() {
+            let recorded = card.manual_record_clean.unwrap_or_else(|| {
+                card.local_delivery
+                    .as_ref()
+                    .is_some_and(|delivery| !delivery.is_empty())
+            });
+            if !recorded || !card.pending.is_empty() {
                 continue;
             }
             let result = card.result.take();
             let lessons = std::mem::take(&mut card.lessons);
             card.finish(Close::Done, result, lessons);
+            card.manual_record_clean = None;
             card.save(root)?;
             finished = true;
         }
@@ -266,57 +284,20 @@ impl Cards {
             State::Closed(Close::Done) => {}
             _ => return Prerequisite::Waiting,
         }
-        let worker = self.worker(prev);
-        if !worker.pending.is_empty() {
-            if let Some(trunk) = trunk {
-                if worker.landed.iter().any(|c| trunk.is_reverted(c)) {
-                    return Prerequisite::Reverted;
-                }
-                if worker.landed.iter().any(|c| trunk.is_parked(c)) {
-                    return Prerequisite::Parked;
-                }
-            }
+        let Some(delivery) = prev.delivery_for(self.worker(prev)) else {
             return Prerequisite::Waiting;
-        }
-        if worker.landed.is_empty() {
+        };
+        if delivery.is_empty() {
             return Prerequisite::Ready;
         }
         let (Some(git), Some(trunk)) = (git, trunk) else {
             return Prerequisite::Waiting;
         };
-        if worker.landed.iter().any(|c| trunk.is_parked(c)) {
-            return Prerequisite::Parked;
-        }
-        if worker.live_landings.is_empty() {
-            let mut missing = false;
-            for commit in &worker.landed {
-                match trunk.status(git, commit) {
-                    Ok(LandingState::Reverted) => return Prerequisite::Reverted,
-                    Ok(LandingState::Parked) => return Prerequisite::Parked,
-                    Ok(LandingState::Missing) => missing = true,
-                    Ok(LandingState::Live) | Err(_) => {}
-                }
-            }
-            return if missing {
-                Prerequisite::Waiting
-            } else {
-                Prerequisite::Reverted
-            };
-        }
-        let mut missing = false;
-        for commit in &worker.live_landings {
-            match trunk.status(git, commit) {
-                Ok(LandingState::Reverted) => return Prerequisite::Reverted,
-                Ok(LandingState::Parked) => return Prerequisite::Parked,
-                Ok(LandingState::Missing) => missing = true,
-                Ok(LandingState::Live) => {}
-                Err(_) => return Prerequisite::Waiting,
-            }
-        }
-        if missing {
-            Prerequisite::Waiting
-        } else {
-            Prerequisite::Ready
+        match delivery.status(git, trunk) {
+            Ok(LandingState::Live) => Prerequisite::Ready,
+            Ok(LandingState::Parked) => Prerequisite::Parked,
+            Ok(LandingState::Reverted) => Prerequisite::Reverted,
+            Ok(LandingState::Missing) | Err(_) => Prerequisite::Waiting,
         }
     }
 

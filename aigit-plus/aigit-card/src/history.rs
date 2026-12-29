@@ -1,4 +1,5 @@
 use crate::card::{Card, Cards, Plan};
+use crate::delivery::Delivery;
 use crate::state::{Close, State};
 use aigit_plugin_kit::{
     Error, Result, aigit, center,
@@ -70,10 +71,6 @@ impl TrunkState {
         self.parked.contains(commit)
     }
 
-    pub fn is_reverted(&self, commit: &str) -> bool {
-        self.reverted.contains(commit)
-    }
-
     pub fn status(&self, git: &Git, commit: &str) -> Result<LandingState> {
         let Some(main) = self.main.as_deref() else {
             return Ok(LandingState::Missing);
@@ -88,6 +85,34 @@ impl TrunkState {
             return Ok(LandingState::Parked);
         }
         Ok(LandingState::Live)
+    }
+
+    /// 换机后原始落地仍是交付记录。只有主干上同一版本的新落地才能替代它。
+    pub fn has_relanding(&self, git: &Git, version: &str) -> Result<bool> {
+        let Some(main) = self.main.as_deref() else {
+            return Ok(false);
+        };
+        let pattern = format!("Aigit-Version: {version}");
+        let out = git.checked(&[
+            "log",
+            "-z",
+            "--format=%H%n%B",
+            "--fixed-strings",
+            "--grep",
+            &pattern,
+            main,
+        ])?;
+        Ok(out.records().iter().any(|entry| {
+            entry.split_once('\n').is_some_and(|(oid, message)| {
+                !self.reverted.contains(oid)
+                    && !self.parked.contains(oid)
+                    && !git::trailers(message, "Aigit-Change").is_empty()
+                    && git::trailers(message, "Aigit-Version").as_slice() == [version]
+                    && ["Aigit-Revert", "Aigit-Rollback", "Aigit-Rollback-Upto"]
+                        .into_iter()
+                        .all(|key| git::trailers(message, key).is_empty())
+            })
+        }))
     }
 }
 
@@ -223,6 +248,7 @@ impl History {
                     card.pending.clear();
                     card.landed.clear();
                     card.live_landings.clear();
+                    card.local_delivery = card.plan.on.is_none().then(Delivery::default);
                     card.last = card.start;
                 }
             }
@@ -243,12 +269,13 @@ impl History {
         let mut batches = HashMap::new();
         let mut auto = HashMap::new();
         for change in &changes {
+            let mut latest_owned = HashMap::new();
             let path = change
                 .dir
                 .as_ref()
                 .and_then(|dir| dir.path.as_deref())
                 .unwrap_or("");
-            for version in &change.versions {
+            for (position, version) in change.versions.iter().enumerate() {
                 let agent = version.who.agent.as_deref();
                 if agent.is_none() && path.is_empty() {
                     continue;
@@ -275,10 +302,10 @@ impl History {
                     continue;
                 }
                 let parked_commits = cards.trunk.as_ref();
-                let mut landed = false;
                 let mut landed_commits = Vec::new();
                 let mut live_commits = Vec::new();
                 if opening.is_none() {
+                    latest_owned.insert(index, position);
                     for landing in change
                         .landings
                         .iter()
@@ -289,7 +316,6 @@ impl History {
                             .is_some_and(|trunk| trunk.is_parked(&landing.main_commit));
                         if landing.live && !parked {
                             live_commits.push(landing.main_commit.clone());
-                            landed = true;
                         }
                     }
                 }
@@ -297,6 +323,9 @@ impl History {
                 card.last = card.last.max(at);
                 if opening.is_none() {
                     for commit in landed_commits {
+                        if let Some(delivery) = &mut card.local_delivery {
+                            delivery.add(&version.commit, &commit);
+                        }
                         if !card.landed.contains(&commit) {
                             card.landed.push(commit);
                         }
@@ -306,19 +335,35 @@ impl History {
                             card.live_landings.push(commit);
                         }
                     }
-                    if !landed
-                        && change.state == "open"
-                        && change
-                            .versions
-                            .last()
-                            .is_some_and(|v| v.commit == version.commit)
-                        && !card.pending.contains(&change.id)
-                    {
-                        card.pending.push(change.id.clone());
-                    }
                 }
                 if !matches!(scope, Scope::LandingsOnly) {
                     batches.insert(version.commit.as_str(), (index, version.base.as_str()));
+                }
+            }
+            for (index, position) in latest_owned {
+                let card = &mut cards.items[index];
+                let version = &change.versions[position];
+                if change.landings.iter().any(|l| l.version == version.commit) {
+                    continue;
+                }
+                let successors = &change.versions[position + 1..];
+                let mut covered = false;
+                for landing in &change.landings {
+                    if successors.iter().any(|v| v.commit == landing.version)
+                        && version.in_landing(git, dir, landing).unwrap_or(false)
+                    {
+                        covered = true;
+                        if let Some(delivery) = &mut card.local_delivery {
+                            delivery.add(&landing.version, &landing.main_commit);
+                        }
+                    }
+                }
+                if !covered {
+                    if change.state == "open" {
+                        card.pending.push(change.id.clone());
+                    } else if !successors.is_empty() && !change.landings.is_empty() {
+                        card.local_delivery = None;
+                    }
                 }
             }
         }
@@ -549,6 +594,7 @@ impl History {
         value["pending"] = json!(card.pending);
         value["landed"] = json!(card.landed);
         value["live_landings"] = json!(card.live_landings);
+        value["delivery"] = json!(card.complete_delivery());
         value["requests"] = json!(
             turns
                 .iter()
@@ -599,6 +645,21 @@ struct Version {
     base: String,
     created: i64,
     who: Who,
+}
+
+impl Version {
+    /// 后续版本可能由同目录的另一个会话记下。只有主干落地确实保留本版差异才算交付。
+    fn in_landing(&self, git: &Git, dir: &Path, landing: &Landing) -> Result<bool> {
+        let tree = git.tree_of(&landing.main_commit)?;
+        let merged = center::request(
+            dir,
+            &json!({
+                "op":"merge", "base":self.base, "tree":tree, "theirs":self.commit, "on_disk":true,
+            }),
+        )?;
+        Ok(merged["tree"].as_str() == Some(&tree)
+            && merged["conflicts"].as_array().is_some_and(Vec::is_empty))
+    }
 }
 #[derive(Deserialize)]
 struct Who {
