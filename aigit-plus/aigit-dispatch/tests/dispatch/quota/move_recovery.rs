@@ -1,6 +1,6 @@
 use super::{Lab, Value, fs, now, setup, wait_for};
 use crate::BIN;
-use aigit_plugin_kit::testing::{TestRepo, build_bin, copy_bin};
+use aigit_plugin_kit::testing::{TestRepo, build_bin};
 use std::path::Path;
 
 fn move_target(source: &TestRepo) -> TestRepo {
@@ -15,15 +15,15 @@ fn move_target(source: &TestRepo) -> TestRepo {
     let mut target = TestRepo::from_seed("dispatch", "quota-target", BIN, &source.repo);
     target.set_env("AIGIT_NO_RUNNER", "1");
     target.git(&target.repo, &["remote", "set-url", "origin", remote]);
+    target.link_bin(&target.aigit, "aigit");
+    target.link_bin(
+        build_bin(Path::new(BIN), "aigit-card", "aigit-card"),
+        "aigit-card",
+    );
     for (repo, name) in [(source, "source"), (&target, "target")] {
         repo.config("aigit.machineName", name);
-        copy_bin(
-            &repo.aigit,
-            repo.bin_dir.join(repo.aigit.file_name().unwrap()),
-        );
-        for bin in ["aigit-card", "aigit-multi", "aigit-versions"] {
-            let path = build_bin(Path::new(BIN), bin, bin);
-            copy_bin(&path, repo.bin_dir.join(path.file_name().unwrap()));
+        for bin in ["aigit-multi", "aigit-versions"] {
+            repo.link_bin(build_bin(Path::new(BIN), bin, bin), bin);
         }
         repo.init_aigit();
         repo.aigit(&repo.repo, &["card", "install"]);
@@ -73,7 +73,8 @@ fn failed_handoff_preserves_quota_reset_probe_and_retry_budget() {
     wait_for("到重置点", || now() >= reset);
     lab.tick_due(&[&id]);
     wait_for("重置后已试一次", || lab.requests().len() == 3);
-    let waiting = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let waiting = lab.show(&id);
     let old_order = waiting["order"]["at"].as_i64().unwrap_or(0);
     let saved = quota_record(&lab, &id);
     assert_eq!(saved["reset_at"], reset);
@@ -96,7 +97,8 @@ fn failed_handoff_preserves_quota_reset_probe_and_retry_budget() {
     assert_eq!(claim.json["error"], "conflict", "{claim:?}");
     sync(&target);
     sync(&lab.repo);
-    let restored = lab.waiting_quota(&id);
+    lab.waiting_quota(&id);
+    let restored = lab.show(&id);
     let order = restored["order"]["at"].as_i64().unwrap();
     assert!(order > old_order, "{restored}");
     assert_eq!(restored["wait"], waiting["wait"]);
