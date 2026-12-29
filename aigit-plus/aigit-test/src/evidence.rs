@@ -385,6 +385,7 @@ mod tests {
             merge: None,
         };
         Config {
+            global_fast_blocks: BTreeSet::new(),
             fast_commands: BTreeMap::new(),
             share_fast: false,
             fingerprint: String::new(),

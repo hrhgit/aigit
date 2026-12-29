@@ -8,7 +8,14 @@ use aigit_plugin_kit::{Error, Result, err};
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub fn run(git: &Git, store: &Store, client: &Client, start: &Path, id: &str) -> Result<Value> {
+pub fn run(
+    git: &Git,
+    store: &Store,
+    client: &Client,
+    start: &Path,
+    id: &str,
+    resolve: Option<&str>,
+) -> Result<Value> {
     if !history::valid_id(id) {
         return err("park_id", "请指定 aigit park status 里的停放编号");
     }
@@ -42,13 +49,36 @@ pub fn run(git: &Git, store: &Store, client: &Client, start: &Path, id: &str) ->
     if journal.remote_origin {
         return err("park_remote_origin", "请在来源落地的机器上接手这次停放");
     }
-    if !journal.joined.contains(dir_name) {
+    if let Some(expected) = resolve {
+        if expected != main {
+            return err("main_moved", format!("主干已前进，请针对 {main} 重新处理"));
+        }
+        if journal.joined.contains(dir_name) || journal.author.as_deref() == Some(dir_name) {
+            return err("resolution_dir", "请在跟上主干的独立干净目录接手冲突");
+        }
+    }
+    let resolving = journal
+        .resolution
+        .as_ref()
+        .is_some_and(|res| res.dir == dir_name);
+    if !journal.joined.contains(dir_name) && !resolving {
         let added = journal.dirs.insert(dir_name.to_owned());
         // Stop automatic worktree updates before reading the local version.
         store.save(&name, &journal)?;
         let key = work::hold_key(id, false);
         local.json(&["hold", &key, "--for", "900"])?;
-        if let Err(error) = apply(git, &local, &dir, park) {
+        let result = if let Some(main) = resolve {
+            crate::resolution::checkout(git, client, park, &mut journal, main, dir_name).and_then(
+                |resolution| {
+                    apply_resolution(git, &local, &dir, &resolution)?;
+                    journal.resolution = Some(resolution);
+                    Ok(())
+                },
+            )
+        } else {
+            apply(git, &local, &dir, park)
+        };
+        if let Err(error) = result {
             if added {
                 local.json(&["hold", "--release", &key])?;
                 journal.dirs.remove(dir_name);
@@ -56,16 +86,47 @@ pub fn run(git: &Git, store: &Store, client: &Client, start: &Path, id: &str) ->
             }
             return Err(error);
         }
-        local.json(&["hold", &work::hold_key(id, true), "--for", "900"])?;
-        journal.joined.insert(dir_name.to_owned());
+        if resolve.is_none() {
+            local.json(&["hold", &work::hold_key(id, true), "--for", "900"])?;
+            journal.joined.insert(dir_name.to_owned());
+        }
         journal.attempt = None;
         store.save(&name, &journal)?;
-        local.json(&["hold", "--release", &key])?;
+        if resolve.is_none() {
+            local.json(&["hold", "--release", &key])?;
+        }
     }
+    crate::handoff::open(git, park, &journal)?;
     let view = local.json(&["publish"])?;
     drop(lock);
     crate::wake(git, store)?;
-    Ok(json!({"ok":true,"joined":id,"dir":dir_name,"version":view["carried_version"]}))
+    let conflicts = journal
+        .resolution
+        .as_ref()
+        .filter(|res| res.dir == dir_name)
+        .map(|res| &res.conflicts);
+    Ok(
+        json!({"ok":true,"joined":id,"dir":dir_name,"version":view["carried_version"],"conflicts":conflicts}),
+    )
+}
+
+fn apply_resolution(
+    git: &Git,
+    local: &Client,
+    dir: &Path,
+    resolution: &crate::state::Resolution,
+) -> Result<()> {
+    let view = local.json(&["publish"])?;
+    let current = view["carried_version"].as_str().or(view["head"].as_str());
+    let status = output(git::command(dir).args(["status", "--porcelain"]), None)?
+        .checked(|| "git status".into())?;
+    if view["base"] != resolution.main
+        || current != Some(resolution.main.as_str())
+        || !status.stdout.is_empty()
+    {
+        return err("resolution_dir", "解决冲突需要跟上主干的干净工作目录");
+    }
+    write_patch(git, dir, &resolution.main, &resolution.tree)
 }
 
 fn apply(git: &Git, local: &Client, dir: &Path, park: &Park) -> Result<()> {
@@ -86,6 +147,10 @@ fn apply(git: &Git, local: &Client, dir: &Path, park: &Park) -> Result<()> {
         let files = merged.conflicts.into_iter().collect::<Vec<_>>().join("、");
         return err("conflict", format!("停下的内容和目录改动有冲突（{files}）"));
     }
+    write_patch(git, dir, ours, &merged.tree)
+}
+
+fn write_patch(git: &Git, dir: &Path, ours: &str, tree: &str) -> Result<()> {
     let patch = git.checked(&[
         "diff",
         "--binary",
@@ -95,7 +160,7 @@ fn apply(git: &Git, local: &Client, dir: &Path, park: &Park) -> Result<()> {
         "--no-renames",
         "--no-color",
         ours,
-        &merged.tree,
+        tree,
         "--",
     ])?;
     if !patch.stdout.is_empty() {

@@ -8,7 +8,7 @@ git config aigit-test.fastCmd 'cargo check --message-format=json'
 aigit test status --json
 ```
 
-也可为已有测试块配置 `aigit-test.block.api.fastCmd`，例如 `cargo check -p api --message-format=json`。全局命令与各块命令可同时配置。未配置时沿用普通测试。`mode=off` 停用快检。设定远程运行机后，接收机仍执行本机快检，完整测试由指定运行机执行。接收机的 `test run` 继续读取共享结论。
+也可为已有测试块配置 `aigit-test.block.api.fastCmd`，例如 `cargo check -p api --message-format=json`。全局命令与各块命令可同时配置。各块有各自的环境，即使命令相同也分别运行。要让某块直接复用全仓快编，用 `aigit-test.block.api.useGlobalFast=true`，同时配置全仓 `aigit-test.fastCmd`，该块省去自己的 `fastCmd`。未配置时沿用普通测试。`mode=off` 停用快检。设定远程运行机后，接收机仍执行本机快检，完整测试由指定运行机执行。接收机的 `test run` 继续读取共享结论。
 
 ## 何时运行
 

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-disk
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 进程留下 pending 标记后退出，测试等不到预期的最后一条记录。
 
 **已知原因：** 测试用 probe_lock_busy 判断清理是否结束。该函数会短暂持有同一把锁，可能影响被测进程。
+
+**处理：** 移除测试末尾与事件进程争用的探锁，直接核对清理记录、待办和文件。保留每轮顺序断言并复测中断恢复。

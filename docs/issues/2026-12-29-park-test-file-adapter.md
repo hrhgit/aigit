@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 无关目录收到适配待办，作者的修复无法放回。
 
 **已知原因：** stop.rs 对这组检查调用 upgrade::declared，后者从所有检查取 path，把报告中的测试文件也当成编译报错文件。
+
+**处理：** 接口升级只从编译错误提取适配文件。测试报告里的路径只用于定位用例，纯测试失败由正常修复流程处理。

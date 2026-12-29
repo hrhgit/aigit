@@ -108,7 +108,8 @@ pub fn prepare(git: &Git, client: &Client, store: &Store, input: Before) -> Resu
             Some(existing) => existing,
             None => {
                 let mut journal = work::local_authors(git, client, park)?;
-                work::remember_author(&mut journal, &versions);
+                // An offline repair may already be recorded. Check its base and
+                // affected files against the failing landing during restoration.
                 journal.incoming = true;
                 journal
             }
@@ -140,7 +141,7 @@ pub fn settle(
         dirs: journal.dirs.difference(&affected.dirs).cloned().collect(),
         ..Journal::default()
     };
-    work::release_dirs(probes.git, &park.id, &released, true)?;
+    work::release_dirs(&park.id, &released, true, None)?;
     journal.dirs = affected.dirs;
     journal.incoming = false;
     work::occupy(store, &park.id, journal)

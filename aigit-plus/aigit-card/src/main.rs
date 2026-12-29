@@ -95,6 +95,8 @@ enum Action {
         id: String,
         #[arg(long)]
         error: Option<String>,
+        #[arg(long, conflicts_with = "error")]
+        dropped: Option<String>,
     },
     /// 有编号的消息，给宿主时开新会话，给宿主/会话号时接着做。
     #[command(hide = true)]
@@ -476,7 +478,9 @@ fn write(
                 Action::Start { at, log, .. } => {
                     assign::start(git, &mut cards.items[index], &at, log)?
                 }
-                Action::End { error, .. } => assign::end(&mut cards.items[index], error),
+                Action::End { error, dropped, .. } => {
+                    assign::end(&mut cards.items[index], error, dropped)
+                }
                 _ => unreachable!(),
             }
             index

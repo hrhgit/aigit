@@ -298,6 +298,8 @@ fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
             .lines()
             .any(|line| line.contains(&key) && line.contains("--clear"))
     );
+    let repair = lab.aigit(&lab.repo, &["test", "repair-check", &origin]);
+    assert_eq!(repair["state"], "abandoned", "{repair}");
     assert_eq!(lab.park(&["uninstall"])["installed"], false);
     assert!(
         lab.git_try(&lab.repo, &["config", "--get", "aigit-test.changed.park"])

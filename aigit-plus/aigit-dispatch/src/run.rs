@@ -47,7 +47,12 @@ pub fn card(git: &Git, cwd: &Path, files: &Files, id: &str) -> Result<()> {
         let mut args = vec!["card", "end", id, "--json"];
         if let Some(error) = &error {
             eprintln!("任务卡 {id}：{error}");
-            args.extend(["--error", &error.message]);
+            let flag = if error.is_code("repair_abandoned") {
+                "--dropped"
+            } else {
+                "--error"
+            };
+            args.extend([flag, &error.message]);
         }
         center::command_json(cwd, &args)?;
         card = show(cwd, id)?;
@@ -134,6 +139,53 @@ fn show(cwd: &Path, id: &str) -> Result<Value> {
     Ok(center::command_json(cwd, &["card", "show", id, "--json"])?["card"].clone())
 }
 
+/// A handed-off version is verified and adopted by the owner of the repair.
+/// Only wait for work the exiting agent has actually submitted.
+fn finish_repair(git: &Git, files: &Files, card: &str, id: &str, dir: &Path) -> Result<bool> {
+    let mut submitted = None;
+    loop {
+        check_stop(files, card)?;
+        let answer = repair::verify(&git.common_dir, id, None)?;
+        let handoff = &answer["handoff"];
+        match answer["state"].as_str() {
+            Some("fixed") if handoff.is_object() => {
+                repair::clear(files, dir)?;
+                return Ok(true);
+            }
+            Some("abandoned") => {
+                repair::clear(files, dir)?;
+                return err("repair_abandoned", "已经放弃交回这项修复");
+            }
+            Some("verifying") => (),
+            Some("broken") if handoff.is_object() => {
+                let name = dir.to_string_lossy();
+                if !handoff["joined"]
+                    .as_array()
+                    .is_some_and(|dirs| dirs.iter().any(|d| d == name.as_ref()))
+                    || handoff["waiting"]
+                        .as_array()
+                        .is_some_and(|files| !files.is_empty())
+                {
+                    return Ok(false);
+                }
+                // The worker may exit before the version event reaches the verifier.
+                if submitted.is_none() {
+                    let published = center::command_json(dir, &["publish"])?;
+                    submitted = published["carried_version"].as_str().map(str::to_owned);
+                }
+                let Some(version) = submitted.as_deref() else {
+                    return Ok(false);
+                };
+                if handoff["checked"][name.as_ref()] == version {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// 一直做到 agent 正常退出、改动都落了地。没到这一步就给同一个会话发后续消息。
 fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) -> Result<()> {
     let id = text(card, "id");
@@ -155,6 +207,10 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
                 (_, None) => "上一轮停下了，现在继续".into(),
                 (_, Some(say)) => format!("上一轮停下了，现在继续。发卡的补充：{say}"),
             })
+        } else if let Some(repair_id) = repair_id
+            && finish_repair(git, files, id, repair_id, &slot.dir)?
+        {
+            return Ok(());
         } else {
             slot::unlanded_until(&slot.dir, deadline)?
         };
@@ -221,6 +277,11 @@ fn work(git: &Git, cwd: &Path, files: &Files, running: &FileLock, card: &Value) 
             continue;
         }
         let reason = if status.success() {
+            if let Some(repair_id) = repair_id
+                && finish_repair(git, files, id, repair_id, &slot.dir)?
+            {
+                return Ok(());
+            }
             let Some(reason) = slot::unlanded_until(&slot.dir, deadline)? else {
                 if let Some(repair_id) = repair_id {
                     if repair::start(git, repair_id)?.is_some() {

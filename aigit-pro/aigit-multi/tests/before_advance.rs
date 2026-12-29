@@ -291,3 +291,47 @@ fn before_advance_retries_and_warns_when_it_advances_without_a_reply() {
     assert_eq!(beta.main_commit(), alpha.main_commit());
     assert!(!has_alarm(&beta.status_json(), "before_advance"));
 }
+
+#[test]
+fn only_active_requirements_for_the_receiving_machine_block_advancement() {
+    let cluster = Cluster::new("required-range", &["alpha", "beta"]);
+    let (alpha, beta) = (&cluster.machines[0], &cluster.machines[1]);
+    alpha.install_origin();
+    beta.install_origin();
+    let work = alpha.connect("work");
+    alpha.write(&work, "file.txt", "first\n");
+    let other = land_with_message(
+        alpha,
+        &work,
+        &format!(
+            "require local hook\n\nAigit-Before-Advance: sample {} first",
+            alpha.machine_id()
+        ),
+    );
+    alpha.run_once_ok();
+    beta.run_once_ok();
+    assert_eq!(beta.main_commit(), other);
+    alpha.write(&work, "file.txt", "second\n");
+    land_with_message(
+        alpha,
+        &work,
+        &format!(
+            "require receiver\n\nAigit-Before-Advance: sample {} second",
+            beta.machine_id()
+        ),
+    );
+    alpha.run_once_ok();
+    assert_eq!(beta.run_once_ok()["advanced_main"], false);
+    assert_eq!(beta.main_commit(), other);
+    assert!(has_alarm(&beta.status_json(), "before_advance"));
+    alpha.write(&work, "file.txt", "settled\n");
+    let done = land_with_message(
+        alpha,
+        &work,
+        "settled\n\nAigit-Before-Advance-Done: sample second",
+    );
+    alpha.run_once_ok();
+    assert_eq!(beta.run_once_ok()["advanced_main"], true);
+    assert_eq!(beta.main_commit(), done);
+    assert!(!has_alarm(&beta.status_json(), "before_advance"));
+}

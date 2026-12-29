@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-dispatch
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 派工重复提示普通落地，最终留下错误的失败记录。
 
 **已知原因：** 派工收尾先看目录有无未落地版本，仍有版本时走普通重试。repair-close 结清修复时没有同步更正派修卡。
+
+**处理：** 停放、测试和派工沿用原修复编号，正在复验时原卡等待。确认放回提交进入主干才结清，主动放弃时记录为 dropped。

@@ -6,6 +6,15 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub fn open(git: &Git, park: &Park, journal: &Journal) -> Result<BTreeSet<String>> {
+    update(git, park, journal, false)
+}
+
+pub fn update(
+    git: &Git,
+    park: &Park,
+    journal: &Journal,
+    verifying: bool,
+) -> Result<BTreeSet<String>> {
     if journal.remote_origin {
         return Ok(BTreeSet::new());
     }
@@ -18,8 +27,16 @@ pub fn open(git: &Git, park: &Park, journal: &Journal) -> Result<BTreeSet<String
         .collect::<Vec<_>>()
         .join("、");
     let mut text = if let Some(upgrade) = &park.upgrade {
+        let files = upgrade
+            .targets
+            .values()
+            .flatten()
+            .chain(&upgrade.unassigned)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
         format!(
-            "任务卡 {} 的接口升级已停放（{id}）。{}。各调用方用 `aigit park join {id}` 接手，适配完并通过检查后一起放回。用 `aigit park status` 看进度。",
+            "任务卡 {} 的接口升级已停放（{id}）。{}。请在来源机器适配 {files}。其他目录用 `aigit park join {id}` 接手，全部交齐并通过检查后一起放回。用 `aigit park status` 看进度。",
             upgrade.card,
             upgrade.alters.join("、")
         )
@@ -37,22 +54,28 @@ pub fn open(git: &Git, park: &Park, journal: &Journal) -> Result<BTreeSet<String
             attempt.problem.text
         ));
     }
+    let mut joined = journal.joined.clone();
+    if let Some(resolution) = &journal.resolution {
+        joined.insert(resolution.dir.clone());
+    }
     let response = call(
         git,
         "repair-open",
         json!({
             "version":1, "key":format!("park:{id}"), "origin":origin, "after":park.commit,
-            "text":text, "paths":journal.paths,
+            "text":text, "paths":journal.paths, "verifying": verifying,
+            "checked": journal.attempt.as_ref().map(|a| &a.versions),
+            "joined":joined, "waiting":journal.waiting_paths,
         }),
     )?;
     Ok(serde_json::from_value(response["dirs"].clone())?)
 }
 
-pub fn close(git: &Git, id: &str) -> Result<()> {
+pub fn close(git: &Git, id: &str, abandoned: bool) -> Result<()> {
     call(
         git,
         "repair-close",
-        json!({"version":1,"key":format!("park:{id}")}),
+        json!({"version":1,"key":format!("park:{id}"),"abandoned":abandoned}),
     )?;
     Ok(())
 }

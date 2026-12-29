@@ -469,12 +469,18 @@ pub fn start(git: &Git, card: &mut Card, dir: &str, log: Option<String>) -> Resu
 }
 
 /// 派工插件收场。agent 自己写的结果留着，没做成的原因接在后面。
-pub fn end(card: &mut Card, error: Option<String>) {
+pub fn end(card: &mut Card, error: Option<String>, dropped: Option<String>) {
     if card.ended() {
         return;
     }
-    let state = if error.is_some() { "failed" } else { "done" };
-    let parts = [card.result.take(), error];
+    let state = if dropped.is_some() {
+        "dropped"
+    } else if error.is_some() {
+        "failed"
+    } else {
+        "done"
+    };
+    let parts = [card.result.take(), error.or(dropped)];
     let result = parts.into_iter().flatten().collect::<Vec<_>>().join("\n");
     let lessons = std::mem::take(&mut card.lessons);
     card.finish(state, (!result.is_empty()).then_some(result), lessons);

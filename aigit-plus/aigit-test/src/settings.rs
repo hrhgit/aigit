@@ -54,6 +54,12 @@ pub fn all() -> Vec<Setting> {
             "这一块只重跑单条测试的命令模板",
         ),
         repo(Kind::Text, "block.*.fastCmd", "这一块的快速检查命令"),
+        repo(
+            Kind::Switch,
+            "block.*.useGlobalFast",
+            "这一块复用全仓快速检查",
+        )
+        .default("false"),
         repo(Kind::Text, "block.*.merge", "几块合成一次跑时共用的开头"),
         repo(Kind::List, "block.*.paths", "这一块管哪些文件"),
         repo(Kind::List, "block.*.report", "这一块的测试报告放在哪"),

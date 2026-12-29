@@ -17,6 +17,13 @@ pub(super) struct Handoff {
     pub key: String,
     pub text: String,
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub verifying: bool,
+    #[serde(default)]
+    pub joined: BTreeSet<String>,
+    #[serde(default)]
+    pub waiting: BTreeSet<String>,
+    pub checked: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<String>,
 }
@@ -42,6 +49,8 @@ struct Open {
 struct Close {
     version: u32,
     key: String,
+    #[serde(default)]
+    abandoned: bool,
 }
 
 fn validate(version: u32, key: &str) -> Result<()> {
@@ -104,6 +113,7 @@ pub fn open(repo: &Repo, request: Value) -> Result<Value> {
     if job.handoff.as_ref() != Some(&handoff) || job.resolved {
         job.handoff = Some(handoff);
         job.resolved = false;
+        job.abandoned = false;
         save(repo, &jobs)?;
     }
     drop(lock);
@@ -114,7 +124,11 @@ pub fn open(repo: &Repo, request: Value) -> Result<Value> {
 }
 
 pub fn close(repo: &Repo, request: Value) -> Result<Value> {
-    let Close { version, key } = serde_json::from_value(request)?;
+    let Close {
+        version,
+        key,
+        abandoned,
+    } = serde_json::from_value(request)?;
     validate(version, &key)?;
     let lock = WorkerLock::acquire_blocking(&directory(repo))?;
     let mut jobs = load(repo)?;
@@ -135,6 +149,7 @@ pub fn close(repo: &Repo, request: Value) -> Result<Value> {
     if active {
         author::withdraw(repo, job, &format!("{PREFIX}{id}"))?;
         job.resolved = true;
+        job.abandoned = abandoned;
     } else {
         // Advance lost the race. The existing main repair still owns the failure.
         job.handoff = None;

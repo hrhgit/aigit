@@ -31,6 +31,8 @@ pub fn start(git: &Git, id: &str) -> Result<Option<Start>> {
     let answer = verify(&git.common_dir, id, None)?;
     match answer["state"].as_str() {
         Some("fixed") => Ok(None),
+        Some("abandoned") => err("repair_abandoned", "已经放弃交回这项修复"),
+        Some("verifying") => err("busy", "修复版本正在复验"),
         Some("broken") => {
             let start: Start = serde_json::from_value(answer)?;
             check_deadline(Some(start.deadline))?;
@@ -62,7 +64,7 @@ pub fn check_deadline(deadline: Option<i64>) -> Result<()> {
     Ok(())
 }
 
-fn verify(cwd: &Path, id: &str, candidate: Option<(&str, &str)>) -> Result<Value> {
+pub fn verify(cwd: &Path, id: &str, candidate: Option<(&str, &str)>) -> Result<Value> {
     let mut args = vec!["test", "repair-check", id];
     if let Some((main, commit)) = candidate {
         args.extend(["--main", main, "--candidate", commit]);

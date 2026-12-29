@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 主干保留后来落地的版本，修复者缺少交回这次冲突解决结果的途径。
 
 **已知原因：** restore::candidate 先把原始停放内容合到主干，遇冲突直接返回。接手用的 trees::joined_base 同样先做这次合并。
+
+**处理：** 先合作者和接手人的修复，再合最新主干。双方一致时自动放回，有冲突时用 park join --resolve 在独立目录解决，交回后核对参与版本并复验。

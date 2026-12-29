@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local 240f8ded
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
@@ -14,3 +14,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 即使乙机已改好所有报错文件，按现有流程仍可能卡在 waiting。
 
 **已知原因：** 停下记录的 upgrade.targets 以运行机目录路径为键，放回只枚举作者机的目录版本。两边还没有约定如何交接另一台机器完成的适配。
+
+**处理：** 升级记录保存运行机号，在来源作者机按仓库内文件核对交回版本，作者或本机接手目录都能完成外机分配的适配。双中心回归通过。

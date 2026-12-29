@@ -169,7 +169,7 @@ pub(crate) fn snapshot(dir: &Path) -> Result<Snapshot> {
 pub fn lookup(repo: &Repo, commit: &str, block: &str) -> Result<Observation> {
     worker::fast_round(repo, |fast, db, config, main| {
         let (config, units) = configured(fast, config)?;
-        let Some(unit) = units.iter().find(|unit| unit.key == block) else {
+        let Some(unit) = units.iter().find(|unit| unit.key == config.fast_key(block)) else {
             return crate::err("fast_disabled", format!("没有启用快速检查 {block}"));
         };
         if !matches!(commit.len(), 40 | 64)
@@ -214,7 +214,10 @@ pub(crate) fn observe_commit_with_sharing(
     let db = StateDb::open(&fast.state_dir)?;
     worker::cleanup_stale_running(&db, &fast)?;
     let (mut fast_cfg, units) = configured(&fast, Config::load(&fast)?)?;
-    let Some(unit) = units.into_iter().find(|u| u.key == block_key) else {
+    let Some(unit) = units
+        .into_iter()
+        .find(|u| u.key == fast_cfg.fast_key(block_key))
+    else {
         db.clear_finished()?;
         return Ok(None);
     };

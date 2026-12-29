@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 作者需要额外发布一版才能继续。
 
 **已知原因：** multi::prepare 在接收时用当时的作者版本作比较起点，restore::reconcile 检查的正是这个版本有没有变化。
+
+**处理：** 接收停放时保留离线版本的原有基线。作者机无法复现时核对版本包含出错落地且改到停下的文件，无关草稿仍留在原目录。

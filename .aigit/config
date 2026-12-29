@@ -3,16 +3,20 @@
 	# windows-wsl
 	runner = 762910304361ff1ffbff1b5eb1e432d4
 	shareFast = true
+	fastCmd = cargo check --workspace --all-targets --keep-going --message-format=json
 
 # 两块都检查整个仓库。普通主干检查和 --all 都会跑到两块。
 [aigit-test "block.nextest"]
 	cmd = cargo-nextest nextest run --workspace --profile ci --no-tests=pass
 	report = target/nextest/ci/junit.xml
 	rerun = cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'
-	fastCmd = cargo check --workspace --all-targets --keep-going --message-format=json
+	useGlobalFast = true
 
 [aigit-test "block.windows"]
-	cmd = cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --keep-going --message-format=json
+	# 目标库缺失时按命令未运行处理。先用本机 rustc 查当前工具链的库目录。
+	cmd = "target=x86_64-pc-windows-gnu; libs=$(rustc --print target-libdir --target \"$target\") || exit 127; \
+		set -- \"$libs\"/libstd-*.rlib; if ! test -f \"$1\"; then echo \"缺少 Rust 目标库 $target\" >&2; exit 127; fi; \
+		exec cargo check --workspace --all-targets --target \"$target\" --keep-going --message-format=json"
 
 [aigit-setup "dispatch"]
 	enabled = true

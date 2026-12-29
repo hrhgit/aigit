@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 作者目录在占位前跟随主干退回。
 
 **已知原因：** 卸载会同时移除本机的能力声明和推进前回调。运行机仍有旧声明，接收机的 before_advance::prepare 在回调为空时直接放行。
+
+**处理：** 停下提交按受影响的机器写入接入前必须完成的操作。接收机缺登记时停在原主干并报警，恢复登记并占住作者目录后继续。同批已有放回时解除要求。

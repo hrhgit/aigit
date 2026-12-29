@@ -136,6 +136,15 @@ pub struct Repair {
     pub versions: BTreeMap<String, String>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct Resolution {
+    pub dir: String,
+    pub main: String,
+    pub versions: BTreeMap<String, String>,
+    pub tree: String,
+    pub conflicts: Paths,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct Journal {
     pub author: Option<String>,
@@ -151,6 +160,8 @@ pub struct Journal {
     #[serde(default)]
     pub waiting: BTreeSet<String>,
     #[serde(default)]
+    pub waiting_paths: Paths,
+    #[serde(default)]
     pub notified: BTreeSet<String>,
     #[serde(default)]
     pub tell_errors: BTreeMap<String, String>,
@@ -161,11 +172,18 @@ pub struct Journal {
     /// Holds and repair handoff are ready. An advance of this commit may still be in flight.
     pub stop: Option<String>,
     pub repair: Option<Repair>,
+    pub resolution: Option<Resolution>,
 }
 
 impl Journal {
     pub fn new(park: &Park) -> Self {
         Self {
+            waiting_paths: park
+                .upgrade
+                .iter()
+                .flat_map(|u| u.targets.values().flatten())
+                .cloned()
+                .collect(),
             waiting: park.adapters(),
             ..Self::default()
         }
@@ -207,7 +225,8 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
         parks.push(json!({
             "id":id, "commit":park.commit, "parked":park.parked, "paths":journal.paths,
             "dirs":journal.dirs, "author":journal.author, "joined":journal.joined, "attempt":attempt,
-            "upgrade":park.upgrade, "waiting":journal.waiting, "tell_errors":journal.tell_errors,
+            "resolution":journal.resolution, "upgrade":park.upgrade, "waiting":journal.waiting,
+            "waiting_paths":journal.waiting_paths, "tell_errors":journal.tell_errors,
             "tests":journal.tests, "tell_reason":Value::Null,
         }));
     }

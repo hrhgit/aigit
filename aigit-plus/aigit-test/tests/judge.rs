@@ -120,3 +120,61 @@ fn calls_v1_subscribers_on_changed_failure_facts() {
     });
     assert_eq!(fs::read_to_string(&runs).unwrap(), "changed\nchanged\n");
 }
+
+/// The checked-in settings run outside this checkout, including on earlier
+/// commits that do not yet have the project's current helper scripts.
+#[test]
+fn repository_checks_have_a_global_compiler_and_require_the_windows_library() {
+    let lab = Lab::new("repository-checks");
+    let settings = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.aigit/config");
+    let setting = |key: &str| lab.git(&lab.repo(), &["config", "--file", settings, "--get", key]);
+    let global = setting("aigit-test.fastCmd");
+    assert!(global.contains("--workspace"));
+    let windows = setting("aigit-test.block.windows.cmd");
+    let bin = lab.root.join("tools");
+    fs::create_dir(&bin).unwrap();
+    let libs = lab.root.join("target libraries");
+    lab.write_exec(
+        bin.join("rustc"),
+        &format!("#!/bin/sh\necho '{}'\n", libs.display()),
+    );
+    lab.write_exec(bin.join("cargo"), "#!/bin/sh\nexit 0\n");
+    let path = format!("PATH={}:{}", bin.display(), std::env::var("PATH").unwrap());
+    lab.config("aigit-test.env", &path);
+    lab.config("aigit-test.block.windows.cmd", &windows);
+    let missing = lab.test_cmd(&["run", "--fresh", "--json"]);
+    assert_eq!(missing.code, 2, "{missing:?}");
+    assert_eq!(missing.json["units"][0]["state"], "not_run");
+    assert_eq!(lab.test_status()["failures"], json!([]));
+    fs::create_dir(&libs).unwrap();
+    fs::write(libs.join("libstd-test.rlib"), []).unwrap();
+    assert_eq!(lab.test_run(false)["passed"], true);
+    lab.write_exec(bin.join("cargo"), "#!/bin/sh\nexit 101\n");
+    let broken = lab.test_cmd(&["run", "--fresh", "--json"]);
+    assert_eq!(broken.code, 1, "{broken:?}");
+}
+
+#[test]
+fn nextest_reuses_one_global_compile_for_lookup_and_precheck() {
+    let lab = Lab::new("global-compile");
+    let settings = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.aigit/config");
+    let key = "aigit-test.block.nextest.useGlobalFast";
+    let runs = lab.root.join("builds");
+    lab.config(
+        key,
+        &lab.git(&lab.repo(), &["config", "--file", settings, "--get", key]),
+    );
+    lab.config("aigit-test.block.nextest.cmd", "true");
+    lab.config(
+        "aigit-test.fastCmd",
+        &format!("echo run >> '{}'", runs.display()),
+    );
+    assert_eq!(lab.test_cmd(&["_fast"]).code, 0);
+    let main = lab.main();
+    for block in ["@all", "block:nextest"] {
+        let result = lab.test_cmd(&["fast", "--commit", &main, "--block", block]);
+        assert_eq!(result.code, 0, "{result:?}");
+    }
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+}

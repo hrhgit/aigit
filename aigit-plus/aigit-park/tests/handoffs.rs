@@ -32,6 +32,7 @@ case "$1" in
         aigit card agent-turn-start --json > "$0.claim"
     printf '%s\n' "$PWD" >> "$0.starts"
     while [ ! -f "$0.go" ] && [ -d "$HOME/repo" ]; do sleep 0.05; done
+    if [ -f "$0.abandoned" ]; then exit 0; fi
     id=$(cat "$0.go")
     AIGIT_AGENT=demo/fixer aigit park join "$id" --json > "$0.joined"
     grep -qx value=broken api.txt
@@ -363,4 +364,130 @@ fi
     assert_eq!(lab.on_main("api.txt"), latest.trim_end());
     assert_eq!(lab.on_main("caller.txt"), "call=fixed");
     assert!(!lab.hold(&first) && !lab.hold(&second));
+}
+
+#[test]
+fn a_fixer_finishing_before_verification_keeps_the_original_card() {
+    let lab = HandoffLab::new("dispatch-verifying");
+    let author = lab.connect("author");
+    lab.author_turn(Some(&author), true);
+    let origin = lab.break_main(&author);
+    let id = lab.stop(&origin);
+    lab.author_turn(None, false);
+    lab.tick();
+    lab.fixer_dir();
+    let compile = lab.root.join("compile");
+    let script = fs::read_to_string(&compile).unwrap().replace(
+        "set -eu",
+        r#"set -eu
+if grep -qx value=fixed api.txt; then
+    touch "$HOME/verifying"
+    while [ ! -f "$HOME/verified" ] && [ -d "$HOME/repo" ]; do sleep 0.05; done
+fi"#,
+    );
+    lab.write_exec(&compile, &script);
+    fs::write(lab.file("finish"), "").unwrap();
+    fs::write(lab.file("go"), id).unwrap();
+    lab.wait("verifying", || lab.root.join("verifying").exists());
+    lab.wait("worker done", || lab.file("done").exists());
+    let check = lab.aigit(&lab.repo, &["test", "repair-check", &origin]);
+    assert_eq!(lab.repair_cards(&origin)[0]["state"], "open");
+    fs::write(lab.root.join("verified"), "").unwrap();
+    assert_eq!(check["state"], "verifying", "{check}");
+    lab.wait("original card completes", || {
+        lab.repair_cards(&origin)[0]["state"] == "done"
+    });
+    assert_eq!(
+        lab.read(&lab.bin_dir, "aigit-agent.starts").lines().count(),
+        1
+    );
+    assert_eq!(lab.on_main("api.txt"), FIXED.trim_end());
+}
+
+#[test]
+fn conflicts_require_a_resolution_based_on_the_current_trunk() {
+    let lab = Lab::new("park-resolution");
+    let author = lab.connect("author");
+    let other = lab.connect("other");
+    lab.land(&author, &[("api.txt", BAD), ("new.txt", "also parked\n")]);
+    lab.fast();
+    lab.enable();
+    let id = lab.reconcile()["stopped"].as_str().unwrap().to_owned();
+    lab.settle();
+    let newer = OLD.replace("value=old", "value=elsewhere");
+    let main = lab.land(&other, &[("api.txt", &newer)]);
+    lab.repair(&author);
+    lab.reconcile();
+    assert_eq!(lab.main_commit(), main);
+    assert_eq!(
+        lab.status()["parks"][0]["attempt"]["problem"]["reason"],
+        "conflict"
+    );
+    let fixer = lab.connect("fixer");
+    let join = lab.aigit(&fixer, &["park", "join", &id, "--resolve", &main]);
+    assert_eq!(join["conflicts"], json!(["api.txt"]));
+    assert!(lab.read(&fixer, "api.txt").contains("<<<<<<<"));
+    lab.reconcile();
+    assert_eq!(lab.main_commit(), main);
+    let revised = FIXED.replace("beta=initial", "beta=updated");
+    lab.write(&author, "api.txt", &revised);
+    lab.aigit(&author, &["publish"]);
+    lab.write(&fixer, "api.txt", FIXED);
+    lab.aigit(&fixer, &["publish"]);
+    lab.reconcile();
+    assert_eq!(lab.main_commit(), main);
+    let retry = lab.connect("retry");
+    lab.aigit(&retry, &["park", "join", &id, "--resolve", &main]);
+    assert_eq!(lab.read(&fixer, "api.txt"), FIXED);
+    let fixer = retry;
+    let resolved = revised.replace("value=fixed", "value=fixed-elsewhere");
+    lab.write(&fixer, "api.txt", &resolved);
+    lab.aigit(&fixer, &["publish"]);
+    lab.reconcile();
+    lab.settle();
+    assert_eq!(lab.count("Aigit-Unpark"), 1, "{}", lab.status());
+    assert_eq!(lab.on_main("api.txt"), resolved.trim_end());
+    assert_eq!(lab.on_main("new.txt"), "also parked");
+}
+
+#[test]
+fn identical_repair_and_trunk_edits_merge_without_manual_resolution() {
+    let lab = Lab::new("already-agree");
+    let author = lab.connect("author");
+    let other = lab.connect("other");
+    lab.land(&author, &[("api.txt", BAD), ("extra.txt", "kept")]);
+    lab.fast();
+    lab.enable();
+    assert!(lab.reconcile()["stopped"].is_string());
+    lab.settle();
+    lab.land(
+        &other,
+        &[("api.txt", &OLD.replace("value=old", "value=fixed"))],
+    );
+    lab.repair(&author);
+    lab.reconcile();
+    assert_eq!(lab.count("Aigit-Unpark"), 1, "{}", lab.status());
+    assert_eq!(lab.on_main("api.txt"), FIXED.trim_end());
+    assert_eq!(lab.on_main("extra.txt"), "kept");
+}
+
+#[test]
+fn dropping_a_park_ends_the_original_repair_card_as_dropped() {
+    let lab = HandoffLab::new("dispatch-abandoned");
+    let author = lab.connect("author");
+    lab.author_turn(Some(&author), true);
+    let origin = lab.break_main(&author);
+    let id = lab.stop(&origin);
+    lab.author_turn(None, false);
+    lab.tick();
+    lab.fixer_dir();
+    let card = lab.repair_cards(&origin)[0]["id"].clone();
+    assert_eq!(lab.park(&["drop", &id])["dropped"], id);
+    fs::write(lab.file("abandoned"), "").unwrap();
+    fs::write(lab.file("go"), id).unwrap();
+    lab.wait("dispatch records abandonment", || {
+        lab.repair_cards(&origin)[0]["state"] == "dropped"
+    });
+    assert_eq!(lab.repair_cards(&origin)[0]["id"], card);
+    assert_eq!(lab.count("Aigit-Unpark"), 0);
 }

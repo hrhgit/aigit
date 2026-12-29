@@ -1,7 +1,7 @@
 //! Events delivered on either side of the cleanup lock release.
 
 use crate::common::{DISK, Lab, make_tagged_cache};
-use aigit_plugin_kit::{fsutil, platform, testing::wait_for_ok};
+use aigit_plugin_kit::{platform, testing::wait_for_ok};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -161,9 +161,8 @@ fn last_event_starts_a_full_round_after_delivery() {
                 resume(&worker_gate);
             }
             wait_for_ok("最后事件后的清理完成", || {
-                if fsutil::probe_lock_busy(&lab.data_dir().join("disk/lock")).unwrap() {
-                    return Err(format!("{point}: 清理还在运行"));
-                }
+                // Observing the lock here can itself make the event worker lose
+                // both acquisition attempts. Wait for its completed log entry.
                 let records: Vec<Value> = fs::read_to_string(&log)
                     .unwrap_or_default()
                     .lines()

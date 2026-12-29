@@ -5,6 +5,7 @@ mod handoff;
 mod history;
 mod join;
 mod multi;
+mod resolution;
 mod restore;
 mod state;
 mod stop;
@@ -54,7 +55,12 @@ enum Command {
     /// 放弃放回，释放占位
     Drop { id: String },
     /// 在当前工作目录接手停下的内容
-    Join { id: String },
+    Join {
+        id: String,
+        /// 在以指定主干提交为基线的干净目录里解放回冲突
+        #[arg(long, value_name = "主干提交")]
+        resolve: Option<String>,
+    },
     #[command(name = "_tick", hide = true)]
     DaemonTick,
     #[command(hide = true)]
@@ -143,7 +149,14 @@ fn run(cli: &Cli) -> Result<Value> {
             Ok(answer)
         }
         Command::Drop { id } => drop_park(&git, &store, &client, id),
-        Command::Join { id } => join::run(&git, &store, &client, &cli.global.start()?, id),
+        Command::Join { id, resolve } => join::run(
+            &git,
+            &store,
+            &client,
+            &cli.global.start()?,
+            id,
+            resolve.as_deref(),
+        ),
         Command::OnEvent => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
@@ -195,7 +208,7 @@ fn install(git: &Git, client: &Client, store: &Store, enabled: bool) -> Result<V
     let mut report =
         aigit::set_registered_points_with_events(&git.common_dir, NAME, POINTS, EVENTS, enabled)?;
     let mut changed = daemon::register(git, NAME, enabled)?;
-    changed |= multi::register(git, &store, enabled)?;
+    changed |= multi::register(git, store, enabled)?;
     if enabled {
         if git.config_local(CHANGED)?.as_deref() != Some("v1") {
             git.set_local_config(CHANGED, "v1")?;
@@ -431,7 +444,7 @@ fn render(answer: &Value) -> String {
                 ("parked", "落地"),
                 ("paths", "文件"),
                 ("dirs", "目录"),
-                ("waiting", "待适配"),
+                ("waiting_paths", "待适配文件"),
             ] {
                 let entries: Vec<_> = park[key]
                     .as_array()

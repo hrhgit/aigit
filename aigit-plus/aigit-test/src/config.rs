@@ -9,7 +9,7 @@ use parse::{
     attach_block_lists, attach_block_merges, attach_block_reruns, parse_block_entry, parse_bool,
     parse_mode, parse_u64,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
@@ -53,6 +53,7 @@ pub struct BlockConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub(crate) fast_commands: BTreeMap<String, String>,
+    pub(crate) global_fast_blocks: BTreeSet<String>,
     pub(crate) share_fast: bool,
     pub(crate) fingerprint: String,
     pub(crate) comparison_config: String,
@@ -151,6 +152,7 @@ impl Config {
     pub fn load(repo: &Repo) -> Result<Self> {
         let fields = repo.config_regexp(r"^aigit-test\.")?;
         let mut config = Config {
+            global_fast_blocks: BTreeSet::new(),
             fast_commands: BTreeMap::new(),
             share_fast: false,
             fingerprint: aigit_plugin_kit::diagnostics::fingerprint(&fields)?,
@@ -192,6 +194,15 @@ impl Config {
         for (key, val) in fields {
             let val = val.trim();
             if let Some(rest) = key.strip_prefix("aigit-test.block.") {
+                if let Some(name) = rest.strip_suffix(".useglobalfast") {
+                    let block = block_key(name);
+                    if parse_bool(&key, val)? {
+                        config.global_fast_blocks.insert(block);
+                    } else {
+                        config.global_fast_blocks.remove(&block);
+                    }
+                    continue;
+                }
                 if let Some(name) = rest.strip_suffix(".fastcmd") {
                     config
                         .fast_commands
@@ -286,6 +297,29 @@ impl Config {
         attach_block_lists(&mut config.blocks, block_reports, "report")?;
         attach_block_reruns(&mut config.blocks, block_reruns)?;
         attach_block_merges(&mut config.blocks, block_merges)?;
+        for block in &config.global_fast_blocks {
+            if !config.has_unit_key(block)
+                || config
+                    .fast_commands
+                    .get("@all")
+                    .is_none_or(String::is_empty)
+            {
+                return err(
+                    "config",
+                    format!("{block} 使用全仓快编需要配置测试块和 aigit-test.fastCmd"),
+                );
+            }
+            if config
+                .fast_commands
+                .get(block)
+                .is_some_and(|cmd| !cmd.is_empty())
+            {
+                return err(
+                    "config",
+                    format!("{block} 的 fastCmd 和 useGlobalFast 只能选一个"),
+                );
+            }
+        }
         Ok(config)
     }
 
@@ -445,12 +479,22 @@ impl Config {
                 .any(|b| glob::matches_any(&b.paths, path))
     }
 
+    /// Only explicit delegation shares a run. Identical shell commands can
+    /// still depend on the name of the block in the environment.
+    pub(crate) fn fast_key<'a>(&self, block: &'a str) -> &'a str {
+        if self.global_fast_blocks.contains(block) {
+            "@all"
+        } else {
+            block
+        }
+    }
+
     /// True if `block_key` has a non-empty `fastCmd` configured (and mode is not `off`).
     pub fn has_fast_command(&self, block_key: &str) -> bool {
         self.mode != Mode::Off
             && self
                 .fast_commands
-                .get(block_key)
+                .get(self.fast_key(block_key))
                 .is_some_and(|v| !v.trim().is_empty())
     }
 

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 仅配分块快编时停放判定无法开始，补上全仓快编后停放成功。
 
 **已知原因：** judge::run 判测试用例时按 @all 取快编命令，共用配置仅在 block.nextest 上配置 fastCmd。
+
+**处理：** 共用配置提供全仓快编，Nextest 通过 useGlobalFast 直接复用。真实 Nextest 0.9.154 验证了同一版只快编一次、稳定失败停下和修好放回。

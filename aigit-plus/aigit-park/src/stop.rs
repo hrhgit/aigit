@@ -136,7 +136,7 @@ pub fn plan(
         tree = merged.tree;
         current = trees::commit(git, &facts.main, &tree, "aigit-park: 计算停下内容")?;
     }
-    let upgrade = upgrade::declared(git, client, origin, &facts.main, &checks)?;
+    let upgrade = upgrade::declared(git, client, machine, origin, &facts.main, &checks)?;
     let failure = crate::checks::failure_label(&checks);
     let mut message = format!("停下{failure}的落地\n\nAigit-Park: {id}\n");
     if let Some(upgrade) = &upgrade {
@@ -144,6 +144,13 @@ pub fn plan(
             "Aigit-Park-Upgrade: {}\n",
             serde_json::to_string(upgrade)?
         ));
+    }
+    let machines: std::collections::BTreeSet<_> = landings
+        .iter()
+        .map(|landing| landing.remote.as_deref().unwrap_or(machine))
+        .collect();
+    for owner in machines {
+        message.push_str(&format!("Aigit-Before-Advance: park {owner} {id}\n"));
     }
     for landing in &landings {
         message.push_str(&format!("Aigit-Parked: {}\n", landing.oid));

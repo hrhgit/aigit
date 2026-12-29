@@ -48,6 +48,8 @@ struct Repair {
     card: Option<String>,
     deadline: Option<i64>,
     resolved: bool,
+    #[serde(default)]
+    abandoned: bool,
     no_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     handoff: Option<handoff::Handoff>,
@@ -70,6 +72,7 @@ impl Repair {
             card: None,
             deadline: None,
             resolved: false,
+            abandoned: false,
             no_host: false,
             handoff: None,
         }
@@ -261,6 +264,9 @@ fn reconcile(
         if !handoff.active(repo, &main)? {
             return Ok(());
         }
+        if handoff.verifying {
+            return Ok(());
+        }
         if job.card.is_some() {
             handoff::update_card(repo, job, &key)?;
             return save(repo, jobs);
@@ -423,7 +429,8 @@ fn instructions(job: &Repair, id: &str) -> String {
 }
 
 fn expired(job: &Repair) -> bool {
-    job.deadline.is_some_and(|end| now() >= end)
+    !job.handoff.as_ref().is_some_and(|h| h.verifying)
+        && job.deadline.is_some_and(|end| now() >= end)
 }
 
 /// For the dispatch runner: verify latest main at launch, or verify the
@@ -438,6 +445,7 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
     let Some(main) = main.map(str::to_owned).or(repo.main_commit()?) else {
         return crate::err("no_main", "主干不存在");
     };
+    let mut probed = false;
     let state = if job.resolved {
         "fixed"
     } else if expired(job) {
@@ -447,10 +455,13 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
             "moved"
         } else if candidate.is_some() {
             "handed_off"
+        } else if handoff.verifying {
+            "verifying"
         } else {
             "broken"
         }
     } else {
+        probed = true;
         let mut probes = probe::Probes::new(repo, Config::load(repo)?)?;
         let verdict = probes.observe(job, &main)?;
         match (verdict, candidate) {
@@ -466,7 +477,9 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
             (probe::Verdict::Unknown, _) => "unverified",
         }
     };
-    let state = if job.resolved {
+    let state = if job.abandoned {
+        "abandoned"
+    } else if job.resolved {
         "fixed"
     } else if expired(job) {
         "expired"
@@ -480,12 +493,14 @@ pub fn check(repo: &Repo, id: &str, main: Option<&str>, candidate: Option<&str>)
     let model = config.as_ref().and_then(|c| c.get(1));
     let effort = config.as_ref().and_then(|c| c.get(2));
     let mut reply = json!({"ok":true,"state":state,"main":main,"deadline":deadline,"model":model,"effort":effort});
-    if matches!(state, "broken" | "handed_off")
+    if matches!(state, "broken" | "handed_off" | "verifying" | "fixed")
         && let Some(handoff) = &job.handoff
     {
         reply["handoff"] = json!(handoff);
     }
-    save(repo, &jobs)?;
+    if probed {
+        save(repo, &jobs)?;
+    }
     Ok(reply)
 }
 

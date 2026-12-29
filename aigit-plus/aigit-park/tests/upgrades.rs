@@ -127,6 +127,10 @@ fn both_directories_must_adapt_even_when_the_first_fix_already_compiles() {
     fs::remove_file(lab.data_dir().join(format!("park/{}.json", up.id))).unwrap();
     lab.reconcile();
     assert_eq!(lab.count("Aigit-Unpark"), 0);
+    assert_eq!(
+        lab.status()["parks"][0]["waiting_paths"],
+        json!(["second.txt"])
+    );
     assert_eq!(lab.status()["parks"][0]["waiting"], json!([up.second]));
     lab.write(&up.second, "second.txt", "call=new\n");
     lab.git(&up.second, &["commit", "-am", "adapt second caller"]);
@@ -183,4 +187,24 @@ fn an_old_caller_landing_during_restore_forces_a_new_judgment() {
     assert_eq!(lab.on_main("late.txt"), "call=old");
     assert_eq!(lab.count("Aigit-Unpark"), 0);
     assert!(lab.hold(&up.first) && lab.hold(&up.second));
+}
+
+#[test]
+fn replacement_can_finish_the_missing_adaptation() {
+    let up = Upgrade::stop("replacement");
+    up.adapt_first();
+    let lab = &up.lab;
+    lab.git(
+        &lab.repo,
+        &["worktree", "remove", up.second.to_str().unwrap()],
+    );
+    let replacement = lab.connect("replacement");
+    up.join(&replacement);
+    lab.write(&replacement, "second.txt", "call=new\n");
+    lab.aigit(&replacement, &["publish"]);
+    lab.reconcile();
+    lab.settle();
+    assert_eq!(lab.count("Aigit-Unpark"), 1, "{}", lab.status());
+    assert_eq!(lab.on_main("second.txt"), "call=new");
+    assert_eq!(lab.on_main("first.txt"), "call=new\nfirst");
 }

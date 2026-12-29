@@ -8,7 +8,7 @@ use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::platform::{TimedOutput, run_with_timeout};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,8 +46,46 @@ pub(crate) fn retain_registered(ctx: &RoundCtx<'_>, state: &mut State) {
     }
 }
 
+/// A receiving machine may have removed its hook since it last advertised it.
+/// Only requirements still active at the end of this incoming range matter.
+fn requirements(ctx: &RoundCtx<'_>, from: &str, to: &str) -> Result<BTreeSet<String>> {
+    use aigit_plugin_kit::git::trailers;
+    let log = ctx.repo.checked(&[
+        "log",
+        "--reverse",
+        "--topo-order",
+        "--format=%B",
+        "-z",
+        "--extended-regexp",
+        "--grep=^Aigit-Before-Advance(-Done)?: ",
+        &format!("{from}..{to}"),
+    ])?;
+    let mut active = BTreeSet::new();
+    for message in String::from_utf8_lossy(&log.stdout).split('\0') {
+        for entry in trailers(message, "Aigit-Before-Advance") {
+            let fields: Vec<_> = entry.split_whitespace().collect();
+            if let [plugin, machine, key] = fields.as_slice()
+                && *machine == ctx.main_info.machine
+            {
+                active.insert((plugin.to_string(), key.to_string()));
+            }
+        }
+        for entry in trailers(message, "Aigit-Before-Advance-Done") {
+            if let Some((plugin, key)) = entry.split_once(' ') {
+                active.remove(&(plugin.to_owned(), key.to_owned()));
+            }
+        }
+    }
+    Ok(active.into_iter().map(|(name, _)| name).collect())
+}
+
 pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &str) -> Result<bool> {
-    if ctx.cfg.before_advance.is_empty() {
+    let required = requirements(ctx, from, to)?;
+    let mut hooks = ctx.cfg.before_advance.clone();
+    for name in required {
+        hooks.insert(name, Policy::Required);
+    }
+    if hooks.is_empty() {
         return Ok(true);
     }
     let input = serde_json::to_vec(&json!({"version": 1, "from": from, "to": to}))?;
@@ -56,7 +94,15 @@ pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &st
         failures: BTreeMap::new(),
     });
     let mut ready = true;
-    for (name, policy) in &ctx.cfg.before_advance {
+    for (name, policy) in &hooks {
+        if !ctx.cfg.before_advance.contains_key(name) {
+            let failure = progress.failures.entry(name.clone()).or_default();
+            failure.blocked_since.get_or_insert(ctx.started_at);
+            failure.detail =
+                format!("本次同步需要本机的推进前操作，请恢复 aigit-{name} 的登记后再同步");
+            ready = false;
+            continue;
+        }
         match invoke(ctx.repo, name, &input) {
             Ok(()) => {
                 progress.failures.remove(name);

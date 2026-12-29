@@ -205,15 +205,7 @@ pub fn while_judging<T>(git: &Git, store: &Store, run: impl FnOnce() -> Result<T
 }
 
 pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
-    let closed = handoff::close(git, id);
-    crate::upgrade::clear(git, id, &journal.notified)?;
-    release_dirs(git, id, journal, catch_up)?;
-    closed
-}
-
-pub fn release_dirs(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
-    let incorporated = if catch_up
-        && let Some(repair) = &journal.repair
+    let adopted = if let Some(repair) = &journal.repair
         && let Some(main) = git.main_commit()?
         && git.is_ancestor(&repair.candidate, &main)?
     {
@@ -221,6 +213,18 @@ pub fn release_dirs(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> R
     } else {
         None
     };
+    let closed = handoff::close(git, id, adopted.is_none());
+    crate::upgrade::clear(git, id, &journal.notified)?;
+    release_dirs(id, journal, catch_up, adopted)?;
+    closed
+}
+
+pub fn release_dirs(
+    id: &str,
+    journal: &Journal,
+    catch_up: bool,
+    incorporated: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<()> {
     for dir in &journal.dirs {
         if !Path::new(dir).is_dir() {
             continue;

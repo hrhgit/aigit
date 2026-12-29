@@ -319,3 +319,123 @@ fn uninstalled_peer_no_longer_advertises_parking() {
     assert_eq!(alpha.main_commit(), bad);
     assert!(!beta.hold(&author));
 }
+
+fn remote_stop(name: &str, uninstall: bool) -> (Lab, Lab, std::path::PathBuf, String) {
+    let (alpha, beta) = pair(name);
+    beta.install();
+    let author = beta.connect("author");
+    let bad = beta.land(&author, &[("api.txt", BAD)]);
+    round(&beta);
+    round(&alpha);
+    if uninstall {
+        beta.park(&["uninstall"]);
+    }
+    alpha.fast();
+    alpha.install();
+    round(&alpha);
+    alpha.reconcile();
+    alpha.wait("remote stop", || alpha.count("Aigit-Park") == 1);
+    alpha.settle();
+    round(&alpha);
+    (alpha, beta, author, bad)
+}
+
+#[test]
+fn offline_uninstall_requires_the_receiver_to_restore_the_hook() {
+    let (_alpha, beta, author, bad) = remote_stop("stale-registration", true);
+    for _ in 0..3 {
+        assert_eq!(round(&beta)["advanced_main"], false);
+        assert_eq!(beta.main_commit(), bad);
+        assert_eq!(beta.read(&author, "api.txt"), BAD);
+    }
+    assert!(
+        beta.aigit(&beta.repo, &["multi", "status"])["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|alarm| alarm["kind"] == "before_advance")
+    );
+    beta.aigit(&beta.repo, &["park", "install"]);
+    beta.settle();
+    let outcome = round(&beta);
+    assert_eq!(outcome["advanced_main"], true, "{outcome}");
+    assert!(beta.hold(&author));
+    assert_eq!(beta.read(&author, "api.txt"), BAD);
+}
+
+#[test]
+fn offline_repair_of_a_parked_path_counts_even_if_the_author_cannot_reproduce() {
+    let (alpha, beta, author, _) = remote_stop("offline-repair", false);
+    beta.config("aigit-test.fastCmd", "true");
+    beta.repair(&author);
+    // Finish handling the offline version before reconnecting. A worker still
+    // processing that event can deliberately defer the incoming advance.
+    beta.settle();
+    let outcome = round(&beta);
+    assert_eq!(outcome["advanced_main"], true, "{outcome}");
+    beta.reconcile();
+    beta.settle();
+    assert_eq!(beta.count("Aigit-Unpark"), 1, "{}", beta.status());
+    assert_eq!(beta.on_main("api.txt"), FIXED.trim_end());
+    round(&beta);
+    round(&alpha);
+    assert_eq!(alpha.main_commit(), beta.main_commit());
+}
+
+#[test]
+fn author_can_supply_an_adaptation_assigned_on_the_runner() {
+    let (alpha, beta) = pair("upgrade-owner");
+    for lab in [&alpha, &beta] {
+        lab.link_bin(plugin("aigit-card"), "aigit-card");
+        lab.aigit(&lab.repo, &["card", "install"]);
+    }
+    let caller = alpha.connect("caller");
+    alpha.land(&caller, &[("late.txt", "call=old\n")]);
+    round(&alpha);
+    round(&beta);
+    beta.install();
+    let author = beta.connect("author");
+    let card = beta.aigit(
+        &author,
+        &["card", "new", "--goal", "upgrade", "--alters", "api"],
+    );
+    let bad = beta.land(&author, &[("api.txt", FIXED)]);
+    let card_id = card["card"]["id"].as_str().unwrap();
+    beta.aigit(&author, &["card", "done", card_id, "--result", "upgrade"]);
+    round(&beta);
+    round(&alpha);
+    let cards = alpha.aigit(&alpha.repo, &["card", "ls", "--all"]);
+    assert!(
+        cards["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == card_id && c["landed"] == json!([bad])),
+        "{cards}"
+    );
+    alpha.fast();
+    alpha.install();
+    round(&alpha);
+    alpha.reconcile();
+    alpha.wait("park upgrade", || alpha.count("Aigit-Park") == 1);
+    round(&alpha);
+    round(&beta);
+    let state = beta.status();
+    assert_eq!(
+        state["parks"][0]["upgrade"]["targets"][caller.to_str().unwrap()],
+        json!(["late.txt"]),
+        "{state}"
+    );
+    assert_eq!(beta.count("Aigit-Unpark"), 0);
+    beta.write(&author, "late.txt", "call=new\n");
+    beta.aigit(&author, &["publish"]);
+    beta.wait("author restores both changes", || {
+        beta.count("Aigit-Unpark") == 1
+    });
+    round(&beta);
+    round(&alpha);
+    assert_eq!(alpha.main_commit(), beta.main_commit());
+    assert_eq!(alpha.on_main("late.txt"), "call=new");
+    assert_eq!(alpha.on_main("api.txt"), FIXED.trim_end());
+    assert!(!alpha.tells().contains(&format!("park join {}", &bad[..12])));
+}

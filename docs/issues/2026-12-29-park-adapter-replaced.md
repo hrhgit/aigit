@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-park
 seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local ea0b6683
 **影响：** 升级一直停在旧接口。
 
 **已知原因：** restore::prepare 按 upgrade.targets 中的原目录查分配的文件，只有同一路径的接手版本才能消掉等待项。
+
+**处理：** 按作者和接手版本的实际改动核对全部已分配文件，原目录只用于通知。替代目录可以补齐欠缺的文件，放回时跳过已经删除的通知目录。

@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Upgrade {
     pub card: String,
+    #[serde(default)]
+    pub machine: String,
     pub alters: Vec<String>,
     pub targets: BTreeMap<String, Paths>,
     pub unassigned: Paths,
@@ -29,10 +31,14 @@ struct Card {
 pub fn declared(
     git: &Git,
     client: &Client,
+    machine: &str,
     origin: &str,
     main: &str,
     checks: &[Check],
 ) -> Result<Option<Upgrade>> {
+    if checks.iter().all(|check| check.test.is_some()) {
+        return Ok(None);
+    }
     let mut answer = match client.json(&["card", "ls", "--all"]) {
         Ok(answer) => answer,
         Err(error) if error.code == "plugin_not_found" => return Ok(None),
@@ -47,12 +53,14 @@ pub fn declared(
     };
     let mut upgrade = Upgrade {
         card: card.id,
+        machine: machine.to_owned(),
         alters: card.alters,
         targets: BTreeMap::new(),
         unassigned: Paths::new(),
     };
     let paths: Paths = checks
         .iter()
+        .filter(|check| check.test.is_none())
         .filter_map(|check| check.path.clone())
         .collect();
     for path in paths {
@@ -83,6 +91,14 @@ pub fn notify(git: &Git, store: &Store, park: &Park, journal: &mut Journal) -> R
     let Some(upgrade) = &park.upgrade else {
         return Ok(());
     };
+    // A runner cannot ask a directory to join a repair owned by another center.
+    if journal.remote_origin
+        || (!upgrade.machine.is_empty()
+            && upgrade.machine
+                != Client::new(&git.common_dir).request(&serde_json::json!({"op":"main"}))?["machine"])
+    {
+        return Ok(());
+    }
     let key = format!("aigit-park:upgrade:{}", park.id);
     for (dir, paths) in &upgrade.targets {
         if journal.notified.contains(dir) {
@@ -134,6 +150,9 @@ pub fn notify(git: &Git, store: &Store, park: &Park, journal: &mut Journal) -> R
 pub fn clear(git: &Git, id: &str, notified: &BTreeSet<String>) -> Result<()> {
     let key = format!("aigit-park:upgrade:{id}");
     for dir in notified {
+        if !std::path::Path::new(dir).try_exists()? {
+            continue;
+        }
         let report = send_tell(
             &git.common_dir,
             &TellReq {

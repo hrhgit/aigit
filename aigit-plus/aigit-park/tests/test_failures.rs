@@ -286,3 +286,27 @@ fn already_failing_case_is_not_a_new_failure_of_the_candidate() {
     assert_eq!(lab.on_main("progress.txt"), "initial");
     assert!(!lab.hold(&other));
 }
+
+#[test]
+fn a_test_location_is_not_an_api_upgrade_target() {
+    let (lab, author) = setup("test-file", true);
+    lab.link_bin(crate::common::plugin("aigit-card"), "aigit-card");
+    lab.write_exec(
+        lab.root.join("suite"),
+        &SUITE.replace("<testcase ", "<testcase file=\"caller.txt\" "),
+    );
+    let maintainer = lab.connect("maintainer");
+    lab.land(&maintainer, &[("caller.txt", "call=old\n")]);
+    lab.aigit(
+        &author,
+        &["card", "new", "--goal", "upgrade", "--alters", "api"],
+    );
+    fail(&lab, &author);
+    assert!(lab.reconcile()["stopped"].is_string());
+    let state = lab.status();
+    assert!(state["parks"][0]["upgrade"].is_null(), "{state}");
+    lab.write(&author, "progress.txt", "fixed\n");
+    lab.aigit(&author, &["publish"]);
+    lab.reconcile();
+    assert_eq!(lab.on_main("progress.txt"), "fixed");
+}

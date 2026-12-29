@@ -1,9 +1,8 @@
 use crate::checks::{Facts, Judgment, Probes};
 use crate::history::Park;
 use crate::state::{Attempt, Journal, Problem, Repair, Store};
-use crate::{Advance, advance, handoff, trees, upgrade, work};
+use crate::{Advance, advance, handoff, resolution, trees, upgrade, work};
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Result, now};
 use serde_json::{Value, json};
 
@@ -37,15 +36,20 @@ pub fn reconcile(
     if journal.incoming {
         crate::multi::settle(probes, client, store, park, main, &mut journal)?;
     }
-    let dirs = handoff::open(git, park, &journal)?;
+    // A candidate can be replayed only while its exact parent is still main.
+    if let Some(repair) = &journal.repair
+        && git.commit(&format!("{}^1", repair.candidate))?.as_deref() != Some(main.as_str())
+    {
+        journal.repair = None;
+        store.save(&name, &journal)?;
+    }
+    let dirs = handoff::update(git, park, &journal, journal.repair.is_some())?;
     let before = journal.dirs.len();
     journal.dirs.extend(dirs);
     if journal.dirs.len() != before || now() - journal.renewed >= 60 {
         work::occupy(store, id, &mut journal)?;
     }
-    if let Some(repair) = &journal.repair
-        && git.commit(&format!("{}^1", repair.candidate))?.as_deref() == Some(main.as_str())
-    {
+    if journal.repair.is_some() {
         return land(probes, client, store, id, &journal);
     }
     let tests = facts.tests_caused_by(&park.commit);
@@ -56,37 +60,46 @@ pub fn reconcile(
     if journal.remote_origin {
         return Ok(Restore::Wait);
     }
-    let mut versions = work::versions(client)?;
-    versions
-        .retain(|(dir, _)| journal.author.as_ref() == Some(dir) || journal.joined.contains(dir));
-    versions.sort_by_key(|(dir, _)| (journal.author.as_ref() != Some(dir), dir.clone()));
+    let mut versions = resolution::participants(client, &journal)?;
     if versions.is_empty() && main == &park.commit {
         return Ok(Restore::Wait);
     }
-    let commits = versions
-        .iter()
-        .map(|(dir, version)| (dir.clone(), version.commit.clone()))
-        .collect();
+    let commits = resolution::commits(&versions);
     if let Some(last) = &journal.attempt
         && last.main == *main
         && last.versions == commits
     {
         return Ok(Restore::Wait);
     }
-    let previous_waiting = journal.waiting.clone();
-    let author_updated = versions.iter().any(|(dir, version)| {
-        journal.author.as_ref() == Some(dir)
-            && journal.author_version.as_ref() != Some(&version.commit)
-    });
-    let result = match prepare(git, park, &mut journal, &mut versions)? {
+    let previous_waiting = journal.waiting_paths.clone();
+    let author_updated = match versions
+        .iter()
+        .find(|(dir, _)| journal.author.as_ref() == Some(dir))
+    {
+        Some((_, version)) if journal.author_version.as_ref() != Some(&version.commit) => {
+            git.is_ancestor(&park.parked[0], &version.base)?
+                && !journal
+                    .paths
+                    .is_disjoint(&trees::paths(git, &version.base, &version.commit)?)
+        }
+        _ => false,
+    };
+    let result = match resolution::prepare(git, park, &mut journal, &mut versions)? {
         Some(problem) => Err(problem),
         None if !journal.waiting.is_empty() => {
-            if journal.attempt.take().is_some() || previous_waiting != journal.waiting {
+            if journal.attempt.take().is_some() || previous_waiting != journal.waiting_paths {
                 store.save(&name, &journal)?;
+                handoff::open(git, park, &journal)?;
             }
             return Ok(Restore::Wait);
         }
-        None => candidate(probes, main, park, &versions, author_updated)?,
+        None => {
+            handoff::update(git, park, &journal, true)?;
+            match resolution::tree(git, park, main, &versions, journal.resolution.as_ref())? {
+                Ok(tree) => candidate(probes, main, park, &tree, author_updated)?,
+                Err(problem) => Err(problem),
+            }
+        }
     };
     match result {
         Ok(candidate) => {
@@ -129,66 +142,20 @@ fn land(
     Ok(Restore::Advance(outcome))
 }
 
-fn prepare(
-    git: &Git,
-    park: &Park,
-    journal: &mut Journal,
-    versions: &mut [(String, work::Version)],
-) -> Result<Option<Problem>> {
-    let mut waiting = park.adapters();
-    for (dir, version) in versions.iter_mut() {
-        if !journal.joined.contains(dir) {
-            continue;
-        }
-        // Compare and merge against the same base. Joining alone only brings
-        // back the parked files and must not count as adapting a caller.
-        version.base = match trees::joined_base(git, park, &version.base)? {
-            Ok(base) => base,
-            Err(problem) => return Ok(Some(problem)),
-        };
-        if let Some(paths) = park
-            .upgrade
-            .as_ref()
-            .and_then(|upgrade| upgrade.targets.get(dir))
-            && paths.is_subset(&trees::paths(git, &version.base, &version.commit)?)
-        {
-            waiting.remove(dir);
-        }
-    }
-    journal.waiting = waiting;
-    Ok(None)
-}
-
 fn candidate(
     probes: &Probes<'_>,
     main: &str,
     park: &Park,
-    versions: &[(String, work::Version)],
+    tree: &str,
     author_updated: bool,
 ) -> Result<std::result::Result<String, Problem>> {
     let git = probes.git;
-    let restored = trees::restored(git, park, main)?;
-    if !restored.conflicts.is_empty() {
-        return Ok(Err(Problem::conflict(
-            "停下的内容和现在的主干有冲突",
-            &restored.conflicts,
-        )));
-    }
-    let mut tree = restored.tree;
-    for (dir, version) in versions {
-        let restored = trees::commit(git, main, &tree, "aigit-park: 计算放回内容")?;
-        let merged = trees::transfer(git, &version.base, &restored, &version.commit, false)?;
-        if !merged.conflicts.is_empty() {
-            return Ok(Err(Problem::conflict(
-                &format!("目录 {dir} 的修复和放回内容有冲突"),
-                &merged.conflicts,
-            )));
-        }
-        tree = merged.tree;
-    }
     let make_candidate = |note: &str| {
-        let message = format!("放回已修好的落地{note}\n\nAigit-Unpark: {}\n", park.id);
-        trees::commit(git, main, &tree, &message)
+        let message = format!(
+            "放回已修好的落地{note}\n\nAigit-Unpark: {0}\nAigit-Before-Advance-Done: park {0}\n",
+            park.id
+        );
+        trees::commit(git, main, tree, &message)
     };
     let judge = |commit: &str| probes.evaluate(commit, &park.parent, main, &park.checks);
     let mut candidate = make_candidate("")?;

@@ -47,16 +47,17 @@ Cargo JSON 输出里出现 `compiler-artifact` 代表对应 `target` 已编出�
 **Nextest 和 Windows 编译检查。** 本仓库把两项检查都配成具名块。默认的 `part` 轮次和 `aigit test run --all` 都覆盖这两块。设置来自 `.aigit/config`。在没有仓库共用设置的 Rust 仓库里，可以这样配置。
 
 ```sh
-git config aigit-test.block.nextest.fastCmd 'cargo check --workspace --all-targets --keep-going --message-format=json'
+git config aigit-test.fastCmd 'cargo check --workspace --all-targets --keep-going --message-format=json'
+git config aigit-test.block.nextest.useGlobalFast true
 git config aigit-test.block.nextest.cmd 'cargo-nextest nextest run --workspace --profile ci --no-tests=pass'
 git config aigit-test.block.nextest.report 'target/nextest/ci/junit.xml'
 git config aigit-test.block.nextest.rerun "cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'"
-git config aigit-test.block.windows.cmd 'cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --keep-going --message-format=json'
+git config aigit-test.block.windows.cmd 'target=x86_64-pc-windows-gnu; libs=$(rustc --print target-libdir --target "$target") || exit 127; set -- "$libs"/libstd-*.rlib; test -f "$1" || exit 127; exec cargo check --workspace --all-targets --target "$target" --keep-going --message-format=json'
 ```
 
 把本仓库的 `.config/nextest.toml` 放在 Rust 工作区根目录。它要求 Nextest 0.9.154 或更新的版本，收集所有失败，并在 Cargo 默认构建目录下写出 `target/nextest/ci/junit.xml`。直接调用 `cargo-nextest nextest run`，缺少可执行文件时 shell 返回 `127`，于是 aigit-test 记为“没跑起来”。`--no-tests=pass` 允许在较早提交上重跑一个尚不存在的用例。
 
-要补查某版主干的快速编译，用 `aigit test fast --commit <完整提交号> --block block:nextest`。Windows 块凭 Cargo JSON 判断编译条目，运行机需要 `x86_64-pc-windows-gnu` 目标和对应的 C 编译工具。使用 rustup 的机器可以用 `rustup target add x86_64-pc-windows-gnu` 安装目标。
+要补查某版主干的快速编译，用 `aigit test fast --commit <完整提交号> --block block:nextest`。Nextest 的测试前检查与停放判定复用同一次全仓快编。Windows 块先核对目标标准库，缺失时记为 `not_run`。目标库齐全时凭 Cargo JSON 判断编译条目，运行机需要 `x86_64-pc-windows-gnu` 目标和对应的 C 编译工具。使用 rustup 的机器可以用 `rustup target add x86_64-pc-windows-gnu` 安装目标。
 
 后台进程找不到 `cargo` 或 `cargo-nextest` 时，通过本机 Git 设置 `aigit-test.env` 补上工具所在的目录。例如 `git config --local --add aigit-test.env "PATH=$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"`。
 
@@ -92,4 +93,4 @@ git config aigit-test.block.windows.cmd 'cargo check --workspace --all-targets -
 
 启动前的 `aigit test repair-check <修复编号> --json` 在独立目录核对最新主干。落地检查绑定到队列的候选提交，要求原失败在候选基线上仍在且修复候选通过复验。
 
-停放插件交接修复后，原卡和原待办沿用同一来源。此时 `repair-check` 在 `handoff.text` 给出修复交回方式。停下让主干恢复编译，交接会继续等到修好放回或明确放弃。[停着时怎么做](park.md#停着时怎么做)
+停放插件交接修复后，原卡和原待办沿用同一来源。此时 `repair-check` 在 `handoff.text` 给出修复交回方式。修复版本正在复验时返回 `verifying`，派工等原卡的结果。放回提交已被主干采用时返回 `fixed`，原卡完成。放弃时返回 `abandoned`，派工把原卡记为 `dropped`。[停着时怎么做](park.md#停着时怎么做)
