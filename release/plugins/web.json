@@ -3,6 +3,7 @@
   "id": "web",
   "entrypoints": ["aigit-web"],
   "interfaces": {"kernel_request": 2},
-  "requires": ["card"],
+  "requires": {"card": "^0.4.0"},
+  "daemon": true,
   "capabilities": {"commands": ["web"], "points": ["status"]}
 }

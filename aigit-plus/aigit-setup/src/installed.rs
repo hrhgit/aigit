@@ -74,6 +74,7 @@ struct InstalledManifest {
 
 #[derive(Debug, Default, Deserialize)]
 struct InstalledBuild {
+    cargo_version: Option<String>,
     commit: Option<String>,
 }
 
@@ -111,14 +112,14 @@ pub fn installed_plugins() -> Result<Vec<InstalledPlugin>> {
 }
 
 pub fn installed_plugin(id: &str) -> Result<Option<InstalledPlugin>> {
-    installed_plugin_at(id, None)
+    installed_plugin_at(id, install_root(None).as_deref())
 }
 
 pub(crate) fn installed_plugin_at(
     id: &str,
-    base: Option<&Path>,
+    root: Option<&Path>,
 ) -> Result<Option<InstalledPlugin>> {
-    let Some(root) = install_root(base) else {
+    let Some(root) = root else {
         return Ok(None);
     };
     if !valid_plugin_id(id) {
@@ -126,7 +127,7 @@ pub(crate) fn installed_plugin_at(
     }
     let dir = root.join("plugins").join(id);
     match fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.is_dir() => read_installed(id, &dir),
+        Ok(metadata) if metadata.is_dir() => read_installed(root, id, &dir),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -134,10 +135,11 @@ pub(crate) fn installed_plugin_at(
 }
 
 pub(crate) fn installed_plugins_at(base: Option<&Path>) -> Result<Vec<InstalledPlugin>> {
-    let Some(root) = install_root(base).map(|root| root.join("plugins")) else {
+    let Some(root) = install_root(base) else {
         return Ok(Vec::new());
     };
-    let entries = match fs::read_dir(&root) {
+    let plugins_dir = root.join("plugins");
+    let entries = match fs::read_dir(&plugins_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
@@ -149,7 +151,7 @@ pub(crate) fn installed_plugins_at(base: Option<&Path>) -> Result<Vec<InstalledP
         if !valid_plugin_id(&id) || !entry.file_type()?.is_dir() {
             continue;
         }
-        if let Some(plugin) = read_installed(&id, &entry.path())? {
+        if let Some(plugin) = read_installed(&root, &id, &entry.path())? {
             found.push(plugin);
         }
     }
@@ -157,7 +159,7 @@ pub(crate) fn installed_plugins_at(base: Option<&Path>) -> Result<Vec<InstalledP
     Ok(found)
 }
 
-fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
+fn read_installed(root: &Path, id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
     let current = dir.join("current.json");
     if !current.is_file() {
         return Ok(None);
@@ -170,7 +172,7 @@ fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
         );
     }
     let Some(version) = state.history.last() else {
-        return err("state", format!("{} 没有当前版本", current.display()));
+        return Ok(None);
     };
     let version_path = Path::new(version);
     if !version_path
@@ -188,10 +190,13 @@ fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
     }
     let manifest_path = path.join("plugin.json");
     let manifest: InstalledManifest = read_json(&manifest_path, "manifest")?;
-    if manifest.schema != 1 || manifest.id != id || manifest.version != *version {
+    if manifest.schema != 2 || manifest.id != id || manifest.version != *version {
         return err(
             "manifest",
-            format!("清单 {} 的 schema 或插件名无效", manifest_path.display()),
+            format!(
+                "清单 {} 的 schema 或插件名无效（需要 schema 2）",
+                manifest_path.display()
+            ),
         );
     }
     let expected_name = format!("aigit-{id}");
@@ -217,11 +222,9 @@ fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
             format!("独立插件入口不存在：{}", version_executable.display()),
         );
     }
-    let stable = dir.join(format!(
-        "current/bin/aigit-{}{}",
-        id,
-        std::env::consts::EXE_SUFFIX
-    ));
+    let stable = root
+        .join("bin")
+        .join(format!("aigit-{id}{}", std::env::consts::EXE_SUFFIX));
     let executable = if stable.is_file() {
         stable
     } else {
@@ -230,7 +233,7 @@ fn read_installed(id: &str, dir: &Path) -> Result<Option<InstalledPlugin>> {
     Ok(Some(InstalledPlugin {
         id: id.to_string(),
         release: PackageVersion {
-            version: manifest.version,
+            version: manifest.build.cargo_version.unwrap_or(manifest.version),
             commit: manifest.build.commit,
         },
         path,

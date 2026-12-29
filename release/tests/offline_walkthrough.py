@@ -28,13 +28,16 @@ HOSTS_SRC = REPO_ROOT / "aigit-plus" / "aigit-agent" / "hosts"
 SKILLS_SRC = REPO_ROOT / "skills"
 DEFAULT_ADAPTER = REPO_ROOT / "aigit-plus" / "aigit-agent" / "examples" / "demo-host" / "aigit-agent-demo"
 
-OLD_VER = "0.2.9"
-CUR_VER = "0.3.0"
+sys.path.insert(0, str(REPO_ROOT / "release"))
+from bundle_manifest import build_bundle, tree_sha256
+
+OLD_VER = "0.4.0-dev.1+11111111"
+CUR_VER = "0.4.0-dev.2+22222222"
 BASE_BINS = (
     "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile", "aigit-card",
-    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
+    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test", "aigit-who", "aigit-settings",
 )
-EXTRA_CUR_BINS = ("aigit-settings", "aigit-web", "aigit-who", "aigit-review")
+EXTRA_CUR_BINS = ("aigit-web", "aigit-review")
 ALL_CUR_BINS = BASE_BINS + EXTRA_CUR_BINS
 
 SYS_TOOLS = (
@@ -45,8 +48,8 @@ SYS_TOOLS = (
 )
 FORBIDDEN_IN_SYSBIN = ("aigit", "claude", "codex", "agy", "dsh", "curl", "wget")
 PROOF_BOUNDARIES = [
-    "旧包 0.2.9 与当前包 0.3.0 使用对应的离线编译程序打包，验证升级时新增程序、退回清理与提示。",
-    "本次程序退回严格证明：install.sh 的 SemVer 发现、SHA256 校验、版本目录隔离、current 原子切换、.history 退回、换下程序移除及退回后对既有中心的操作。",
+    "两个版本 使用同一批离线编译程序打包，验证升级时新增程序、退回清理与提示。",
+    "本次程序退回严格证明：install.sh 的 SemVer 发现、SHA256 校验、版本目录隔离、稳定入口切换、tx.json 退回、换下程序移除及退回后对既有中心的操作。",
     "本次不证明：跨编译期旧版二进制行为差异、网络下载与跨平台打包（Windows install.ps1 / zigbuild glibc 约束）。",
 ]
 
@@ -238,17 +241,13 @@ def build_local_archive(bin_dir: Path, out_dir: Path, ver: str, target: str, bin
     stage = Path(tempfile.mkdtemp(prefix=f"stage-{ver}-", dir=str(out_dir.parent)))
     try:
         pkg_dir = stage / pkg_root
-        (pkg_dir / "bin").mkdir(parents=True)
+        raw = stage / "raw"
+        raw.mkdir()
         for name in bins:
-            dst = pkg_dir / "bin" / name
-            shutil.copy2(bin_dir / name, dst)
-            dst.chmod(0o755)
-        shutil.copytree(HOSTS_SRC, pkg_dir / "hosts")
-        if SKILLS_SRC.is_dir():
-            shutil.copytree(SKILLS_SRC, pkg_dir / "skills")
-        lines = [f"aigit {ver}", f"target: {target}", "mode: simulated-local-offline", "", f"binaries ({len(bins)}):"]
-        lines.extend(f"  - {b}" for b in bins)
-        (pkg_dir / "RELEASE.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            shutil.copy2(bin_dir / name, raw / name)
+        info = json.loads(subprocess.check_output([bin_dir / "aigit", "--version", "--json"]))
+        build_bundle(REPO_ROOT, raw, pkg_dir, ver, target, "macos" if sys.platform == "darwin" else "linux",
+                     "", info["commit"], str(int(info["dirty"])), info["version"])
         with tarfile.open(archive, "w:gz", compresslevel=1) as tf:
             tf.add(pkg_dir, arcname=pkg_root)
     finally:
@@ -285,6 +284,12 @@ def init_sample_repo(repo: Path, env: dict[str, str], files: dict[str, str]) -> 
     run(["git", "commit", "-qm", "initial commit"], repo, env)
 
 
+def active(prefix: Path, name: str = "core") -> Path:
+    directory = prefix / "core" if name == "core" else prefix / "plugins" / name
+    version = json.loads((directory / "current.json").read_text())["history"][-1]
+    return directory / version
+
+
 def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: Path, sysbin: Path, bin_dir: Path, target: str, base_env: dict[str, str]) -> tuple[dict[str, str], Path]:
     build_local_archive(bin_dir, releases / OLD_VER, OLD_VER, target, BASE_BINS)
     cur_archive = build_local_archive(bin_dir, releases / CUR_VER, CUR_VER, target, ALL_CUR_BINS)
@@ -302,41 +307,40 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     check(r_rb0.returncode != 0, f"未安装前 --rollback 必须失败：{r_rb0.stdout}{r_rb0.stderr}")
     check(not prefix.exists(), f"失败对照不应创建安装目录：{prefix}")
 
-    # 预演只读 -> 首次安装旧版 0.2.9（--no-modify-path） -> 默认按 SemVer 自动升级到 0.3.0
+    # 预演只读 -> 首次安装第一版（--no-modify-path） -> 默认按 SemVer 自动升级到第二版
     r_dry = run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--dry-run"], root, base_env)
     check("[dry-run]" in r_dry.stdout and not prefix.exists(), f"--dry-run 不应写入磁盘：{r_dry.stdout}")
     missing_find_env = environment_without_tool(base_env, sysbin, root, "find")
     r_no_find = run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--no-modify-path"],
                     root, missing_find_env)
     skills_dir = home / ".agents" / "skills" / "aigit"
-    check("可能缺少 find" in r_no_find.stdout and not skills_dir.exists(),
-          f"缺少 find 时应明确跳过技能且不能写空摘要：{r_no_find.stdout} {r_no_find.stderr}")
+    check((skills_dir / "SKILL.md").is_file(), f"技能同步应独立于 find：{r_no_find.stdout}")
     run(["sh", str(INSTALL_SH), "--version", OLD_VER, "--install-dir", str(prefix), "--no-modify-path"], root, base_env)
-    check(os.readlink(prefix / "current") == OLD_VER, "首次安装 current 应指向 0.2.9")
-    check(all(not (prefix / "current" / "bin" / binary).exists() for binary in EXTRA_CUR_BINS),
-          "0.2.9 包不应含新版新增程序")
+    check(active(prefix).name == OLD_VER, "首次安装 核心应切到第一版")
+    check(all(not (prefix / "bin" / binary).exists() for binary in EXTRA_CUR_BINS),
+          "第一版包不应含新版新增程序")
     check(not (home / ".bashrc").exists() and not (home / ".profile").exists(), "--no-modify-path 不应改写启动文件")
     for h in ("agy", "claude", "codex", "dsh"):
-        check((prefix / "current" / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
-    check((prefix / "current" / "skills" / "aigit" / "SKILL.md").is_file(), "安装包缺少 skills/aigit/SKILL.md")
+        check((active(prefix, "agent") / "hosts" / h).is_dir(), f"安装包缺少 hosts/{h}")
+    check((active(prefix) / "skills" / "aigit" / "SKILL.md").is_file(), "安装包缺少 skills/aigit/SKILL.md")
     check((home / ".agents" / "skills" / "aigit" / "SKILL.md").is_file(), "install.sh 未安装全局技能到 ~/.agents/skills/aigit/SKILL.md")
     skill_marker = home / ".agents" / "skills" / "aigit" / ".aigit-managed"
-    expected_manifest = f"{sha256_file(SKILLS_SRC / 'aigit' / 'SKILL.md')}  SKILL.md\n"
+    expected_manifest = tree_sha256(SKILLS_SRC / "aigit") + "\n"
     check(skill_marker.read_text(encoding="utf-8") == expected_manifest,
           f"技能受管摘要必须包含真实 SHA256，不能是空值：{skill_marker.read_text(encoding='utf-8')!r}")
-    check_codex_package(prefix / "current")
+    check_codex_package(active(prefix, "agent"))
 
     run(["sh", str(INSTALL_SH), "--install-dir", str(prefix)], root, base_env)
-    check(os.readlink(prefix / "current") == CUR_VER, "无参重跑应按 SemVer 升级到 0.3.0")
-    check(all((prefix / "current" / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS),
-          "升级到 0.3.0 后应出现新版新增程序")
-    check_codex_package(prefix / "current")
-    bin_marker = str(prefix / "current" / "bin")
+    check(active(prefix).name == CUR_VER, "无参重跑应按 SemVer 升级到第二版")
+    check(all((prefix / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS),
+          "升级到第二版后应出现新版新增程序")
+    check_codex_package(active(prefix, "agent"))
+    bin_marker = str(prefix / "bin")
     for rc in (home / ".bashrc", home / ".profile"):
         lines = [ln for ln in rc.read_text(encoding="utf-8").splitlines() if bin_marker in ln]
         check(len(lines) == 1, f"{rc.name} 应只写 1 行 PATH，实际 {len(lines)} 行")
 
-    installed_env = dict(base_env, PATH=f"{prefix / 'current' / 'bin'}{os.pathsep}{sysbin}")
+    installed_env = dict(base_env, PATH=f"{prefix / 'bin'}{os.pathsep}{sysbin}")
     _, ver_json = run_json(["aigit", "--version", "--json"], root, installed_env)
     check(ver_json.get("ok") is True and ver_json.get("name") == "aigit", f"已装 aigit --version 异常：{ver_json}")
     _, platform_ver = run_json(["aigit", "platform", "--version", "--json"], root, installed_env)
@@ -598,8 +602,8 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
     # The shared Codex fixture expects <home>/bin/codex and records calls under <home>.
     home = Path(base_env["HOME"])
     fakehost, mp_log = home / "bin", root / "claude-marketplace.log"
-    write_offline_mock_hosts(fakehost, prefix / "current" / "hosts", mp_log)
-    host_env = dict(base_env, PATH=f"{prefix / 'current' / 'bin'}{os.pathsep}{fakehost}{os.pathsep}{sysbin}")
+    write_offline_mock_hosts(fakehost, active(prefix, "agent") / "hosts", mp_log)
+    host_env = dict(base_env, PATH=f"{prefix / 'bin'}{os.pathsep}{fakehost}{os.pathsep}{sysbin}")
     repo, wt_pure, wt_edited = root / "repo-hosts", root / "wt-pure", root / "wt-edited"
     init_sample_repo(repo, host_env, {"README.md": "hosts\n"})
 
@@ -613,12 +617,12 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
     used_mp = Path(mp_log.read_text(encoding="utf-8").strip())
     want_mp = Path(host_env["CLAUDE_CONFIG_DIR"]) / "aigit-marketplace"
     check(used_mp == want_mp, f"Claude 市场路径不符，实际 {used_mp}，期望 {want_mp}")
-    template = prefix / "current" / "hosts" / "claude"
+    template = active(prefix, "agent") / "hosts" / "claude"
     for name in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"):
         check((used_mp / name).read_bytes() == (template / name).read_bytes(), f"市场清单与安装包不符 {name}")
     expected = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))
     installed = json.loads((used_mp / "hooks/hooks.json").read_text(encoding="utf-8"))
-    adapter = prefix / "current" / "bin" / "aigit-agent-claude"
+    adapter = prefix / "bin" / "aigit-agent-claude"
     check(len(expected["hooks"]) == 10, "Claude 应有十个原生事件")
     for event in expected["hooks"]:
         hook = installed["hooks"][event][0]["hooks"][0]
@@ -664,7 +668,7 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
         check((wt_edited / ".claude" / "settings.json").read_text(encoding="utf-8") == mixed, "prune 不得改动或删掉手编配置")
 
     codex_log = home / "codex.log"
-    check_codex_setup(repo, prefix / "current", host_env, codex_log)
+    check_codex_setup(repo, active(prefix, "agent"), host_env, codex_log)
     calls = codex_log.read_bytes()
 
     # 卸载：保留手编配置里的用户键和用户文件，清理从零创建的纯生成物
@@ -679,42 +683,39 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
 
 
 def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archive: Path, repo_a: Path, demo_bin: Path, env: dict[str, str]) -> None:
-    bin_marker = str(prefix / "current" / "bin")
+    bin_marker = str(prefix / "bin")
     # 1. 同版本幂等重装 & --from + --force 覆盖重装
     r_same = run(["sh", str(INSTALL_SH)], root, env)
-    check("已是当前版本" in r_same.stdout and os.readlink(prefix / "current") == CUR_VER, f"同版本重装应幂等：{r_same.stdout}")
+    check(active(prefix).name == CUR_VER, f"同版本重装应幂等：{r_same.stdout}")
     r_force = run(["sh", str(INSTALL_SH), "--from", str(cur_archive), "--force"], root, env)
-    check(os.readlink(prefix / "current") == CUR_VER and all((prefix / "current" / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS), f"--from --force 重装失败：{r_force.stdout}")
+    check(active(prefix).name == CUR_VER and all((prefix / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS), f"--from --force 重装失败：{r_force.stdout}")
 
-    # 2. --rollback 预演与实跑（从 0.3.0 退回 0.2.9，换下新版新增程序，不删 0.3.0 目录）
+    # 2. --rollback 预演与实跑（从第二版退回第一版，换下新版新增程序，不删第二版目录）
     r_rb_dry = run(["sh", str(INSTALL_SH), "--rollback", "--dry-run"], root, env)
-    check("[dry-run]" in r_rb_dry.stdout and os.readlink(prefix / "current") == CUR_VER, f"--rollback --dry-run 不应切换：{r_rb_dry.stdout}")
+    check("[预演]" in r_rb_dry.stdout and active(prefix).name == CUR_VER, f"--rollback --dry-run 不应切换：{r_rb_dry.stdout}")
     r_rb = run(["sh", str(INSTALL_SH), "--rollback"], root, env)
-    check(os.readlink(prefix / "current") == OLD_VER, f"退回后 current 应指向 {OLD_VER}：{r_rb.stdout}")
-    check((prefix / "current" / "RELEASE.txt").read_text(encoding="utf-8").splitlines()[0] == f"aigit {OLD_VER}", "退回后 RELEASE.txt 不符")
-    check(all(not (prefix / "current" / "bin" / binary).exists() for binary in EXTRA_CUR_BINS),
-          "退回 0.2.9 后 current/bin 不应残留新版新增程序")
-    check(all(binary in r_rb.stdout for binary in EXTRA_CUR_BINS) and "未留在 current/bin" in r_rb.stdout,
-          f"退回应报告已换下新增程序：{r_rb.stdout}")
-    check((prefix / CUR_VER / "bin" / "aigit").is_file(), "退回不应删除 0.3.0 版本目录")
+    check(active(prefix).name == OLD_VER, f"退回后 核心应切到 {OLD_VER}：{r_rb.stdout}")
+    check((prefix / "bin/aigit").samefile(active(prefix) / "bin/aigit"), "退回后核心入口不符")
+    check(all(not (prefix / "bin" / binary).exists() for binary in EXTRA_CUR_BINS), "退回后仍残留新版入口")
+    check(not (prefix / "tx.json").exists(), "已回退的事务记录仍在")
+    check((prefix / "core" / CUR_VER / "bin/aigit").is_file(), "退回应保留新版本目录")
 
     # 3. 退回后程序仍能正常检查并操作既有中心与 demo 登记
     _, chk_old = run_json(["aigit", "-C", str(repo_a), "setup", "--project", "--check", "--json"], repo_a, env)
-    check(chk_old.get("ok") is True, f"退回 0.2.9 后既有仓库 setup --check 失败：{chk_old}")
+    check(chk_old.get("ok") is True, f"退回第一版后既有仓库 setup --check 失败：{chk_old}")
     _, st_old = run_json(["aigit", "-C", str(repo_a), "status", "--no-plugins", "--json"], repo_a, env)
-    check(st_old.get("ok") is True, f"退回 0.2.9 后 aigit status 失败：{st_old}")
+    check(st_old.get("ok") is True, f"退回第一版后 aigit status 失败：{st_old}")
 
-    # 4. 失败对照：没有更早版本时再次 --rollback 报错；随后 --version 0.3.0 直接切回
+    # 4. 失败对照：没有更早版本时再次 --rollback 报错；随后 --version第二版直接切回
     r_rb2 = run(["sh", str(INSTALL_SH), "--rollback"], root, env, ok=False)
-    check(r_rb2.returncode != 0 and os.readlink(prefix / "current") == OLD_VER, f"无更早版本时 --rollback 应失败：{r_rb2.stderr}")
+    check(r_rb2.returncode != 0 and active(prefix).name == OLD_VER, f"无更早版本时 --rollback 应失败：{r_rb2.stderr}")
     r_back = run(["sh", str(INSTALL_SH), "--version", CUR_VER], root, env)
-    check("已切换到已安装版本" in r_back.stdout and os.readlink(prefix / "current") == CUR_VER, f"切回 0.3.0 失败：{r_back.stdout}")
-    check(all((prefix / "current" / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS),
-          "切回 0.3.0 后新版新增程序应恢复")
+    check(active(prefix).name == CUR_VER, f"切回第二版失败：{r_back.stdout}")
+    check(all((prefix / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS),
+          "切回第二版后新版新增程序应恢复")
 
-    # 5. --keep 1 清理多余旧版、PATH 启动文件无重复行、全套卸载保留 demo 登记与中心
-    r_keep = run(["sh", str(INSTALL_SH), "--version", CUR_VER, "--force", "--keep", "1"], root, env)
-    check(not (prefix / OLD_VER).exists() and os.readlink(prefix / "current") == CUR_VER, f"--keep 1 未清理旧版目录：{r_keep.stdout}")
+    # 5. 旧版仍可供回退，启动文件无重复行，卸载保留 demo 登记与中心。
+    check((prefix / "core" / OLD_VER).is_dir(), "切回新版后应保留旧版")
     for rc in (home / ".bashrc", home / ".profile"):
         lines = [ln for ln in rc.read_text(encoding="utf-8").splitlines() if bin_marker in ln]
         check(len(lines) == 1, f"重装与退回后 {rc.name} PATH 行重复：{lines}")

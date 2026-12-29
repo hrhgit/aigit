@@ -53,6 +53,9 @@ fn main() {
         "cargo:rustc-env=AIGIT_BUILD_DIRTY={}",
         if dirty { "1" } else { "0" }
     );
+    if let Ok(target) = std::env::var("TARGET") {
+        println!("cargo:rustc-env=AIGIT_BUILD_TARGET={target}");
+    }
 }
 
 fn git_cmd(dir: &Path) -> Command {

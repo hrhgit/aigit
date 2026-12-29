@@ -167,6 +167,26 @@ pub(crate) fn printed_path(path: &Path) -> Option<String> {
     Some(text.replace('\\', "/"))
 }
 
+/// Mark a file executable on platforms with executable permission bits.
+pub fn make_executable(path: &Path) -> io::Result<()> {
+    imp::make_executable(path)
+}
+
+/// Atomically publish a stable entrypoint pointing at `target`.
+/// Uses a temporary symlink + rename on Unix, and staged file copy on Windows.
+pub fn install_entrypoint(target: &Path, link: &Path) -> io::Result<()> {
+    imp::install_entrypoint(target, link)
+}
+
+/// Remove a published stable entrypoint (file or symlink), ignoring NotFound.
+pub fn remove_entrypoint(link: &Path) -> io::Result<()> {
+    match std::fs::remove_file(link) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Write a POSIX shell script (`#!/bin/sh`) and mark it executable where the
 /// system distinguishes executable files.
 pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
@@ -248,6 +268,20 @@ mod imp {
         let mode = std::fs::metadata(path)?.permissions().mode();
         let exec = (mode & 0o444) >> 2;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | exec))
+    }
+    pub fn install_entrypoint(target: &Path, link: &Path) -> std::io::Result<()> {
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("entry");
+        let tmp = link.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(target, &tmp)?;
+        if let Err(e) = std::fs::rename(&tmp, link) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
     unsafe extern "C" {
         fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
@@ -488,6 +522,21 @@ mod imp {
         false
     }
     pub fn make_executable(_path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+    pub fn install_entrypoint(target: &Path, link: &Path) -> std::io::Result<()> {
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("entry");
+        let tmp = link.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(target, &tmp)?;
+        // Replace in one operation. If Windows refuses the rename, keep the old program.
+        if let Err(e) = std::fs::rename(&tmp, link) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
     pub fn hostname() -> Option<String> {

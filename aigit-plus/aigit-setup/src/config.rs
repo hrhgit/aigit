@@ -358,7 +358,15 @@ pub fn resolve_at(
     filters: FilterArgs<'_>,
     start: Option<&Path>,
 ) -> Result<ResolvedConfig> {
-    let available = available_plugins_at(start)?;
+    resolve_available(saved, cli_role, filters, &available_plugins_at(start)?)
+}
+
+fn resolve_available(
+    saved: &SavedConfig,
+    cli_role: Option<Role>,
+    filters: FilterArgs<'_>,
+    available: &[Plugin],
+) -> Result<ResolvedConfig> {
     if filters.only.is_some() && filters.skip.is_some() {
         return err("usage", "--only 和 --skip 不能同时使用");
     }
@@ -387,9 +395,9 @@ pub fn resolve_at(
     let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
 
     let (only, skip) = if let Some(raw) = filters.only {
-        (parse_cli_plugins(raw, &available)?, None)
+        (parse_cli_plugins(raw, available)?, None)
     } else if let Some(raw) = filters.skip {
-        (None, parse_cli_plugins(raw, &available)?)
+        (None, parse_cli_plugins(raw, available)?)
     } else if role_switched {
         // 显式切换角色且未重申 --only/--skip 时，清掉旧角色的筛选，按新角色默认走。
         (None, None)
@@ -413,7 +421,7 @@ pub fn resolve_at(
         (eff_only, eff_skip)
     };
 
-    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref(), &available);
+    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref(), available);
     let stale_plugins: Vec<Plugin> = saved
         .managed
         .iter()

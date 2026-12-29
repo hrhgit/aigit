@@ -56,7 +56,7 @@ DSH 只支持用户全局安装，也可显式加 `--global`。使用 `--project
 手动接入时，先在目标仓库登记适配器，再为需要的 profile 添加组合包。以下以稳定版默认安装路径为例。
 
 ```sh
-git config --local aigit-agent.host.dsh.path "$HOME/.local/aigit/current/bin/aigit-agent-dsh"
+git config --local aigit-agent.host.dsh.path "$HOME/.local/aigit/bin/aigit-agent-dsh"
 dsh plugin --profile headless add ~/.local/aigit/current/hosts/dsh
 dsh plugin --profile web add ~/.local/aigit/current/hosts/dsh
 # 如使用 ACP 或 SDK 模式，按需装入

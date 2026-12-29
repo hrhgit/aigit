@@ -1,6 +1,6 @@
 # aigit-plus：内核外面的插件
 
-[aigit-plugins](../plugins/packages.md) 管理独立发行包。仓库登记通过各插件、`aigit setup` 或 `aigit plugin` 管理。`review` 等直接调用的程序无需登记插件点。
+内置的 [插件管理底座 `aigit plugins`](../plugins/base.md) 统一管理核心与全部插件包的安装、升级、依赖解析、回退与跨仓库同步。仓库登记通过各插件、`aigit setup` 或 `aigit plugin` 管理。`review` 等直接调用的程序无需登记插件点。
 
 内核只做四件事（见 `docs/core/README.md`）。让多个 agent 真正自动协作起来，还要有人把
 agent 的改动记成版本、把撞上的事告诉它、替它请求落地、落地之后检查主干。这些都做成插件，
@@ -40,7 +40,6 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |
 | `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
 | `aigit-settings` | 看和改设置，归仓库的改一次各机都采用 | 和 `aigit-setup` 同一个包，就是 `aigit settings` 这条命令 | `settings.md` |
-| `aigit-upgrade` | 升级和退回 aigit 自己，可用主干现编一版自用 | 不用装：命令直接能用 | [upgrade.md](upgrade.md) |
 | `aigit-daemon` | 后台底座：常驻一个进程，登录时启动，叫各插件把中断的工作接着做 | 不装，用 `aigit daemon install` 启用 | [后台底座](../plugins/daemon.md) |
 | `aigit-web` | 网页：工作记录、仓库状况与操作入口 | 不装：包里带着，要用时 `aigit web install` | `work.md`、`web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |

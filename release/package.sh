@@ -110,8 +110,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ "$DEV" -eq 1 ] && { [ -n "$VERSION" ] || [ -n "$PLUGIN" ]; }; then
-    die "检查参数" "--dev 自己算版本号，不能与 --version 或 --plugin 一起使用"
+if [ "$DEV" -eq 1 ] && [ -n "$VERSION" ]; then
+    die "检查参数" "--dev 自己算版本号，不能与 --version 一起使用"
 fi
 
 if [ -n "$PLUGIN" ]; then
@@ -136,8 +136,7 @@ fi
 METADATA_JSON="$(cargo metadata --manifest-path "$REPO_ROOT/Cargo.toml" --no-deps --format-version 1)" \
     || die "读取 workspace" "cargo metadata 执行失败" "确认仓库根目录下 Cargo.toml 合法"
 
-if [ -z "$PLUGIN" ]; then
-    WS_VERSION="$(printf '%s' "$METADATA_JSON" | python3 -c '
+WS_VERSION="$(printf '%s' "$METADATA_JSON" | python3 -c '
 import json, sys
 m = json.load(sys.stdin)
 ws = set(m["workspace_members"])
@@ -150,18 +149,28 @@ for p in m["packages"]:
         print(p["version"])
         sys.exit(0)
 ')"
-    if [ "$DEV" -eq 1 ]; then
-        # 形如 v0.4.0-122-g46127e97
-        DESCRIBED="$(git -C "$REPO_ROOT" describe --tags --long --match 'v[0-9]*' --exclude 'v*-*' HEAD)" \
-            || die "计算自用版版本号" "当前提交往前找不到稳定版标签（vX.Y.Z）" "先取回标签：git fetch --tags"
-        LAST_STABLE="${DESCRIBED%-*-g*}"; LAST_STABLE="${LAST_STABLE#v}"
-        SINCE="${DESCRIBED%-g*}"; SINCE="${SINCE##*-}"
-        NEXT_STABLE="${WS_VERSION%%-*}"
-        if [ "$NEXT_STABLE" = "$LAST_STABLE" ]; then
-            NEXT_STABLE="${LAST_STABLE%.*}.$((${LAST_STABLE##*.} + 1))"
-        fi
-        VERSION="${NEXT_STABLE}-dev.${SINCE}+$(git -C "$REPO_ROOT" rev-parse HEAD | cut -c1-8)"
-    elif [ -z "$VERSION" ]; then
+if [ "$DEV" -eq 1 ]; then
+    TAG="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 --always --match 'v[0-9]*' --exclude 'v*-*' HEAD)"
+    RANGE=HEAD
+    case "$TAG" in v*) RANGE="refs/tags/$TAG..HEAD" ;; esac
+    SINCE="$(git -C "$REPO_ROOT" rev-list --count "$RANGE")"
+    NEXT_STABLE="$(python3 - "$WS_VERSION" "$TAG" <<'PY'
+import sys
+
+def numbers(version):
+    return tuple(map(int, version.split("+", 1)[0].split("-", 1)[0].split(".")))
+
+base = numbers(sys.argv[1])
+tag = sys.argv[2]
+if tag.startswith("v"):
+    major, minor, patch = numbers(tag[1:])
+    base = max(base, (major, minor, patch + 1))
+print(*base, sep=".")
+PY
+)"
+    VERSION="${NEXT_STABLE}-dev.${SINCE}+$(git -C "$REPO_ROOT" rev-parse HEAD | cut -c1-8)"
+elif [ -z "$PLUGIN" ]; then
+    if [ -z "$VERSION" ]; then
         VERSION="$WS_VERSION"
     elif [ "$VERSION" != "$WS_VERSION" ] && [ "$ALLOW_VERSION_MISMATCH" -eq 0 ]; then
         die "检查版本号" \
@@ -234,7 +243,7 @@ ASSET_SOURCES=()
 
 if [ -n "$PLUGIN" ]; then
     PLUGIN_PLAN="$(printf '%s' "$METADATA_JSON" | python3 "$SCRIPT_DIR/plugin_package.py" \
-        "$PLUGIN_MANIFEST" "$TARGET" "$PLATFORM" "$EXT" "$VERSION" "$COMMIT" "$DIRTY")" \
+        "$PLUGIN_MANIFEST" "$TARGET" "$PLATFORM" "$EXT" "$VERSION" "$COMMIT" "$DIRTY" "$DEV")" \
         || die "规划插件包" "无法打包 ${PLUGIN}，请检查以上错误"
     while IFS=$'\t' read -r kind key value; do
         case "$kind" in
@@ -454,15 +463,20 @@ STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aigit-pkg.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 PKG_DIR="$STAGE_DIR/$PKG_ROOT"
-mkdir -p "$PKG_DIR/bin"
+if [ -n "$PLUGIN" ]; then
+    RAW_BIN_DIR="$PKG_DIR/bin"
+else
+    RAW_BIN_DIR="$STAGE_DIR/raw-bin"
+fi
+mkdir -p "$PKG_DIR" "$RAW_BIN_DIR"
 
 echo "==> 组装目录 $PKG_ROOT..."
 for bin in "${INCLUDED_BINS[@]}"; do
     src="$BIN_OUT_DIR/${bin}${EXT}"
     [ -f "$src" ] || die "收集产物" "未找到编译产物：$src" "确认 cargo build 已成功输出该可执行文件"
-    cp "$src" "$PKG_DIR/bin/${bin}${EXT}"
+    cp "$src" "$RAW_BIN_DIR/${bin}${EXT}"
     if [ "$PLATFORM" != windows ]; then
-        chmod 0755 "$PKG_DIR/bin/${bin}${EXT}"
+        chmod 0755 "$RAW_BIN_DIR/${bin}${EXT}"
     fi
 done
 
@@ -474,23 +488,15 @@ if [ -n "$PLUGIN" ]; then
     fi
     printf '%s\n' "$PACKAGE_MANIFEST" | python3 -m json.tool > "$PKG_DIR/plugin.json"
 else
-    # 安装脚本随包带上，装好以后 aigit upgrade 用它换版和退回。
+    # 随包附带薄引导安装脚本。
     if [ "$PLATFORM" = windows ]; then
         cp "$SCRIPT_DIR/install.ps1" "$PKG_DIR/install.ps1"
     else
         cp "$SCRIPT_DIR/install.sh" "$PKG_DIR/install.sh"
     fi
-    mkdir -p "$PKG_DIR/hosts"
-    if [ -d "$HOSTS_SRC" ]; then
-        cp -a "$HOSTS_SRC/." "$PKG_DIR/hosts/"
-    fi
-    if [ "${#SKILLS_LIST[@]}" -gt 0 ]; then
-        mkdir -p "$PKG_DIR/skills"
-        for skill_rel in "${SKILLS_LIST[@]}"; do
-            skill_name="${skill_rel#skills/}"
-            cp -a "$SKILLS_SRC/$skill_name" "$PKG_DIR/skills/$skill_name"
-        done
-    fi
+    python3 "$SCRIPT_DIR/bundle_manifest.py" \
+        "$REPO_ROOT" "$RAW_BIN_DIR" "$PKG_DIR" "$VERSION" "$TARGET" "$PLATFORM" "$EXT" "$COMMIT" "$DIRTY" "$WS_VERSION" \
+        || die "生成发行清单" "无法生成 release.json 与统一插件目录" "检查 release/plugins/*.json 清单格式"
 fi
 
 GLIBC_NOTE=""
@@ -505,7 +511,7 @@ if [ "$IS_LINUX_GNU" -eq 1 ]; then
     if [ "$USE_ZIGBUILD" -eq 1 ]; then
         GLIBC_LIMIT="$LINUX_GLIBC_VERSION"
     fi
-    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$PKG_DIR/bin" "${INCLUDED_BINS[@]}" <<'PY' \
+    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$RAW_BIN_DIR" "${INCLUDED_BINS[@]}" <<'PY' \
         || die "核对 glibc" "Linux 程序所需 glibc 核对未通过（见上方明细）" "确认通过 cargo zigbuild --target ${TARGET}.${LINUX_GLIBC_VERSION} 构建且未链接宿主新版系统库"
 import os, re, subprocess, sys
 

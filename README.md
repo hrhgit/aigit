@@ -10,7 +10,7 @@
 
 ```sh
 release/package.sh
-sh release/install.sh        # 以后升级用 aigit upgrade，见 docs/plus/upgrade.md
+sh release/install.sh        # 以后升级重跑本命令，见 docs/release.md
 ```
 
 需要多机同步时，打包命令加上 `--with-multi`（`release/package.sh --with-multi`），再运行 `sh release/install.sh`。

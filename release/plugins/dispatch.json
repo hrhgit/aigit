@@ -3,5 +3,6 @@
   "id": "dispatch",
   "entrypoints": ["aigit-dispatch"],
   "interfaces": {"kernel_request": 2},
+  "requires": {"card": "^0.4.0", "agent": "^0.4.0"},
   "capabilities": {"commands": ["dispatch"], "points": ["status"]}
 }

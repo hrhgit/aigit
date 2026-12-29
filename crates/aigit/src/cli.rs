@@ -1,4 +1,5 @@
 //! Clap argument schema, localized help, and error formatting for `aigit`.
+use crate::pkg;
 use crate::plugin;
 use aigit_core::error::Error;
 use clap::{
@@ -184,6 +185,11 @@ pub(crate) enum Cmd {
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
+    },
+    /// 插件底座：统一安装、升级、依赖解析、回退与本机仓库同步
+    Plugins {
+        #[command(subcommand)]
+        cmd: pkg::PluginsCmd,
     },
     /// 从标准输入读一个 JSON 请求，输出 JSON 回答
     Request {

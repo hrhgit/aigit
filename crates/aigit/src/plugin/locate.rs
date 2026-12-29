@@ -133,10 +133,19 @@ pub(crate) fn plugin_paths(git: &Git) -> PluginPaths {
 }
 
 /// Complete ordered list of absolute existing directories searched for
-/// `aigit-<name>` programs: valid `aigit.pluginPath` entries first, then `PATH`.
+/// `aigit-<name>` programs: unified bin/, then pluginPath, then `PATH`.
 /// Single directory source shared by external command dispatch and `aigit --help`.
 fn search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if let Some(bin) = crate::pkg::store::default_root()
+        .and_then(|r| std::path::absolute(r).ok())
+        .map(|r| r.join("bin"))
+        && bin.is_absolute()
+        && bin.is_dir()
+        && !out.contains(&bin)
+    {
+        out.push(bin);
+    }
     for dir in extra {
         if dir.is_absolute() && dir.is_dir() && !out.contains(dir) {
             out.push(dir.clone());
@@ -152,7 +161,7 @@ fn search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// Ordered search directories for `git` (`aigit.pluginPath` then `PATH`).
+/// Ordered search directories for `git` (`aigit.pluginPath` after bin/, then `PATH`).
 pub(super) fn search_dirs_for(git: Option<&Git>) -> Vec<PathBuf> {
     let extra = git.map(|g| plugin_paths(g).dirs).unwrap_or_default();
     search_dirs(&extra)
@@ -172,7 +181,7 @@ pub(super) fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
 
 /// Single lookup implementation shared by `locate` and `exec::programs`:
 /// 1. `aigit.<name>.program` or `aigit.<name>.registered` if set (missing file is reported, never falls back);
-/// 2. `dirs` (from `search_dirs_for`: `aigit.pluginPath` then `PATH`).
+/// 2. `dirs` (from `search_dirs_for`: `aigit.pluginPath` after bin/, then `PATH`).
 pub(super) fn locate_with_dirs(
     git: Option<&Git>,
     name: &str,
@@ -222,7 +231,7 @@ pub(super) fn locate_with_dirs(
 }
 
 /// Where plugin `name`'s program `aigit-<name>` is: `aigit.<name>.program`, `aigit.<name>.registered`,
-/// else first match in `aigit.pluginPath`, else first match on `PATH`.
+/// else stable bin/, then `aigit.pluginPath`, else first match on `PATH`.
 pub(super) fn locate(git: Option<&Git>, name: &str) -> std::result::Result<PathBuf, Missing> {
     let dirs = search_dirs_for(git);
     locate_with_dirs(git, name, &dirs)

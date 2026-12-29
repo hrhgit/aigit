@@ -79,7 +79,7 @@ def main():
     # when invoking the bridge directly from a source checkout.
     adapter = Path(__file__).absolute().parents[3] / "bin/aigit-agent-codex"
     if not adapter.is_file():
-        adapter = Path.home() / ".local/aigit/current/bin/aigit-agent-codex"
+        adapter = Path.home() / ".local/aigit/bin/aigit-agent-codex"
     process = subprocess.run(
         [adapter, "hook", sys.argv[1]],
         input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

@@ -171,9 +171,8 @@ fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
 
     git(&["init", "-q", "-b", "main"]);
     set_version("0.4.9");
-    commit();
-    let (ok, text) = package(&["--dev"]);
-    assert!(!ok && text.contains("git fetch --tags"), "{text}");
+    let first = commit();
+    expect(format!("0.4.9-dev.1+{first}"));
 
     git(&["tag", "v0.4.9"]);
     let one = commit();
@@ -184,10 +183,10 @@ fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
     let two = commit();
     expect(format!("0.5.0-dev.2+{two}"));
 
-    for extra in [["--version", "0.5.0"], ["--plugin", "disk"]] {
-        let (ok, text) = package(&["--dev", extra[0], extra[1]]);
-        assert!(!ok && text.contains("--dev"), "{text}");
-    }
+    git(&["tag", "v0.6.9"]);
+    expect(format!("0.6.10-dev.0+{two}"));
+    let (ok, text) = package(&["--dev", "--version", "0.5.0"]);
+    assert!(!ok && text.contains("--dev"), "{text}");
 }
 
 #[test]
@@ -289,43 +288,11 @@ fn package_script_dry_run_multi_defaults_and_flag() {
 }
 
 fn build_real_aigit_pkg(pkgs: &Path, ver: &str, with_multi: bool) -> std::path::PathBuf {
-    let target = "x86_64-unknown-linux-gnu";
-    let pkg_root = format!("aigit-{ver}-{target}");
-    let stage = pkgs.join(format!("stage-{ver}"));
-    let dir = stage.join(&pkg_root);
-    fs::create_dir_all(dir.join("bin")).unwrap();
-    fs::copy(common::AIGIT, dir.join("bin/aigit")).unwrap();
     if with_multi {
-        crate::write_exec_script(
-            &dir.join("bin/aigit-multi"),
-            &format!(
-                "if [ \"${{1:-}}\" = \"--help\" ]; then echo 'aigit-multi {ver} help'; else echo 'aigit-multi {ver} (deadbeef)'; fi"
-            ),
-        );
+        crate::make_fake_archive_with_bins(pkgs, ver, &["aigit-multi"]).0
+    } else {
+        crate::make_fake_archive_with_bins(pkgs, ver, &[]).0
     }
-    fs::write(dir.join("RELEASE.txt"), format!("aigit {ver}\n")).unwrap();
-    let archive_name = format!("{pkg_root}.tar.gz");
-    let archive = pkgs.join(&archive_name);
-    let tar = Command::new("tar")
-        .args(["-C", stage.to_str().unwrap(), "-czf"])
-        .arg(&archive)
-        .arg(&pkg_root)
-        .output()
-        .unwrap();
-    assert!(tar.status.success());
-    let sha_out = Command::new("sha256sum").arg(&archive).output().unwrap();
-    let hash = String::from_utf8(sha_out.stdout)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
-    fs::write(
-        pkgs.join(format!("{archive_name}.sha256")),
-        format!("{hash}  {archive_name}\n"),
-    )
-    .unwrap();
-    archive
 }
 
 #[test]
@@ -339,12 +306,9 @@ fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
 
     let v1 = build_real_aigit_pkg(&pkgs, "0.1.0", true);
     let v2 = build_real_aigit_pkg(&pkgs, "0.2.0", true);
-    let v3 = build_real_aigit_pkg(&pkgs, "0.3.0", false);
 
     let run_aigit_multi = |args: &[&str]| {
-        let bin_dir = root.join("current/bin");
-        // The caller may have a working aigit-multi on PATH. Only the
-        // current installation should be able to supply it for this test.
+        let bin_dir = root.join("bin");
         let path_env = std::env::join_paths(
             std::iter::once(bin_dir.clone()).chain(
                 std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -374,7 +338,7 @@ fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
     assert_eq!(code, 0, "aigit multi --help failed: out={out} err={err}");
     assert!(out.contains("aigit-multi 0.1.0 help"), "out={out}");
 
-    // 升级到 0.2.0（仍含 aigit-multi）：aigit multi 跟着 current 切到新版。
+    // 升级到 0.2.0（仍含 aigit-multi）：aigit multi 跟着底座切到新版。
     let (code, out, err) =
         run_install(&home, &["--no-modify-path", "--from", v2.to_str().unwrap()]);
     assert_eq!(code, 0, "v2 install: out={out} err={err}");
@@ -382,19 +346,7 @@ fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
     assert_eq!(code, 0, "v2 aigit multi --help failed: out={out} err={err}");
     assert!(out.contains("aigit-multi 0.2.0 help"), "out={out}");
 
-    // 升级到 0.3.0（不含 aigit-multi）：aigit-multi 随旧版换下并明示。
-    let (code, out, err) =
-        run_install(&home, &["--no-modify-path", "--from", v3.to_str().unwrap()]);
-    assert_eq!(code, 0, "v3 install: out={out} err={err}");
-    assert!(!root.join("current/bin/aigit-multi").exists());
-    assert!(
-        out.contains("aigit-multi"),
-        "must report dropped aigit-multi: {out}"
-    );
-    let (code, _, _) = run_aigit_multi(&["--help"]);
-    assert_ne!(code, 0, "aigit multi should fail once removed");
-
-    // 退回 0.2.0：aigit-multi 跟着回来。
+    // 退回 0.1.0：aigit-multi 跟着退回。
     let (code, out, err) = run_install(&home, &["--rollback"]);
     assert_eq!(code, 0, "rollback: out={out} err={err}");
     let (code, out, err) = run_aigit_multi(&["--help"]);
@@ -402,7 +354,7 @@ fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
         code, 0,
         "post-rollback aigit multi --help failed: out={out} err={err}"
     );
-    assert!(out.contains("aigit-multi 0.2.0 help"), "out={out}");
+    assert!(out.contains("aigit-multi 0.1.0 help"), "out={out}");
 }
 
 pub(super) fn verify_archive_sha(out_dir: &Path, archive_name: &str) -> String {
@@ -451,7 +403,7 @@ pub(super) fn read_archive_release_txt(archive: &Path, pkg_root: &str) -> String
 }
 
 fn assert_agy_hooks(archive: &Path, pkg_root: &str) {
-    let raw = read_archive_file(archive, pkg_root, "hosts/agy/hooks.json");
+    let raw = read_archive_file(archive, pkg_root, "plugins/agent/hosts/agy/hooks.json");
     let template: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let hooks = template["aigit"].as_object().unwrap();
     let events = [
@@ -479,7 +431,11 @@ fn assert_agy_hooks(archive: &Path, pkg_root: &str) {
 }
 
 fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
-    let raw = read_archive_file(archive, pkg_root, "hosts/codex/hooks/hooks.json");
+    let raw = read_archive_file(
+        archive,
+        pkg_root,
+        "plugins/agent/hosts/codex/hooks/hooks.json",
+    );
     let template: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let hooks = template["hooks"].as_object().unwrap();
     let events = [
@@ -507,7 +463,10 @@ fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
 }
 
 fn assert_dsh_adapter_bundle(archive: &Path, pkg_root: &str) {
-    for path in ["hosts/dsh/src/spawn.ts", "hosts/dsh/lib/spawn.js"] {
+    for path in [
+        "plugins/agent/hosts/dsh/src/spawn.ts",
+        "plugins/agent/hosts/dsh/lib/spawn.js",
+    ] {
         let command = read_archive_file(archive, pkg_root, path);
         assert!(
             command.contains("config.executable ?? 'aigit-agent-dsh'")
@@ -521,7 +480,7 @@ fn assert_dsh_adapter_bundle(archive: &Path, pkg_root: &str) {
 
 fn assert_installed_versions(home: &Path, bins: &[&str]) {
     for bin in bins {
-        let exe = home.join(".local/aigit/current/bin").join(bin);
+        let exe = home.join(".local/aigit/bin").join(bin);
         let txt = Command::new(&exe).arg("--version").output().unwrap();
         let js = Command::new(&exe)
             .args(["--version", "--json"])
@@ -543,37 +502,41 @@ pub(super) fn assert_default_linux_archive(
 ) -> String {
     let entries = verify_archive_sha(out_default, archive_name);
     for needle in [
-        "/bin/aigit\n",
-        "/bin/aigit-agent\n",
-        "/bin/aigit-who\n",
-        "/bin/aigit-agent-agy\n",
-        "/bin/aigit-agent-claude\n",
-        "/bin/aigit-agent-codex\n",
-        "/bin/aigit-agent-dsh\n",
-        "/bin/aigit-card\n",
-        "/bin/aigit-bigfile\n",
-        "/bin/aigit-platform\n",
-        "/bin/aigit-plugins\n",
-        "/bin/aigit-review\n",
-        "/bin/aigit-upgrade\n",
+        "/release.json\n",
+        "/core/plugin.json\n",
+        "/core/bin/aigit\n",
+        "/plugins/agent/plugin.json\n",
+        "/plugins/agent/bin/aigit-agent\n",
+        "/plugins/agent/bin/aigit-who\n",
+        "/plugins/agent/bin/aigit-agent-agy\n",
+        "/plugins/agent/bin/aigit-agent-claude\n",
+        "/plugins/agent/bin/aigit-agent-codex\n",
+        "/plugins/agent/bin/aigit-agent-dsh\n",
+        "/plugins/card/bin/aigit-card\n",
+        "/plugins/bigfile/bin/aigit-bigfile\n",
+        "/plugins/platform/bin/aigit-platform\n",
+        "/plugins/review/bin/aigit-review\n",
+        "/plugins/web/bin/aigit-web\n",
         "/install.sh\n",
-        "/hosts/agy/plugin.json\n",
-        "/hosts/agy/hooks.json\n",
-        "/hosts/claude/.claude-plugin/plugin.json\n",
-        "/hosts/codex/.codex-plugin/plugin.json\n",
-        "/hosts/codex/.agents/plugins/marketplace.json\n",
-        "/hosts/codex/hooks/hooks.json\n",
-        "/hosts/dsh/package.json\n",
-        "/hosts/dsh/src/spawn.ts\n",
+        "/plugins/agent/hosts/agy/plugin.json\n",
+        "/plugins/agent/hosts/agy/hooks.json\n",
+        "/plugins/agent/hosts/claude/.claude-plugin/plugin.json\n",
+        "/plugins/agent/hosts/codex/.codex-plugin/plugin.json\n",
+        "/plugins/agent/hosts/codex/.agents/plugins/marketplace.json\n",
+        "/plugins/agent/hosts/codex/hooks/hooks.json\n",
+        "/plugins/agent/hosts/dsh/package.json\n",
+        "/plugins/agent/hosts/dsh/src/spawn.ts\n",
         "/RELEASE.txt\n",
     ] {
         assert!(entries.contains(needle), "missing `{needle}`:\n{entries}");
     }
     assert!(
-        !entries.contains("/bin/aigit-readfs\n")
-            && !entries.contains("/bin/aigit-multi\n")
+        !entries.contains("/plugins/readfs/")
+            && !entries.contains("/plugins/multi/")
+            && !entries.contains("aigit-plugins")
+            && !entries.contains("aigit-upgrade")
             && !entries.contains("aigit-upstream"),
-        "default archive must exclude readfs, multi and upstream:\n{entries}"
+        "default archive must exclude readfs, multi, retired crates and upstream:\n{entries}"
     );
     let archive = out_default.join(archive_name);
     assert_agy_hooks(&archive, pkg_root);
@@ -643,7 +606,7 @@ fn package_script_real_linux_build_and_install() {
     assert_eq!(code, 0, "--with-readfs package.sh failed:\n{out}\n{err}");
     let readfs_entries = verify_archive_sha(&out_readfs, &archive_name);
     assert!(
-        readfs_entries.contains("/bin/aigit-readfs\n"),
+        readfs_entries.contains("/plugins/readfs/bin/aigit-readfs\n"),
         "{readfs_entries}"
     );
     let readfs_txt = read_archive_release_txt(&out_readfs.join(&archive_name), &pkg_root);
@@ -656,7 +619,7 @@ fn package_script_real_linux_build_and_install() {
         "with-readfs RELEASE.txt:\n{readfs_txt}"
     );
 
-    // 3. 装带 readfs 的包验 --version --json，再用默认包 --force 重装，确认旧 aigit-readfs 随旧目录换下
+    // 3. 装带 readfs 的包验 --version --json，再用默认包 --force 重装，确认清单外的独立 readfs 仍然可用
     let home = lab.root.join("fresh-home");
     fs::create_dir_all(&home).unwrap();
     let (code, out, err) = run_install(
@@ -665,6 +628,8 @@ fn package_script_real_linux_build_and_install() {
             "--no-modify-path",
             "--from",
             out_readfs.join(&archive_name).to_str().unwrap(),
+            "--set",
+            "all",
         ],
     );
     assert_eq!(code, 0, "install failed: out={out} err={err}");
@@ -689,12 +654,10 @@ fn package_script_real_linux_build_and_install() {
             "aigit-agent-codex",
             "aigit-agent-dsh",
             "aigit-platform",
-            "aigit-plugins",
             "aigit-review",
         ],
     );
-    assert!(!home.join(".local/aigit/current/bin/aigit-readfs").exists());
-    assert!(out.contains("aigit-readfs"), "out={out}");
+    assert_installed_versions(&home, &["aigit-readfs"]);
 }
 
 #[test]
@@ -722,17 +685,14 @@ fn package_script_real_native_multi_build_and_install() {
     assert_eq!(code, 0, "--with-multi package.sh failed:\n{out}\n{err}");
     let entries = verify_archive_sha(&out_multi, &archive_name);
     for name in [
-        "aigit-board",
-        "aigit-message",
-        "aigit-multi",
-        "aigit-versions",
-        "aigit-github",
-        "aigit-server",
-        "aigit-site",
+        "board", "message", "multi", "versions", "github", "server", "site",
     ] {
-        assert!(entries.contains(&format!("/bin/{name}\n")), "{entries}");
+        assert!(
+            entries.contains(&format!("/plugins/{name}/bin/aigit-{name}\n")),
+            "{entries}"
+        );
     }
-    assert!(!entries.contains("/bin/aigit-readfs\n"), "{entries}");
+    assert!(!entries.contains("/plugins/readfs/"), "{entries}");
 
     let release_txt = read_archive_release_txt(&out_multi.join(&archive_name), &pkg_root);
     let excluded = release_txt
@@ -751,6 +711,8 @@ fn package_script_real_native_multi_build_and_install() {
         &home,
         &[
             "--no-modify-path",
+            "--set",
+            "all",
             "--from",
             out_multi.join(&archive_name).to_str().unwrap(),
         ],
@@ -771,7 +733,7 @@ fn package_script_real_native_multi_build_and_install() {
         ],
     );
 
-    let bin_dir = home.join(".local/aigit/current/bin");
+    let bin_dir = home.join(".local/aigit/bin");
     let base_path = std::env::var("PATH").unwrap_or_default();
     let help = Command::new(bin_dir.join("aigit"))
         .current_dir(&lab.root)

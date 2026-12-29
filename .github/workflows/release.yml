@@ -239,24 +239,28 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
           if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
             tar -xzf "${OUT_DIR}/${archive}" -C "$smoke_dir"
+            test -f "${smoke_dir}/${pkg_root}/release.json"
             if [ "$NATIVE_SMOKE" = "true" ]; then
-              bins=(aigit)
-              if [ "$WITH_MULTI" = "true" ]; then
-                bins+=(aigit-multi)
-              fi
-              for bin in "${bins[@]}"; do
-                "${smoke_dir}/${pkg_root}/bin/${bin}" --version --json | python3 -c '
+              "${smoke_dir}/${pkg_root}/core/bin/aigit" --version --json | python3 -c '
           import json, os, sys
           data = json.load(sys.stdin)
-          expect_bin = sys.argv[1]
-          assert data["ok"] is True and data["name"] == expect_bin, data
+          assert data["ok"] is True and data["name"] == "aigit", data
           assert data["version"] == os.environ["VERSION"], data
           assert data["dirty"] is False, data
           print("verified:", data)
-          ' "$bin"
-              done
+          '
+              if [ "$WITH_MULTI" = "true" ]; then
+                "${smoke_dir}/${pkg_root}/plugins/multi/bin/aigit-multi" --version --json | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["ok"] is True and data["name"] == "aigit-multi", data
+          assert data["version"] == os.environ["VERSION"], data
+          assert data["dirty"] is False, data
+          print("verified:", data)
+          '
+              fi
             elif [ "$TARGET" = "x86_64-apple-darwin" ]; then
-              info="$(file "${smoke_dir}/${pkg_root}/bin/aigit")"
+              info="$(file "${smoke_dir}/${pkg_root}/core/bin/aigit")"
               echo "$info"
               case "$info" in
                 *x86_64*) ;;
@@ -271,10 +275,11 @@ jobs:
               bad = zf.testzip()
               assert bad is None, f"corrupt zip entry: {bad}"
               names = set(zf.namelist())
-              assert f"{root}/bin/aigit.exe" in names, "missing bin/aigit.exe"
+              assert f"{root}/release.json" in names, "missing release.json"
+              assert f"{root}/core/bin/aigit.exe" in names, "missing core/bin/aigit.exe"
               assert f"{root}/RELEASE.txt" in names, "missing RELEASE.txt"
               if with_multi:
-                  assert f"{root}/bin/aigit-multi.exe" in names, "missing bin/aigit-multi.exe"
+                  assert f"{root}/plugins/multi/bin/aigit-multi.exe" in names, "missing plugins/multi/bin/aigit-multi.exe"
               print(f"verified zip ({len(names)} entries)")
           PY
           fi

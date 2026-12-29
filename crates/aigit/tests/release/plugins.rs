@@ -292,13 +292,69 @@ fn plugin_archive_contains_its_executable_and_manifest() {
     let archive = output.join(archive_name);
     let manifest: Value =
         serde_json::from_str(&read_archive_file(&archive, &pkg_root, "plugin.json")).unwrap();
-    assert_eq!(manifest["schema"], 1);
+    assert_eq!(manifest["schema"], 2);
     assert_eq!(manifest["id"], "disk");
     assert_eq!(manifest["version"], version);
+    assert_eq!(manifest["requires"], json!({}));
+    assert_eq!(manifest["daemon"], false);
     assert_eq!(manifest["build"]["target"], target);
     assert_eq!(
         manifest["entrypoints"],
         json!([{"name": "aigit-disk", "path": "bin/aigit-disk"}])
     );
     assert_eq!(manifest["assets"], json!([]));
+}
+
+#[test]
+fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() {
+    let root = repo_root();
+    let target = json!({"name": "aigit-web", "kind": ["bin"]});
+    let metadata = json!({
+        "workspace_root": root,
+        "workspace_members": ["web"],
+        "packages": [
+            {"id": "web", "name": "aigit-web", "version": "0.4.0", "targets": [target]},
+        ],
+    });
+    let mut child = Command::new("python3")
+        .arg(root.join("release/plugin_package.py"))
+        .arg(root.join("release/plugins/web.json"))
+        .args([
+            LINUX,
+            "linux",
+            "",
+            "0.4.1-dev.12+deadbeef",
+            "deadbeef",
+            "0",
+            "1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{metadata}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan = String::from_utf8(out.stdout).unwrap();
+    let manifest: Value = serde_json::from_str(
+        plan.lines()
+            .find_map(|line| line.strip_prefix("manifest\t"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["schema"], 2);
+    assert_eq!(manifest["version"], "0.4.1-dev.12+deadbeef");
+    assert_eq!(manifest["requires"], json!({"card": "^0.4.0"}));
+    assert_eq!(manifest["daemon"], true);
+
+    let (code, out, err) = run_package_sh(
+        &["--dry-run", "--plugin", "web", "--dev", "--target", LINUX],
+        &[],
+    );
+    assert_eq!(code, 0, "out={out} err={err}");
+    assert!(out.contains("-dev."), "{out}");
 }

@@ -1,5 +1,13 @@
 use super::*;
 
+fn resolve(
+    saved: &SavedConfig,
+    role: Option<Role>,
+    filters: FilterArgs<'_>,
+) -> Result<ResolvedConfig> {
+    resolve_available(saved, role, filters, &Plugin::ALL)
+}
+
 #[test]
 fn role_defaults_match_design() {
     assert_eq!(

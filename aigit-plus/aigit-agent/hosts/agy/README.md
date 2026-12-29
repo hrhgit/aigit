@@ -49,7 +49,7 @@ agy plugin validate --strict ~/.local/aigit/current/hosts/agy
 ### 2. 安装与仓库登记
 
 ```sh
-git config --local aigit-agent.host.agy.path ~/.local/aigit/current/bin/aigit-agent-agy
+git config --local aigit-agent.host.agy.path ~/.local/aigit/bin/aigit-agent-agy
 agy plugin install ~/.local/aigit/current/hosts/agy
 ```
 

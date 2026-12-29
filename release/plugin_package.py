@@ -6,12 +6,39 @@ import sys
 from pathlib import Path, PurePosixPath
 
 
-def plan(manifest_path, target, platform, suffix, requested_version, commit, dirty):
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
+def validate_requires(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("requires 须为对象映射：{插件名: 版本范围}")
+    out = {}
+    for dep, req in raw.items():
+        if not isinstance(dep, str) or not ID_RE.fullmatch(dep):
+            raise ValueError(f"requires 中的依赖名不合法：{dep!r}")
+        if not isinstance(req, str) or not req.strip():
+            raise ValueError(f"requires.{dep} 须指定非空版本范围")
+        out[dep] = req.strip()
+    return out
+
+
+def plan(
+    manifest_path,
+    target,
+    platform,
+    suffix,
+    requested_version,
+    commit,
+    dirty,
+    allow_dev="0",
+):
     with manifest_path.open(encoding="utf-8") as source:
         manifest = json.load(source)
     plugin = manifest_path.stem
-    if not isinstance(manifest, dict) or manifest.get("schema") != 1 or manifest.get("id") != plugin:
-        raise ValueError("插件清单须使用 schema 1，id 须与文件名一致")
+    if not isinstance(manifest, dict) or manifest.get("schema") not in (1, 2) or manifest.get("id") != plugin:
+        raise ValueError("插件清单须使用 schema 1 或 2，id 须与文件名一致")
     platforms = manifest.get("platforms", ["linux", "windows", "macos"])
     if not isinstance(platforms, list) or not all(
         item in ("linux", "windows", "macos") for item in platforms
@@ -19,6 +46,13 @@ def plan(manifest_path, target, platform, suffix, requested_version, commit, dir
         raise ValueError("platforms 须列出支持的系统（linux、windows、macos）")
     if platform not in platforms:
         raise ValueError(f"插件 {plugin} 不支持目标 {target}，支持的系统：{', '.join(platforms)}")
+
+    requires = validate_requires(manifest.get("requires"))
+    if plugin in requires:
+        raise ValueError(f"插件 {plugin} 不能依赖自身")
+    daemon = manifest.get("daemon", False)
+    if not isinstance(daemon, bool):
+        raise ValueError("daemon 须为布尔值")
 
     metadata = json.load(sys.stdin)
     workspace = set(metadata["workspace_members"])
@@ -46,9 +80,16 @@ def plan(manifest_path, target, platform, suffix, requested_version, commit, dir
         versions.add(package["version"])
     if len(versions) != 1:
         raise ValueError(f"同一插件包的入口须使用相同的 Cargo 版本：{', '.join(sorted(versions))}")
-    version, = versions
-    if requested_version and requested_version != version:
-        raise ValueError(f"指定版本 {requested_version} 与插件的 Cargo 版本 {version} 不一致")
+    (cargo_version,) = versions
+    if requested_version:
+        if allow_dev == "1":
+            version = requested_version
+        elif requested_version != cargo_version:
+            raise ValueError(f"指定版本 {requested_version} 与插件的 Cargo 版本 {cargo_version} 不一致")
+        else:
+            version = cargo_version
+    else:
+        version = cargo_version
 
     assets = manifest.get("assets", {})
     if not isinstance(assets, dict):
@@ -66,10 +107,13 @@ def plan(manifest_path, target, platform, suffix, requested_version, commit, dir
             raise ValueError(f"资源源目录不存在：{source}")
         rows.append(("asset", name, relative.as_posix()))
 
+    manifest["schema"] = 2
     manifest["version"] = version
     manifest["entrypoints"] = [{"name": name, "path": f"bin/{name}{suffix}"} for name in entrypoints]
+    manifest["requires"] = requires
+    manifest["daemon"] = daemon
     manifest["assets"] = list(assets)
-    manifest["build"] = {"target": target, "commit": commit, "dirty": dirty == "1"}
+    manifest["build"] = {"target": target, "cargo_version": cargo_version, "commit": commit, "dirty": dirty == "1"}
     return [("version", version), *rows, ("manifest", json.dumps(manifest))]
 
 

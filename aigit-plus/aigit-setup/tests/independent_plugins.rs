@@ -21,7 +21,7 @@ fn install_plugin(
     let program = format!("aigit-{id}");
     let relative = format!("bin/{program}{SUFFIX}");
     let manifest_path = version_dir.join("plugin.json");
-    let stable = package.join("current").join(&relative);
+    let stable = root.join(&relative);
     fs::create_dir_all(version_dir.join("bin")).unwrap();
     fs::create_dir_all(stable.parent().unwrap()).unwrap();
     aigit_plugin_kit::testing::copy_bin(bin, version_dir.join(&relative));
@@ -29,11 +29,13 @@ fn install_plugin(
     fs::write(
         &manifest_path,
         json!({
-            "schema": 1,
+            "schema": 2,
             "id": id,
             "version": version,
             "build": {"target": "test"},
             "entrypoints": [{"name": program, "path": relative}],
+            "requires": {},
+            "daemon": false,
             "capabilities": {"commands": [id], "points": points},
             "assets": [],
         })
@@ -87,7 +89,7 @@ fn setup_discovers_independent_disk_and_removes_only_registration() {
     assert_eq!(check.code, 0, "{} {}", check.out, check.err);
     assert_eq!(check.json["ok"], true);
     let path = Path::new(check.json["plugins"][0]["path"].as_str().unwrap());
-    let expected = format!("current/bin/aigit-disk{}", std::env::consts::EXE_SUFFIX);
+    let expected = format!("bin/aigit-disk{}", std::env::consts::EXE_SUFFIX);
     assert!(path.ends_with(Path::new(&expected)), "{path:?}");
 
     let direct = env
@@ -111,7 +113,7 @@ fn setup_discovers_independent_disk_and_removes_only_registration() {
         env.repo
             .root
             .join(format!(
-                "independent-aigit/plugins/disk/current/bin/aigit-disk{}",
+                "independent-aigit/bin/aigit-disk{}",
                 std::env::consts::EXE_SUFFIX
             ))
             .is_file()
@@ -125,15 +127,11 @@ fn setup_discovers_independent_disk_and_removes_only_registration() {
             .code,
         0
     );
-
-    let gone = env
+    let listed = env
         .repo
-        .aigit_raw(&env.repo.repo, &["disk", "--version", "--json"], &[], None);
-    assert_ne!(
-        gone.code, 0,
-        "removed setup registration still dispatches: {}",
-        gone.out
-    );
+        .aigit_raw(&env.repo.repo, &["plugin", "ls", "--json"], &[], None);
+    assert_eq!(listed.code, 0, "{} {}", listed.out, listed.err);
+    assert_eq!(listed.json["plugins"], json!([]));
 }
 
 #[test]
@@ -212,10 +210,15 @@ fn command_only_package_can_be_enabled_and_removed_without_plugin_setup_commands
     check_ok(&env, &["--remove"]);
     assert!(manifest.is_file());
     assert!(stable.is_file());
-    let call = env
-        .repo
-        .aigit_raw(&env.repo.repo, &["platform", "--version"], &[], None);
-    assert_ne!(call.code, 0, "{}", call.out);
+    assert_ne!(
+        env.repo
+            .git_try(
+                &env.repo.repo,
+                &["config", "--local", "--get", "aigit.platform.registered"]
+            )
+            .code,
+        0
+    );
 }
 
 #[cfg(unix)]

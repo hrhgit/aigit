@@ -9,7 +9,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 遇到不支持的中心格式，`--check` 在 `center.error` 报 `format`。普通 `setup`、预演和不带 `--purge` 的 `--remove` 都在写入前停止并保留原目录。切换到新版时，运行 `aigit setup --remove --purge` 直接清除旧中心数据、钩子与插件登记，再运行新版 `aigit setup` 重建。Git 工作树和用户文件会保留，旧中心状态不迁移（见[升级与退回](../release.md)）。
 
-已有中心升级程序后，`aigit setup --dry-run` 和 `--check` 均零写入核对共用 `post-commit` 钩子（不触发主干对齐）。`aigit init` 与 `aigit setup` 在钩子中保留稳定软链路径（如 `current/bin/aigit`），补装缺失钩子、更新过期脚本和执行权限；用户原有钩子保留并串联，串联记录损坏时停止并说明原因，另设 `core.hooksPath` 的仓库跳过（`--check` 记为 `skipped` 且通过）。
+已有中心升级程序后，`aigit setup --dry-run` 和 `--check` 均零写入核对共用 `post-commit` 钩子（不触发主干对齐）。`aigit init` 与 `aigit setup` 在钩子中保留稳定软链路径（如 `bin/aigit`），补装缺失钩子、更新过期脚本和执行权限；用户原有钩子保留并串联，串联记录损坏时停止并说明原因，另设 `core.hooksPath` 的仓库跳过（`--check` 记为 `skipped` 且通过）。
 
 ## 角色与插件
 

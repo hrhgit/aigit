@@ -45,6 +45,7 @@
 | 篇 | 讲什么 |
 |---|---|
 | `README.md` | 插件是什么、来往总表、最小例子和各篇索引 |
+| [base.md](plugins/base.md) | 统一插件管理底座（`crates/aigit`）：清单与安装包合一、依赖图、全仓升级与热切换 |
 | `pre-land.md` | 落地前被问：`pre-land` |
 | `on-event.md` | 有事件时被告诉：`on-event`，订阅与投递规则 |
 | [packages.md](plugins/packages.md) | `aigit plugins` 管理本机独立发行包 |

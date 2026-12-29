@@ -13,6 +13,10 @@ mod plugins;
 use common::{AIGIT, Lab};
 use serde_json::Value;
 #[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -132,6 +136,50 @@ pub(crate) fn native_target() -> &'static str {
 }
 
 #[cfg(unix)]
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+#[cfg(unix)]
+pub(crate) fn tree_sha256(root: &Path) -> String {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(rel);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files.sort();
+    let mut hash = Sha256::new();
+    for rel in files {
+        hash.update(rel.as_bytes());
+        hash.update([0u8]);
+        hash.update(fs::read(root.join(&rel)).unwrap());
+        hash.update([0u8]);
+    }
+    hex_lower(&hash.finalize())
+}
+
+/// 构造统一发行大包（`release.json` + `core/` 含真 `aigit` 程序 + `plugins/<id>/`）。
+#[cfg(unix)]
 pub(crate) fn make_fake_archive_with_bins(
     dir: &Path,
     version: &str,
@@ -145,17 +193,101 @@ pub(crate) fn make_fake_archive_with_bins(
     }
     let root = stage.join(&pkg_root);
 
-    for bin in ["aigit", "aigit-agent"]
-        .into_iter()
-        .chain(extra_bins.iter().copied())
-    {
-        write_exec_script(
-            &root.join("bin").join(bin),
-            &format!("echo '{bin} {version} (deadbeef)'"),
+    // 1. core/（使用当前编出的真 `aigit` 以完整测试 `install.sh -> aigit plugins apply` 链路）
+    let core_dir = root.join("core");
+    fs::create_dir_all(core_dir.join("bin")).unwrap();
+    fs::copy(AIGIT, core_dir.join("bin/aigit")).unwrap();
+    fs::create_dir_all(core_dir.join("skills/aigit")).unwrap();
+    fs::write(
+        core_dir.join("skills/aigit/SKILL.md"),
+        format!("# aigit skill {version}\n"),
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema": 2,
+            "id": "core",
+            "version": version,
+            "build": {"target": target, "commit": "deadbeef", "dirty": false},
+            "entrypoints": [{"name": "aigit", "path": "bin/aigit"}],
+            "requires": {},
+            "daemon": false,
+            "assets": ["skills"],
+            "interfaces": {"kernel_request": 2},
+            "capabilities": {"commands": ["aigit"], "points": []},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let core_sha = tree_sha256(&core_dir);
+
+    // 2. plugins/（默认带 agent，外加 extra_bins 对应的插件）
+    let mut plugins_map = serde_json::Map::new();
+    let mut default_set = Vec::new();
+    for bin in std::iter::once("aigit-agent").chain(extra_bins.iter().copied()) {
+        let id = bin.strip_prefix("aigit-").unwrap_or(bin);
+        let pdir = root.join("plugins").join(id);
+        let script = if id == "multi" {
+            format!(
+                "if [ \"${{1:-}}\" = \"--help\" ]; then echo 'aigit-multi {version} help'; else echo 'aigit-multi {version} (deadbeef)'; fi"
+            )
+        } else {
+            format!("echo '{bin} {version} (deadbeef)'")
+        };
+        write_exec_script(&pdir.join("bin").join(bin), &script);
+        let mut assets = Vec::new();
+        if id == "agent" {
+            fs::create_dir_all(pdir.join("hosts/claude")).unwrap();
+            fs::write(pdir.join("hosts/claude/README.md"), "# claude host\n").unwrap();
+            assets.push("hosts");
+        }
+        fs::write(
+            pdir.join("plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": 2,
+                "id": id,
+                "version": version,
+                "build": {"target": target, "commit": "deadbeef", "dirty": false},
+                "entrypoints": [{"name": bin, "path": format!("bin/{bin}")}],
+                "requires": {},
+                "daemon": false,
+                "assets": assets,
+                "interfaces": {"kernel_request": 2},
+                "capabilities": {"commands": [id], "points": []},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sha = tree_sha256(&pdir);
+        plugins_map.insert(
+            id.to_string(),
+            json!({
+                "version": version,
+                "requires": {},
+                "daemon": false,
+                "path": format!("plugins/{id}/"),
+                "sha256": sha,
+            }),
         );
+        default_set.push(id.to_string());
     }
-    fs::create_dir_all(root.join("hosts/claude")).unwrap();
-    fs::write(root.join("hosts/claude/README.md"), "# claude host\n").unwrap();
+
+    fs::write(
+        root.join("release.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema": 1,
+            "version": version,
+            "target": target,
+            "commit": "deadbeef",
+            "dirty": false,
+            "core": {"version": version, "path": "core/", "sha256": core_sha},
+            "plugins": plugins_map,
+            "sets": {"default": default_set},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(root.join("RELEASE.txt"), format!("aigit {version}\n")).unwrap();
 
     let archive_name = format!("{pkg_root}.tar.gz");
@@ -202,6 +334,7 @@ pub(crate) fn run_install_with_env(
         .args(args)
         .env("HOME", home)
         .env("SHELL", "/bin/bash")
+        .env("AIGIT_SKILLS_DIR", home.join(".agents/skills"))
         .env_remove("AIGIT_INSTALL_ROOT")
         .env_remove("AIGIT_RELEASE_URL")
         .env_remove("AIGIT_RELEASE_DIR");
@@ -223,13 +356,31 @@ pub(crate) fn run_install(home: &Path, args: &[&str]) -> (i32, String, String) {
 
 #[cfg(unix)]
 pub(crate) fn installed_bin_version_out(home: &Path, bin_name: &str) -> String {
-    let bin = home.join(".local/aigit/current/bin").join(bin_name);
+    let bin = home.join(".local/aigit/bin").join(bin_name);
     let out = Command::new(&bin).arg("--version").output().unwrap();
     assert!(out.status.success(), "running {} failed", bin.display());
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 #[cfg(unix)]
-pub(crate) fn installed_version_out(home: &Path) -> String {
-    installed_bin_version_out(home, "aigit")
+pub(crate) fn installed_unit_version(home: &Path, id: &str) -> Option<String> {
+    let bin = home.join(".local/aigit/bin/aigit");
+    let out = Command::new(&bin)
+        .env("HOME", home)
+        .env_remove("AIGIT_INSTALL_ROOT")
+        .args(["plugins", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "aigit plugins list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    val["units"]
+        .as_array()?
+        .iter()
+        .find(|u| u["id"].as_str() == Some(id))
+        .and_then(|u| u["version"].as_str())
+        .map(str::to_string)
 }

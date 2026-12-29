@@ -226,7 +226,7 @@ impl ProgramResolution {
     }
 }
 
-/// 当前正在运行的 `aigit-setup` 路径（保留 `current/bin` 软链/联接，剥离 Windows `\\?\`）。
+/// 当前正在运行的 `aigit-setup` 路径（保留 `bin` 软链/联接，剥离 Windows `\\?\`）。
 pub fn self_exe() -> Option<PathBuf> {
     let exe = aigit_plugin_kit::platform::invoked_exe()
         .or_else(|_| std::env::current_exe())
@@ -286,7 +286,13 @@ pub fn resolve_at(
         .as_deref()
         .filter(|e| is_ours(e))
         .and_then(Path::parent);
-    resolve_with_at(git, name, own_dir, own_exe.as_deref(), start)
+    resolve_with_root(
+        git,
+        name,
+        own_dir,
+        own_exe.as_deref(),
+        installed::install_root(start).as_deref(),
+    )
 }
 
 /// 供 `ext_hosts` 定位 `aigit-agent`：保留合法自定义覆盖，否则优先显式 `pluginPath`、本安装目录、`PATH`。
@@ -296,22 +302,12 @@ pub fn resolve_agent_for_extra_hosts(git: Option<&Git>, cwd: &Path) -> Result<Pa
         .to_path_buf())
 }
 
-#[cfg(test)]
-pub(crate) fn resolve_with(
+fn resolve_with_root(
     git: Option<&Git>,
     name: &str,
     own_bin_dir: Option<&Path>,
     own_exe: Option<&Path>,
-) -> Result<ProgramResolution> {
-    resolve_with_at(git, name, own_bin_dir, own_exe, None)
-}
-
-fn resolve_with_at(
-    git: Option<&Git>,
-    name: &str,
-    own_bin_dir: Option<&Path>,
-    own_exe: Option<&Path>,
-    start: Option<&Path>,
+    root: Option<&Path>,
 ) -> Result<ProgramResolution> {
     let program = format!("aigit-{name}");
     let plugin_paths = git.map(aigit::plugin_paths).unwrap_or_default();
@@ -324,17 +320,18 @@ fn resolve_with_at(
         .transpose()?
         .flatten()
         .filter(|path| !path.trim().is_empty());
-    let independent = if override_path.is_none()
-        && pinned
-            .as_ref()
-            .is_none_or(|path| !Path::new(path.trim()).is_file())
+    let independent = if pinned
+        .as_ref()
+        .is_none_or(|path| !Path::new(path.trim()).is_file())
     {
-        installed::installed_plugin_at(name, start)?
+        installed::installed_plugin_at(name, root)?
     } else {
         None
     };
-    let target = override_path
-        .or_else(|| independent.as_ref().map(|plugin| plugin.executable.clone()))
+    let target = independent
+        .as_ref()
+        .map(|plugin| plugin.executable.clone())
+        .or(override_path)
         .or_else(|| find_bundled_target(own_bin_dir, own_exe, name, &program));
     let package = if pinned.is_none() { independent } else { None };
     if let Some(plugin) = &package {
@@ -361,7 +358,12 @@ fn resolve_with_at(
             .filter(|v| !v.trim().is_empty()),
     };
     let Some(recorded_raw) = registered else {
-        let dispatched = aigit::find_plugin_in_dirs(&plugin_paths, name);
+        let dispatched = aigit_plugin_kit::plugin_path::find_in_installation(
+            root,
+            &plugin_paths,
+            name,
+            std::env::var_os("PATH").as_deref(),
+        );
         let state = match &target {
             Some(t)
                 if !dispatched

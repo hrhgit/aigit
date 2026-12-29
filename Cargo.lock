@@ -19,10 +19,17 @@ dependencies = [
  "aigit-plugin-kit",
  "aigit-store",
  "clap",
+ "flate2",
  "proptest",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "toml_edit",
+ "zip",
 ]
 
 [[package]]
@@ -342,22 +349,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-plugins"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "clap",
- "flate2",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "zip",
-]
-
-[[package]]
 name = "aigit-readfs"
 version = "0.4.0"
 dependencies = [
@@ -439,16 +430,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "aigit-upgrade"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "clap",
- "semver",
- "serde_json",
 ]
 
 [[package]]

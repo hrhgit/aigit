@@ -14,6 +14,13 @@ serde = { workspace = true }
 serde_json.workspace = true
 clap.workspace = true
 rusqlite.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }
@@ -71,6 +78,11 @@ path = "tests/queue_speed.rs"
 [[test]]
 name = "release"
 path = "tests/release/main.rs"
+
+# End-to-end tests for the unified `aigit plugins` base.
+[[test]]
+name = "pkg_base"
+path = "tests/pkg_base.rs"
 
 # Standalone fault simulation and seed replay.
 [[test]]

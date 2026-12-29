@@ -252,7 +252,7 @@ pub fn require_plugins(
             return crate::err(
                 "missing_dependency",
                 format!(
-                    "aigit-{consumer} 依赖插件 {dep}，未找到 aigit-{dep}；请先安装 aigit-{dep} 并运行 aigit {dep} install"
+                    "aigit-{consumer} 依赖插件 {dep}，未找到 aigit-{dep}；请先运行 aigit plugins install {dep} 并运行 aigit {dep} install"
                 ),
             );
         };

@@ -46,8 +46,9 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 命令行找任何插件程序（`pre-land`、`on-event`、`status`、外部命令 `aigit <名字>`）走同一套规则，按下面顺序：
 
 1. 用户指定的 `aigit.<名字>.program` 优先，其次用自动登记的 `aigit.<名字>.registered`。命中后只认该路径，程序不在就报错。装卸不改用户路径。
-2. 多值配置 `aigit.pluginPath` 里列出的绝对目录，按配置顺序查找（`git config --add aigit.pluginPath <目录>`）。相对路径或找不到的目录会忽略这一条，并在 `aigit status` 的插件部分提示一次，不报错停下。
-3. 调用者环境里的 `PATH`（只认写全了的绝对目录）。
+2. 底座的稳定入口目录 ~/.local/aigit/bin（可通过 AIGIT_INSTALL_ROOT 指定底座根目录）。
+3. 多值配置 `aigit.pluginPath` 里列出的绝对目录，按配置顺序查找（`git config --add aigit.pluginPath <目录>`）。相对路径或找不到的目录会忽略这一条，并在 `aigit status` 的插件部分提示一次，不报错停下。
+4. 调用者环境里的 `PATH`（只认写全了的绝对目录）。
 
 插件放在不在调用者 `PATH` 的目录里时，把它加进 `aigit.pluginPath` 即可：不论是谁踢起的排队的后台程序、后台服务还是普通命令，都能找到同一个程序。找不到程序时报错也会提示加上 `aigit.pluginPath`。用 Rust 写的插件需要自己探测插件程序时，直接调 `aigit-plugin-kit` 里的 `aigit::find_plugin` / `aigit::PluginLocator`。
 
@@ -60,6 +61,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
+| `base.md` | 统一插件管理底座（`crates/aigit`）：清单与安装包合一、依赖、全仓升级与热切换 |
 | `packages.md` | 用 `aigit plugins` 安装、升级与退回独立插件包 |
 | `kernel-interface/README.md` | 内核接口清单：总览与配置（读请求、写请求、事件、错码在同目录下各一篇） |
 | `data-compatibility.md` | 跨版本数据兼容草案：共同规则与插件自定内容的边界 |

@@ -1,13 +1,14 @@
 //! 按与内核一致的规则查找 `aigit-<名字>` 插件程序：
 //! 1. `aigit.<名字>.program`（用户指定）或 `aigit.<名字>.registered`（自动登记），缺失不回退；
-//! 2. `aigit.pluginPath`（多值，按配置顺序，只认存在的绝对路径目录，相对路径或找不到的目录忽略）；
-//! 3. `PATH`（只认绝对路径目录）。
+//! 2. 底座 bin/；
+//! 3. `aigit.pluginPath`（多值，按配置顺序，只认存在的绝对路径目录，相对路径或找不到的目录忽略）；
+//! 4. `PATH`（只认绝对路径目录）。
 
 use crate::git::Git;
 use crate::platform;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 内核多值配置项：先于 `PATH` 搜索 `aigit-<名字>` 插件程序的绝对目录列表。
 pub const PLUGIN_PATH_KEY: &str = "aigit.pluginPath";
@@ -69,7 +70,7 @@ impl PluginLocator {
         &self.dirs
     }
 
-    /// 按 `aigit.<name>.program` -> `aigit.<name>.registered` -> `aigit.pluginPath` -> 当前进程 `PATH` 找 `aigit-<name>`。
+    /// 按 `aigit.<name>.program` -> `aigit.<name>.registered` -> bin/ -> `aigit.pluginPath` -> 当前进程 `PATH` 找 `aigit-<name>`。
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         let path_var = std::env::var_os("PATH");
         self.find_with_path(name, path_var.as_deref())
@@ -115,7 +116,7 @@ pub fn plugin_paths(git: &Git) -> Vec<PathBuf> {
 }
 
 /// 按与内核一致的顺序找插件 `name`（程序 `aigit-<name>`）：
-/// `aigit.<name>.program` -> `aigit.<name>.registered` -> `aigit.pluginPath` -> `PATH`。
+/// `aigit.<name>.program` -> `aigit.<name>.registered` -> bin/ -> `aigit.pluginPath` -> `PATH`。
 pub fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
     PluginLocator::load(git).find(name)
 }
@@ -131,10 +132,30 @@ fn find_plugin_in_dirs_with_path(
     name: &str,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    let root = std::env::var_os("AIGIT_INSTALL_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| platform::home_dir().map(|h| h.join(".local/aigit")));
+    find_in_installation(root.as_deref(), dirs, name, path_var)
+}
+
+/// 按给定安装根目录和搜索路径查找未登记的程序。
+pub fn find_in_installation(
+    root: Option<&Path>,
+    dirs: &[PathBuf],
+    name: &str,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
     let program = format!("aigit-{name}");
+    if let Some(root) = root
+        && let Ok(root) = std::path::absolute(root)
+        && let Some(found) = platform::find_in_dir(&root.join("bin"), &program)
+    {
+        return Some(found);
+    }
     if let Some(found) = dirs
         .iter()
         .filter(|dir| dir.is_absolute() && dir.is_dir())

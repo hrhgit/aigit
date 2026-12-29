@@ -44,7 +44,7 @@ aigit server setup /srv/demo.git --identity --check /opt/demo/check
 为每个客户端登记独立的 SSH 强制命令，下面是命令本体。机器号和作者来自服务器上的登记。为便于部署，路径写成服务器上实际安装的绝对路径。
 
 ```sh
-/opt/aigit/current/bin/aigit-server serve /srv/demo.git \
+/opt/aigit/bin/aigit-server serve /srv/demo.git \
   --machine 0123456789abcdef0123456789abcdef \
   --name "Demo User" --email demo@example.org
 ```

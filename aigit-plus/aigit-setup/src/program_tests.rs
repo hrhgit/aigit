@@ -4,6 +4,15 @@ use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn resolve_with(
+    git: Option<&Git>,
+    name: &str,
+    own_dir: Option<&Path>,
+    exe: Option<&Path>,
+) -> Result<ProgramResolution> {
+    resolve_with_root(git, name, own_dir, exe, None)
+}
+
 struct TmpDir(PathBuf);
 
 impl TmpDir {

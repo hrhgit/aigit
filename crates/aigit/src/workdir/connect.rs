@@ -39,6 +39,7 @@ pub fn init_command(
     };
     let center = session.set_initialized(Center::init(&found, dir, main)?);
     ensure_maintenance_auto_off(&center.git)?;
+    crate::pkg::repos::remember_repo(&found);
     mirror::align(center, mirror::AlignMode::Foreground)?;
     let hook = mainhook::install(center, dir)?;
     let data = center.dir.to_string_lossy().into_owned();

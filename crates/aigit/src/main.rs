@@ -6,6 +6,7 @@ mod follow;
 mod mainhook;
 mod mirror;
 mod notes;
+mod pkg;
 mod plugin;
 mod plugin_status;
 mod queue;
@@ -129,7 +130,14 @@ fn main() {
     );
     let streaming = matches!(cli.cmd, Cmd::Request { stream: true });
     // A stream says its answers itself, a line each.
-    let is_external = matches!(cli.cmd, Cmd::External(_) | Cmd::Request { stream: true });
+    let is_external = matches!(
+        cli.cmd,
+        Cmd::External(_)
+            | Cmd::Request { stream: true }
+            | Cmd::Plugins {
+                cmd: pkg::PluginsCmd::Exec { .. }
+            }
+    );
     let ext_json = matches!(
         &cli.cmd,
         Cmd::External(args) if has_json_flag(args.iter().skip(1).map(OsString::as_os_str))
@@ -215,6 +223,14 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,
     };
+    if let Cmd::Plugins { cmd } = cli.cmd {
+        let res = pkg::run(cmd, &dir)?;
+        return Ok(Out {
+            value: res.value,
+            text: res.text,
+            code: res.code,
+        });
+    }
     let background = matches!(
         cli.cmd,
         Cmd::Queue { cmd: QueueCmd::Run }
@@ -521,6 +537,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             } => {
                 let common = Center::common_dir(&dir)?;
                 let r = plugin::add(&common, &name, points, &events)?;
+                pkg::repos::remember_repo(&common);
                 told(r, plugin::add_text)
             }
             PluginCmd::Remove { name, points } => {
@@ -540,7 +557,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let center = session.open(PrepareMode::Request)?;
             out(request_cmd::answer(center, &req)?, "")
         }
-        Cmd::MainHook => unreachable!("handled before nested check"),
+        Cmd::MainHook | Cmd::Plugins { .. } => unreachable!("handled before session"),
         Cmd::External(mut args) => {
             // `aigit --json <name> …` is `aigit <name> --json …`: the plugin
             // is told, not this command (it says nothing of its own).
