@@ -3,7 +3,7 @@
 
 use super::super::WAIT;
 use super::{Job, Reservations, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn can_start<'a>(
     caller: &Job,
@@ -23,8 +23,17 @@ pub(super) fn can_start<'a>(
         }
     }
 
+    // A lower-ranked winner can wake first. Charging its agent immediately
+    // could then give a rival the higher-ranked winner's output. Only those
+    // contested outputs need the first winner to claim its place in person.
+    let mut contested = HashSet::new();
     let mut lines = HashMap::<Option<&str>, Vec<&Job>>::new();
     for job in fresh {
+        if slots > 1 && caller.agent.is_some() && caller.agent != job.agent
+            && let Some(resource) = &job.resource
+        {
+            contested.insert(resource);
+        }
         estimates.extend(job.estimated_ms);
         lines.entry(job.agent.as_deref()).or_default().push(job);
     }
@@ -64,6 +73,11 @@ pub(super) fn can_start<'a>(
         }
         // A failed lock lookup is reported by that job's own caller.
         if resources.reserve(job).unwrap_or(false) {
+            if job.agent == caller.agent
+                && job.resource.as_ref().is_some_and(|r| contested.contains(r))
+            {
+                return Ok(false);
+            }
             slots -= 1;
             if slots == 0 {
                 return Ok(false);

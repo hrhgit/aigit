@@ -150,6 +150,22 @@ fn either_winner_can_wake_first_without_changing_the_other_place() {
 }
 
 #[test]
+fn a_second_winner_does_not_cost_its_agent_a_contested_output() {
+    let first = pending(0, Some("a"), 100, Some(1));
+    let second = pending(1, Some("a"), 100, Some(3));
+    let mut rival = pending(2, Some("b"), 100, Some(2));
+    rival.resource = first.resource.clone();
+    let mut jobs = [first, second, rival];
+    // The second caller polls first. It must let the faster job take X
+    // before the agent incurs its extra charge for taking Y.
+    assert!(!can_start(&jobs[1], &jobs, 2).unwrap());
+    assert_selected(&jobs, 2, &[0]);
+    jobs[0].state = State::Running;
+    jobs[0].started = true;
+    assert_selected(&jobs, 2, &[1]);
+}
+
+#[test]
 fn planning_is_not_a_continuation_and_unknown_durations_still_age() {
     let mut running = job(0, None, State::Running, build("busy"));
     running.agent = Some("a".into());
