@@ -36,6 +36,7 @@ mod peer_texts;
 pub mod place;
 mod place_find;
 mod prune;
+mod quota;
 mod recent;
 mod record;
 mod repair;
@@ -68,6 +69,7 @@ pub const TURNS_USAGE: &str = turns::USAGE;
 pub const WHO_USAGE: &str = who::USAGE;
 pub const START_USAGE: &str = start::USAGE;
 pub const MODELS_USAGE: &str = models::USAGE;
+pub use quota::{QUOTA_USAGE, STOP_REASON_USAGE};
 pub const RECENT_USAGE: &str = recent::USAGE;
 
 pub use context::CONTEXT_USAGE;
@@ -175,6 +177,11 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = recent::command(&cwd, rest);
             Some(finish(&value, json, recent::text))
+        }
+        "quota" | "stop-reason" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = quota::command(&cwd, name, rest);
+            Some(finish(&value, json, quota::text))
         }
         "models" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");

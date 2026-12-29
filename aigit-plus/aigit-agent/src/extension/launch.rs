@@ -3,6 +3,7 @@ use crate::contract::CONTRACT_VERSION;
 use aigit_host_kit::{
     launch::{LaunchError, LaunchFrame, LaunchPlan, LaunchRequest},
     models::ModelList,
+    quota::{Quota, QuotaFrame, QuotaState, StopReasonFrame, TurnSelector, TurnStop},
     recent::{MarkerMatch, MarkerWindow, RecentFrame, Said},
 };
 use serde::de::DeserializeOwned;
@@ -57,6 +58,64 @@ pub(crate) fn models(cwd: &Path, id: &str) -> Result<ModelList, LaunchError> {
     let reply = process::query_within(&program, "models", cwd, MODELS_TIMEOUT)
         .map_err(|message| LaunchError::new("models_failed", message))?;
     accepted(reply, id, "list")
+}
+
+pub(crate) fn quota(
+    cwd: &Path,
+    id: &str,
+    model: Option<String>,
+) -> Result<Option<Quota>, LaunchError> {
+    let (program, metadata) = declared(cwd, id)?;
+    if metadata["quota"] != true {
+        return Ok(None);
+    }
+    let frame = QuotaFrame {
+        version: CONTRACT_VERSION,
+        id: id.to_owned(),
+        model,
+    };
+    let reply = process::invoke_typed(&program, "quota", cwd, &frame)
+        .map_err(|error| LaunchError::new("quota_failed", error.message()))?;
+    let quota: Quota = accepted(reply, id, "quota")?;
+    if !valid_code(&quota.source)
+        || !valid_code(&quota.reason)
+        || quota.state == QuotaState::Exhausted && !quota.complete
+        || quota.windows.iter().any(|w| {
+            w.remaining_percent
+                .is_some_and(|p| !(0.0..=100.0).contains(&p))
+        })
+    {
+        return Err(invalid_reply(id));
+    }
+    Ok(Some(quota))
+}
+
+fn valid_code(code: &str) -> bool {
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub(crate) fn stop_reason(
+    cwd: &Path,
+    id: &str,
+    session: &str,
+    selector: TurnSelector,
+) -> Result<Option<TurnStop>, LaunchError> {
+    let (program, metadata) = declared(cwd, id)?;
+    if metadata["stop_reason"] != true {
+        return Ok(None);
+    }
+    let frame = StopReasonFrame {
+        version: CONTRACT_VERSION,
+        id: id.to_owned(),
+        session: session.to_owned(),
+        selector,
+    };
+    let reply = process::invoke_typed(&program, "stop-reason", cwd, &frame)
+        .map_err(|error| LaunchError::new("stop_reason_failed", error.message()))?;
+    accepted(reply, id, "stop_reason").map(Some)
 }
 
 pub(crate) fn recent(

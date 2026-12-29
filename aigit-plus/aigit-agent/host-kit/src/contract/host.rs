@@ -411,6 +411,37 @@ pub trait Host {
         ))
     }
 
+    fn can_quota(&self) -> bool {
+        false
+    }
+
+    /// Query the selected model, or the default for the working directory.
+    fn quota(
+        &self,
+        _model: Option<&str>,
+    ) -> Result<crate::quota::Quota, crate::launch::LaunchError> {
+        Err(crate::launch::LaunchError::new(
+            "quota_unsupported",
+            "这个宿主不支持查询额度",
+        ))
+    }
+
+    fn can_stop_reason(&self) -> bool {
+        false
+    }
+
+    /// Only report structured evidence for the requested turn's final outcome.
+    fn stop_reason(
+        &self,
+        _session: &str,
+        _selector: &crate::quota::TurnSelector,
+    ) -> Result<crate::quota::TurnStop, crate::launch::LaunchError> {
+        Err(crate::launch::LaunchError::new(
+            "stop_reason_unsupported",
+            "这个宿主不支持查询停止原因",
+        ))
+    }
+
     /// Whether `recent` can answer.
     fn can_read_recent(&self) -> bool {
         false

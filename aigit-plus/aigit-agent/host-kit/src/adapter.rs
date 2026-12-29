@@ -6,6 +6,7 @@ use crate::{
     frame,
     launch::{LaunchError, LaunchFrame},
     native,
+    quota::{QuotaFrame, StopReasonFrame},
     recent::RecentFrame,
     replay,
     wire::{SteerResponse, WakeRequest, WakeResponse},
@@ -157,6 +158,12 @@ fn metadata(host: &dyn Host) -> Value {
     if host.can_list_models() {
         metadata["model_list"] = json!(true);
     }
+    if host.can_quota() {
+        metadata["quota"] = json!(true);
+    }
+    if host.can_stop_reason() {
+        metadata["stop_reason"] = json!(true);
+    }
     if host.can_read_recent() {
         metadata["session_recent"] = json!(true);
         metadata["session_recent_window"] = json!(true);
@@ -172,6 +179,30 @@ fn launch(host: &dyn Host) -> Result<i32, String> {
     }
     let plan = host.launch(&frame.request);
     answer(host, "plan", plan.map(|plan| json!(plan)))
+}
+
+fn quota(host: &dyn Host) -> Result<i32, String> {
+    let frame: QuotaFrame = frame::read_line(&mut io::stdin().lock(), "读取额度请求")?;
+    if frame.version != CONTRACT_VERSION || frame.id != host.name() {
+        return Err("额度请求的宿主名或版本不匹配".into());
+    }
+    if frame.model.as_ref().is_some_and(|m| m.trim().is_empty()) {
+        return Err("模型名不能为空".into());
+    }
+    let result = host.quota(frame.model.as_deref());
+    answer(host, "quota", result.map(|quota| json!(quota)))
+}
+
+fn stop_reason(host: &dyn Host) -> Result<i32, String> {
+    let frame: StopReasonFrame = frame::read_line(&mut io::stdin().lock(), "读取停止原因请求")?;
+    if frame.version != CONTRACT_VERSION || frame.id != host.name() {
+        return Err("停止原因请求的宿主名或版本不匹配".into());
+    }
+    if frame.session.trim().is_empty() {
+        return Err("会话号不能为空".into());
+    }
+    let result = host.stop_reason(&frame.session, &frame.selector);
+    answer(host, "stop_reason", result.map(|stop| json!(stop)))
 }
 
 fn recent(host: &dyn Host) -> Result<i32, String> {
@@ -244,6 +275,8 @@ pub fn run_with_hook(
         }
         Some("setup") if args.len() == 1 => setup(),
         Some("launch") if args.len() == 1 => launch(host),
+        Some("quota") if args.len() == 1 => quota(host),
+        Some("stop-reason") if args.len() == 1 => stop_reason(host),
         Some("recent") if args.len() == 1 => recent(host),
         Some("models") if args.len() == 1 => {
             answer(host, "list", host.models().map(|list| json!(list)))
@@ -257,7 +290,7 @@ pub fn run_with_hook(
         }
         Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | current-session | sessions | launch | models | recent",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | current-session | sessions | launch | models | quota | stop-reason | recent",
             host.name()
         )),
     }

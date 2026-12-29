@@ -30,6 +30,8 @@ fn help_prints_usage_and_runs_nothing() {
         "context",
         "wake-token",
         "turns",
+        "quota",
+        "stop-reason",
         "on-event",
         "hook",
         "hosts",

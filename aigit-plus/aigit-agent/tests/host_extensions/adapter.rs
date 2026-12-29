@@ -42,6 +42,8 @@ fn main() {
             || arg == "metadata"
             || arg == "launch"
             || arg == "models"
+            || arg == "quota"
+            || arg == "stop-reason"
             || arg == "recent"
             || arg == "steer"
     );
@@ -49,6 +51,9 @@ fn main() {
         .find(|n| !program.with_extension(format!("{n}.in")).exists())
         .unwrap();
     let file = |suffix: &str| program.with_extension(format!("{n}.{suffix}"));
+    if arg == "quota" || arg == "stop-reason" {
+        fs::write(file("op"), arg.to_str().unwrap()).unwrap();
+    }
     let mode = fs::read_to_string(file("mode")).unwrap_or_default();
     if mode == "early" {
         eprintln!("cannot read settings");

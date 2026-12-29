@@ -12,6 +12,8 @@ use crate::fixture;
 mod identity;
 #[path = "host_extensions/launch.rs"]
 mod launch;
+#[path = "host_extensions/quota.rs"]
+mod quota;
 #[path = "host_extensions/validation.rs"]
 mod validation;
 use fixture::{recorded, script};

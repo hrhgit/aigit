@@ -3,7 +3,7 @@ use aigit_plugin_kit::testing::TestRepo;
 use serde_json::json;
 use std::fs;
 
-fn initialized() -> TestRepo {
+pub(super) fn initialized() -> TestRepo {
     let repo = repository();
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();

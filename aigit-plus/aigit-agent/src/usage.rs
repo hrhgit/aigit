@@ -29,6 +29,8 @@ fn program_help() -> String {
   sessions    查看本机或各机器上的会话
   turns       查看本机请求记录
   recent      看一个会话最近说了什么、调了什么工具
+  quota       查宿主对指定模型的可用额度
+  stop-reason 查指定会话这一轮停下的原因
   models      列出宿主能用的模型和思考强度
   start       指定宿主启动新会话或续开已有会话
   who         查看文件记录到的修改者
@@ -86,6 +88,8 @@ pub fn text(command: Option<&str>) -> String {
         Some("sessions") => "用法：aigit agent sessions [--all-machines | --on <机器>] [--json]，默认读本机，也可以按机器名、短号或机器号查看已同步的会话".into(),
         Some("turns") => crate::core::TURNS_USAGE.into(),
         Some("recent") => crate::core::RECENT_USAGE.into(),
+        Some("quota") => crate::core::QUOTA_USAGE.into(),
+        Some("stop-reason") => crate::core::STOP_REASON_USAGE.into(),
         Some("models") => crate::core::MODELS_USAGE.into(),
         Some("start") => crate::core::START_USAGE.into(),
         Some("who") => crate::core::WHO_USAGE.into(),
