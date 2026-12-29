@@ -425,6 +425,7 @@ impl PkgStore {
         real_dir_exists(&self.bin_dir())?;
         let lock = platform::LockGuard::take(&self.root.join(".lock"))?;
         super::transaction::recover(&self.root)?;
+        platform::clear_retired_entries(&self.bin_dir());
         self.clear_stages()?;
         Ok(lock)
     }

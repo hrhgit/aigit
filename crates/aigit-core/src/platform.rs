@@ -172,10 +172,34 @@ pub fn make_executable(path: &Path) -> io::Result<()> {
     imp::make_executable(path)
 }
 
-/// Atomically publish a stable entrypoint pointing at `target`.
-/// Uses a temporary symlink + rename on Unix, and staged file copy on Windows.
+/// Publish a stable entrypoint pointing at `target`.
+/// On Windows an executing image can require moving the old name aside first.
 pub fn install_entrypoint(target: &Path, link: &Path) -> io::Result<()> {
     imp::install_entrypoint(target, link)
+}
+
+/// Clear images left behind by a Windows handoff at the next install.
+pub fn clear_retired_entries(bin: &Path) {
+    if !cfg!(windows) {
+        return;
+    }
+    let dir = bin.join(".aigit-retired");
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Remove a published stable entrypoint (file or symlink), ignoring NotFound.
@@ -532,13 +556,39 @@ mod imp {
         let tmp = link.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         std::fs::copy(target, &tmp)?;
-        // Replace in one operation. If Windows refuses the rename, keep the old program.
-        if let Err(e) = std::fs::rename(&tmp, link) {
+        if let Err(e) = replace_entrypoint(&tmp, link) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
         Ok(())
     }
+
+    // Windows can refuse to overwrite a running image while allowing it to be
+    // renamed. The caller journals the original before either rename.
+    fn replace_entrypoint(staged: &Path, link: &Path) -> std::io::Result<()> {
+        use std::fs;
+        match fs::rename(staged, link) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && link.is_file() => {}
+            Err(e) => return Err(e),
+        }
+        let dir = link.with_file_name(".aigit-retired");
+        fs::create_dir_all(&dir)?;
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(std::io::Error::other("旧入口目录不是普通目录"));
+        }
+        let id = crate::names::new_id().map_err(|e| std::io::Error::other(e.message))?;
+        let old = dir.join(id);
+        fs::rename(link, &old)?;
+        if let Err(e) = fs::rename(staged, link) {
+            fs::rename(&old, link)?;
+            return Err(e);
+        }
+        // A running image may only become removable after the handoff.
+        let _ = fs::remove_file(old);
+        Ok(())
+    }
+
     pub fn hostname() -> Option<String> {
         let mut buf = [0u16; 256];
         let mut size = buf.len() as u32;

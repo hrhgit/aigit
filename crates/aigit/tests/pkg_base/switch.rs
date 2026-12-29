@@ -175,6 +175,65 @@ echo '{"ok":true}'
 }
 
 #[test]
+fn replacing_a_running_entry_keeps_the_old_process_and_starts_the_new_binary() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let lab = Lab::new();
+    let name = format!("aigit-demo{}", std::env::consts::EXE_SUFFIX);
+    for (version, marker) in [("1.0.0", "old"), ("1.0.1", "new")] {
+        lab.stage(version, false, "");
+        let src = lab.repo.join("demo.rs");
+        fs::write(
+            &src,
+            format!(
+                r#"fn main() {{
+            println!("{marker}");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            println!("{marker}");
+        }}"#
+            ),
+        )
+        .unwrap();
+        let result = Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(lab.repo.join(version).join("bin").join(&name))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let apply = |version: &str| lab.ok(&["plugins", "apply", "--from", version, "--no-repos"]);
+    apply("1.0.0");
+    let entry = lab.root.join("bin").join(&name);
+    let mut old = Command::new(&entry)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut output = BufReader::new(old.stdout.take().unwrap());
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "old");
+    apply("1.0.1");
+    let new = Command::new(&entry).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(String::from_utf8(new.stdout).unwrap().trim(), "new\nnew");
+    assert!(old.try_wait().unwrap().is_none());
+    drop(old.stdin.take());
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "old");
+    assert!(old.wait().unwrap().success());
+    lab.ok(&["plugins", "rollback", "--no-repos"]);
+    lab.ok(&["plugins", "check"]);
+}
+
+#[test]
 fn interrupted_switch_and_rollback_recover_entries_state_and_tx() {
     let lab = Lab::new();
     lab.install("1.0.0");

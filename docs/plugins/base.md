@@ -83,7 +83,7 @@
 └── tx.json            # 最近一次批量事务快照（支持整批回退）
 ```
 
-- Unix 原子切换软链；Windows 沿用跨平台稳定入口并持锁更新，不依赖管理员权限。
+- Unix 原子切换软链；Windows 持锁更新稳定入口。直接替换因程序占用被拒时，先把旧程序改名，再发布新入口。两次改名之间入口会短暂缺失，中断后按切换记录恢复。下次安装清理已退出的旧程序。
 - `crates/aigit/src/plugin/locate.rs` 简化查找顺序：`aigit.<name>.program`（显式调试覆盖）→ `aigit.<name>.registered`（统一指向 `~/.local/aigit/bin/aigit-<name>`）→ 底座 `bin/` → `aigit.pluginPath` → `PATH`。
 
 ## 4. 核心规则

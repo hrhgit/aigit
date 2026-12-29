@@ -56,6 +56,12 @@ pub(super) fn recover(root: &Path) -> Result<()> {
         match previous {
             Previous::Missing => platform::remove_entrypoint(&path)?,
             Previous::Link(target) => platform::install_entrypoint(&target, &path)?,
+            Previous::File
+                if path.parent() == Some(root.join("bin").as_path())
+                    && std::env::consts::EXE_SUFFIX == ".exe" =>
+            {
+                platform::install_entrypoint(&saved, &path)?;
+            }
             Previous::File => {
                 // 备份保留到整笔还原完成，任一步再中断都可重放。
                 let temp = tempfile::NamedTempFile::new_in(&journal)?;
