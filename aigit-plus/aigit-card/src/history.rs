@@ -378,6 +378,19 @@ impl History {
             }
         }
         if opening.is_none() {
+            for card in cards
+                .items
+                .iter_mut()
+                .filter(|card| card.here() && card.done())
+            {
+                if let Some(transfer) = &card.handoff
+                    && let Some(version) = transfer.version.as_deref()
+                    && let Some(delivery) = &card.local_delivery
+                    && !delivery.covers(git, dir, &transfer.base, version)
+                {
+                    card.local_delivery = None;
+                }
+            }
             cards.collected = true;
         }
         Ok(())
@@ -650,15 +663,7 @@ struct Version {
 impl Version {
     /// 后续版本可能由同目录的另一个会话记下。只有主干落地确实保留本版差异才算交付。
     fn in_landing(&self, git: &Git, dir: &Path, landing: &Landing) -> Result<bool> {
-        let tree = git.tree_of(&landing.main_commit)?;
-        let merged = center::request(
-            dir,
-            &json!({
-                "op":"merge", "base":self.base, "tree":tree, "theirs":self.commit, "on_disk":true,
-            }),
-        )?;
-        Ok(merged["tree"].as_str() == Some(&tree)
-            && merged["conflicts"].as_array().is_some_and(Vec::is_empty))
+        crate::delivery::in_landing(git, dir, &self.base, &self.commit, &landing.main_commit)
     }
 }
 #[derive(Deserialize)]

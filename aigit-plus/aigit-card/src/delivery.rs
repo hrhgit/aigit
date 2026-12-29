@@ -3,10 +3,23 @@ use crate::{
     history::{LandingState, TrunkState},
 };
 use aigit_plugin_kit::{
-    Result,
+    Result, center,
     git::{self, Git},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::Path;
+
+/// 把待核对的版本再并入落地树。没有冲突且树不变，说明这一版的差异已在落地中。
+pub fn in_landing(git: &Git, dir: &Path, base: &str, version: &str, commit: &str) -> Result<bool> {
+    let tree = git.tree_of(commit)?;
+    let merged = center::request(
+        dir,
+        &json!({"op":"merge", "base":base, "tree":tree, "theirs":version, "on_disk":true}),
+    )?;
+    Ok(merged["tree"].as_str() == Some(&tree)
+        && merged["conflicts"].as_array().is_some_and(Vec::is_empty))
+}
 
 /// 一份交付可以有多次落地。空清单表示已核实无改动，外层 None 表示尚无完整清单。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +42,13 @@ impl Delivery {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// 交接草稿在接手时只写进目录。即使结果先到了，也要等它真正落地。
+    pub fn covers(&self, git: &Git, dir: &Path, base: &str, version: &str) -> bool {
+        self.0
+            .iter()
+            .any(|landing| in_landing(git, dir, base, version, &landing.commit).unwrap_or(false))
     }
 
     fn extend(&mut self, other: Self) {

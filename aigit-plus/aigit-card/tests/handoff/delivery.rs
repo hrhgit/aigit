@@ -1,5 +1,8 @@
 use super::{REF, Trio, claim, show, sync};
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_plugin_kit::{
+    now,
+    testing::{TestRepo, wait_for},
+};
 use serde_json::{Value, json};
 
 fn machine(repo: &TestRepo) -> String {
@@ -62,6 +65,33 @@ fn done(repo: &TestRepo, id: &str) {
     assert_eq!(out.code, 0, "{out:?}");
     repo.aigit(&repo.repo, &["card", "end", id, "--expect", revision]);
     assert_eq!(show(repo, id)["reason"], "done");
+}
+
+#[test]
+fn transferred_draft_is_not_an_empty_delivery() {
+    let trio = Trio::new("draft-delivery", &[], true);
+    let id = trio.dispatch_to_beta("交接草稿");
+    assert_eq!(claim(&trio.b, &id, &trio.b.repo).code, 0);
+    trio.b.write(&trio.b.repo, "draft.txt", "draft");
+    move_to_gamma(&trio, &id);
+    done(&trio.c, &id);
+    assert!(show(&trio.c, &id)["delivery"].is_null());
+    let dir = trio.c.connect("dependent");
+    let dependent = trio
+        .c
+        .aigit(&dir, &["card", "new", "--goal", "下游", "--after", &id])["card"]
+        .clone();
+    assert_eq!(dependent["state"], "waiting", "{dependent}");
+    let end = show(&trio.c, &id)["end"].as_i64().unwrap();
+    wait_for("落地晚于交接卡结束秒", || now() > end);
+    trio.c.aigit(&trio.c.repo, &["land", "-m", "交付草稿"]);
+    assert_eq!(trio.c.on_main("draft.txt"), "draft");
+    let delivered = show(&trio.c, &id);
+    assert!(delivered["delivery"].is_array(), "{delivered}");
+    assert_eq!(
+        show(&trio.c, dependent["id"].as_str().unwrap())["state"],
+        "active"
+    );
 }
 
 #[test]
