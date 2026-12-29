@@ -3,7 +3,7 @@
 use aigit_bigfile::git::Repo;
 use aigit_bigfile::{NAME, REGISTER_POINTS, Result, config::Config, events, rules, status, task};
 use aigit_plugin_kit::Global;
-use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::aigit::{format_point_keys, set_registered_points_with_events};
 use aigit_plugin_kit::settings;
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -43,7 +43,11 @@ enum Cmd {
     #[command(about = uninstall_about())]
     Uninstall,
     /// 热点文件、现在适不适合拆、没交出去的话
-    Status,
+    Status {
+        /// 只核对登记和没交出去的话，略过热点榜
+        #[arg(long)]
+        summary: bool,
+    },
     /// 打印一个文件的拆分任务
     Task {
         /// 仓库里的路径
@@ -85,11 +89,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 format!("aigit-bigfile：已从 {keys} 撤掉登记")
             };
-            (repo.set_registered_points(NAME, REGISTER_POINTS, on)?, text)
+            let answer = set_registered_points_with_events(
+                &repo.common_dir,
+                NAME,
+                REGISTER_POINTS,
+                events::KINDS,
+                on,
+            )?;
+            (answer, text)
         }
-        Cmd::Status => {
-            let report = status::collect(&repo)?;
-            let text = status::render(&report);
+        Cmd::Status { summary } => {
+            let summary = *summary || std::env::var_os("AIGIT_IN_PLUGIN_STATUS").is_some();
+            let report = status::answer(&repo, summary)?;
+            let text = if cli.global.json {
+                String::new()
+            } else {
+                status::render(&report)
+            };
             (report, text)
         }
         Cmd::Task { path } => {

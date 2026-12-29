@@ -4,17 +4,18 @@
 
 use aigit_plugin_kit::{
     Error, Result,
-    aigit::{self},
+    aigit::{self, PluginLocator},
     err, fsutil,
     git::Git,
-    now,
+    now, snapshot,
     tell::{TellAction, TellRecipient, TellReq, TellTarget, send_tell},
-    util::fnv1a64,
+    util::{fnv1a64, for_each_parallel},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const EVERY: i64 = 10 * 60;
 const DAY: i64 = 86_400;
@@ -189,11 +190,37 @@ pub fn tick(git: &Git, start: &Path) -> Result<()> {
 }
 
 pub fn look(git: &Git, start: &Path) -> Result<()> {
-    let mut sights = vec![];
-    for name in git.config_all("aigit.status")? {
-        let said = aigit::json(start, &[&name, "status", "--json"]);
-        sights.extend(read_status(&name, said));
+    let names: BTreeSet<_> = git.config_all("aigit.status")?.into_iter().collect();
+    let locator = std::cell::LazyCell::new(|| PluginLocator::load(git));
+    let mut sights = Vec::new();
+    let mut pending = Vec::new();
+    for name in names {
+        let dir = git.data_dir.join(&name);
+        if dir.join(snapshot::FILE).is_file()
+            && let Some(exe) = locator.find(&name)
+            && let Some(answer) = snapshot::read(git, &dir, &exe)
+        {
+            sights.extend(read_status(&name, Some((true, answer))));
+        } else {
+            pending.push(name);
+        }
     }
+    // 与总状态查询一样只要警报摘要，同时保留 test 的 failures。
+    let results = Mutex::new(sights);
+    for_each_parallel(&pending, |name| {
+        let mut cmd = aigit::command(start);
+        cmd.args([name.as_str(), "status", "--json"])
+            .env("AIGIT_IN_PLUGIN_STATUS", "1");
+        let said = aigit::output(&mut cmd, None).map(|out| {
+            (
+                out.status.success(),
+                serde_json::from_slice(&out.stdout).unwrap_or_default(),
+            )
+        });
+        let items = read_status(name, said);
+        results.lock().unwrap().extend(items);
+    });
+    let sights = results.into_inner().unwrap();
     let now = now();
     update(git, |state| {
         state.absorb(sights, now);
@@ -216,7 +243,7 @@ fn read_status(name: &str, said: Option<(bool, Value)>) -> Vec<Sight> {
             }];
         }
     };
-    let list = |field: &str| said[field].as_array().cloned().unwrap_or_default();
+    let list = |field: &str| said[field].as_array().map_or(&[][..], Vec::as_slice);
     let mut out = vec![];
     for alarm in list("alarms") {
         let kind = alarm["kind"].as_str().unwrap_or_default();

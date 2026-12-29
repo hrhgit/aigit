@@ -241,6 +241,66 @@ fn a_repeated_alarm_is_offered_once_then_recorded() {
     assert_eq!(lab.run(&["skip", "nope"]).json["error"], "not_found");
 }
 
+#[cfg(unix)]
+#[test]
+fn collection_reads_valid_snapshots_and_queries_only_the_missing_summaries() {
+    use aigit_plugin_kit::{now, snapshot};
+    let lab = Lab::new("status-snapshot");
+    let test = lab.bin_dir.join("aigit-test");
+    let calls = lab.root.join("test-called");
+    let agent = lab.root.join("agent-called");
+    lab.write_exec(
+        &test,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\necho '{{\"ok\":true}}'\n",
+            calls.display()
+        ),
+    );
+    lab.write_exec(lab.bin_dir.join("aigit-agent"), &format!(
+        "#!/bin/sh\necho \"$AIGIT_IN_PLUGIN_STATUS $*\" >> '{}'\necho '{{\"ok\":true,\"alarms\":[{{\"kind\":\"one\",\"since\":{}}}]}}'\n",
+        agent.display(), now() - 86401
+    ));
+    for plugin in ["test", "agent", "agent"] {
+        lab.git(&lab.repo, &["config", "--add", "aigit.status", plugin]);
+    }
+    let test = test.canonicalize().unwrap();
+    let stamp = test.metadata().unwrap();
+    let modified = stamp
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let saved = json!({
+        "format": 2, "read_at": now(),
+        "basis": {
+            "program": [test, [modified.as_nanos() as u64, stamp.len()]],
+            "env": {"HOME": lab.root, "XDG_CONFIG_HOME": lab.root.join(".config"),
+                    "GIT_CONFIG_GLOBAL": lab.gitconfig, "GIT_CONFIG_NOSYSTEM": "1"},
+            "files": {}, "refs": {}, "locks": []
+        },
+        "answer": {"ok": true, "failures": [{"block": "one", "state": "flaky", "updated_at": now()}]}
+    });
+    let dir = lab.data_dir().join("test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(snapshot::FILE), saved.to_string()).unwrap();
+    lab.ok(&["_tick"]);
+    assert!(!calls.exists());
+    assert_eq!(fs::read_to_string(&agent).unwrap(), "1 status --json\n");
+    let list = lab.ok(&["list"]);
+    let candidates = list["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{list}");
+    assert!(candidates.iter().any(|v| v["kind"] == "flaky"));
+    assert!(candidates.iter().any(|v| v["kind"] == "alarm"));
+    // 换了程序，快照失效，下轮重新问。
+    fs::remove_file(lab.data_dir().join("issue/state.json")).unwrap();
+    lab.write_exec(
+        &test,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", calls.display()),
+    );
+    lab.ok(&["_tick"]);
+    assert!(calls.exists());
+}
+
 #[test]
 fn a_report_is_printed_without_paths_or_code() {
     let lab = Lab::new("report");

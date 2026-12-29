@@ -7,13 +7,13 @@
 use crate::aigit;
 use crate::config::Config;
 use crate::files::{Over, line_counts, should_count, skipped_path};
-use crate::git::{Entry, Repo};
+use crate::git::{Change, Repo};
 use crate::state::State;
 use crate::{Result, hot, list, live, state, text};
 use aigit_plugin_kit::short_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
@@ -111,11 +111,27 @@ pub fn big_files(repo: &Repo, cfg: &Config, commit: &str) -> Result<BTreeMap<Str
     Ok(big)
 }
 
-fn read_scan_cache(repo: &Repo, commit: &str, config_key: &str) -> Option<ScanCache> {
+fn read_scan_cache(
+    repo: &Repo,
+    commit: &str,
+    config_key: &str,
+) -> Option<(ScanCache, Vec<Change>)> {
     let bytes = fs::read(repo.state_dir.join(SCAN_CACHE_FILE)).ok()?;
     let cache: ScanCache = serde_json::from_slice(&bytes).ok()?;
-    (cache.format == SCAN_CACHE_FORMAT && cache.commit == commit && cache.config_key == config_key)
-        .then_some(cache)
+    if cache.format != SCAN_CACHE_FORMAT || cache.config_key != config_key {
+        return None;
+    }
+    if cache.commit == commit {
+        return Some((cache, Vec::new()));
+    }
+    // 缓存只记录完整对象号。旧提交已不可读时从本次提交重新扫描。
+    if !matches!(cache.commit.len(), 40 | 64)
+        || !cache.commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let changes = repo.diff(&cache.commit, commit).ok()?;
+    Some((cache, changes))
 }
 
 /// 尽力写缓存；`bigfile/` 目录尚未建立或只读场景下不写盘，绝不在只读 `status` 里建目录。
@@ -140,8 +156,8 @@ fn write_scan_cache(repo: &Repo, cache: &ScanCache) {
     }
 }
 
-/// 查主干上的大文件与热点文件行数：命中 `(commit, 配置指纹)` 缓存时不扫全树，
-/// 仅对缓存里尚未查过的热点文件做单次批量 `ls-tree` + `cat-file`。
+/// 同一份设置下，主干前进只重数两棵树之间变化的文件。
+/// 有新的热点时还要补查它在主干上的行数，即使这个文件本身没有变。
 fn scan_main(
     repo: &Repo,
     cfg: &Config,
@@ -149,141 +165,124 @@ fn scan_main(
     hot_paths: &BTreeSet<String>,
 ) -> Result<ScanResult> {
     let config_key = cfg.scan_fingerprint();
-    if let Some(mut cache) = read_scan_cache(repo, commit, &config_key) {
-        let missing: Vec<String> = hot_paths
-            .iter()
-            .filter(|p| !cache.big.contains_key(*p) && !cache.checked.contains_key(*p))
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            let entries = repo.entries_for(commit, &missing)?;
-            fill_hot_lines(repo, cfg, &entries, &missing, &mut cache.checked)?;
-            write_scan_cache(repo, &cache);
+    let (mut cache, changes) = read_scan_cache(repo, commit, &config_key).unwrap_or_default();
+    let mut pending = BTreeMap::new();
+    for change in changes {
+        let path = change.path;
+        cache.big.remove(&path);
+        cache.checked.remove(&path);
+        let hot = hot_paths.contains(&path);
+        if hot {
+            // 已删除、改成链接或二进制的热点，行数是 null。
+            cache.checked.insert(path.clone(), None);
         }
+        if should_count(cfg, &change.new_mode, &path)
+            && (hot || Config::min_limit(cfg.limits(&path)).is_some())
+        {
+            pending.insert(path, change.new_oid);
+        }
+    }
+    let missing: Vec<_> = hot_paths
+        .iter()
+        .filter(|path| !cache.big.contains_key(*path) && !cache.checked.contains_key(*path))
+        .cloned()
+        .collect();
+    if cache.commit == commit && missing.is_empty() {
         return Ok((cache.big, cache.checked));
     }
-
-    let tree = if cfg.lowest().is_some() {
+    // 缓存随主干向前复用，窗口之外的热点不再需要保留。
+    cache.checked.retain(|path, _| hot_paths.contains(path));
+    let entries = if cache.commit.is_empty() && cfg.lowest().is_some() {
         repo.ls_tree(commit)?
-    } else if !hot_paths.is_empty() {
-        let list: Vec<String> = hot_paths.iter().cloned().collect();
-        repo.entries_for(commit, &list)?
     } else {
-        vec![]
+        repo.entries_for(commit, &missing)?
     };
-    let mut big_entries: Vec<&Entry> = Vec::new();
-    let mut big_set: BTreeSet<&str> = BTreeSet::new();
-    let mut by_path: HashMap<&str, &Entry> = HashMap::with_capacity(tree.len());
-    for e in &tree {
-        by_path.insert(e.path.as_str(), e);
-        if should_count(cfg, &e.mode, &e.path)
-            && Config::min_limit(cfg.limits(&e.path)).is_some_and(|min| e.size > min)
+    for path in missing {
+        cache.checked.insert(path, None);
+    }
+    for entry in entries {
+        if should_count(cfg, &entry.mode, &entry.path)
+            && (hot_paths.contains(&entry.path)
+                || Config::min_limit(cfg.limits(&entry.path)).is_some_and(|min| entry.size > min))
         {
-            big_set.insert(e.path.as_str());
-            big_entries.push(e);
+            pending.insert(entry.path, entry.oid);
         }
     }
-    let mut hot_entries: Vec<&Entry> = Vec::new();
-    let mut checked: BTreeMap<String, Option<u64>> = BTreeMap::new();
-    for path in hot_paths {
-        if big_set.contains(path.as_str()) {
-            continue;
-        }
-        match by_path.get(path.as_str()) {
-            Some(e) if should_count(cfg, &e.mode, path) => hot_entries.push(e),
-            _ => {
-                checked.insert(path.clone(), None);
-            }
-        }
-    }
-    let oids: Vec<String> = big_entries
-        .iter()
-        .chain(&hot_entries)
-        .map(|e| e.oid.clone())
-        .collect();
-    let counts = line_counts(repo, &oids)?;
-    let big_len = big_entries.len();
-    let mut big = BTreeMap::new();
-    for (e, n) in big_entries.into_iter().zip(&counts[..big_len]) {
-        if let Some(n) = *n
-            && Over::of(n, cfg.limits(&e.path)) != Over::None
+    let (paths, oids): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+    for (path, lines) in paths.into_iter().zip(line_counts(repo, &oids)?) {
+        if let Some(n) = lines
+            && Over::of(n, cfg.limits(&path)) != Over::None
         {
-            big.insert(e.path.clone(), n);
-        } else if hot_paths.contains(&e.path) {
-            checked.insert(e.path.clone(), *n);
+            cache.checked.remove(&path);
+            cache.big.insert(path, n);
+        } else if hot_paths.contains(&path) {
+            cache.checked.insert(path, lines);
         }
     }
-    for (e, n) in hot_entries.into_iter().zip(&counts[big_len..]) {
-        checked.insert(e.path.clone(), *n);
-    }
-    let cache = ScanCache {
-        format: SCAN_CACHE_FORMAT,
-        commit: commit.to_string(),
-        config_key,
-        big,
-        checked,
-    };
+    cache.format = SCAN_CACHE_FORMAT;
+    cache.commit = commit.to_string();
+    cache.config_key = config_key;
     write_scan_cache(repo, &cache);
     Ok((cache.big, cache.checked))
 }
 
-fn fill_hot_lines(
-    repo: &Repo,
-    cfg: &Config,
-    entries: &[Entry],
-    missing: &[String],
-    checked: &mut BTreeMap<String, Option<u64>>,
-) -> Result<()> {
-    let by_path: HashMap<&str, &Entry> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
-    let mut to_read: Vec<&Entry> = Vec::new();
-    for path in missing {
-        match by_path.get(path.as_str()) {
-            Some(e) if should_count(cfg, &e.mode, path) => to_read.push(e),
-            _ => {
-                checked.insert(path.clone(), None);
-            }
-        }
-    }
-    let oids: Vec<String> = to_read.iter().map(|e| e.oid.clone()).collect();
-    for (e, n) in to_read.into_iter().zip(line_counts(repo, &oids)?) {
-        checked.insert(e.path.clone(), n);
-    }
-    Ok(())
-}
-
-pub fn collect(repo: &Repo) -> Result<Value> {
-    let cfg = Config::load(repo)?;
-    let state = state::read(repo)?;
+fn ranking(repo: &Repo, cfg: &Config, state: &State, main: Option<&str>) -> Result<Vec<Value>> {
     let since_day = cfg.since_day();
-    let main = repo.main_or_head()?;
     let mut hot_paths: BTreeSet<String> = BTreeSet::new();
     for (path, rec) in &state.files {
-        if !skipped_path(&cfg, path) && rec.hits.iter().any(|h| h.day >= since_day) {
+        if !skipped_path(cfg, path) && rec.hits.iter().any(|h| h.day >= since_day) {
             hot_paths.insert(path.clone());
         }
     }
-    let (big, checked) = match &main {
-        Some(c) => scan_main(repo, &cfg, c, &hot_paths)?,
+    let (big, checked) = match main {
+        Some(c) => scan_main(repo, cfg, c, &hot_paths)?,
         None => (BTreeMap::new(), BTreeMap::new()),
     };
     let mut paths: BTreeSet<String> = big.keys().cloned().collect();
     paths.extend(hot_paths);
-    let active = active_changes(repo, &state);
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let active = active_changes(repo, state);
     let mut rows = Vec::new();
     for path in paths {
         let lines = big
             .get(&path)
             .copied()
             .or_else(|| checked.get(&path).copied().flatten());
-        rows.push(row(&cfg, &state, &active, &path, lines, since_day));
+        rows.push(row(cfg, state, &active, &path, lines, since_day));
     }
-    let number = |r: &Value, key: &str| r[key].as_u64().unwrap_or(0);
     rows.sort_by(|a, b| {
         let more = |key| number(b, key).cmp(&number(a, key));
         more("conflicts")
             .then(more("lines"))
             .then(a["path"].as_str().cmp(&b["path"].as_str()))
     });
+    Ok(rows)
+}
+
+fn number(row: &Value, key: &str) -> u64 {
+    row[key].as_u64().unwrap_or(0)
+}
+
+pub fn collect(repo: &Repo) -> Result<Value> {
+    answer(repo, false)
+}
+
+/// 总状态和网页只取登记与提醒。没交出去的话始终按文件现状核对。
+pub fn answer(repo: &Repo, summary: bool) -> Result<Value> {
+    let (cfg, reg) = Config::load_with_registration(repo)?;
+    let state = state::read(repo)?;
+    let needs_main = !summary
+        || state
+            .changes
+            .values()
+            .any(|c| c.closed.is_some() && c.kept_splits().next().is_some());
+    let main = if needs_main {
+        repo.main_or_head()?
+    } else {
+        None
+    };
     let mut held = Vec::new();
     for (id, c) in &state.changes {
         let live_dir = c.dir.as_deref().map(Path::new).filter(|d| d.is_dir());
@@ -309,24 +308,25 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             }));
         }
     }
-    let reg = repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit bigfile install")?;
-    let total: u64 = rows.iter().map(|r| number(r, "conflicts")).sum();
-    let inserts: u64 = rows.iter().map(|r| number(r, "inserts")).sum();
-    Ok(json!({
+    let mut report = json!({
         "ok": true,
         "installed": reg.complete,
         "registration": reg.to_json(),
-        "main": main,
         "days": cfg.days,
-        "limits": {"warnLines": cfg.code.warn, "maxLines": cfg.code.max,
-                   "docWarnLines": cfg.doc.warn, "docMaxLines": cfg.doc.max},
-        "conflicts": total,
-        "inserts": inserts,
-        "files": rows,
         "alarms": [],
         "held": held,
         "recovered": state.recovered,
-    }))
+    });
+    if !summary {
+        let rows = ranking(repo, &cfg, &state, main.as_deref())?;
+        report["main"] = json!(main);
+        report["limits"] = json!({"warnLines": cfg.code.warn, "maxLines": cfg.code.max,
+                                 "docWarnLines": cfg.doc.warn, "docMaxLines": cfg.doc.max});
+        report["conflicts"] = json!(rows.iter().map(|r| number(r, "conflicts")).sum::<u64>());
+        report["inserts"] = json!(rows.iter().map(|r| number(r, "inserts")).sum::<u64>());
+        report["files"] = Value::Array(rows);
+    }
+    Ok(report)
 }
 
 pub fn render(report: &Value) -> String {
@@ -343,7 +343,7 @@ pub fn render(report: &Value) -> String {
         report["days"]
     )];
     let files = list(&report["files"]);
-    if files.is_empty() {
+    if report["files"].is_array() && files.is_empty() {
         out.push("没有热点文件，也没有过了提醒线的文件。".into());
     }
     for f in files {

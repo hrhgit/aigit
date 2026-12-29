@@ -23,17 +23,28 @@ use std::path::{Path, PathBuf};
 
 /// `aigit-setup` 自身在 aigit 里登记的钩子点清单（登记、撤销、检查、预览与 `--help` 共用）。
 pub const REGISTER_POINTS: &[Point] = &[Point::OnEvent, Point::Status];
+const EVENTS: &[&str] = &["dir_connected", "landed", "reverted", "main_advanced"];
 
 const ALARMS_DIR: &str = "setup";
 const ALARMS_FILE: &str = "alarms.json";
 const ALARM_KIND: &str = "host_hook_failed";
 
-/// 给人看的登记命令预览串（如 `"aigit plugin add setup --on-event --status"`）。
+fn registration_flags(on: bool) -> Vec<&'static str> {
+    let mut flags: Vec<_> = REGISTER_POINTS.iter().map(|point| point.flag()).collect();
+    if on {
+        for &event in EVENTS {
+            flags.extend(["--events", event]);
+        }
+    }
+    flags
+}
+
+/// 预览与执行共用同一份登记参数。
 pub fn register_command(on: bool) -> String {
     let verb = if on { "add" } else { "remove" };
     format!(
         "aigit plugin {verb} {NAME} {}",
-        aigit::format_point_flags(REGISTER_POINTS)
+        registration_flags(on).join(" ")
     )
 }
 
@@ -59,6 +70,7 @@ fn alarms_path(data_dir: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct SelfRegistration {
     pub points: aigit::RegistrationReport,
+    events_match: bool,
     /// 后台底座会不会定时来核对仓库设置。
     pub daemon: bool,
     /// 接了多机时，各机采用到哪一版互相看得到。
@@ -69,7 +81,11 @@ pub struct SelfRegistration {
 impl SelfRegistration {
     /// 钩子点完整且分派路径指向有效目标（或合法自定义覆盖）。
     pub fn ok(&self) -> bool {
-        self.points.complete && self.daemon && self.reports && self.program.is_healthy_binding()
+        self.points.complete
+            && self.events_match
+            && self.daemon
+            && self.reports
+            && self.program.is_healthy_binding()
     }
 
     /// 是否因用户自定义/仓库外 `aigit.setup.program` 指向不存在的文件而阻塞。
@@ -91,6 +107,12 @@ impl SelfRegistration {
             return Some((
                 format!("aigit-setup 未完整登记（{detail}；新建工作目录不会自动接入宿主 hook）"),
                 "运行 aigit setup 自动登记".into(),
+            ));
+        }
+        if !self.events_match {
+            return Some((
+                "aigit-setup 的事件登记需要更新".into(),
+                "运行 aigit setup 更新监听的事件".into(),
             ));
         }
         if !self.reports {
@@ -118,6 +140,7 @@ pub fn check_registration(git: &Git) -> Result<aigit::RegistrationReport> {
 pub fn inspect_registration(git: &Git) -> Result<SelfRegistration> {
     Ok(SelfRegistration {
         points: check_registration(git)?,
+        events_match: git.config_local_all("aigit.setup.events")? == EVENTS,
         daemon: daemon::is_registered(git, NAME)?,
         reports: settings::machines::is_settled(git)?,
         program: program::resolve(Some(git), NAME)?,
@@ -215,7 +238,7 @@ pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
         cleared = true;
         res = program::resolve(ctx.git.as_ref(), NAME)?;
     }
-    let mut changed = res.register(ctx.aigit_cwd(), REGISTER_POINTS)?;
+    let mut changed = res.set_points(ctx.aigit_cwd(), &registration_flags(true), true)?;
     if let Some(git) = &ctx.git {
         changed |= daemon::register(git, NAME, true)?;
         changed |= settings::machines::register(git, true)?;
@@ -226,7 +249,7 @@ pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
 /// 按 `REGISTER_POINTS` 撤掉 `setup`，并清理残留警报文件。
 pub fn unregister(ctx: &RepoContext) -> Result<bool> {
     let res = program::resolve(ctx.git.as_ref(), NAME)?;
-    let val = res.unregister(ctx.aigit_cwd(), REGISTER_POINTS)?;
+    let val = res.set_points(ctx.aigit_cwd(), &registration_flags(false), false)?;
     let mut changed = val;
     if let Some(git) = &ctx.git {
         clear_all_alarms(&git.data_dir);
@@ -304,10 +327,12 @@ pub fn render_status_text(val: &Value) -> String {
 pub fn run_on_event(start: &Path) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
+    let Some(raw_events) = connected_dirs(&input) else {
+        return Ok(());
+    };
     let git = Git::discover(start, false)?;
-    // 收到什么事件都核对：主干没变或设置没变时只花一次查询。
+    // 新目录接入和主干变化时立即核对，本机的配置改动还会由后台定时核对。
     tick(&git, start)?;
-    let raw_events = parse_dir_connected_events(&input);
     if raw_events.is_empty() {
         return Ok(());
     }
@@ -398,12 +423,20 @@ pub fn tick(git: &Git, start: &Path) -> Result<()> {
     }
 }
 
-fn parse_dir_connected_events(input: &str) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
+/// 没有相关事件时跳过整批。只有主干改变时返回空目录列表，照常核对设置。
+fn connected_dirs(input: &str) -> Option<Vec<(String, Option<String>)>> {
+    let mut dirs = None;
     for line in input.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if !val["kind"]
+            .as_str()
+            .is_some_and(|kind| EVENTS.contains(&kind))
+        {
+            continue;
+        }
+        let out = dirs.get_or_insert_with(Vec::new);
         if val["kind"].as_str() != Some("dir_connected") {
             continue;
         }
@@ -413,7 +446,7 @@ fn parse_dir_connected_events(input: &str) -> Vec<(String, Option<String>)> {
         let machine = val["data"]["machine"].as_str().map(str::to_string);
         out.push((dir.to_string(), machine));
     }
-    out
+    dirs
 }
 
 fn local_machine_id(git: &Git) -> Option<String> {

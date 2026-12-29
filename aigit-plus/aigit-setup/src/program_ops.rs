@@ -86,20 +86,13 @@ impl ProgramResolution {
             .ok_or_else(|| Error::new("plugin_exec", format!("无法运行 {}", exe.display())))
     }
 
-    pub(crate) fn register(&self, cwd: &Path, points: &[aigit::Point]) -> Result<bool> {
-        self.selected()?;
-        self.set_points(cwd, points, true)
-    }
-
-    pub(crate) fn unregister(&self, cwd: &Path, points: &[aigit::Point]) -> Result<bool> {
-        self.set_points(cwd, points, false)
-    }
-
-    fn set_points(&self, cwd: &Path, points: &[aigit::Point], on: bool) -> Result<bool> {
+    pub(crate) fn set_points(&self, cwd: &Path, flags: &[&str], on: bool) -> Result<bool> {
+        if on {
+            self.selected()?;
+        }
         let mut cmd = aigit::command(cwd);
         self.prepare(&mut cmd)?;
-        let flags: Vec<_> = points.iter().map(|p| p.flag()).collect();
-        let result = aigit::set_points_with(&mut cmd, &self.name, &flags, on)?;
+        let result = aigit::set_points_with(&mut cmd, &self.name, flags, on)?;
         Ok(result["changed"] == true)
     }
 }

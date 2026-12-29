@@ -63,10 +63,42 @@ fn install_and_uninstall_are_idempotent() {
     assert_eq!(listed, "bigfile");
     let listed_status = lab.git(&lab.repo(), &["config", "--get-all", "aigit.status"]);
     assert_eq!(listed_status, "bigfile");
+    let events = lab.git(
+        &lab.repo(),
+        &["config", "--get-all", "aigit.bigfile.events"],
+    );
+    assert_eq!(
+        events,
+        "version\nconflict_found\nconflict_cleared\nenqueued\nlanded\nmain_advanced\nclosed"
+    );
+    lab.git(
+        &lab.repo(),
+        &["config", "--unset-all", "aigit.bigfile.events"],
+    );
+    let state = lab.data_dir().join("bigfile/state.json");
+    let before = std::fs::read(&state).ok();
+    lab.on_event(&[serde_json::json!({"kind":"dir_connected", "seq":900001})]);
+    assert_eq!(std::fs::read(&state).ok(), before);
+    assert_eq!(lab.bigfile(&["install", "--json"]).json["changed"], true);
+    assert_eq!(
+        lab.git(
+            &lab.repo(),
+            &["config", "--get-all", "aigit.bigfile.events"]
+        ),
+        events
+    );
     assert_eq!(lab.status()["installed"], true);
 
     let off_text = lab.bigfile(&["uninstall"]);
     assert_eq!(off_text.code, 0, "{}", off_text.err);
+    assert_eq!(
+        lab.git_try(
+            &lab.repo(),
+            &["config", "--get-all", "aigit.bigfile.events"]
+        )
+        .code,
+        1
+    );
     assert!(
         off_text.out.contains("aigit.onEvent") && off_text.out.contains("aigit.status"),
         "uninstall output should mention both points: {}",

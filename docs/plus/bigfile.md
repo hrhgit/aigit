@@ -67,6 +67,10 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 
 `aigit bigfile status` 列最近几天撞过的文件和主干上过了提醒线的文件，按撞上的次数排，每个文件列出：行数，最近 14 天（`aigit-bigfile.days`）同时在改它的改动最多几个，撞上几次，多半撞在哪一类，建议的改法。过了提醒线但没撞过的排在后面：行数只当早期信号。扫描主干时按文件类型各自最低线过滤字节大小（源码默认 > 600B、文档 > 200B），复用同一份 `ls-tree` 与单次 `cat-file --batch` 同批数大文件和热点文件，并把结果按 `(main_commit, 配置指纹)` 缓存在已有的 `bigfile/scan-cache.json`（只读 `status` 绝不新建 `bigfile/` 目录，目录不在或不可写时静默降级）。
 
+主干前进且扫描设置相同时，`git diff-tree` 找出两次扫描之间的变化，只数改过的文件和新上榜的热点。改名按旧路径删除、新路径新增处理。旧提交已清理、缓存不可读或扫描设置变了时重新扫描。
+
+`aigit status`、网页和问题收集只要警报摘要，跳过热点榜与在途改动查询。`aigit bigfile status --summary --json` 给出同一份摘要，保留 `installed`、`registration`、`days`、`alarms`、`held` 和 `recovered`，仍按文件现状核对没交出去的话。
+
 量过一次（2026-12-08，500 / 2000 / 5000 个约 400B 源码文件 + 20 个热点文件，debug 版，WSL）：优化前 `aigit-bigfile status --json` 每次跑 52 个 git 子进程（21 次 `ls-tree`、21 次 `cat-file`），冷/热中位耗时 **291.3 / 200.1 ms**（500 文件）、**344.0 / 330.5 ms**（2000 文件）、**616.5 / 703.2 ms**（5000 文件）；优化后冷扫仅 12 个 git 子进程（1 次 `ls-tree`、1 次 `cat-file`），热扫 10 个 git 子进程（0 次 `ls-tree`、0 次 `cat-file`），冷/热中位耗时降到 **51.2 / 30.9 ms**、**99.8 / 23.4 ms**、**191.3 / 41.5 ms**。脚本在临时目录里，没有进仓库。
 
 ## 拆：插件挑时机、出任务，不自己动手
@@ -84,8 +88,9 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | `aigit bigfile rules` | 打印规范；关掉的线不说 |
 | `aigit bigfile install` / `uninstall` | 经 `aigit plugin add|remove bigfile --on-event --status` 登记、撤掉 `aigit.onEvent` 和 `aigit.status` 里的 `bigfile`，输出 `ok`、`installed`、`changed` |
 | `aigit bigfile status` | 热点榜和没交出去的话 |
+| `aigit bigfile status --summary` | 登记情况和没交出去的话 |
 | `aigit bigfile task <文件>` | 主干上这个文件的拆分任务 |
-| `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，别的跳过 |
+| `aigit-bigfile on-event` | 只订阅 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，重跑 `aigit bigfile install` 更新已有登记 |
 
 都可以加 `--json`。`status --json` 的字段：`installed`、`registration`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`alarms`（总是空数组）、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 为 `dir_gone`/`dir_unknown`/`no_agent`/`tell_failed`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`suggest_split`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
 

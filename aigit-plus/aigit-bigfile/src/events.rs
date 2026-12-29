@@ -20,6 +20,17 @@ const KEEP_DAYS: i64 = 90;
 const CHECKPOINT_EVERY: usize = 50;
 const REPLAY_PAGE: usize = 1000;
 
+/// 和 apply_event 一起维护，未订阅的事件由投递方跳过。
+pub const KINDS: &[&str] = &[
+    "version",
+    "conflict_found",
+    "conflict_cleared",
+    "enqueued",
+    "landed",
+    "main_advanced",
+    "closed",
+];
+
 struct Event {
     seq: i64,
     raw: Value,
@@ -27,6 +38,12 @@ struct Event {
 }
 
 impl Event {
+    fn relevant(&self) -> bool {
+        self.raw["kind"]
+            .as_str()
+            .is_some_and(|kind| KINDS.contains(&kind))
+    }
+
     fn new(mut raw: Value) -> Self {
         let mut conflict_paths = BTreeSet::new();
         if raw["kind"] == "conflict_found"
@@ -99,12 +116,17 @@ impl BatchCache {
 }
 
 pub fn handle(repo: &Repo, input: &str) -> Result<()> {
-    let cfg = Config::load(repo)?;
     let mut incoming: Vec<Event> = input
         .lines()
         .filter_map(|l| serde_json::from_str(l.trim()).ok())
         .map(Event::new)
+        .filter(Event::relevant)
         .collect();
+    // 未更新登记的仓库还会发送其他事件。直接调用的空批仍用来恢复损坏的状态。
+    if incoming.is_empty() && !input.trim().is_empty() {
+        return Ok(());
+    }
+    let cfg = Config::load(repo)?;
     let stop_before = incoming.iter().map(|ev| ev.seq).filter(|&s| s > 0).min();
 
     // 正常投递和损坏重放共用同一批输入；先在锁外预计算 version 的只读差分，
@@ -182,6 +204,9 @@ fn replay_history(
             }
             if seq > since {
                 since = seq;
+            }
+            if !ev.relevant() {
+                continue;
             }
             apply_event(
                 repo,

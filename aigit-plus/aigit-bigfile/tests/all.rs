@@ -9,4 +9,5 @@ mod remind;
 mod rules_install;
 mod split_todo_lifecycle;
 mod stale_snapshot;
+mod status;
 mod version;

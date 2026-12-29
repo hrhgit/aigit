@@ -379,6 +379,24 @@ fn help_matches_setup_register_config() {
         .map(|(k, _)| k.trim().to_ascii_lowercase())
         .collect();
     assert!(!registered.is_empty(), "setup did not register itself");
+    let events = || {
+        env.repo.git(
+            &env.repo.repo,
+            &["config", "--get-all", "aigit.setup.events"],
+        )
+    };
+    let expected = "dir_connected\nlanded\nreverted\nmain_advanced";
+    assert_eq!(events(), expected);
+    // 旧登记监听所有事件。原地重装时也要更新过滤，第二次重装跳过。
+    env.repo.git(
+        &env.repo.repo,
+        &["config", "--unset-all", "aigit.setup.events"],
+    );
+    let upgraded = env.setup(&[]);
+    assert_eq!(step_status(&upgraded.json, "setup:on-event"), Some("done"));
+    assert_eq!(events(), expected);
+    let repeated = env.setup(&[]);
+    assert_eq!(step_status(&repeated.json, "setup:on-event"), Some("skip"));
 
     assert_eq!(
         extract_config_keys(status_line, &["aigit."]),
@@ -405,6 +423,15 @@ fn help_matches_setup_register_config() {
         })
         .collect();
     assert!(leftover.is_empty(), "remove left setup keys: {leftover:?}");
+    assert_eq!(
+        env.repo
+            .git_try(
+                &env.repo.repo,
+                &["config", "--get-all", "aigit.setup.events"]
+            )
+            .code,
+        1
+    );
 }
 
 #[test]

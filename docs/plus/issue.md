@@ -25,7 +25,7 @@ aigit issue report <名字> [--full]            # 整理给别的项目，只打
 
 在仓库里运行 `aigit issue install` 启用，`uninstall` 停用，记下的问题都留着。
 
-后台底座叫它，每十分钟问一遍登记在 `aigit.status` 里的插件。三种情况会成为候选：
+后台底座每十分钟收集一次登记在 `aigit.status` 里的插件状态。同名插件每轮只问一次。有[有效快照](../plugins/status.md)就直接读，其余并行查询，沿用 `aigit status` 的摘要模式，同时读取测试插件的 `failures`。以下三种情况会成为候选。
 
 | 收什么 | 什么时候算 |
 |---|---|

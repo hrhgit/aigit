@@ -1,4 +1,4 @@
-//! 采用主干上的仓库设置：内容没变只查一次 git，变了就整份校验、写新文件、换引用。
+//! 采用主干上的仓库设置：内容没变只核对依据，变了就整份校验、写新文件、换引用。
 
 use super::{MANIFEST, declared, include, machines, manifest, plugins};
 use crate::plan::{Action, PlannedStep};
@@ -188,7 +188,7 @@ fn to_follow(git: &Git) -> Result<Option<manifest::Sources>> {
         return Ok(None);
     };
     let sources = manifest::sources(git, &main)?;
-    if !include::registered(git)?.is_empty() || sources.contains_key(MANIFEST) {
+    if sources.contains_key(MANIFEST) || is_registered(git)? {
         return Ok(Some(sources));
     }
     // 设置文件写坏后又删掉了，旧的警报跟着撤下。
@@ -210,7 +210,7 @@ fn is_done(git: &Git, start: &Path, sources: &manifest::Sources) -> Result<bool>
     Ok(state.problem.is_none()
         && state.plugins.is_none()
         && state.stamp == seen.stamp(sources)
-        && current(&include::registered(git)?).is_some_and(|name| seen.uses(Some(name)))
+        && current(&seen.registered).is_some_and(|name| seen.uses(Some(name)))
         && !state.missing.iter().any(arrived))
 }
 

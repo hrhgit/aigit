@@ -209,6 +209,15 @@ fn the_repository_overrides_this_machine() {
     let mut text = fs::read_to_string(&config).unwrap();
     text += "[aigit-bigfile]\n\tmaxLines = 6\n";
     fs::write(&config, text).unwrap();
+    // 已装的仓库可能还会送来版本事件。即使本机有变化也留到定时核对。
+    let unrelated = env.repo.exec(
+        SETUP_BIN,
+        dir,
+        &["on-event"],
+        &[],
+        Some(br#"{"kind":"version"}"#),
+    );
+    assert_eq!(unrelated.code, 0, "{}", unrelated.err);
     assert!(row(&env, "aigit-bigfile.maxLines")["overridden"] == true);
     assert_eq!(env.setup(&["_tick"]).code, 0);
     assert_eq!(values(&env, "aigit-bigfile.maxLines"), json!(["800"]));

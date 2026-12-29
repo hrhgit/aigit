@@ -2,6 +2,7 @@
 
 use crate::Result;
 use crate::git::Repo;
+use aigit_plugin_kit::aigit::{RegistrationReport, check_points_from_pairs};
 use aigit_plugin_kit::settings::{Kind, Scope, Setting};
 
 /// 一类文件的两条线。0 表示关掉那一条。
@@ -53,7 +54,34 @@ pub fn settings() -> Vec<Setting> {
 
 impl Config {
     pub fn load(repo: &Repo) -> Result<Self> {
-        Self::read(|key| repo.config_all(&format!("aigit-bigfile.{key}")))
+        Self::from_pairs(&repo.config_regexp_opt(r"^aigit-bigfile\.")?)
+    }
+
+    /// 查状态时连登记也一起读，拿到的是同一份配置。
+    pub(crate) fn load_with_registration(repo: &Repo) -> Result<(Self, RegistrationReport)> {
+        let pairs = repo.config_regexp_opt(r"^(aigit\.(onevent|status)$|aigit-bigfile\.)")?;
+        let registration = check_points_from_pairs(
+            crate::NAME,
+            crate::REGISTER_POINTS,
+            "aigit bigfile install",
+            &pairs,
+        );
+        Ok((Self::from_pairs(&pairs)?, registration))
+    }
+
+    fn from_pairs(pairs: &[(String, Option<String>)]) -> Result<Self> {
+        Self::read(|key| {
+            let full = format!("aigit-bigfile.{key}");
+            let mut values = Vec::new();
+            for (_, value) in pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case(&full)) {
+                // 和单键 config_all 一样，没写值或值为空会清掉前面的同名项。
+                match value {
+                    Some(value) if !value.trim_ascii().is_empty() => values.push(value.clone()),
+                    _ => values.clear(),
+                }
+            }
+            Ok(values)
+        })
     }
 
     /// 按 `get` 给的配置值（一项可以写几次）算出配置，没配的用默认值。
