@@ -2,6 +2,7 @@
 [aigit-test]
 	# windows-wsl
 	runner = 762910304361ff1ffbff1b5eb1e432d4
+	shareFast = true
 
 # 两块都检查整个仓库。普通主干检查和 --all 都会跑到两块。
 [aigit-test "block.nextest"]
