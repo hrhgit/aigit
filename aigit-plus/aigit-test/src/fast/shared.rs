@@ -5,7 +5,7 @@ use super::Observation;
 use crate::bisect::EvalCtx;
 use crate::config::TestUnit;
 use crate::hash::{push_field, sha256_hex};
-use crate::{Result, platform, schedule};
+use crate::{Result, schedule};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use std::fs::{self, File};
 use std::io;
@@ -85,25 +85,7 @@ impl CheckRun {
 
     fn lock(&self) -> Result<FileLock> {
         let path = self.bucket.join(format!("{}.lock", self.key));
-        let interrupts = platform::Interrupts::install()?;
-        let wait = || {
-            loop {
-                if let Some(signal) = interrupts.received() {
-                    return Err(schedule::interrupted(signal));
-                }
-                if let Some(lock) = fsutil::try_lock_exclusive(&path)? {
-                    return Ok(lock);
-                }
-                schedule::wait_for_change();
-            }
-        };
-        if let Some(lock) = fsutil::try_lock_exclusive(&path)? {
-            return Ok(lock);
-        }
-        schedule::waiting_for_check(true)?;
-        let lock = wait();
-        schedule::waiting_for_check(false)?;
-        lock
+        schedule::shared_lock(&path)
     }
 
     fn read(&self, path: &Path) -> Result<Option<Observation>> {

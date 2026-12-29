@@ -13,6 +13,7 @@ fn command(home: &Path, dir: &Path) -> Command {
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
         .env("CARGO_HOME", home.join("cargo"))
+        .env_remove("CARGO_TARGET_DIR")
         .env_remove("AIGIT_TEST_PARENT_JOB")
         .current_dir(dir)
         .stdin(Stdio::null());
@@ -56,10 +57,207 @@ fn wait_for_command(home: &Path, pid: u32) {
     });
 }
 
+#[cfg(unix)]
+fn wait_for_queued(home: &Path, pid: u32) {
+    wait_for(|| {
+        jobs(home)["jobs"].as_array().unwrap().iter().any(|job| {
+            job["pid"] == pid && job["state"] == "waiting" && job["command"].is_null()
+        })
+    });
+}
+
+#[cfg(unix)]
+fn launch(lab: &Lab, dir: &Path, args: &[&str]) -> Child {
+    command(&lab.root, dir)
+        .env("PATH", crate::common::test_path([lab.bin_dir.clone()]))
+        .env("AIGIT_EXE", crate::common::aigit_bin())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn build_waiters_keep_order_without_reserving_the_other_slot() {
+    let lab = Lab::new("build-queue");
+    let home = &lab.root;
+    let first = lab.connect("first");
+    let peer = lab.connect("peer");
+    lab.write_exec(
+        lab.bin_dir.join("cargo"),
+        r#"#!/bin/sh
+echo "$1" >> "$HOME/order"
+if [ "$1" = build ]; then
+    while [ ! -e "$HOME/go" ]; do sleep 0.05; done
+fi
+"#,
+    );
+    lab.config("aigit-test.block.a.paths", "a/**");
+    lab.config("aigit-test.block.a.cmd", "cargo check");
+    lab.config("aigit-test.block.b.paths", "b/**");
+    lab.config("aigit-test.block.b.cmd", "false");
+    lab.write(&first, "a/file.txt", "changed");
+    result(spawn(home, home, &["jobs", "--limit", "2", "--json"]));
+    let build = launch(
+        &lab,
+        &first.join("a"),
+        &["exec", "--json", "--", "cargo", "build"],
+    );
+    wait_for_command(home, build.id());
+    wait_for(|| home.join("order").exists());
+    let local = launch(&lab, &first, &["local", "--json"]);
+    wait_for_queued(home, local.id());
+    let later = launch(&lab, &first, &["exec", "--json", "--", "cargo", "test"]);
+    wait_for_queued(home, later.id());
+    let independent = launch(&lab, &peer, &["exec", "--json", "--", "cargo", "clippy"]);
+    let order = || fs::read_to_string(home.join("order")).unwrap();
+    wait_for(|| order().contains("clippy"));
+    assert_eq!(result(independent)["passed"], true);
+    assert_eq!(order(), "build\nclippy\n");
+    fs::write(home.join("go"), "").unwrap();
+    assert_eq!(result(build)["passed"], true);
+    assert_eq!(result(local)["passed"], true);
+    assert_eq!(result(later)["passed"], true);
+    assert_eq!(order(), "build\nclippy\ncheck\ntest\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn explicit_target_beats_environment_and_is_shared_across_worktrees() {
+    let lab = Lab::new("target-queue");
+    let home = &lab.root;
+    let repo = lab.repo();
+    let peer = lab.connect("peer");
+    let cargo = lab.bin_dir.join("cargo");
+    lab.write_exec(
+        &cargo,
+        r#"#!/bin/sh
+touch "$HOME/$1"
+if [ "$1" = build ]; then
+    while [ ! -e "$HOME/go" ]; do sleep 0.05; done
+fi
+"#,
+    );
+    let run = |dir: &Path, args: &[&str]| {
+        command(home, dir)
+            .env("CARGO_TARGET_DIR", home.join("shared output"))
+            .args(["exec", "--json", "--"])
+            .arg(&cargo)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = run(&repo, &["build"]);
+    wait_for_command(home, first.id());
+    let second = run(&peer, &["test", "--target-dir", "../shared output"]);
+    wait_for_queued(home, second.id());
+    let third = run(&repo, &["check", "--target-dir=own"]);
+    wait_for(|| home.join("check").exists());
+    assert_eq!(result(third)["passed"], true);
+    assert!(!home.join("test").exists());
+    fs::write(home.join("go"), "").unwrap();
+    assert_eq!(result(first)["passed"], true);
+    assert_eq!(result(second)["passed"], true);
+    assert!(home.join("test").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn nested_plugin_uses_its_parents_slot_and_target_ahead_of_a_waiting_peer() {
+    let lab = Lab::new("nested-build");
+    let home = &lab.root;
+    let repo = lab.repo();
+    lab.link_bin(crate::common::aigit_bin(), "aigit");
+    lab.write_exec(
+        lab.bin_dir.join("cargo"),
+        r#"#!/bin/sh
+case "$1" in
+    test) while [ ! -e "$HOME/go" ]; do sleep 0.05; done
+          aigit test exec -- cargo check ;;
+    check) touch "$HOME/nested" ;;
+    build) test -e "$HOME/nested" ;;
+esac
+"#,
+    );
+    result(spawn(home, home, &["jobs", "--limit", "1", "--json"]));
+    let outer = launch(&lab, &repo, &["exec", "--json", "--", "cargo", "test"]);
+    wait_for_command(home, outer.id());
+    let peer = launch(&lab, &repo, &["exec", "--json", "--", "cargo", "build"]);
+    wait_for_queued(home, peer.id());
+    fs::write(home.join("go"), "").unwrap();
+    wait_for(|| home.join("nested").exists());
+    assert_eq!(result(outer)["passed"], true);
+    assert_eq!(result(peer)["passed"], true);
+}
+
+#[test]
+#[cfg(unix)]
+fn waiting_for_an_external_fast_lock_is_interruptible_even_without_a_limit() {
+    let lab = Lab::new("external-fast");
+    let home = &lab.root;
+    let dir = lab.test_state_dir().join("fast");
+    let lock = aigit_test::state::WorkerLock::acquire_blocking(&dir).unwrap();
+    let child = spawn(home, &lab.repo(), &["_fast"]);
+    wait_for_queued(home, child.id());
+    assert!(aigit_plugin_kit::platform::terminate_pid(child.id()));
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(143));
+    assert_eq!(jobs(home)["jobs"], serde_json::json!([]));
+    drop(lock);
+}
+
+#[test]
+#[cfg(unix)]
+fn busy_fast_checkout_leaves_room_for_other_work_and_preserves_each_lookup() {
+    let lab = Lab::new("fast-queue");
+    let home = &lab.root;
+    let repo = lab.repo();
+    let other = lab.connect("other");
+    let base = lab.main();
+    let gate = home.join("release");
+    lab.config(
+        "aigit-test.fastCmd",
+        &format!("while [ ! -e '{}' ]; do sleep 0.05; done", gate.display()),
+    );
+    result(spawn(home, home, &["jobs", "--limit", "2", "--json"]));
+    let lookup = ["fast", "--commit", &base, "--block", "@all", "--json"];
+    let first = spawn(home, &other, &lookup);
+    wait_for_command(home, first.id());
+    let mut auto = spawn(home, &repo.join(".git"), &["_fast"]);
+    wait_for_queued(home, auto.id());
+    let manual = spawn(home, &repo, &lookup);
+    wait_for_queued(home, manual.id());
+    let latest = lab.land_file(&other, "b/file.txt", "new main\n");
+    let mut event = spawn(home, &repo, &["_fast"]);
+    wait_for_queued(home, event.id());
+    let free = spawn(
+        home,
+        home,
+        &["exec", "--json", "--", "sh", "-c", "touch free"],
+    );
+    wait_for(|| home.join("free").exists());
+    assert_eq!(result(free)["passed"], true);
+    fs::write(gate, "").unwrap();
+    assert_eq!(result(first)["main"], base);
+    assert_eq!(result(manual)["main"], base);
+    assert!(auto.wait().unwrap().success());
+    assert!(event.wait().unwrap().success());
+    let path = lab.test_state_dir().join("fast/results.json");
+    let published: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(published["main"], latest);
+}
+
 #[test]
 #[cfg(unix)]
 fn separate_repositories_share_the_same_fast_check_and_log() {
     let lab = Lab::new("same-fast-check");
+    result(spawn(
+        &lab.root,
+        &lab.root,
+        &["jobs", "--limit", "2", "--json"],
+    ));
     let origin = lab.repo();
     let other = lab.root.join("separate");
     lab.git(
@@ -133,8 +331,19 @@ fn separate_repositories_share_the_same_fast_check_and_log() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|job| job["pid"] == second.id() && job["waiting_for_shared_check"] == true)
+            .any(|job| {
+                job["pid"] == second.id()
+                    && job["waiting_for_shared_check"] == true
+                    && job["state"] == "waiting"
+            })
     });
+    let third = spawn(
+        &lab.root,
+        &lab.root,
+        &["exec", "--json", "--", "sh", "-c", "touch free"],
+    );
+    wait_for(|| lab.root.join("free").exists());
+    assert_eq!(result(third)["passed"], true);
     fs::write(&gate, "").unwrap();
     let first = result(first);
     assert_eq!(result(second)["passed"], true);

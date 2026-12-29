@@ -39,6 +39,9 @@ pub(crate) fn run(
     };
     let interrupts = platform::Interrupts::install()?;
     crate::remote::check_stop()?;
+    if let Some(signal) = schedule::before_command(&cmd, &description, &interrupts)? {
+        return Ok(End::Interrupted(signal));
+    }
     let scratch = scratch_dir(state_dir)?;
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());

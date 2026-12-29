@@ -1,13 +1,16 @@
 //! Per-user admission and visibility for commands from any test repository.
 //! Liveness is an OS lock, so an exited controller cannot keep a place in line.
 
+mod resource;
 mod settings;
 
+use self::resource::{Resource, can_start};
+use crate::state::WorkerLock;
 use crate::{Error, Result, platform};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,6 +44,7 @@ struct Job {
     requested_commit: Option<String>,
     requested_command: Option<String>,
     state: State,
+    resource: Option<Resource>,
     waiting_for_shared_check: bool,
     command: Option<Execution>,
 }
@@ -78,8 +82,8 @@ impl Report {
         }
         for job in &self.jobs {
             let state = match job.state {
+                State::Waiting if job.waiting_for_shared_check => "等候同一快检",
                 State::Waiting => "等候",
-                State::Running if job.waiting_for_shared_check => "等候同一快检",
                 State::Running => "运行",
             };
             let commit = job.requested_commit.as_deref().map(crate::git::short_id);
@@ -126,6 +130,8 @@ pub fn report(limit: Option<usize>) -> Result<Report> {
 }
 
 struct Registration {
+    home: PathBuf,
+    limit: settings::Limit,
     file: PathBuf,
     job: Job,
 }
@@ -134,6 +140,51 @@ impl Registration {
     fn save(&self) -> Result<()> {
         fsutil::write_private_atomic(&self.file, &serde_json::to_vec(&self.job)?, false, false)?;
         Ok(())
+    }
+
+    /// Both initial admission and changing resources use the original ticket.
+    /// Publish the released slot before dropping jobs.lock to sleep.
+    fn wait(
+        &mut self,
+        mut lock: FileLock,
+        mut jobs: Vec<Job>,
+        interrupts: &platform::Interrupts,
+    ) -> Result<Option<i32>> {
+        let mut saved = false;
+        loop {
+            crate::remote::check_stop()?;
+            if let Some(signal) = interrupts.received() {
+                return Ok(Some(signal));
+            }
+            if can_start(&self.job, &jobs, self.limit.read(&self.home)?)? {
+                self.job.state = State::Running;
+                self.job.waiting_for_shared_check = false;
+                self.save()?;
+                return Ok(None);
+            }
+            if !saved {
+                self.job.state = State::Waiting;
+                self.job.waiting_for_shared_check =
+                    matches!(self.job.resource, Some(Resource::Shared(_)));
+                self.save()?;
+                saved = true;
+            }
+            drop(lock);
+            wait_for_change();
+            lock = admission(&self.home)?;
+            jobs = live_jobs(&self.home)?;
+        }
+    }
+
+    fn request(
+        &mut self,
+        resource: Resource,
+        interrupts: &platform::Interrupts,
+    ) -> Result<Option<i32>> {
+        let lock = admission(&self.home)?;
+        let jobs = live_jobs(&self.home)?;
+        self.job.resource = Some(resource);
+        self.wait(lock, jobs, interrupts)
     }
 }
 
@@ -153,13 +204,32 @@ pub enum Admission {
     Interrupted(i32),
 }
 
-/// Take a place before repository worker locks, so a waiting process never
-/// holds a checkout that a running test and its descendants need.
+pub fn enter_command(
+    dir: &Path,
+    source: &str,
+    commit: Option<&str>,
+    argv: Option<&[OsString]>,
+) -> Result<Admission> {
+    let resource = Resource::initial(dir, source, argv)?;
+    let command = argv.map(|args| render_args(args.iter().map(OsString::as_os_str)));
+    register(dir, source, commit, command, resource)
+}
+
 pub fn enter(
     dir: &Path,
     source: &str,
     commit: Option<&str>,
     command: Option<String>,
+) -> Result<Admission> {
+    register(dir, source, commit, command, None)
+}
+
+fn register(
+    dir: &Path,
+    source: &str,
+    commit: Option<&str>,
+    command: Option<String>,
+    resource: Option<Resource>,
 ) -> Result<Admission> {
     let Some(home) = home() else {
         return Ok(Admission::Ready(None));
@@ -169,7 +239,6 @@ pub fn enter(
         "test scheduling scopes do not nest in one process"
     );
     let interrupts = platform::Interrupts::install()?;
-    let mut limit = settings::Limit::default();
     let lock = admission(&home)?;
     let jobs = live_jobs(&home)?;
     let jobs_dir = home.join("jobs");
@@ -190,9 +259,12 @@ pub fn enter(
         .find(|job| parent.as_deref() == Some(&job.id) && job.state == State::Running)
         .map_or_else(|| id.clone(), |job| job.root.clone());
     let mut registration = Registration {
+        home,
+        limit: settings::Limit::default(),
         file: slot.path().join("job.json"),
         job: Job {
             state: State::Waiting,
+            resource,
             root,
             id,
             order: jobs.last().map_or(0, |job| job.order + 1),
@@ -205,46 +277,14 @@ pub fn enter(
             waiting_for_shared_check: false,
         },
     };
-    let mut jobs = jobs;
-    let mut lock = lock;
-    loop {
-        crate::remote::check_stop()?;
-        if let Some(signal) = interrupts.received() {
-            return Ok(Admission::Interrupted(signal));
-        }
-        if can_start(&registration.job, &jobs, limit.read(&home)?) {
-            registration.job.state = State::Running;
-            registration.save()?;
-            CURRENT.with(|current| current.replace(Some(registration)));
-            return Ok(Admission::Ready(Some(Scope {
-                _live: live,
-                _dir: slot,
-            })));
-        }
-        if !registration.file.exists() {
-            registration.save()?;
-        }
-        drop(lock);
-        wait_for_change();
-        lock = admission(&home)?;
-        jobs = live_jobs(&home)?;
+    if let Some(signal) = registration.wait(lock, jobs, &interrupts)? {
+        return Ok(Admission::Interrupted(signal));
     }
-}
-
-fn can_start(job: &Job, jobs: &[Job], limit: usize) -> bool {
-    if limit == 0 || job.root != job.id {
-        return true;
-    }
-    let running: HashSet<_> = jobs
-        .iter()
-        .filter(|other| other.state == State::Running)
-        .map(|other| &other.root)
-        .collect();
-    let waiting_before = jobs
-        .iter()
-        .filter(|other| other.state == State::Waiting && other.order < job.order)
-        .count();
-    waiting_before < limit.saturating_sub(running.len())
+    CURRENT.with(|current| current.replace(Some(registration)));
+    Ok(Admission::Ready(Some(Scope {
+        _live: live,
+        _dir: slot,
+    })))
 }
 
 fn admission(home: &Path) -> io::Result<FileLock> {
@@ -288,7 +328,7 @@ pub(crate) fn interrupted(signal: i32) -> Error {
     Error::new("interrupted", format!("测试收到中断信号 {signal}"))
 }
 
-pub(crate) fn wait_for_change() {
+fn wait_for_change() {
     std::thread::sleep(WAIT);
 }
 
@@ -326,14 +366,68 @@ pub(crate) fn parent_job() -> Option<std::ffi::OsString> {
         .or_else(|| std::env::var_os(PARENT_ENV))
 }
 
-pub(crate) fn waiting_for_check(waiting: bool) -> Result<()> {
+pub(crate) fn before_command(
+    cmd: &Command,
+    description: &str,
+    interrupts: &platform::Interrupts,
+) -> Result<Option<i32>> {
     CURRENT.with_borrow_mut(|current| {
-        if let Some(entry) = current {
-            entry.job.waiting_for_shared_check = waiting;
-            entry.save()?;
+        if let Some(entry) = current
+            && entry.job.source != "exec"
+        {
+            return entry.request(Resource::configured(cmd, description), interrupts);
         }
-        Ok(())
+        Ok(None)
     })
+}
+
+pub(crate) fn worker_lock(dir: &Path) -> Result<WorkerLock> {
+    acquire(Resource::Worker(dir.to_owned()), || {
+        WorkerLock::try_acquire(dir)
+    })
+}
+
+pub(crate) fn shared_lock(path: &Path) -> Result<FileLock> {
+    acquire(Resource::Shared(path.to_owned()), || {
+        Ok(fsutil::try_lock_exclusive(path)?)
+    })
+}
+
+/// A successful probe is not ownership. If the actual lock is taken in
+/// between, give back the slot and try again through the same queue.
+fn acquire<T>(resource: Resource, try_lock: impl Fn() -> Result<Option<T>>) -> Result<T> {
+    let reserved = CURRENT.with_borrow(|current| {
+        current
+            .as_ref()
+            .is_none_or(|entry| entry.job.resource.as_ref() == Some(&resource))
+    });
+    if reserved && let Some(lock) = try_lock()? {
+        return Ok(lock);
+    }
+    let interrupts = platform::Interrupts::install()?;
+    loop {
+        crate::remote::check_stop()?;
+        let signal = CURRENT.with_borrow_mut(|current| match current {
+            Some(entry) => entry.request(resource.clone(), &interrupts),
+            None => {
+                wait_for_change();
+                Ok(interrupts.received())
+            }
+        })?;
+        if let Some(signal) = signal {
+            return Err(interrupted(signal));
+        }
+        if let Some(lock) = try_lock()? {
+            CURRENT.with_borrow_mut(|current| {
+                if let Some(entry) = current {
+                    entry.job.resource = None;
+                    entry.save()?;
+                }
+                Ok::<_, Error>(())
+            })?;
+            return Ok(lock);
+        }
+    }
 }
 
 pub(crate) struct Activity;
@@ -366,6 +460,7 @@ impl Drop for Activity {
         CURRENT.with_borrow_mut(|current| {
             if let Some(entry) = current {
                 entry.job.command = None;
+                entry.job.resource = None;
                 let _ = entry.save();
             }
         });

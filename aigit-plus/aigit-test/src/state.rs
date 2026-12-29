@@ -55,6 +55,19 @@ pub struct WorkerLock {
 }
 
 impl WorkerLock {
+    /// Queue admission must neither wait on the start guard under jobs.lock
+    /// nor let a probe look like a real worker to a concurrent wakeup.
+    pub(crate) fn available(state_dir: &Path) -> Result<bool> {
+        let path = state_dir.join(LOCK_FILE);
+        if !path.try_exists()? {
+            return Ok(true);
+        }
+        let Some(_start) = fsutil::try_lock_exclusive(&state_dir.join(START_LOCK_FILE))? else {
+            return Ok(false);
+        };
+        Ok(!fsutil::probe_lock_busy(&path)?)
+    }
+
     /// Wait out a probe, but coalesce with an active worker immediately.
     pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
         let _start = lock_worker_start(state_dir)?;
@@ -66,6 +79,9 @@ impl WorkerLock {
 
     /// Foreground runs wait for either kind of holder without blocking wakeups.
     pub fn acquire_blocking(state_dir: &Path) -> Result<Self> {
+        if crate::schedule::registered() {
+            return crate::schedule::worker_lock(state_dir);
+        }
         // Readers can probe an existing worker lock once the start lock exists.
         // Release it before waiting on the worker.
         if !state_dir.join(START_LOCK_FILE).try_exists()? {

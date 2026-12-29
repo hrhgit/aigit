@@ -321,13 +321,8 @@ pub(crate) fn run_requested(
         return skipped_report(repo, notice);
     }
     let lock = if remote.is_some() {
-        loop {
-            crate::remote::check_stop()?;
-            if let Some(lock) = WorkerLock::try_acquire(&repo.state_dir)? {
-                break lock;
-            }
-            crate::schedule::wait_for_change();
-        }
+        crate::remote::check_stop()?;
+        crate::schedule::worker_lock(&repo.state_dir)?
     } else {
         WorkerLock::acquire_blocking(&repo.state_dir)?
     };

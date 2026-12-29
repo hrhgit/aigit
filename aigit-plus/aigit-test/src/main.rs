@@ -201,12 +201,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     };
     let _admission = if let Some((source, commit)) = job {
         let command = match &cli.cmd {
-            Cmd::Exec { command } => Some(schedule::render_args(
-                command.iter().map(std::ffi::OsString::as_os_str),
-            )),
+            Cmd::Exec { command } => Some(command.as_slice()),
             _ => None,
         };
-        match schedule::enter(&start, source, commit, command)? {
+        match schedule::enter_command(&start, source, commit, command)? {
             Admission::Ready(scope) => scope,
             Admission::Interrupted(signal) => return Ok(128 + signal),
         }

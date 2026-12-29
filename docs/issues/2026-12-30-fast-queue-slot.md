@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-30 ruihuas-MacBook-Air.local 14f2e57c
 ---
@@ -12,4 +12,6 @@ seen: 2026-12-30 ruihuas-MacBook-Air.local 14f2e57c
 
 **影响：** 本机三条探针等了 248 秒仍未启动，随后手动撤掉探针。队列只剩一路快检运行时重试，三条相同命令依次执行，合计约 4.3 秒。
 
-**已知原因：** `src/main.rs` 先调用 `schedule::enter`，`src/worker.rs` 的 `fast_round` 随后才等工作目录锁。`src/schedule.rs` 的 `can_start` 按已开始的任务数分配名额。可让同一仓库的自动快检只占一路，允许后续能运行的任务先用空位。需保留历史查询期间到达的主干更新，见 `src/fast.rs` 的 `wake`。
+**原因：** 原先先分名额，再在 `fast_round` 等工作目录锁，排在前面的等待任务也会挡住后续任务。
+
+**修复：** 队列按实际可用的快检目录、共享检查和构建输出分配名额，运行中遇到争用也让出名额；保留每次唤醒和主动查询。已补 `tests/scheduling.rs` 回归源码，待日常运行核实两路额度下同仓等待时独立命令能启动、主干前进后快检能追上。
