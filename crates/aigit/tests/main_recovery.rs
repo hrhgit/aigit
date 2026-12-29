@@ -34,4 +34,5 @@ mod revert_recovery;
 mod revert_steps;
 mod reverted_history;
 mod status_and_mirror_alarms;
+mod workdir_golden;
 mod write_step_recovery;
