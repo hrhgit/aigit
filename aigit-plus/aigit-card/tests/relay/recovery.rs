@@ -304,10 +304,15 @@ fn claim_with_stop_in_flight(a: &TestRepo, b: &TestRepo, c: &TestRepo, id: &str)
 }
 
 fn deliver_held_stop(a: &TestRepo, b: &TestRepo, c: &TestRepo) {
-    sync(a);
-    // 乙收到后转送丙，再从丙取回并发布答复。最后甲才收到答复。
-    sync_through([a, b, c], [B, C], &[B, B, C, B, B]);
-    sync(a);
+    // 每轮先发布已有现状单，再处理收到的请求或答复。
+    sync(a); // 甲发布扣住的停卡请求。
+    sync(b); // 乙收到请求。
+    sync(b); // 乙发布转给丙的请求。
+    sync(c); // 丙收到并处理请求。
+    sync(c); // 丙发布答复。
+    sync(b); // 乙收到丙的答复。
+    sync(b); // 乙发布给甲的答复。
+    sync(a); // 甲收到答复。
 }
 
 #[test]
