@@ -101,6 +101,48 @@ exec aigit-card "$@"
 }
 
 #[test]
+fn resumed_runs_only_fetch_the_last_request_in_the_known_session() {
+    let lab = Lab::new("batch-turns");
+    queue_only(&lab);
+    let repo = &lab.repo;
+    repo.config("aigit-dispatch.retry", "0");
+    let id = lab.send("flaky", &[]);
+    let spy = repo.bin_dir.join("log-turns");
+    repo.write_exec(
+        &spy,
+        r#"#!/bin/sh
+if [ "$1" = turns ] && [ "$2" = --since ]; then echo "$*" >> "$0.calls"; fi
+exec aigit-agent "$@"
+"#,
+    );
+    repo.config("aigit.agent.program", spy.to_str().unwrap());
+    let git = repo.repo.join(".git");
+    repo.aigit(&git, &["dispatch", "run", &id]);
+    let done = lab.show(&id);
+    assert_eq!(done["reason"], "done", "{done}");
+    assert_eq!(done["turns_available"], true);
+    let from_git = lab.card_at(&git, &["show", &id]);
+    assert_eq!(
+        from_git.json["card"]["turns_available"], true,
+        "{from_git:?}"
+    );
+    let requests = lab.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let session = requests[1]["session"].as_str().unwrap();
+    let dir = format!("--dir {}", done["dir"].as_str().unwrap());
+    let agent = format!("--agent demo/{session}");
+    let calls = fs::read_to_string(spy.with_extension("calls")).unwrap();
+    assert!(calls.lines().all(|s| s.contains(&dir)), "{calls}");
+    assert!(calls.lines().any(|s| !s.contains("--last")), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|s| s.contains(&agent) && s.contains("--last 1")),
+        "{calls}"
+    );
+}
+
+#[test]
 fn claim_rechecks_a_directory_taken_since_the_batch_read() {
     let lab = Lab::new("stale-dir");
     queue_only(&lab);

@@ -538,10 +538,15 @@ fn latest_turn(
     since: i64,
     session: Option<&str>,
 ) -> Result<Option<Value>> {
-    let turns = center::command_json(
-        cwd,
-        &["agent", "turns", "--since", &since.to_string(), "--json"],
-    )?;
+    let at = since.to_string();
+    let mut args = vec!["agent", "turns", "--since", &at, "--dir", text(card, "dir")];
+    // 同一目录可有别的宿主。只有锁定会话后才可以只取最后一条。
+    let agent = session.map(|session| format!("{}/{session}", text(card, "to")));
+    if let Some(agent) = &agent {
+        args.extend(["--agent", agent.as_str(), "--last", "1"]);
+    }
+    let turns = center::command_json(cwd, &args)?;
+    // --since 也会返回此前开始、到本轮才结束的请求，仍然要核对开始时间。
     Ok(turns["turns"]
         .as_array()
         .into_iter()
