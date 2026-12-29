@@ -56,7 +56,8 @@ impl Cards {
         row["running"] = json!(worker.running);
         if card.plan.on.is_some() {
             row["confirmed"] = json!(
-                worker.plan.on.is_none()
+                !crate::relay::has_pending_operation(self, &card.id)
+                    && worker.plan.on.is_none()
                     && worker.ordered_at() >= card.ordered_at()
                     && (!card.closed() || worker.state == card.state)
             );

@@ -83,15 +83,15 @@ impl Plan {
     }
 }
 
-/// 叫停或叫继续。发卡和干活在两台机器上时各有一张卡，都照晚的那条来。
-#[derive(Clone, Serialize, Deserialize)]
+/// 叫停或叫继续。只由当前执行机修改，其余机器跟随显示。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     pub at: i64,
     /// 继续时补充的话。
     pub say: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Card {
     pub format: u32,
     pub id: String,
@@ -209,6 +209,36 @@ impl Card {
         card.published = Some(at);
         card
     }
+    /// 接单或换机接手时保留卡上全部内容，只重设执行目录、会话、日志等本机字段。
+    pub fn adopt_for_local(&self, source: Option<String>, main: String) -> Self {
+        let at = now();
+        let mut card = self.clone();
+        card.format = FORMAT;
+        card.plan.on = None;
+        card.agent = None;
+        card.dir.clear();
+        card.main = main;
+        card.start = at;
+        card.end = None;
+        card.state = State::Waiting;
+        card.result = None;
+        card.by_dir = None;
+        card.report_pending = false;
+        card.log = None;
+        card.assigned_by = source;
+        card.running = None;
+        card.ephemeral = false;
+        card.actual.clear();
+        card.pending.clear();
+        card.landed.clear();
+        card.live_landings.clear();
+        card.turns.clear();
+        card.machine = None;
+        card.last = at;
+        card.actual_total = 0;
+        card.from_reply = false;
+        card
+    }
     /// 当前由别的机器执行。
     pub fn away(&self) -> bool {
         !self.closed() && self.plan.on.is_some()
@@ -271,7 +301,7 @@ pub struct Cards {
     pub errors: Vec<String>,
     unreadable: Vec<String>,
     pub mail: std::collections::BTreeMap<String, crate::relay::Mail>,
-    pub outgoing: crate::relay::Mail,
+    pub outgoing: crate::relay::Outbox,
     pub(crate) root: Option<PathBuf>,
     pub(crate) collected: bool,
     pub(crate) trunk: Option<crate::history::TrunkState>,

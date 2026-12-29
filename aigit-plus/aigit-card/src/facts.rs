@@ -40,12 +40,20 @@ pub fn serve(git: &Git, work: &Path, root: &Path) -> Result<Value> {
             cards.settle(root)?;
             let history = History::read(work);
             history.collect(git, work, &mut cards)?;
-            if let Some(me) = request.machine.as_deref() {
-                relay::receive(git, work, root, &mut cards, me, &history)?;
-            }
+            let me = request.machine.clone().or_else(|| {
+                aigit_plugin_kit::center::request(work, &json!({"op":"main"}))
+                    .ok()
+                    .and_then(|v| v["machine"].as_str().map(str::to_owned))
+            });
+            let dropped = if let Some(me) = me.as_deref() {
+                relay::receive(git, work, root, &mut cards, me, &history)?.0
+            } else {
+                relay::acknowledge(root, &mut cards)?;
+                vec![]
+            };
             let result = publish(git, &cards, &history)?;
             drop(lock);
-            assign::notify(git, work, &cards, &[])?;
+            assign::notify(git, work, &cards, &dropped)?;
             result
         }
         "receive" => {
@@ -124,7 +132,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
             row
         })
         .collect::<Vec<_>>();
-    let mail = relay::Mail::read(&git.data_dir.join("card"))?;
+    let mail = relay::Outbox::read(&git.data_dir.join("card"))?.snapshot();
     let bytes = serde_json::to_vec(&json!({"format":FORMAT,"cards":rows,"relay":mail}))?;
     let oid = git
         .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
@@ -240,7 +248,7 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
 }
 
 pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
-    cards.outgoing = relay::Mail::read(root)?;
+    cards.outgoing = relay::Outbox::read(root)?;
     let dir = root.join("received");
     if !dir.exists() {
         return Ok(());

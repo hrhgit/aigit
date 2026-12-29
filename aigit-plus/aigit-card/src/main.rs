@@ -278,10 +278,13 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             _ => unreachable!(),
         }
     }
+    let mut move_restore = None;
     if let Action::Move { id, on } = &mut action {
-        vetted = actions::prepare_move(&root, work, id, on)?;
+        let prepared = actions::prepare_move(&git, &root, work, id, on)?;
+        vetted = prepared.note;
+        move_restore = prepared.restore;
     }
-    let lock = if writing {
+    let mut lock = if writing {
         fs::create_dir_all(&root)?;
         Some(fsutil::lock_exclusive(&root.join("write.lock"))?)
     } else {
@@ -307,6 +310,8 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             &history,
             &action,
             vetted.as_deref(),
+            move_restore,
+            &mut lock,
         )?
     {
         return Ok(());
@@ -522,7 +527,6 @@ fn write(
                         "任务卡没有停着，要改方向先用 aigit card stop",
                     );
                 }
-                Action::Continue { .. } | Action::Stop { .. } | Action::Drop { .. } => {}
                 _ if card.away() => {
                     return err("remote", "任务卡正在别的机器上做，只能在那边修改");
                 }

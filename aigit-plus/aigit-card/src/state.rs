@@ -16,7 +16,7 @@ pub enum Prerequisite {
     Parked,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "reason", rename_all = "lowercase")]
 pub enum State {
     Waiting,
@@ -25,7 +25,7 @@ pub enum State {
     Closed(Close),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Pause {
     Stopped,
@@ -33,7 +33,7 @@ pub enum Pause {
     Failed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Close {
     Done,
@@ -121,6 +121,22 @@ impl Card {
         self.result = None;
         self.order(say);
     }
+    /// 交接失败后恢复原任务状态，保持指令时间单调递增并保留补充说明。
+    pub fn restore_after_move(
+        &mut self,
+        state: State,
+        order: Option<Order>,
+        result: Option<String>,
+        report_pending: bool,
+    ) {
+        self.state = state;
+        self.result = result;
+        self.order = Some(Order {
+            at: now().max(self.ordered_at() + 1),
+            say: order.and_then(|o| o.say),
+        });
+        self.report_pending = report_pending;
+    }
 }
 
 impl Cards {
@@ -130,11 +146,12 @@ impl Cards {
         let awaiting = cards.items.iter().any(Card::awaiting_landing);
         let settle_needed = if awaiting {
             true
-        } else if cards
-            .items
-            .iter()
-            .any(|c| c.machine.is_none() && c.waiting() && !c.plan.after.is_empty())
-        {
+        } else if cards.items.iter().any(|c| {
+            c.machine.is_none()
+                && c.plan.on.is_none()
+                && c.waiting()
+                && !c.plan.after.is_empty()
+        }) {
             let mut probe = Self::load(root)?;
             crate::facts::load(root, &mut probe)?;
             probe.needs_settle(root, work)?
@@ -353,7 +370,7 @@ impl Cards {
         }
         let git = Self::git_from_root(root);
         for card in &self.items {
-            if card.machine.is_some() || !card.waiting() {
+            if card.machine.is_some() || card.plan.on.is_some() || !card.waiting() {
                 continue;
             }
             let blocked = card.plan.after.iter().any(|id| {
@@ -379,21 +396,22 @@ impl Cards {
     }
 
     /// 在写卡和收卡的写锁内更新。派出去的卡由 start 认领，自己做的卡直接恢复。
-    pub fn settle(&mut self, root: &Path) -> Result<()> {
+    pub fn settle(&mut self, root: &Path) -> Result<bool> {
         if !self
             .items
             .iter()
-            .any(|c| c.machine.is_none() && c.waiting())
+            .any(|c| c.machine.is_none() && c.plan.on.is_none() && c.waiting())
         {
-            return Ok(());
+            return Ok(false);
         }
         let git = Self::git_from_root(root);
         if let Some(git) = git.as_ref() {
             self.prepare_prerequisites(git, &git.common_dir, None)?;
         }
+        let mut changed = false;
         for i in 0..self.items.len() {
             let card = &self.items[i];
-            if card.machine.is_some() || !card.waiting() {
+            if card.machine.is_some() || card.plan.on.is_some() || !card.waiting() {
                 continue;
             }
             let blocked = card.plan.after.iter().find_map(|id| {
@@ -413,8 +431,9 @@ impl Cards {
                 continue;
             }
             self.items[i].save(root)?;
+            changed = true;
         }
-        Ok(())
+        Ok(changed)
     }
 }
 

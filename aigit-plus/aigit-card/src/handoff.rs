@@ -220,12 +220,13 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
         version,
         history: records,
     });
+    let say = card.order.as_ref().and_then(|o| o.say.clone());
     card.generation += 1;
     card.plan.on = Some(on);
     card.dir.clear();
     card.agent = None;
     card.log = None;
-    card.resume(None);
+    card.resume(say);
     Ok(())
 }
 

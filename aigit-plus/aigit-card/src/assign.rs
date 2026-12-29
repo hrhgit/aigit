@@ -170,67 +170,44 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
     let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
-    let dropped = obey(root, &mut cards, me)?;
-    adopt(git, root, &mut cards, me)?;
-    follow(root, &mut cards)?;
-    if cards.mail.values().any(|mail| mail.requested_from(me)) {
-        let history = History::read(work);
-        history.collect(git, work, &mut cards)?;
-        crate::relay::receive(git, work, root, &mut cards, me, &history)?;
+    let mut dirty = adopt(git, root, &mut cards, me)?;
+    dirty |= follow(root, &mut cards)?;
+    let mut history = None;
+    let dropped = if cards.mail.values().any(|mail| mail.requested_from(me))
+        || cards.outgoing.needs_receive()
+    {
+        let h = History::read(work);
+        h.collect(git, work, &mut cards)?;
+        let (dropped, relay_changed) = crate::relay::receive(git, work, root, &mut cards, me, &h)?;
+        dirty |= relay_changed;
+        history = Some(h);
+        dropped
+    } else {
+        dirty |= crate::relay::acknowledge(root, &mut cards)?;
+        vec![]
+    };
+    dirty |= cards.settle(root)?;
+    if dirty {
+        let h = match history {
+            Some(h) => h,
+            None => {
+                let h = History::read(work);
+                h.collect(git, work, &mut cards)?;
+                h
+            }
+        };
+        if let Err(error) = facts::publish(git, &cards, &h) {
+            eprintln!("更新任务卡事实失败：{error}");
+        }
     }
-    cards.settle(root)?;
     drop(lock);
     notify(git, work, &cards, &dropped)?;
     Ok(())
 }
 
-/// 发卡的机器叫停、叫继续或放弃了，接手的这张照办。返回放弃的。
-fn obey(root: &Path, cards: &mut Cards, me: &str) -> Result<Vec<String>> {
-    let mut dropped = vec![];
-    for i in 0..cards.items.len() {
-        let card = &cards.items[i];
-        if card.machine.is_some() {
-            continue;
-        }
-        let Some(there) = cards.items.iter().find(|c| {
-            c.machine.is_some()
-                && c.plan.on.as_deref() == Some(me)
-                && (card.assigned_by == c.machine
-                    && card.id == c.id
-                    && card.generation == c.generation
-                    || card.plan.follows.as_ref() == Some(&c.id) && card.assigned_by.is_none())
-        }) else {
-            continue;
-        };
-        if card.closed() {
-            continue;
-        }
-        let drop = there.state == State::Closed(Close::Dropped);
-        let newer = there.ordered_at() > card.ordered_at();
-        let (order, result, state) = (there.order.clone(), there.result.clone(), there.state);
-        let card = &mut cards.items[i];
-        if drop {
-            card.finish(Close::Dropped, result, vec![]);
-            dropped.push(card.id.clone());
-        } else if let Some(order) = order.filter(|_| newer) {
-            card.order = Some(order);
-            card.state = match state {
-                State::Paused(_) => state,
-                _ => State::Waiting,
-            };
-            card.result = if card.paused() { result } else { None };
-            card.mark_report();
-        } else {
-            continue;
-        }
-        card.save(root)?;
-    }
-    Ok(dropped)
-}
-
-/// 接单方沿用原卡号，单独保存本机当前执行的进度。
-fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
-    let mut plans = vec![];
+/// 接单方沿用原卡号，保留卡上全部内容，只重设本机执行字段。
+fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<bool> {
+    let mut incoming: std::collections::BTreeMap<String, Card> = std::collections::BTreeMap::new();
     for card in &cards.items {
         let taken = |c: &Card| {
             c.machine.is_none()
@@ -242,26 +219,18 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
             && card.plan.on.as_deref() == Some(me)
             && !cards.items.iter().any(taken)
         {
-            let mut plan = card.plan.clone();
-            plan.on = None;
-            plans.push((
-                card.id.clone(),
-                plan,
-                card.by.clone(),
-                card.order.clone(),
-                card.machine.clone(),
-                card.generation,
-                card.handoff.clone(),
-            ));
+            match incoming.get(&card.id) {
+                Some(prev) if prev.generation >= card.generation => {}
+                _ => {
+                    incoming.insert(card.id.clone(), card.clone());
+                }
+            }
         }
     }
-    for (id, plan, by, order, source, generation, handoff) in plans {
+    let mut changed = false;
+    for source_card in incoming.into_values() {
         let main = git.ok(&["rev-parse", git::MAIN_REF])?;
-        let mut card = Card::queue(id, plan, by, main);
-        card.order = order;
-        card.generation = generation;
-        card.assigned_by = source;
-        card.handoff = handoff;
+        let mut card = source_card.adopt_for_local(source_card.machine.clone(), main);
         if let Some(old) = cards
             .items
             .iter_mut()
@@ -273,15 +242,18 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<()> {
             card.by_dir = old.by_dir.clone();
             card.save(root)?;
             *old = card;
+            changed = true;
         } else {
             card.save(root)?;
             cards.items.push(card);
+            changed = true;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
-pub fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
+pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
+    let mut changed = false;
     for i in 0..cards.items.len() {
         let card = &cards.items[i];
         if card.machine.is_some() || card.plan.on.is_none() {
@@ -291,6 +263,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
             if card.handoff.is_some() {
                 cards.items[i].handoff = None;
                 cards.items[i].save(root)?;
+                changed = true;
             }
             continue;
         }
@@ -301,14 +274,21 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
         let taken_over =
             there.generation > card.generation || !there.waiting() || !there.dir.is_empty();
         let clear_handoff = card.handoff.is_some() && taken_over;
-        // 那边还没看到这边最后说的，它的状态是旧的。那边自己叫停或叫继续的，这边跟上。
-        let newer = there.ordered_at() > card.ordered_at();
-        let state_unchanged = !there.closed()
-            && (there.ordered_at() < card.ordered_at()
-                || !newer && there.state == card.state && there.result == card.result);
+        let stale_peer = there.generation < card.generation
+            || (there.generation == card.generation && there.ordered_at() < card.ordered_at());
+        let same = there.state == card.state
+            && there.result == card.result
+            && there.order == card.order
+            && there.start == card.start
+            && there.end == card.end
+            && there.lessons == card.lessons;
+        let state_unchanged = !there.closed() && (stale_peer || same);
         if state_unchanged && !clear_handoff {
             continue;
         }
+        let notify_change = there.state != card.state
+            || there.result != card.result
+            || there.ordered_at() != card.ordered_at();
         let order = there.order.clone();
         let (state, start, end) = (there.state, there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
@@ -323,13 +303,14 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<()> {
             card.end = end;
             card.result = result;
             card.lessons = lessons;
-            card.mark_report();
-            // 这边叫停的，那边照办了不用再说一遍。
-            card.report_pending &= newer || card.closed();
+            if notify_change {
+                card.mark_report();
+            }
         }
         card.save(root)?;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// 送话期间不持写锁。发卡人若也是派出去的，程序已经退出时走同一条后续消息路径。

@@ -1,13 +1,18 @@
 //! 以卡号查实际会话和接单机器。远端操作和按需取数使用同一份任务卡同步。
 use crate::{
-    Action,
-    card::{Card, Cards},
+    Action, assign,
+    card::{Card, Cards, Order},
     facts, handoff,
     history::History,
     relay::{self, Operation},
+    state::State,
     target,
 };
-use aigit_plugin_kit::{Error, Global, Result, aigit, center, err, fsutil, git::Git};
+use aigit_plugin_kit::{
+    Error, Global, Result, aigit, center, err,
+    fsutil::{self, FileLock},
+    git::Git,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -141,7 +146,20 @@ pub fn details(
     Ok(())
 }
 
-/// 给别的机器上的卡发指令。发卡、接单两端的停续沿用原有同步顺序。
+pub struct SavedMove {
+    state: State,
+    order: Option<Order>,
+    result: Option<String>,
+    report_pending: bool,
+}
+
+pub struct PreparedMove {
+    pub note: Option<String>,
+    pub restore: Option<SavedMove>,
+}
+
+/// 统一把派工卡的 stop、continue、move、drop 发给当前执行机；本机当前执行的 move 在此完成。
+#[allow(clippy::too_many_arguments)]
 pub fn route(
     global: &Global,
     git: &Git,
@@ -150,6 +168,8 @@ pub fn route(
     history: &History,
     action: &Action,
     note: Option<&str>,
+    restore: Option<SavedMove>,
+    lock: &mut Option<FileLock>,
 ) -> Result<bool> {
     let (id, operation) = match action {
         Action::Stop {
@@ -163,22 +183,31 @@ pub fn route(
         ),
         Action::Continue { id, say } => (id, Operation::Resume { say: say.clone() }),
         Action::Move { id, on } => (id, Operation::Move { on: on.clone() }),
+        Action::Drop {
+            id: Some(id),
+            result,
+        } => (
+            id,
+            Operation::Drop {
+                result: result.clone(),
+            },
+        ),
         _ => return Ok(false),
     };
     let index = cards.find(id)?;
     let card = &cards.items[index];
     let worker = cards.worker(card);
-    if !matches!(operation, Operation::Move { .. })
-        && card.machine.is_none()
-        && worker.generation == card.generation
-    {
+    if matches!(operation, Operation::Drop { .. }) && worker.plan.to.is_none() {
+        return Ok(false);
+    }
+    let remote = worker.plan.on.as_ref().or(worker.machine.as_ref());
+    if !matches!(operation, Operation::Move { .. }) && remote.is_none() {
         return Ok(false);
     }
     if worker.closed() || card.closed() {
         return err("closed", "任务卡已关闭");
     }
     let root = git.data_dir.join("card");
-    let remote = worker.plan.on.as_ref().or(worker.machine.as_ref());
     if let Operation::Move { on } = &operation {
         if worker.plan.to.is_none() {
             return err("not_dispatched", "只能移交派工卡");
@@ -194,11 +223,42 @@ pub fn route(
         let response = relay::answer(cards, machine, &key);
         json!({"ok":true,"card":card.public(),"machine":machine,"request":key,"pending":response.is_none(),"response":response})
     } else if let Operation::Move { on } = operation {
-        history.collect(git, work, cards)?;
-        let card = &mut cards.items[index];
-        handoff::pass(git, history, card, on)?;
-        card.save(&root)?;
-        json!({"ok":true,"card":card.public(),"pending":true})
+        let moved = (|| -> Result<Value> {
+            history.collect(git, work, cards)?;
+            let card = &mut cards.items[index];
+            if let Some(saved) = &restore {
+                card.result = saved.result.clone();
+                if let Some(order) = card.order.as_mut() {
+                    order.say = saved.order.as_ref().and_then(|o| o.say.clone());
+                }
+            }
+            handoff::pass(git, history, card, on)?;
+            card.save(&root)?;
+            Ok(json!({"ok":true,"card":card.public(),"pending":true}))
+        })();
+        match moved {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(saved) = restore {
+                    let card = &mut cards.items[index];
+                    card.restore_after_move(
+                        saved.state,
+                        saved.order,
+                        saved.result,
+                        saved.report_pending,
+                    );
+                    card.save(&root)?;
+                    let mut refreshed = Cards::load(&root)?;
+                    facts::load(&root, &mut refreshed)?;
+                    let _ = history
+                        .collect(git, work, &mut refreshed)
+                        .and_then(|()| facts::publish(git, &refreshed, history));
+                    lock.take();
+                    let _ = assign::notify(git, work, &refreshed, &[]);
+                }
+                return Err(error);
+            }
+        }
     } else {
         return Ok(false);
     };
@@ -213,7 +273,13 @@ pub fn route(
     Ok(true)
 }
 
-pub fn prepare_move(root: &Path, work: &Path, id: &str, on: &mut String) -> Result<Option<String>> {
+pub fn prepare_move(
+    git: &Git,
+    root: &Path,
+    work: &Path,
+    id: &str,
+    on: &mut String,
+) -> Result<PreparedMove> {
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
     let worker = cards.worker(&cards.items[cards.find(id)?]);
@@ -238,8 +304,17 @@ pub fn prepare_move(root: &Path, work: &Path, id: &str, on: &mut String) -> Resu
         return err("same_machine", "已经在这台机器上");
     }
     handoff::require_drafts(work, from, on)?;
-    if worker.here() && worker.active() {
+    let restore = if worker.here() && handoff::running(git, worker)? {
+        let saved = SavedMove {
+            state: worker.state,
+            order: worker.order.clone(),
+            result: worker.result.clone(),
+            report_pending: worker.report_pending,
+        };
         center::command_json(work, &["card", "stop", id])?;
-    }
-    Ok(note)
+        Some(saved)
+    } else {
+        None
+    };
+    Ok(PreparedMove { note, restore })
 }
