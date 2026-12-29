@@ -8,7 +8,7 @@ use aigit_plugin_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 /// 把待核对的版本再并入落地树。没有冲突且树不变，说明这一版的差异已在落地中。
 pub fn in_landing(git: &Git, dir: &Path, base: &str, version: &str, commit: &str) -> Result<bool> {
@@ -19,6 +19,25 @@ pub fn in_landing(git: &Git, dir: &Path, base: &str, version: &str, commit: &str
     )?;
     Ok(merged["tree"].as_str() == Some(&tree)
         && merged["conflicts"].as_array().is_some_and(Vec::is_empty))
+}
+
+fn changed_paths(git: &Git, from: &str, to: &str) -> Result<HashSet<Vec<u8>>> {
+    let diff = git.checked(&[
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "--no-renames",
+        "-r",
+        "-z",
+        from,
+        to,
+    ])?;
+    Ok(diff
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// 一份交付可以有多次落地。空清单表示已核实无改动，外层 None 表示尚无完整清单。
@@ -44,11 +63,31 @@ impl Delivery {
         self.0.is_empty()
     }
 
-    /// 交接草稿在接手时只写进目录。即使结果先到了，也要等它真正落地。
-    pub fn covers(&self, git: &Git, dir: &Path, base: &str, version: &str) -> bool {
-        self.0
+    /// 接手后本卡实际落地的文件可以替换草稿中的同一文件。
+    pub fn covers_draft(
+        &self,
+        git: &Git,
+        dir: &Path,
+        base: &str,
+        version: &str,
+        own_landings: &[String],
+    ) -> Result<bool> {
+        if self
+            .0
             .iter()
             .any(|landing| in_landing(git, dir, base, version, &landing.commit).unwrap_or(false))
+        {
+            return Ok(true);
+        }
+        let mut remaining = changed_paths(git, base, version)?;
+        for commit in own_landings {
+            let paths = changed_paths(git, &format!("{commit}^"), commit)?;
+            remaining.retain(|path| !paths.contains(path));
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        Ok(remaining.is_empty())
     }
 
     fn extend(&mut self, other: Self) {

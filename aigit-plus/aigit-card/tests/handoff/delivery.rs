@@ -74,6 +74,10 @@ fn transferred_draft_is_not_an_empty_delivery() {
     assert_eq!(claim(&trio.b, &id, &trio.b.repo).code, 0);
     trio.b.write(&trio.b.repo, "draft.txt", "draft");
     move_to_gamma(&trio, &id);
+    let peer = trio.c.connect("peer");
+    trio.c.write(&peer, "peer.txt", "其他会话的交付");
+    trio.c.aigit(&peer, &["land", "-m", "其他会话的交付"]);
+    assert_eq!(trio.c.on_main("peer.txt"), "其他会话的交付");
     done(&trio.c, &id);
     assert!(show(&trio.c, &id)["delivery"].is_null());
     let dir = trio.c.connect("dependent");
@@ -91,6 +95,36 @@ fn transferred_draft_is_not_an_empty_delivery() {
     assert_eq!(
         show(&trio.c, dependent["id"].as_str().unwrap())["state"],
         "active"
+    );
+}
+
+#[test]
+fn the_cards_landed_revision_replaces_the_transferred_draft() {
+    let trio = Trio::new("revised-draft-delivery", &[], true);
+    let id = trio.dispatch_to_beta("接手后继续修改草稿");
+    assert_eq!(claim(&trio.b, &id, &trio.b.repo).code, 0);
+    trio.b.write(&trio.b.repo, "draft.txt", "first draft");
+    move_to_gamma(&trio, &id);
+    trio.c.write(&trio.c.repo, "draft.txt", "final revision");
+    trio.c.aigit(&trio.c.repo, &["land", "-m", "finish draft"]);
+    let landing = trio.c.main_commit();
+    done(&trio.c, &id);
+
+    sync(&trio.c);
+    sync(&trio.b);
+    sync(&trio.a);
+    assert_eq!(trio.a.on_main("draft.txt"), "final revision");
+    let delivered = show(&trio.a, &id);
+    assert_eq!(delivered["delivery"][0]["commit"], landing, "{delivered}");
+    let dependent = after(&trio.a, &id);
+    assert_eq!(dependent["state"], "active", "{dependent}");
+
+    trio.c.aigit(&trio.c.repo, &["revert", &landing]);
+    let dependent = after(&trio.c, &id);
+    assert_eq!(dependent["reason"], "blocked", "{dependent}");
+    assert!(
+        dependent["result"].as_str().unwrap().contains("撤回"),
+        "{dependent}"
     );
 }
 

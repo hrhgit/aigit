@@ -386,7 +386,9 @@ impl History {
                 if let Some(transfer) = &card.handoff
                     && let Some(version) = transfer.version.as_deref()
                     && let Some(delivery) = &card.local_delivery
-                    && !delivery.covers(git, dir, &transfer.base, version)
+                    && !delivery
+                        .covers_draft(git, dir, &transfer.base, version, &card.landed)
+                        .unwrap_or(false)
                 {
                     card.local_delivery = None;
                 }
