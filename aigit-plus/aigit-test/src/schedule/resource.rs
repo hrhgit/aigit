@@ -56,7 +56,8 @@ impl Resource {
     // execution directory and environment, including the fast runner's override.
     pub(super) fn configured(cmd: &Command, description: &str) -> Self {
         let dir = cmd.get_current_dir().expect("test command has a directory");
-        let args = description.split_ascii_whitespace().map(OsStr::new);
+        let words = literal_args(description).unwrap_or_default();
+        let args = words.iter().map(OsString::as_os_str);
         if worktree_command(args.clone()) {
             return worktree(dir);
         }
@@ -81,6 +82,48 @@ impl Resource {
     }
 }
 
+/// Only literal arguments of a single shell command. Never extract a target
+/// from a later pipeline stage or try to evaluate expansions in the queue.
+fn literal_args(script: &str) -> Option<Vec<OsString>> {
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut chars = script.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, ' ' | '\t') => {
+                if started {
+                    args.push(std::mem::take(&mut word).into());
+                    started = false;
+                }
+                continue;
+            }
+            (None, '\'' | '"') => quote = Some(ch),
+            (Some(open), _) if open == ch => quote = None,
+            (Some('\''), _) => word.push(ch),
+            (_, '$' | '`') => return None,
+            (None, _) if "\n|&;()<>*?[#~{}".contains(ch) => return None,
+            (_, '\\') => {
+                let escaped = chars.next()?;
+                if escaped == '\n' {
+                    return None;
+                }
+                if quote.is_some() && !matches!(escaped, '"' | '\\' | '$' | '`') {
+                    word.push('\\');
+                }
+                word.push(escaped);
+            }
+            _ => word.push(ch),
+        }
+        started = true;
+    }
+    if started {
+        args.push(word.into());
+    }
+    quote.is_none().then_some(args)
+}
+
 fn program(arg: &OsStr) -> Option<&str> {
     let name = Path::new(arg).file_name()?.to_str()?;
     Some(name.strip_suffix(".exe").unwrap_or(name))
@@ -102,8 +145,13 @@ fn worktree(dir: &Path) -> Resource {
 }
 
 fn is_cargo<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> bool {
-    if args.next().and_then(program) != Some("cargo") {
-        return false;
+    match args.next().and_then(program) {
+        Some("cargo-nextest") => {
+            return args.next() == Some(OsStr::new("nextest"))
+                && args.next() == Some(OsStr::new("run"));
+        }
+        Some("cargo") => {}
+        _ => return false,
     }
     args.take_while(|arg| *arg != "--").any(|arg| {
         matches!(
@@ -137,46 +185,80 @@ fn build(dir: &Path, root: &Path, target: Option<OsString>) -> Resource {
     Resource::Build(fsutil::dir_key(&path).to_string_lossy().into_owned())
 }
 
-/// Simulate the earlier runnable jobs in ticket order. Reserve each free
-/// resource once, even if its first waiter hasn't polled again yet.
+/// The caller can be registering, polling or switching resources. Use its
+/// current request in place of the saved one, including on the first pass.
 pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
-    let mut roots = HashSet::new();
+    let parents: HashSet<_> = jobs
+        .iter()
+        .chain([job])
+        .filter_map(|other| other.parent.as_deref())
+        .collect();
+    // Every running root has a place. Only a running leaf is using it.
+    let mut places = HashSet::new();
+    let mut active = HashSet::new();
     let mut busy = HashSet::new();
-    for other in jobs {
-        if other.id == job.id || other.state != State::Running {
+    let mut waiting = Vec::new();
+    for other in jobs.iter().filter(|other| other.id != job.id) {
+        if other.state == State::Waiting {
+            waiting.push(other);
             continue;
         }
-        roots.insert(&other.root);
-        if other.root != job.root
-            && let Some(resource) = &other.resource
-        {
+        // A parent may be waiting synchronously, even for a child that has
+        // not started yet. Yield only soft reservations. A real lock can
+        // outlive several resource changes and is always probed separately.
+        places.insert(&other.root);
+        if parents.contains(other.id.as_str()) {
+            if matches!(
+                other.resource,
+                Some(Resource::Build(_) | Resource::Worktree(_))
+            ) {
+                continue;
+            }
+        } else {
+            active.insert(&other.root);
+        }
+        if let Some(resource) = &other.resource {
             busy.insert(resource);
         }
     }
-    // A live parent can be waiting synchronously for this child. In particular
-    // a queued peer must never reserve the parent's build directory ahead of it.
-    if roots.contains(&job.root) {
-        return eligible(job, &mut busy);
-    }
-    let mut slots = limit.saturating_sub(roots.len());
-    let continuing = job.state == State::Running;
-    for other in jobs.iter().take_while(|other| other.order < job.order) {
-        if limit != 0 && slots == 0 && !continuing {
-            return Ok(false);
+    waiting.insert(waiting.partition_point(|other| other.order < job.order), job);
+
+    // Simulate in ticket order. Keep a parent's place for runnable children
+    // first. If every child is blocked, a job resuming between steps can
+    // borrow the unused slot. Only such jobs can already own a needed lock.
+    let mut deferred = Vec::new();
+    for other in waiting {
+        let continuing = other.state == State::Running || active.contains(&other.root);
+        let has_place = places.len() < limit || places.contains(&other.root);
+        if limit != 0 && !continuing && (active.len() >= limit || !has_place) {
+            if other.started && active.len() < limit {
+                deferred.push(other);
+            } else if other.id == job.id {
+                return Ok(false);
+            }
+            continue;
         }
-        // An inaccessible checkout is reported by its own caller. It must
-        // not fail unrelated jobs from another repository.
-        if other.state == State::Waiting
-            && eligible(other, &mut busy).unwrap_or(false)
-            && roots.insert(&other.root)
-        {
-            slots = slots.saturating_sub(1);
+        if other.id == job.id {
+            return eligible(job, &mut busy);
+        }
+        // An inaccessible checkout is reported by its own caller.
+        if eligible(other, &mut busy).unwrap_or(false) {
+            active.insert(&other.root);
+            places.insert(&other.root);
         }
     }
-    if limit != 0 && slots == 0 && !continuing {
-        return Ok(false);
+    for other in deferred {
+        if active.len() >= limit && !active.contains(&other.root) {
+            continue;
+        }
+        if other.id == job.id {
+            return eligible(job, &mut busy);
+        }
+        if eligible(other, &mut busy).unwrap_or(false) {
+            active.insert(&other.root);
+        }
     }
-    eligible(job, &mut busy)
+    Ok(false)
 }
 
 fn eligible<'a>(job: &'a Job, busy: &mut HashSet<&'a Resource>) -> Result<bool> {

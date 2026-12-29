@@ -3,6 +3,8 @@
 
 mod resource;
 mod settings;
+#[cfg(test)]
+mod tests;
 
 use self::resource::{Resource, can_start};
 use crate::state::WorkerLock;
@@ -36,6 +38,7 @@ pub(crate) fn home() -> Option<PathBuf> {
 #[derive(Clone, Serialize, Deserialize)]
 struct Job {
     id: String,
+    parent: Option<String>,
     root: String,
     order: u64,
     pid: u32,
@@ -43,6 +46,8 @@ struct Job {
     source: String,
     requested_commit: Option<String>,
     requested_command: Option<String>,
+    #[serde(default)]
+    started: bool,
     state: State,
     resource: Option<Resource>,
     waiting_for_shared_check: bool,
@@ -157,6 +162,7 @@ impl Registration {
                 return Ok(Some(signal));
             }
             if can_start(&self.job, &jobs, self.limit.read(&self.home)?)? {
+                self.job.started = true;
                 self.job.state = State::Running;
                 self.job.waiting_for_shared_check = false;
                 self.save()?;
@@ -253,19 +259,20 @@ fn register(
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let parent = std::env::var(PARENT_ENV).ok();
-    let root = jobs
+    let parent_id = std::env::var(PARENT_ENV).ok();
+    let parent = jobs
         .iter()
-        .find(|job| parent.as_deref() == Some(&job.id) && job.state == State::Running)
-        .map_or_else(|| id.clone(), |job| job.root.clone());
+        .find(|job| parent_id.as_deref() == Some(&job.id) && job.state == State::Running);
     let mut registration = Registration {
         home,
         limit: settings::Limit::default(),
         file: slot.path().join("job.json"),
         job: Job {
+            started: false,
             state: State::Waiting,
             resource,
-            root,
+            parent: parent.map(|p| p.id.clone()),
+            root: parent.map_or_else(|| id.clone(), |p| p.root.clone()),
             id,
             order: jobs.last().map_or(0, |job| job.order + 1),
             pid: std::process::id(),
