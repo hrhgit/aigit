@@ -2,6 +2,7 @@
 mod delivery;
 mod provider;
 mod recent;
+mod reply;
 mod sessions;
 mod store;
 mod target;
@@ -38,6 +39,8 @@ enum Command {
     },
     /// 给机器发消息，默认新开会话。指定已有会话时优先插话。
     Send(SendArgs),
+    /// 回复收到的消息，自动送回发件会话。
+    Reply(reply::Args),
     /// 从已收到的记录中查看消息与投递结果
     Inbox {
         #[arg(long)]
@@ -137,6 +140,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
     match &cli.command {
         Command::Setup { dry_run, remove } => setup(cli, &git, *dry_run, *remove),
         Command::Send(args) => send(cli, &git, args),
+        Command::Reply(args) => {
+            let args = reply::prepare(&git, &machine_id(&start)?, args)?;
+            send(cli, &git, &args)
+        }
         Command::Inbox { agent, refresh } => inbox(cli, &git, agent.as_deref(), *refresh),
         Command::Status { id, refresh } => status(cli, &git, id, *refresh),
         Command::Sessions {

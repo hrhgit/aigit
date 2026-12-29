@@ -298,11 +298,18 @@ fn format_message(message: &Message) -> String {
         || message.from_machine.clone(),
         |agent| format!("{} / {agent}", message.from_machine),
     );
-    format!(
+    let mut text = format!(
         "来自 {sender} 的跨机器消息：\n{}\n{}",
         marker(message),
         message.body
-    )
+    );
+    if crate::reply::address(message).is_some() {
+        text.push_str(&format!(
+            "\n\n要回复时运行 aigit message reply {} \"<内容>\"，会送回发件会话，不用另填地址。",
+            message.id
+        ));
+    }
+    text
 }
 
 fn tell_outcome(outcome: &TellOutcome, answer: &Value) -> Value {

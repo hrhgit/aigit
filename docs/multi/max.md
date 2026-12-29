@@ -63,6 +63,7 @@ aigit message send "会话标题" "请继续检查" --to-agent codex
 aigit message status <消息号>
 aigit message send <机器短号> "这里也需要检查" --to-agent codex/<会话号> --path src/main.rs
 aigit message send <机器名> "本轮结束后跑一下测试" --to-agent codex/<会话号> --todo
+aigit message reply <消息号> "已经跑完，全部通过"
 aigit message recent codex <会话号> --on <机器短号> --last 5
 aigit message inbox
 ```
@@ -87,7 +88,14 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 发给已有会话时，`--path` 可多次填写，收件机将留言挂到这些文件上，目标会话下次处理文件时提醒。`--todo` 按本机待办规则投递。这两种操作都使用现有会话，离线时等待它重新活跃。文件留言使用 `@note:v1:` 前缀的会话地址和 `note_v1`，旧程序会等待匹配地址，升级后由新版处理。
 
-发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。发件身份依次取 `--from-agent`、非空的 `AIGIT_AGENT`、[当前会话](../plus/agent/identity.md)。Codex 会话里直接运行 `aigit message send <机器> <正文> --to-agent codex` 就会附带当前会话号。普通终端、身份未能确定或显式传入 `--from-agent ""` 时只记录发件机器。收到的消息带有 `from_machine` 和可选的 `from_agent`，有会话地址时可用 `aigit message send <from_machine> <正文> --to-agent <from_agent>` 回复。
+发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。发件身份依次取 `--from-agent`、非空的 `AIGIT_AGENT`、[当前会话](../plus/agent/identity.md)。Codex 会话里直接运行 `aigit message send <机器> <正文> --to-agent codex` 就会附带当前会话号。普通终端、身份未能确定或显式传入 `--from-agent ""` 时只记录发件机器。
+
+**回复消息。** 用 `aigit message reply <消息号> <正文>`，收件机器和会话都从原消息取，之后和 `send` 走同一条路。带发件会话的消息投递时会在末尾附上这条命令，所以正文里不要另写回报地址，以免写错。
+
+- 原消息没有发件会话时返回 `no_reply_address`，不会改成新开会话。
+- 不是发给本机的消息返回 `not_received`，本机没有的返回 `message_not_found`。
+- 发件会话已经结束时，照指定会话的投递规则处理，用 `aigit message status` 查看结果。
+- 派别的机器做一件事并等结果，用[任务卡](../plus/dispatch.md)更合适，做完会自动告诉发卡的会话。
 
 | 给机器发消息时的收件参数 | 如何处理 |
 | --- | --- |

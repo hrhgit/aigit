@@ -13,6 +13,9 @@ const MESSAGE_REF: &str = "refs/aigit/facts/message";
 #[path = "protocol/recovery.rs"]
 mod recovery;
 
+#[path = "protocol/reply.rs"]
+mod reply;
+
 fn mail(sender: &str) -> Value {
     let id = format!("{sender}:1");
     json!({"format":1,"clock":1,"messages":{
