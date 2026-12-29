@@ -2,6 +2,7 @@
 
 mod build;
 mod log;
+mod tasks;
 
 pub use build::build;
 pub use log::{Change, Changes, Commits, Landing};

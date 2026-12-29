@@ -192,6 +192,7 @@ fn decide_visitor(
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
     let mut context = None;
     let mut compiler_hint = None;
+    let mut after_write_paths = Vec::new();
     let reply = match &call.event.moment {
         Moment::SessionStart => match session::on_start(call, &mut locked) {
             Ok(reply) => reply,
@@ -203,10 +204,13 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
         Moment::TurnStart | Moment::BeforeModel | Moment::AfterTool => {
             let result = if call.event.moment == Moment::AfterTool {
-                after_tool(call, &mut locked, at, main_warnings).map(|(context, hint)| {
-                    compiler_hint = hint;
-                    context
-                })
+                after_tool(call, &mut locked, at, main_warnings).map(
+                    |(context, hint, write_paths)| {
+                        compiler_hint = hint;
+                        after_write_paths = write_paths;
+                        context
+                    },
+                )
             } else {
                 due(call, &mut locked, at)
             };
@@ -242,10 +246,18 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
     }
     drop(locked);
     let reply = context.map_or(reply, |context| context.reply(&call.place));
-    match compiler_hint.and_then(|hint| hint.note(call)) {
+    let reply = match compiler_hint.and_then(|hint| hint.note(call)) {
         Some(hint) => delivery::hook::inline_warnings(call.replies, reply, &[hint.to_owned()]),
         None => reply,
+    };
+    if !after_write_paths.is_empty() {
+        let notes =
+            super::turn_start::on_write(&call.place, call.event, at, "after", &after_write_paths);
+        if !notes.is_empty() && call.replies.context {
+            return delivery::hook::inline_warnings(call.replies, reply, &notes);
+        }
     }
+    reply
 }
 
 /// Record the HEAD observed by `agent` at an admitted hook (read directly from

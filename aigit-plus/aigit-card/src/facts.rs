@@ -66,7 +66,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
     let mut local = cards
         .items
         .iter()
-        .filter(|c| c.machine.is_none() && (!c.ended() || !c.auto && c.last >= cutoff))
+        .filter(|c| c.machine.is_none() && (!c.ended() || c.last >= cutoff))
         .collect::<Vec<_>>();
     local.sort_by_key(|c| (std::cmp::Reverse(c.last), std::cmp::Reverse(c.start), &c.id));
     let rows = local

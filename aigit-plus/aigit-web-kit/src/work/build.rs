@@ -10,15 +10,15 @@ const BRIEF: usize = 400;
 
 /// 一个会话。`agent` 是 `宿主/会话号`，不知道是谁的改动归到空的那一个。
 #[derive(Default)]
-struct Lane {
-    dir: Value,
-    title: Value,
-    turns: Vec<Value>,
-    changes: Vec<Value>,
-    cards: Vec<Value>,
+pub(super) struct Lane {
+    pub(super) dir: Value,
+    pub(super) title: Value,
+    pub(super) turns: Vec<Value>,
+    pub(super) changes: Vec<Value>,
+    pub(super) cards: Vec<Value>,
 }
 
-type Lanes = BTreeMap<(String, String), Lane>;
+pub(super) type Lanes = BTreeMap<(String, String), Lane>;
 
 pub fn build(input: &Input) -> Value {
     let local = input.local_machine.unwrap_or_default();
@@ -57,6 +57,7 @@ pub fn build(input: &Input) -> Value {
     }
     name_lanes(&mut lanes, input, local);
     add_cards(&mut lanes, input, local);
+    let tasks = super::tasks::build(&lanes, input, local);
     let sessions: Vec<_> = lanes
         .into_iter()
         .map(|((machine, agent), lane)| {
@@ -74,6 +75,7 @@ pub fn build(input: &Input) -> Value {
         "has_conflicts": input.local_machine.is_some(),
         "machines": machines(input, local, &reporting),
         "sessions": sessions,
+        "tasks": tasks,
         "decisions": input.decisions,
         "errors": input.errors,
     })
@@ -120,7 +122,7 @@ fn add_cards(lanes: &mut Lanes, input: &Input, local: &str) {
     }
 }
 
-fn clip_card(value: &mut Value) {
+pub(super) fn clip_card(value: &mut Value) {
     match value {
         Value::String(s) => {
             if let Some((end, _)) = s.char_indices().nth(1000) {
@@ -137,7 +139,7 @@ fn list(v: &Option<Value>) -> impl Iterator<Item = &Value> {
     v.as_ref().and_then(Value::as_array).into_iter().flatten()
 }
 
-fn text(v: &Value) -> &str {
+pub(super) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
 
@@ -196,7 +198,7 @@ fn add_change(lanes: &mut Lanes, input: &Input, local: &str, id: &str, c: &Chang
     }));
 }
 
-fn landing(input: &Input, l: &Landing, c: &Change) -> Value {
+pub(super) fn landing(input: &Input, l: &Landing, c: &Change) -> Value {
     let commit = input.commits.get(&l.commit);
     let shared = input
         .unshared

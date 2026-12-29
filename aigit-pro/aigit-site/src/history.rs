@@ -110,12 +110,20 @@ impl History {
             .chain(open.clone().filter(|v| is_oid(v)).map(str::to_owned))
             .collect();
         self.load(repo, versions.into_iter())?;
+        let card_commits = machines.cards.iter().flat_map(|c| {
+            c["landed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        });
         self.commits.load(
             repo,
             self.line
                 .iter()
                 .map(String::as_str)
-                .chain(open.filter(|id| self.metadata.contains_key(*id))),
+                .chain(open.filter(|id| self.metadata.contains_key(*id)))
+                .chain(card_commits),
         );
         let mut changes = Changes::default();
         for id in &self.line {

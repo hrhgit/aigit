@@ -279,6 +279,10 @@ pub struct Session {
     /// used to detect agent-initiated commits without misattributing external commits.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_heads: BTreeMap<String, String>,
+    /// Tool call id for which `onWrite` already ran at `BeforeTool`, avoiding a
+    /// duplicate `AfterTool` invocation for the same write call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_write_hook_tool: Option<String>,
 }
 
 impl Session {

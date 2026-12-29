@@ -84,3 +84,88 @@ fn turn_start_failures_preserve_reply_and_recording() {
         1
     );
 }
+
+#[test]
+fn on_write_runs_before_file_edit_once_and_falls_back_after_shell_write() {
+    let scene = Scene::new("on-write", &["a"]);
+    let log = scene.root.join("on-write.log");
+    let program = scene.root.join("aigit-probe");
+    write_exec(
+        &program,
+        &format!(
+            "#!/bin/sh\nset -eu\ntest \"$1 $2\" = 'agent-on-write --json'\ncat >> '{0}'\nprintf '\\n' >> '{0}'\necho '{{\"ok\":true,\"protocol\":1,\"text\":\"auto-card-ready\"}}'\n",
+            log.display()
+        ),
+    );
+    scene.config("aigit.probe.program", program.to_str().unwrap());
+    scene.config("aigit-agent.onWrite.probe", "v1");
+
+    let dir = scene.dir("a");
+    let f = dir.join("f.txt");
+    let before = json!({
+        "cwd": dir,
+        "hook_event_name": "PreToolUse",
+        "session_id": "sa",
+        "tool_name": "Edit",
+        "tool_use_id": "t1",
+        "tool_input": {"file_path": f}
+    });
+    let out = scene.host_hook("codex", "PreToolUse", &before);
+    assert!(out.status.success(), "{out:?}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout not JSON ({e}): stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert!(
+        Scene::said(&reply).contains("auto-card-ready"),
+        "写前扩展的话应带回上下文：{reply} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    scene.write("a", "f.txt", "edited\n");
+    let after = json!({
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "session_id": "sa",
+        "tool_name": "Edit",
+        "tool_use_id": "t1",
+        "tool_input": {"file_path": f}
+    });
+    scene.host_reply("codex", &after);
+
+    let first_lines: Vec<Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        first_lines.len(),
+        1,
+        "同一次写工具调用不重复触发：{first_lines:?}"
+    );
+    assert_eq!(first_lines[0]["phase"], "before");
+    assert_eq!(first_lines[0]["paths"], json!(["f.txt"]));
+
+    // 通过 shell 改文件（BeforeTool 没有声明写路径），AfterTool 记版本后补触发 after。
+    scene.write("a", "g.txt", "from-shell\n");
+    let shell_after = json!({
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "session_id": "sa",
+        "tool_name": "Bash",
+        "tool_use_id": "t2",
+        "tool_input": {"command": "echo hi > g.txt"}
+    });
+    scene.host_reply("codex", &shell_after);
+
+    let all_lines: Vec<Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(all_lines.len(), 2, "{all_lines:?}");
+    assert_eq!(all_lines[1]["phase"], "after");
+    assert_eq!(all_lines[1]["paths"], json!(["g.txt"]));
+}

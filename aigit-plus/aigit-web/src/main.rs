@@ -72,7 +72,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let git = Git::discover(&start, false)?;
     let (said, text) = match &cli.cmd {
         Cmd::Install => {
-            let r = server::install(&git)?;
+            let r = server::install(&git, &start)?;
             let keys = format_point_keys(REGISTER_POINTS);
             let text = match r["changed"] == true {
                 true => {

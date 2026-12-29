@@ -3,6 +3,7 @@ mod card;
 mod facts;
 mod history;
 mod listing;
+mod on_write;
 mod register;
 mod related;
 use aigit_plugin_kit::{
@@ -113,6 +114,8 @@ enum Action {
     #[command(hide = true)]
     AgentTurnStart,
     #[command(hide = true)]
+    AgentOnWrite,
+    #[command(hide = true)]
     MultiFacts,
     #[command(name = "_tick", hide = true)]
     Tick,
@@ -170,6 +173,7 @@ fn run(global: &Global, action: Action) -> Result<()> {
         (
             None,
             Action::AgentTurnStart
+            | Action::AgentOnWrite
             | Action::New { .. }
             | Action::Edit { id: None, .. }
             | Action::Done { id: None, .. }
@@ -179,6 +183,9 @@ fn run(global: &Global, action: Action) -> Result<()> {
     };
     if matches!(action, Action::AgentTurnStart) {
         return opening(&git, &root, work);
+    }
+    if matches!(action, Action::AgentOnWrite) {
+        return on_write::run(&git, &root, work);
     }
     let history = History::read(work);
     let writing = matches!(
@@ -425,12 +432,22 @@ fn write(
                 Action::Edit { mut plan, .. } => {
                     references(cards, &mut plan)?;
                     let assigns = plan.assigns();
+                    let manual_edit = plan.goal.is_some()
+                        || plan.plan.is_some()
+                        || plan.done_when.is_some()
+                        || !plan.bounds.is_empty()
+                        || !plan.files.is_empty()
+                        || !plan.alters.is_empty()
+                        || !plan.tests.is_empty();
                     let mut merged = cards.items[index].plan.clone();
                     merged.update(plan);
                     if assigns {
                         assign::check(git, work, &mut merged)?;
                     }
-                    cards.items[index].plan = merged
+                    cards.items[index].plan = merged;
+                    if manual_edit {
+                        cards.items[index].auto = false;
+                    }
                 }
                 Action::Done { result, lesson, .. } => {
                     let card = &mut cards.items[index];
@@ -559,7 +576,7 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
         }
         related::opening(&cards, index, since)
     } else {
-        "要改文件的话，动手前先写一张任务卡：`aigit card new --goal …`。只是问答不用写。".into()
+        "改任何代码或文件前请先开任务卡：`aigit card new --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。只是问答不用写。".into()
     };
     println!("{}", json!({"ok":true,"protocol":1,"text":text}));
     assign::notify(git, work, &cards, &[])?;

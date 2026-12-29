@@ -556,3 +556,135 @@ fi
     assert_eq!(ambiguous["source"], "machine");
     assert!(ambiguous["agent"].is_null(), "{ambiguous}");
 }
+
+#[test]
+fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() {
+    let lab = Lab::new();
+    lab.agent();
+    lab.repo.aigit(&lab.a, &["card", "install"]);
+    let st = lab.repo.aigit(&lab.a, &["card", "status"]);
+    assert_eq!(st["installed"], true, "{st}");
+
+    // 1. 没手动开卡时，Edit 的 PreToolUse 自动建卡并落盘，随后再改文件复用同一张卡。
+    lab.hook_for("UserPromptSubmit", "auto-s1");
+    let f1 = lab.a.join("src/a.rs");
+    let pre = json!({
+        "cwd": lab.a,
+        "hook_event_name": "PreToolUse",
+        "session_id": "auto-s1",
+        "tool_name": "Edit",
+        "tool_use_id": "u1",
+        "tool_input": {"file_path": f1}
+    });
+    let out = lab.repo.exec(
+        lab.repo
+            .bin_dir
+            .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+        &lab.a,
+        &["hook", "PreToolUse"],
+        &[],
+        Some(pre.to_string().as_bytes()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(
+        out.out.contains("已自动开任务卡"),
+        "写前应自动开卡并告知：{out:?}"
+    );
+
+    let list = lab.repo.aigit(&lab.a, &["card", "ls", "--all"]);
+    let cards = list["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1, "{list}");
+    let card = &cards[0];
+    let id = card["id"].as_str().unwrap().to_owned();
+    assert_eq!(card["auto"], true);
+    assert_eq!(card["state"], "open");
+    assert_eq!(card["goal"], "用户原话");
+    assert_eq!(card["files"], json!(["src/a.rs"]));
+    assert!(
+        lab.repo
+            .data_dir()
+            .join("card")
+            .join(format!("{id}.json"))
+            .exists(),
+        "自动建的卡应落盘"
+    );
+
+    // 已有开着的卡，第二次写文件不再重复建卡也不重复说话。
+    let f2 = lab.a.join("src/b.rs");
+    let pre2 = json!({
+        "cwd": lab.a,
+        "hook_event_name": "PreToolUse",
+        "session_id": "auto-s1",
+        "tool_name": "Edit",
+        "tool_use_id": "u2",
+        "tool_input": {"file_path": f2}
+    });
+    let out2 = lab.repo.exec(
+        lab.repo
+            .bin_dir
+            .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+        &lab.a,
+        &["hook", "PreToolUse"],
+        &[],
+        Some(pre2.to_string().as_bytes()),
+    );
+    assert_eq!(out2.code, 0, "{out2:?}");
+    assert!(!out2.out.contains("已自动开任务卡"), "{out2:?}");
+    assert_eq!(
+        lab.repo.aigit(&lab.a, &["card", "ls", "--all"])["cards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 可以用 edit 补充目标（升级为手写卡）并用 done 结束。
+    let edited = lab.repo.aigit_raw(
+        &lab.a,
+        &["card", "edit", "--goal", "补充后的目标"],
+        &[("AIGIT_AGENT", "codex/auto-s1")],
+        None,
+    );
+    assert_eq!(edited.code, 0, "{edited:?}");
+    assert_eq!(edited.json["card"]["auto"], false);
+    assert_eq!(edited.json["card"]["goal"], "补充后的目标");
+    let done = lab.repo.aigit_raw(
+        &lab.a,
+        &["card", "done", "--result", "改完了"],
+        &[("AIGIT_AGENT", "codex/auto-s1")],
+        None,
+    );
+    assert_eq!(done.code, 0, "{done:?}");
+    assert_eq!(done.json["card"]["state"], "done");
+
+    // 2. 通过 shell 工具改文件（无 PreToolUse 写路径）时，PostToolUse 自动兜底建卡。
+    lab.repo.write(&lab.b, "src/c.rs", "shell\n");
+    let post = json!({
+        "cwd": lab.b,
+        "hook_event_name": "PostToolUse",
+        "session_id": "auto-s2",
+        "tool_name": "Bash",
+        "tool_use_id": "u3",
+        "tool_input": {"command": "echo shell > src/c.rs"}
+    });
+    let out3 = lab.repo.exec(
+        lab.repo
+            .bin_dir
+            .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+        &lab.b,
+        &["hook", "PostToolUse"],
+        &[],
+        Some(post.to_string().as_bytes()),
+    );
+    assert_eq!(out3.code, 0, "{out3:?}");
+    let all = lab.repo.aigit(&lab.b, &["card", "ls", "--all"])["cards"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let shell_card = all
+        .iter()
+        .find(|c| c["agent"] == "codex/auto-s2")
+        .unwrap_or_else(|| panic!("应为 shell 改动自动建卡：{all:?}"));
+    assert_eq!(shell_card["auto"], true);
+    assert_eq!(shell_card["goal"], "修改 src/c.rs");
+}

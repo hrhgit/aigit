@@ -21,12 +21,53 @@ pub(super) fn ask(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
     if plugins.is_empty() {
         return Vec::new();
     }
+    let input = json!({
+        "protocol": 1,
+        "agent": event.host,
+        "session": event.session,
+        "dir": place.root,
+        "start": at
+    })
+    .to_string();
+    ask_plugins(place, plugins, "turnStart", "agent-turn-start", &input)
+}
+
+pub(super) fn on_write(
+    place: &Place,
+    event: &HookEvent,
+    at: u64,
+    phase: &str,
+    paths: &[String],
+) -> Vec<String> {
+    let plugins = &Config::load_for(place).on_write;
+    if plugins.is_empty() {
+        return Vec::new();
+    }
+    let input = json!({
+        "protocol": 1,
+        "phase": phase,
+        "agent": event.host,
+        "session": event.session,
+        "dir": place.root,
+        "at": at,
+        "paths": paths
+    })
+    .to_string();
+    ask_plugins(place, plugins, "onWrite", "agent-on-write", &input)
+}
+
+fn ask_plugins(
+    place: &Place,
+    plugins: &std::collections::BTreeMap<String, String>,
+    kind: &str,
+    subcommand: &str,
+    input: &str,
+) -> Vec<String> {
     let locator = PluginLocator::load(&Git {
         common_dir: place.common.clone(),
         data_dir: place.data(),
         config_error: Some("config"),
     });
-    let input=json!({"protocol":1,"agent":event.host,"session":event.session,"dir":place.root,"start":at}).to_string();
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
         for (name, version) in plugins {
@@ -36,22 +77,23 @@ pub(super) fn ask(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
-                eprintln!("aigit-agent: turnStart.{name} 配置无效");
+                eprintln!("aigit-agent: {kind}.{name} 配置无效");
                 continue;
             }
             let Some(path) = locator.find(name) else {
                 eprintln!("aigit-agent: 找不到 aigit-{name}");
                 continue;
             };
-            let input = &input;
             let dir = &place.root;
-            workers.push(scope.spawn(move || match invoke(&path, dir, input) {
-                Ok(text) => text,
-                Err(error) => {
-                    eprintln!("aigit-agent: turnStart.{name} {error}");
-                    None
-                }
-            }));
+            workers.push(
+                scope.spawn(move || match invoke(&path, dir, subcommand, input) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("aigit-agent: {kind}.{name} {error}");
+                        None
+                    }
+                }),
+            );
         }
         workers
             .into_iter()
@@ -60,9 +102,14 @@ pub(super) fn ask(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
     })
 }
 
-fn invoke(path: &Path, dir: &Path, input: &str) -> Result<Option<String>, String> {
+fn invoke(
+    path: &Path,
+    dir: &Path,
+    subcommand: &str,
+    input: &str,
+) -> Result<Option<String>, String> {
     let mut cmd = Command::new(path);
-    cmd.current_dir(dir).args(["agent-turn-start", "--json"]);
+    cmd.current_dir(dir).args([subcommand, "--json"]);
     let output = run_with_timeout(
         &mut cmd,
         Some(input.as_bytes()),

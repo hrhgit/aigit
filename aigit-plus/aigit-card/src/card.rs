@@ -115,8 +115,11 @@ pub struct Card {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Order>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// 仅在查询时为无卡改动临时拼出的内存卡（未落盘）。
+    #[serde(skip)]
+    pub ephemeral: bool,
     #[serde(skip)]
     pub actual: Vec<String>,
     #[serde(skip)]
@@ -164,6 +167,7 @@ impl Card {
             message: None,
             order: None,
             auto: false,
+            ephemeral: false,
             actual: vec![],
             pending: vec![],
             landed: vec![],
@@ -346,14 +350,14 @@ impl Cards {
     pub fn current(&self, agent: Option<&str>, dir: &str) -> Option<usize> {
         self.owned(agent, dir, Card::open)
     }
-    /// 手写的卡里归这个会话的那张。同一个目录里还可能有没主人的卡，会话对得上的先认。
+    /// 落盘的卡（含手写与写前自动建的）里归这个会话的那张。同一个目录里还可能有没主人的卡，会话对得上的先认。
     pub fn owned(
         &self,
         agent: Option<&str>,
         dir: &str,
         fits: impl Fn(&Card) -> bool,
     ) -> Option<usize> {
-        let mine = |c: &Card| !c.auto && c.owns(agent, dir) && fits(c);
+        let mine = |c: &Card| !c.ephemeral && c.owns(agent, dir) && fits(c);
         self.items
             .iter()
             .position(|c| c.agent.is_some() && mine(c))

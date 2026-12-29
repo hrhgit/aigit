@@ -235,6 +235,49 @@ pub fn set_registered_points_with_events(
     set_points(cwd, name, &flags, on)
 }
 
+/// 检查本插件依赖的其他插件是否都已安装且在当前仓库启用。
+/// 任一缺失时返回 `missing_dependency`，指明缺少哪个插件与补齐命令。
+pub fn require_plugins(
+    git: &crate::git::Git,
+    cwd: &Path,
+    consumer: &str,
+    required: &[&str],
+) -> crate::Result<()> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let locator = PluginLocator::load(git);
+    for &dep in required {
+        let Some(program) = locator.find(dep) else {
+            return crate::err(
+                "missing_dependency",
+                format!(
+                    "aigit-{consumer} 依赖插件 {dep}，未找到 aigit-{dep}；请先安装 aigit-{dep} 并运行 aigit {dep} install"
+                ),
+            );
+        };
+        let mut cmd = Command::new(&program);
+        cmd.current_dir(cwd).args(["status", "--json"]);
+        clear_detached_env(&mut cmd);
+        let out = output(&mut cmd, None);
+        let installed = out.as_ref().is_some_and(|o| {
+            o.status.success()
+                && serde_json::from_slice::<Value>(&o.stdout)
+                    .ok()
+                    .is_some_and(|v| v["installed"] == Value::Bool(true))
+        });
+        if !installed {
+            return crate::err(
+                "missing_dependency",
+                format!(
+                    "aigit-{consumer} 依赖插件 {dep}，但 {dep} 尚未在当前仓库启用；请先运行 aigit {dep} install"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// 经 `aigit plugin add|remove <name> --on-event --json` 登记或撤掉事件插件，
 /// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
 pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {

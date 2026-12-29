@@ -25,3 +25,6 @@ pub const NAME: &str = "web";
 
 /// `install` / `uninstall` 登记的钩子点清单（安装、卸载、`status` 与 `--help` 共用）。
 pub const REGISTER_POINTS: &[Point] = &[Point::Status];
+
+/// 运行 `aigit-web` 之前必须已安装并启用的插件。
+pub const REQUIRED_PLUGINS: &[&str] = &["card"];

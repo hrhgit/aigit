@@ -61,7 +61,8 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
     facts.event.cwd = Some(cwd.clone());
     validate_event_fields(&facts.event)?;
     // A preview alone cannot start a session. With no directory state there
-    // are no notes to deliver and no need to query the host registry.
+    // are no notes to deliver and no need to query the host registry, unless a
+    // write hook extension (e.g. `aigit-card`) is registered for planned writes.
     if event.moment == Moment::BeforeTool
         && !facts.foreground_hold
         && event
@@ -70,6 +71,7 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
             .is_some_and(|tool| tool.background == Some(false) && tool.whole_file_writes.is_empty())
         && core::place::Place::locate(&cwd).is_none_or(|place| {
             !core::state::state_path(&place.data(), &place.root.to_string_lossy()).exists()
+                && core::config::Config::load_for(&place).on_write.is_empty()
         })
     {
         let out = host.render_hook(Some(event), None, &Reply::Nothing);

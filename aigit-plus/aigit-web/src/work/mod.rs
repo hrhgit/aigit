@@ -107,9 +107,17 @@ pub fn snapshot(source: &Source, cache: &mut Cache, raw: &Raw, state: &Value, no
     }
     cache.titles = titles;
     cache.log.changes.forget_before(since);
-    cache
-        .commits
-        .load(&source.git, cache.log.changes.landed_commits());
+    let card_commits = cache.cards.iter().flat_map(|c| {
+        c["landed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    });
+    cache.commits.load(
+        &source.git,
+        cache.log.changes.landed_commits().chain(card_commits),
+    );
     let sync = raw.plugins.get("multi").and_then(|p| match p {
         PluginState::Ok(v) => Some(v),
         _ => None,

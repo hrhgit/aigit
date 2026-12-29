@@ -87,9 +87,16 @@ pub(super) fn after_tool(
     locked: &mut Locked,
     at: u64,
     main_warnings: &[String],
-) -> Result<(delivery::access::Context, Option<landing::CompilerHint>), String> {
+) -> Result<
+    (
+        delivery::access::Context,
+        Option<landing::CompilerHint>,
+        Vec<String>,
+    ),
+    String,
+> {
     let Some(tool) = call.event.tool.as_ref() else {
-        return Ok(Default::default());
+        return Ok((Default::default(), None, Vec::new()));
     };
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
@@ -192,7 +199,24 @@ pub(super) fn after_tool(
         &step.files,
     );
 
-    Ok((reply, compiler_hint))
+    let already_before = tool
+        .id
+        .as_ref()
+        .is_some_and(|id| state.session.last_write_hook_tool.as_deref() == Some(id.as_str()));
+    if already_before {
+        state.session.last_write_hook_tool = None;
+    }
+    let after_write_paths = if call.event.subagent.is_none()
+        && !step.files.is_empty()
+        && !already_before
+        && !Config::load_for(&call.place).on_write.is_empty()
+    {
+        step.files.clone()
+    } else {
+        Vec::new()
+    };
+
+    Ok((reply, compiler_hint, after_write_paths))
 }
 
 /// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD

@@ -41,6 +41,8 @@ fn cache_or_load(key: PathBuf, load: impl FnOnce() -> Config) -> &'static Config
 pub struct Config {
     /// Registered request-start extensions and their protocol versions.
     pub turn_start: std::collections::BTreeMap<String, String>,
+    /// Registered before/after-write extensions and their protocol versions.
+    pub on_write: std::collections::BTreeMap<String, String>,
     /// More verification commands, each a command-line prefix
     /// (`aigit-agent.check`, may be given several times or as multiple lines).
     pub checks: Vec<String>,
@@ -76,6 +78,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             turn_start: Default::default(),
+            on_write: Default::default(),
             checks: Vec::new(),
             turn_end_wait: Duration::from_secs(4),
             idle_steps: 10,
@@ -248,6 +251,10 @@ impl Config {
                 key if key.starts_with("aigit-agent.turnstart.") => {
                     c.turn_start
                         .insert(key["aigit-agent.turnstart.".len()..].into(), value.into());
+                }
+                key if key.starts_with("aigit-agent.onwrite.") => {
+                    c.on_write
+                        .insert(key["aigit-agent.onwrite.".len()..].into(), value.into());
                 }
                 "aigit-agent.check" => {
                     for line in raw_value.lines().map(str::trim).filter(|l| !l.is_empty()) {

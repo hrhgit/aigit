@@ -195,8 +195,9 @@ pub fn workdir(git: &Git, _start: &Path) -> PathBuf {
     git.common_dir.clone()
 }
 
-/// `aigit web install`：按 `REGISTER_POINTS` 登记（不自动起服务）。
-pub fn install(git: &Git) -> Result<Value> {
+/// `aigit web install`：先核对依赖插件，再按 `REGISTER_POINTS` 登记（不自动起服务）。
+pub fn install(git: &Git, cwd: &Path) -> Result<Value> {
+    aigit_plugin_kit::aigit::require_plugins(git, cwd, crate::NAME, crate::REQUIRED_PLUGINS)?;
     git.set_registered_points(crate::NAME, crate::REGISTER_POINTS, true)
 }
 
@@ -217,6 +218,7 @@ pub fn uninstall(git: &Git) -> Result<Value> {
 /// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。
 pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let paths = Paths::new(git);
+    aigit_plugin_kit::aigit::require_plugins(git, start, crate::NAME, crate::REQUIRED_PLUGINS)?;
     Config::load(git)?;
     let added = aigit_plugin_kit::daemon::register(git, crate::NAME, true)?;
     let result = start_service(git, start, &paths);
@@ -235,6 +237,7 @@ pub fn tick(git: &Git, start: &Path) -> Result<()> {
 }
 
 fn start_service(git: &Git, start: &Path, paths: &Paths) -> Result<Value> {
+    aigit_plugin_kit::aigit::require_plugins(git, start, crate::NAME, crate::REQUIRED_PLUGINS)?;
     if paths.running()?
         && let Some(info) = wait_ready(paths, WAIT)?
     {
@@ -304,6 +307,7 @@ fn code(v: &Value) -> &'static str {
         Some("not_local") => "not_local",
         Some("config") => "config",
         Some("aigit") => "aigit",
+        Some("missing_dependency") => "missing_dependency",
         _ => "serve",
     }
 }
@@ -551,6 +555,13 @@ type Booted = (
 );
 
 fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) -> Result<Booted> {
+    let stable_cwd = workdir(git, cwd);
+    aigit_plugin_kit::aigit::require_plugins(
+        git,
+        &stable_cwd,
+        crate::NAME,
+        crate::REQUIRED_PLUGINS,
+    )?;
     let config = Config::load(git)?;
     let listener = TcpListener::bind(config.listen).map_err(|e| {
         let text = format!(
@@ -561,7 +572,6 @@ fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) 
     })?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
-    let stable_cwd = workdir(git, cwd);
     let source = Source {
         cwd: stable_cwd.clone(),
         git: git.clone(),

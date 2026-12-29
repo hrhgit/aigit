@@ -69,7 +69,7 @@ impl History {
             if card.machine.is_some() {
                 continue;
             }
-            if !card.auto {
+            if !card.ephemeral {
                 card.turns = self
                     .turns
                     .iter()
@@ -219,6 +219,7 @@ impl History {
                 t.start,
             );
             card.auto = true;
+            card.ephemeral = true;
             card.turns.push(i);
             if !t.open() {
                 card.state = "done".into();

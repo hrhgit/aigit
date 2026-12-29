@@ -49,12 +49,18 @@ pub(super) fn before_tool(
     let event = call.event;
     let needs_hold = tool.background != Some(false) || input.foreground_hold;
     let preview = !visitor && input.replies.context && tool.has_write_paths();
+    let write_paths = if !visitor && event.subagent.is_none() {
+        planned_write_paths(place, tool)
+    } else {
+        Vec::new()
+    };
+    let run_on_write = !write_paths.is_empty() && !Config::load_for(place).on_write.is_empty();
     let existing = if !visitor && input.replies.deny {
         existing_whole_file_writes(place, tool)
     } else {
         Vec::new()
     };
-    if !needs_hold && existing.is_empty() && !preview {
+    if !needs_hold && existing.is_empty() && !preview && !run_on_write {
         return Ok(Reply::Nothing);
     }
     let at = now();
@@ -131,11 +137,43 @@ pub(super) fn before_tool(
     } else {
         Default::default()
     };
+    if run_on_write && tool.id.is_some() {
+        locked.state.session.last_write_hook_tool = tool.id.clone();
+        save = true;
+    }
     if save {
         locked.save(false)?;
     }
     drop(locked);
-    Ok(context.reply(place))
+    let reply = context.reply(place);
+    if run_on_write {
+        let notes = super::turn_start::on_write(place, event, at, "before", &write_paths);
+        if !notes.is_empty() && input.replies.context {
+            return Ok(delivery::hook::inline_warnings(
+                input.replies,
+                reply,
+                &notes,
+            ));
+        }
+    }
+    Ok(reply)
+}
+
+fn planned_write_paths(place: &Place, tool: &Tool) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in tool
+        .writes
+        .iter()
+        .flatten()
+        .chain(tool.whole_file_writes.iter())
+    {
+        if let Some(rel) = place.relative(path)
+            && !paths.contains(&rel)
+        {
+            paths.push(rel);
+        }
+    }
+    paths
 }
 
 fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {

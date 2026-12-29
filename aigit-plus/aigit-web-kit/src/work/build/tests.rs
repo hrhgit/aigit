@@ -242,3 +242,49 @@ fn cards_follow_machine_session_or_unique_directory() {
     assert_eq!(sessions[0]["cards"].as_array().unwrap().len(), 2);
     assert_eq!(sessions[1]["cards"][0]["id"], "other");
 }
+
+#[test]
+fn tasks_include_cards_and_queued_and_exclude_pure_qa_turns() {
+    let mut case = Case::new([
+        landed("c1", 150, 180, "m1", Some("codex/s1")),
+        landed("c2", 520, 530, "m2", Some("codex/orphan")),
+    ]);
+    case.turns = Some(json!([
+        turn(100, Some(200)),
+        {"agent": "codex", "session": "qa", "dir": "/w/qa", "start": 300, "end": 350,
+         "state": "done", "text": "只问个问题", "reply": "纯回答", "last_seen": 350}
+    ]));
+    case.cards = vec![
+        json!({
+            "id": "card1", "auto": false, "state": "done", "agent": "codex/s1", "dir": "/w/a",
+            "goal": "修模块 A", "start": 90, "end": 210, "last": 210,
+            "files": ["src/a/"], "actual": ["src/a/lib.rs"], "actual_total": 1,
+            "landed": ["m1"], "pending": []
+        }),
+        json!({
+            "id": "cardq", "auto": false, "state": "queued", "agent": null, "dir": "",
+            "goal": "排队任务", "start": 400, "published": 400, "last": 400,
+            "to": "codex", "files": ["docs/"], "actual": [], "actual_total": 0,
+            "landed": [], "pending": []
+        }),
+        json!({
+            "id": "cardauto", "auto": true, "state": "open", "agent": "codex/s2", "dir": "/w/b",
+            "goal": "自动建卡", "start": 450, "last": 460,
+            "files": ["src/b.rs"], "actual": ["src/b.rs"], "actual_total": 1,
+            "landed": [], "pending": []
+        }),
+    ];
+    let view = case.view();
+    let tasks = view["tasks"].as_array().unwrap();
+    let ids: Vec<&str> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    // 活跃的（open / queued）排在前，已完成的在后；纯问答会话 qa 不进入 tasks。
+    assert_eq!(ids, vec!["cardauto", "cardq", "chg-c2", "card1"], "{view}");
+    let c1 = tasks.iter().find(|t| t["id"] == "card1").unwrap();
+    assert_eq!(c1["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(c1["landings"][0]["commit"], "m1");
+    assert_eq!(c1["actual"], json!(["src/a/lib.rs"]));
+    assert_eq!(c1["files"], json!(["src/a/"]));
+    let cq = tasks.iter().find(|t| t["id"] == "cardq").unwrap();
+    assert_eq!(cq["state"], "queued");
+    assert_eq!(cq["agent"], "codex");
+}

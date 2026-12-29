@@ -43,7 +43,30 @@ impl Lab {
         lab.init_aigit();
         lab.config("aigit-web.listen", "127.0.0.1:0");
         lab.config("aigit-web.refresh", "1");
+        lab.stub_card();
         lab
+    }
+
+    /// 装一个最小桩 `aigit-card`（满足 `aigit-web` 的必需插件依赖）。
+    pub fn stub_card(&self) {
+        let path = self.bin_dir.join("aigit-card");
+        self.write_exec(
+            &path,
+            "#!/bin/sh\ncase \"$1\" in\nstatus) echo '{\"ok\":true,\"installed\":true,\"sent\":[],\"alarms\":[],\"held\":[]}' ;;\n*) echo '{\"ok\":true,\"cards\":[]}' ;;\nesac\n",
+        );
+        self.config("aigit.card.program", path.to_str().unwrap());
+    }
+
+    /// 移除测试 bin 里的指定插件（用于测缺依赖行为）。
+    pub fn remove_plugin(&self, name: &str) {
+        let _ = fs::remove_file(
+            self.bin_dir
+                .join(format!("aigit-{name}{}", std::env::consts::EXE_SUFFIX)),
+        );
+        let _ = self.inner.git(
+            &self.repo(),
+            &["config", "--unset-all", &format!("aigit.{name}.program")],
+        );
     }
 
     pub fn repo(&self) -> PathBuf {

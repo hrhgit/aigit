@@ -1,4 +1,4 @@
-// 工作记录：每台机器、每个会话一条线，一次请求一段。数据来自 /api/work，服务说变了才重取，不轮询。
+// 工作记录：仓库任务时间轴 + 活跃目录影响范围双向联动。数据来自 /api/work，服务说变了才重取，不轮询。
 "use strict";
 {
 const $ = (id) => document.getElementById(id);
@@ -8,60 +8,141 @@ const when = (t) => t < DAY ? new Date(t * 1000).toLocaleDateString("zh-CN", { m
 const span = (s) => s < 60 ? "不到 1 分钟" : s < 3600 ? Math.round(s / 60) + " 分钟" : s < 172800 ? (s / 3600).toFixed(1).replace(".0", "") + " 小时" : Math.round(s / 86400) + " 天";
 const plain = (s) => String(s || "").replace(/\*\*|`/g, "").replace(/^#+ /gm, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
 const HOST = { claude: "Claude", codex: "Codex", agy: "agy", dsh: "dsh" };
-const host = (h) => HOST[h] || h || "不知道是谁";
-const line = (s) => plain(s).split("\n").map((l) => l.trim()).filter(Boolean);
-// 别的机器多久没同步就算不知道现在的情况；开着没人动的改动多久算没人接手。
-const STALE = 900, LEFT = 3600;
+const host = (h) => HOST[h] || h || "未知宿主";
+const linesOf = (s) => plain(s).split("\n").map((l) => l.trim()).filter(Boolean);
+const STALE = 900, LEFT = 3600, FEW = 12;
 
-let D = null, NOW = 0, DAY = 0, M = [], S = [], nodes = {}, parts = [], W = 600;
-let T = null, sel = null, range = "day", view = innerWidth <= 620 ? "list" : "line", find = "";
-const fold = new Set(), wide = new Set(), full = new Map();
+let D = null, NOW = 0, DAY = 0, M = [], TASKS = [], taskById = {}, nodes = {}, parts = [], W = 600;
+let T = null, sel = null, range = "day", view = innerWidth <= 620 ? "list" : "line", find = "", pathFilter = "";
+let hoverTaskId = null, hoverPath = "";
+const wide = new Set(), treeClosed = new Set(), treeOpened = new Set(), full = new Map();
 try { const s = JSON.parse(localStorage.getItem("aigit-work") || "{}"); range = s.range || range; view = s.view || view; } catch { /* 存不了就用默认的 */ }
 
-// 页面上每一段是一个节点：号不随刷新变，选中的那一段留得住。
+const normPath = (p) => String(p || "").trim().replace(/^\.\//, "").replace(/\/+/g, "/");
+const pathMatches = (target, filter) => {
+  if (!filter) return true;
+  if (target === filter) return true;
+  if (filter.endsWith("/")) return target.startsWith(filter) || (target.endsWith("/") && filter.startsWith(target));
+  return target.endsWith("/") && filter.startsWith(target);
+};
+const taskTouches = (task, filter) => !filter || task.allPaths.some((p) => pathMatches(p, filter));
+
+// 把一组文件/目录路径聚合成最多 2 个直观的模块/目录标签，方便在任务行上一眼感知影响范围。
+function summarizeAreas(actual, planned) {
+  const pick = (list, isPlan) => {
+    const map = new Map();
+    for (const raw of list) {
+      const p = normPath(raw); if (!p) continue;
+      const segs = p.replace(/\/$/, "").split("/");
+      let prefix, label;
+      if (segs.length === 1) { prefix = p; label = p; }
+      else if (segs.length === 2) { prefix = segs[0] + "/"; label = segs[0]; }
+      else { prefix = segs[0] + "/" + segs[1] + "/"; label = segs[1]; }
+      if (!map.has(prefix)) map.set(prefix, { prefix, label, count: 0, plan: isPlan });
+      map.get(prefix).count++;
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  };
+  const act = pick(actual, false);
+  return act.length ? act : pick(planned, true);
+}
+
 function load(data) {
-  D = data; NOW = D.time; DAY = new Date(NOW * 1000).setHours(0, 0, 0, 0) / 1000; nodes = {};
+  D = data; NOW = D.time; DAY = new Date(NOW * 1000).setHours(0, 0, 0, 0) / 1000;
+  nodes = {}; taskById = {};
   $("overview").hidden = $("issues").hidden = D.has_overview === false;
   $("no-conflicts").hidden = D.has_conflicts !== false;
-  M = D.machines.map((m) => ({ ...m, key: "m/" + m.machine, seen: m.local ? NOW : m.written || 0, name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "这台机器" : D.has_overview === false && m.machine ? m.machine.slice(0, 8) : "不知道哪台机器" }));
-  M.forEach((m) => { nodes[m.key] = { kind: "machine", m, words: m.name.toLowerCase() }; });
-  S = D.sessions.map((s) => ({ ...s, m: M.find((m) => m.machine === s.machine) || M[0] }));
-  S.forEach((s) => {
-    s.key = `${s.machine}/${s.agent}/${s.session}`;
-    s.turns.forEach((q, i) => {
-      q.id = `${s.key}/${q.start}/${i}`; q.s = s; q.next = s.turns[i + 1];
-      q.on = q.state === "running" || q.state === "waiting";
-      // 没看到结束的，画到下一次请求开始为止，没有下一次就画到最后一次看到会话动。别的机器很久没同步，就只知道到最后一次同步。
-      q.stop = q.state === "running" ? (NOW - s.m.seen < STALE ? NOW : s.m.seen) : q.end ?? Math.max(q.start, Math.min(q.last_seen || q.start, q.next?.start ?? Infinity));
-      q.card = s.cards.findLast((c) => c.start <= q.stop && (c.end == null || c.end >= q.start));
-      q.open = s.changes.filter((c) => c.open && c.turn === q.start);
-      nodes[q.id] = { kind: "turn", q };
+  M = (D.machines || []).map((m) => ({
+    ...m, seen: m.local ? NOW : m.written || 0,
+    name: m.name ? m.name.replace(/\.local$/, "") : m.local ? "本机" : m.machine ? m.machine.slice(0, 8) : "未知机器",
+  }));
+  const machineOf = (id) => M.find((m) => m.machine === id) || M[0] || { machine: id || "", name: id ? id.slice(0, 8) : "本机", local: true, seen: NOW };
+
+  TASKS = (D.tasks || []).map((raw) => {
+    const m = machineOf(raw.machine);
+    const key = `t/${raw.machine || ""}/${raw.id}`;
+    const task = { ...raw, key, m };
+    task.title = linesOf(task.goal)[0] || "没有目标";
+    task.planPaths = [...new Set((task.files || []).map(normPath).filter(Boolean))];
+    task.actualPaths = [...new Set((task.actual || []).map(normPath).filter(Boolean))];
+    task.allPaths = [...new Set([...task.actualPaths, ...task.planPaths])];
+    task.areas = summarizeAreas(task.actualPaths, task.planPaths);
+    task.turns = (task.turns || []).map((q, i, arr) => {
+      const turn = { ...q, task, next: arr[i + 1], id: `${key}/q/${q.start}/${i}` };
+      turn.on = turn.state === "running" || turn.state === "waiting";
+      turn.stop = turn.state === "running"
+        ? (NOW - m.seen < STALE ? NOW : m.seen)
+        : turn.end ?? Math.max(turn.start, Math.min(turn.last_seen || turn.start, turn.next?.start ?? Infinity));
+      nodes[turn.id] = { kind: "turn", q: turn, task };
+      return turn;
     });
-    s.changes.forEach((c) => { c.id = `${s.key}/c/${c.change}`; c.s = s; nodes[c.id] = { kind: "change", c }; });
-    s.loose = s.changes.filter((c) => c.turn == null || c.landings.length).sort((a, b) => a.start - b.start);
-    s.name = line(s.cards.at(-1)?.goal)[0] || line(s.title)[0] || line(s.turns.find((q) => q.text)?.text)[0] || (s.session ? "没有标题" : "来源未知");
-    s.first = Math.min(...s.turns.map((q) => q.start), ...s.changes.map((c) => c.start));
-    s.last = Math.max(0, ...s.turns.map((q) => q.stop), ...s.changes.map((c) => c.end));
+    const maxTurnStop = task.turns.length ? Math.max(...task.turns.map((q) => q.stop)) : 0;
+    const maxLand = (task.landings || []).length ? Math.max(...task.landings.map((l) => l.time || 0)) : 0;
+    const ongoing = task.state === "open" || task.state === "queued";
+    task.first = Math.min(task.start || Infinity, ...task.turns.map((q) => q.start));
+    if (!Number.isFinite(task.first)) task.first = task.start || NOW;
+    task.stop = ongoing
+      ? Math.max(task.last || task.start, maxTurnStop, maxLand, task.turns.some((q) => q.on) ? (NOW - m.seen < STALE ? NOW : m.seen) : 0)
+      : Math.max(task.end || task.last || task.start, maxTurnStop, maxLand);
+    if (task.state === "queued") task.stop = Math.max(task.stop, NOW);
+    task.words = [
+      task.id, task.goal, task.result, task.done_when, task.plan, ...(task.bounds || []), ...(task.lessons || []),
+      ...task.allPaths, task.dir, m.name, host(task.agent),
+      ...task.turns.flatMap((q) => [q.text, q.reply]),
+      ...(task.landings || []).flatMap((l) => [l.subject, ...(l.files || [])]),
+    ].join("\n").toLowerCase();
+    nodes[key] = { kind: "task", task };
+    taskById[task.id] = task;
+    return task;
   });
-  Object.values(nodes).forEach((n) => {
-    if (n.kind === "machine") return;
-    const { q, c } = n, own = q || c;
-    const cards = q ? [q.card].filter(Boolean) : own.s.cards.filter((card) => card.start <= c.end && (card.end == null || card.end >= c.start));
-    n.words = [...cards.flatMap((card) => [card.goal, card.result, ...card.files, ...card.actual]), q?.text, q?.reply, c?.title, own.s.name, own.s.dir, ...(c?.conflict || []), ...own.landings.flatMap((l) => [l.subject, ...(l.files || [])])].join("\n").toLowerCase();
-  });
-  if (!nodes[sel]) sel = S.flatMap((s) => s.turns).sort((a, b) => b.on - a.on || b.start - a.start)[0]?.id || S.flatMap((s) => s.changes).sort((a, b) => b.end - a.end)[0]?.id || M[0]?.key;
+
+  if (!nodes[sel]) {
+    const active = TASKS.find((t) => isLive(t)) || TASKS[0];
+    sel = active?.key || null;
+  }
 }
 
 const at = () => T ?? NOW;
-// 看过去时，那一刻落在起止之间的就是在做，不管它后来怎么结束。
-const doing = (q) => q.start <= at() && at() <= q.stop && (T !== null || q.state === "running");
 const from = () => (range === "day" ? DAY : 0);
+const doingTurn = (q) => q.start <= at() && at() <= q.stop && (T !== null || q.state === "running");
+const isLive = (task) => {
+  const t = at();
+  if (task.turns.some(doingTurn)) return true;
+  if (task.state === "open" && task.start <= t && (task.end == null || t <= task.end)) return T !== null || !task.order?.stopped;
+  return false;
+};
+const isQueued = (task) => task.state === "queued" && task.start <= at();
+const isBad = (task) => (task.conflict?.length > 0 && task.state === "open") || task.state === "failed";
 
-// 会话在动的时段。改动开着不等于有人在做：开得久的只算头尾两下。
-const active = (s) => [...s.turns.map((q) => [q.start, q.stop, doing(q)]), ...s.loose.flatMap((c) => c.end - c.start < 3600 ? [[c.start, c.end]] : [[c.start, c.start + 60], [c.end - 60, c.end]])];
-// 时间轴：长时间没有动静的一段压成固定宽，别的按真实比例。
-function axis() {
-  const iv = S.flatMap(active);
+function taskIntervals(task) {
+  if (task.turns.length) return task.turns.map((q) => [q.start, q.stop, doingTurn(q)]);
+  const a = task.start, b = Math.max(task.stop, a + 60);
+  if (b - a < 3600) return [[a, b, isLive(task)]];
+  return [[a, a + 60, false], [b - 60, b, isLive(task)]];
+}
+
+function visibleByTime() {
+  const f = from(), t = at();
+  return TASKS.filter((task) => {
+    const active = task.state === "open" || task.state === "queued";
+    return task.first <= t && (active || task.stop >= f);
+  });
+}
+
+function sortedTasks(list) {
+  const rank = (task) => {
+    if (task.turns.some(doingTurn)) return 0;
+    if (task.conflict?.length && task.state === "open") return 1;
+    if (task.state === "open" && !task.order?.stopped) return 2;
+    if (task.state === "queued") return 3;
+    if (task.state === "failed") return 4;
+    return 5;
+  };
+  return [...list].sort((a, b) => rank(a) - rank(b) || b.stop - a.stop || b.start - a.start);
+}
+
+function axis(baseTasks) {
+  const iv = baseTasks.flatMap(taskIntervals);
   parts = [];
   iv.filter((x) => x[1] >= from()).map(([a, b]) => [Math.max(a, from()), b]).sort((a, b) => a[0] - b[0]).forEach(([a, b]) => {
     const l = parts.at(-1); l && a - l.b < 2400 ? l.b = Math.max(l.b, b) : parts.push({ a, b });
@@ -79,124 +160,291 @@ const pc = (n) => (n * 100).toFixed(3) + "%";
 
 const icon = (d, c = "") => `<svg class="${c}" viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
 const CHEV = "m6 3 5 5-5 5";
-const HOSTS = { claude: "M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4", codex: "m3 4.5 3.5 3.5L3 11.5M8.5 12H13", agy: "m3 12.5 5-9 5 9M5 9.5h6", dsh: "M4.5 3.5H7a4.5 4.5 0 0 1 0 9H4.5z", "": "M5.8 6.2A2.2 2.2 0 1 1 9 8.1c-.7.4-1 .8-1 1.5M8 12.2v.1" };
-const label = (s) => {
-  const [st, c] = sessionState(s);
-  return `<div class="lab"><span class="who${s.turns.some(doing) ? " live" : ""}" title="${esc(host(s.agent))}">${icon(HOSTS[s.agent] || HOSTS[""])}</span><b title="${esc(s.name)}">${esc(s.name)}</b><span class="${c || "soft"}">${st}</span></div>`;
-};
-const said = (q) => line(q.text || q.card?.goal).join(" ");
+const HOSTS = { claude: "M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4", codex: "m3 4.5 3.5 3.5L3 11.5M8.5 12H13", agy: "m3 12.5 5-9 5 9M5 9.5h6", dsh: "M4.5 3.5H7a4.5 4.5 0 0 1 0 9H4.5z", "": "M4 8h8M8 4v8" };
+const CARD_STATE = { queued: ["排队中", ""], open: ["进行中", "run"], done: ["已完成", ""], failed: ["没做成", "you"], dropped: ["已放弃", ""], replaced: ["已换卡", ""] };
 
-function block(id, a, b, cls, text, row) {
-  const hit = find && nodes[id].words.includes(find) ? " hit" : "";
-  // 放不下几个字就不写，半个字没有用；移上去能看到全文。
-  const wide = X(b) * W - X(a) * W >= 64;
-  return `<button type="button" class="blk ${cls}${a > at() ? " later" : ""}${id === sel ? " sel" : ""}${hit}" data-id="${esc(id)}" aria-label="${esc(when(a) + " " + (text || "没有原话"))}" style="${row ?? ""}left:${pc(X(a))};width:max(6px,calc(${pc(X(b) - X(a))} - 2px))">${wide ? esc(text) : ""}</button>`;
+// 活跃目录树：只聚合当前时间范围里被任务触及过的目录和文件，并自动压缩单子目录链。
+function buildTree(tasks) {
+  const root = { name: "", path: "", dir: true, children: new Map(), tasks: new Set(), live: false, bad: false };
+  const touch = (node, task) => {
+    node.tasks.add(task.key);
+    if (isLive(task) || isQueued(task)) node.live = true;
+    if (isBad(task)) node.bad = true;
+  };
+  let fileCount = 0;
+  const seenFiles = new Set();
+  for (const task of tasks) {
+    for (const raw of task.allPaths) {
+      const isDir = raw.endsWith("/");
+      const segs = raw.replace(/\/$/, "").split("/").filter(Boolean);
+      if (!segs.length) continue;
+      if (!isDir) seenFiles.add(raw);
+      let cur = root, acc = "";
+      for (let i = 0; i < segs.length; i++) {
+        const last = i === segs.length - 1;
+        const seg = segs[i];
+        const nodeIsDir = !last || isDir;
+        acc = acc ? `${acc}/${seg}` : seg;
+        const key = nodeIsDir ? acc + "/" : acc;
+        if (!cur.children.has(key)) {
+          cur.children.set(key, { name: seg, path: key, dir: nodeIsDir, children: new Map(), tasks: new Set(), live: false, bad: false });
+        }
+        cur = cur.children.get(key);
+        touch(cur, task);
+      }
+    }
+  }
+  fileCount = seenFiles.size;
+  const compact = (node) => {
+    const kids = [...node.children.values()].map(compact);
+    kids.sort((a, b) => (b.dir - a.dir) || (b.live - a.live) || (b.tasks.size - a.tasks.size) || a.name.localeCompare(b.name));
+    node.list = kids;
+    if (node.path && node.dir && kids.length === 1 && kids[0].dir && kids[0].tasks.size === node.tasks.size) {
+      const only = kids[0];
+      return { ...only, name: `${node.name}/${only.name}` };
+    }
+    return node;
+  };
+  return { root: compact(root), fileCount };
 }
-// 挨得太近的落地合成一个带数字的点。
-function marks(ls, y) {
+
+function drawTree(tasks) {
+  const { root, fileCount } = buildTree(tasks);
+  $("scope-meta").textContent = fileCount ? `${fileCount} 个文件` : tasks.length ? "仅目录计划" : "";
+  $("scope-clear").hidden = !pathFilter;
+  if (!root.list.length) {
+    $("tree").innerHTML = '<div class="tree-empty">这一段时间还没有涉及文件的任务。</div>';
+    $("scope-hint").hidden = true;
+    return;
+  }
+  const rows = [];
+  const walk = (nodesList, depth) => {
+    for (const n of nodesList) {
+      const hasKids = n.dir && n.list.length > 0;
+      const defaultOpen = depth === 0 || (pathFilter && (pathFilter.startsWith(n.path) || n.path.startsWith(pathFilter)));
+      const open = hasKids && (treeOpened.has(n.path) || (defaultOpen && !treeClosed.has(n.path)));
+      const active = pathFilter === n.path;
+      const dot = n.bad ? '<i class="tdot bad" title="存在冲突或失败"></i>' : n.live ? '<i class="tdot live" title="有进行中的任务"></i>' : "";
+      const toggle = hasKids
+        ? `<button type="button" class="tw" data-tree-toggle="${esc(n.path)}" aria-expanded="${open}" aria-label="展开或收起 ${esc(n.path)}">${icon(CHEV)}</button>`
+        : '<span class="tw-pad"></span>';
+      rows.push(`<div class="tn ${n.dir ? "dir" : "file"}${active ? " active" : ""}" style="--d:${depth}" data-path="${esc(n.path)}">${toggle}<button type="button" class="tp" data-path-filter="${esc(n.path)}" title="${esc(n.path)} · 涉及 ${n.tasks.size} 个任务"><span class="tp-name">${esc(n.dir ? n.name + "/" : n.name)}</span>${dot}<span class="tc">${n.tasks.size}</span></button></div>`);
+      if (open) walk(n.list, depth + 1);
+    }
+  };
+  walk(root.list, 0);
+  $("tree").innerHTML = rows.join("");
+  applyHighlight();
+}
+
+function focusedTask() {
+  if (hoverTaskId && nodes[hoverTaskId]?.task) return nodes[hoverTaskId].task;
+  const n = nodes[sel];
+  return n?.task || null;
+}
+
+// 悬停或选中任务时，通过纯 class 切换在目录树上高亮影响范围，绝不重建 DOM。
+function applyHighlight() {
+  const tree = $("tree"), hint = $("scope-hint");
+  const task = focusedTask();
+  if (!task || !task.allPaths.length) {
+    tree.classList.remove("hl");
+    tree.querySelectorAll(".hl-actual,.hl-plan").forEach((el) => el.classList.remove("hl-actual", "hl-plan"));
+    hint.hidden = true;
+    return;
+  }
+  tree.classList.add("hl");
+  hint.hidden = false;
+  hint.textContent = (hoverTaskId ? "预览范围：" : "当前任务：") + task.title;
+  const isAct = (p) => task.actualPaths.some((f) => pathMatches(f, p));
+  const isPlan = (p) => task.planPaths.some((f) => pathMatches(f, p));
+  tree.querySelectorAll(".tn[data-path]").forEach((el) => {
+    const p = el.dataset.path;
+    const a = isAct(p), pl = !a && isPlan(p);
+    el.classList.toggle("hl-actual", a);
+    el.classList.toggle("hl-plan", pl);
+  });
+}
+
+// 悬停目录树节点时，双向高亮时间轴/清单里涉及该路径的任务，纯 class 切换。
+function applyPathHover(path) {
+  hoverPath = path || "";
+  $("rows").querySelectorAll("[data-task]").forEach((el) => {
+    const task = nodes[el.dataset.task]?.task;
+    el.classList.toggle("path-hit", !!(hoverPath && task && taskTouches(task, hoverPath)));
+  });
+}
+
+function taskStateText(task) {
+  const t = at(), ago = (x) => t - x < 60 ? "刚刚" : span(t - x) + "前";
+  if (task.conflict?.length && task.state === "open") return [`${task.conflict.length} 处冲突`, "you"];
+  if (task.state === "queued") return [task.order?.stopped ? "已暂停" : "排队中", ""];
+  if (task.turns.some(doingTurn)) {
+    const q = task.turns.filter(doingTurn).at(-1);
+    return [span(Math.max(0, t - q.start)), "run"];
+  }
+  if (task.state === "open") {
+    if (task.order?.stopped) return ["已停下", ""];
+    return ["进行中 · " + ago(Math.min(task.stop, t)), "run"];
+  }
+  if (task.state === "failed") return ["没做成", "you"];
+  if (task.state === "dropped") return ["已放弃 · " + ago(Math.min(task.stop, t)), ""];
+  if (task.state === "replaced") return ["已换卡 · " + ago(Math.min(task.stop, t)), ""];
+  return [ago(Math.min(task.stop, t)), ""];
+}
+
+function areaPills(task) {
+  if (!task.areas.length) return "";
+  const shown = task.areas.slice(0, 2).map((a) =>
+    `<button type="button" class="area${a.plan ? " plan" : ""}" data-path-filter="${esc(a.prefix)}" title="只看影响 ${esc(a.prefix)} 的任务">${esc(a.label)}</button>`
+  ).join("");
+  const total = task.actual_total || task.actualPaths.length;
+  const suffix = total > 0 ? `<span class="area-more">${total} 文件</span>` : task.areas.length > 2 ? `<span class="area-more">+${task.areas.length - 2}</span>` : "";
+  return `<div class="areas">${shown}${suffix}</div>`;
+}
+
+function whoBadge(task) {
+  const cls = isBad(task) ? " bad" : isLive(task) ? " live" : isQueued(task) ? " queue" : "";
+  return `<span class="who${cls}" title="${esc(host(task.agent))}">${icon(HOSTS[task.agent] || HOSTS[""])}</span>`;
+}
+
+function taskLabel(task) {
+  const [st, cls] = taskStateText(task);
+  const meta = [
+    `<span class="${cls || "soft"}">${esc(st)}</span>`,
+    M.length > 1 && `<span class="tag">${esc(task.m.name)}</span>`,
+    task.auto && '<span class="tag">自动</span>',
+  ].filter(Boolean).join("");
+  return `<div class="lab">${whoBadge(task)}<div class="lab-main"><button type="button" class="lab-title" data-id="${esc(task.key)}" title="${esc(task.title)}">${esc(task.title)}</button><div class="tmeta">${meta}</div>${areaPills(task)}</div></div>`;
+}
+
+function marks(ls) {
   const g = [];
   [...ls].sort((a, b) => a.time - b.time).forEach((l) => {
     const x = X(l.time) * W, p = g.at(-1), late = l.time > at(), own = l.shared === false;
     if (p && x - p.x < 13 && p.late === late && p.own === own) { p.n++; p.sum += x; p.x = x; } else g.push({ x, sum: x, n: 1, late, own });
   });
-  return g.map((p) => `<span class="land${p.n > 1 ? " many" : ""}${p.own ? " own" : ""}${p.late ? " later" : ""}" style="left:${pc(p.sum / p.n / W)};${y ? `top:${y - (p.n > 1 ? 3 : 0)}px` : ""}">${p.n > 1 ? p.n : ""}</span>`).join("");
-}
-const track = (h, m, height) => `<div class="track"${height ? ` style="height:${height}px"` : ""}>${m.seen < NOW - STALE ? `<span class="dark" style="left:${pc(X(m.seen))}"></span>` : ""}${h}</div>`;
-function stack(cs) {
-  const ends = [];
-  cs.forEach((c) => { let i = ends.findIndex((e) => e <= X(c.start)); if (i < 0) i = Math.min(ends.length, 3); ends[i] = Math.max(X(c.end), X(c.start) + .012); c.lane = i; });
-  return ends.length;
+  return g.map((p) => `<span class="land${p.n > 1 ? " many" : ""}${p.own ? " own" : ""}${p.late ? " later" : ""}" style="left:${pc(p.sum / p.n / W)}">${p.n > 1 ? p.n : ""}</span>`).join("");
 }
 
-// 会话在所看那一刻的样子。只说看到的；正常的情况说得越短越好。
-function sessionState(s) {
-  const t = at(), q = s.turns.filter((q) => q.start <= t).at(-1), stuck = s.changes.filter((c) => c.open && c.conflict && c.start <= t).length;
-  const bad = stuck ? [`${stuck} 个改动冲突`, "you"] : null, ago = (x) => t - x < 60 ? "刚刚" : span(t - x) + "前";
-  if (!q) { const c = s.changes.filter((c) => c.start <= t); return bad || (c.length ? [ago(Math.max(...c.map((c) => Math.min(c.end, t)))), ""] : ["", ""]); }
-  if (doing(q)) {
-    const quiet = q.last_seen && T === null ? NOW - q.last_seen : 0;
-    return quiet > 1800 ? [`${span(quiet)}没动静`, ""] : [span(t - q.start), "run"];
+const TURN_CLS = { running: "run", waiting: "wait", failed: "cut", lost: "cut", done: "" };
+const said = (q) => linesOf(q.text || q.task?.goal).join(" ");
+
+function block(id, a, b, cls, text) {
+  const wideEnough = X(b) * W - X(a) * W >= 64;
+  return `<button type="button" class="blk ${cls}${a > at() ? " later" : ""}${id === sel ? " sel" : ""}" data-id="${esc(id)}" aria-label="${esc(when(a) + " " + (text || "没有原话"))}" style="left:${pc(X(a))};width:max(6px,calc(${pc(X(b) - X(a))} - 2px))">${wideEnough ? esc(text) : ""}</button>`;
+}
+
+function taskLane(task) {
+  const f = from();
+  const turns = task.turns.filter((q) => q.stop >= f);
+  const landings = (task.landings || []).filter((l) => l.time >= f);
+  const spanA = Math.max(task.first, f), spanB = Math.max(task.stop, spanA + 60);
+  const hasSel = sel === task.key || task.turns.some((q) => q.id === sel);
+  const hit = !find || task.words.includes(find);
+  const staleBar = task.m.seen < NOW - STALE ? `<span class="dark" style="left:${pc(X(task.m.seen))}"></span>` : "";
+
+  let inner = "";
+  if (task.state === "queued") {
+    const label = X(spanB) * W - X(spanA) * W >= 60 ? "排队等待" : "";
+    inner = `<button type="button" class="span queue${sel === task.key ? " sel" : ""}${spanA > at() ? " later" : ""}" data-id="${esc(task.key)}" style="left:${pc(X(spanA))};width:max(18px,calc(${pc(X(spanB) - X(spanA))} - 2px))">${label}</button>`;
+  } else if (turns.length) {
+    inner = `<button type="button" class="span${sel === task.key ? " sel" : ""}${spanA > at() ? " later" : ""}" data-id="${esc(task.key)}" aria-label="查看任务 ${esc(task.title)}" style="left:${pc(X(spanA))};width:max(8px,calc(${pc(X(spanB) - X(spanA))} - 2px))"></button>`
+      + turns.map((q) => block(q.id, Math.max(q.start, f), q.stop, doingTurn(q) ? "run" : q.state === "running" ? "" : TURN_CLS[q.state], said(q))).join("");
+  } else {
+    const cls = isBad(task) ? " bad" : isLive(task) ? " live" : "";
+    const wideEnough = X(spanB) * W - X(spanA) * W >= 64;
+    inner = `<button type="button" class="span solo${cls}${sel === task.key ? " sel" : ""}${spanA > at() ? " later" : ""}" data-id="${esc(task.key)}" style="left:${pc(X(spanA))};width:max(8px,calc(${pc(X(spanB) - X(spanA))} - 2px))">${wideEnough ? esc(task.title) : ""}</button>`;
   }
-  if (bad) return bad;
-  if (q.state === "waiting") return ["后台还在跑", "run"];
-  if (q.state === "failed" && t >= q.stop) return ["中断于 " + when(q.stop), "you"];
-  if (q.state === "lost") return ["没看到结束", ""];
-  return [ago(q.stop), ""];
-}
-// 机器只在有要说的时候才说。
-const trunk = (m) => [m.ahead && `${m.ahead} 次提交没共享`, m.behind && `落后主干 ${m.behind} 次提交`].filter(Boolean);
-const synced = (m) => m.local ? [] : !m.seen ? ["没有同步信息"] : NOW - m.seen < STALE ? [] : ["最后同步 " + when(m.seen)];
-const machHead = (m) => `<div class="mach"><button type="button" class="fold" data-fold="${esc(m.key)}" aria-expanded="${!fold.has(m.key)}" aria-label="收起或展开 ${esc(m.name)}">${icon(CHEV)}</button><button type="button" data-id="${esc(m.key)}">${esc(m.name)}</button><span>${[m.local && "本机", ...synced(m), ...trunk(m)].filter(Boolean).join(" · ")}</span></div>`;
-function nothing(m) {
-  if (D.has_overview === false && D.errors.some((e) => e.machine === m.machine)) return "读不懂这台机器的记录。";
-  if (m.local && !D.recording) return "还没有请求记录。";
-  if (!m.local && !m.turns) return D.has_overview === false ? "没有上报过请求。" : "没有上报过请求，那台机器要装新版。";
-  return T !== null ? "那时还没有记录。" : range === "day" ? "今天没有记录。" : "两周内没有记录。";
-}
-// 正在做的在前，其余按最后动静；早就停了的先收着。
-const FEW = 6;
-function sessionsOf(m) {
-  const all = S.filter((s) => s.m === m && s.last >= from() && s.first <= at()).sort((a, b) => b.turns.some(doing) - a.turns.some(doing) || b.last - a.last);
-  if (find || wide.has(m.key) || all.length <= FEW + 1) return [all, 0];
-  const keep = all.filter((s, i) => i < FEW || s.turns.some((q) => q.id === sel) || s.changes.some((c) => c.id === sel || c.open && c.conflict));
-  return [keep, all.length - keep.length];
-}
-const more = (m, n) => n ? `<button type="button" class="more" data-wide="${esc(m.key)}">还有 ${n} 个较早的会话</button>` : "";
-const STATE = { running: "run", waiting: "wait", failed: "cut", lost: "cut", done: "" };
-const has = (s) => s.turns.some((q) => q.id === sel) || s.changes.some((c) => c.id === sel);
 
-function lane(s) {
-  const f = from(), loose = s.loose.filter((c) => c.end >= f), n = stack(loose), turns = s.turns.filter((q) => q.stop >= f), y = 12 + n * 20;
-  const bars = turns.map((q) => block(q.id, q.start, q.stop, doing(q) ? "run" : q.state === "running" ? "" : STATE[q.state], said(q)));
-  const small = loose.map((c) => block(c.id, c.start, c.end, c.open && c.conflict ? "bad" : "", c.landings[0]?.subject || c.title || "没有标题", `top:${12 + c.lane * 20}px;height:16px;line-height:16px;border-radius:5px;font-size:11.5px;`));
-  const land = (xs) => xs.flatMap((x) => x.landings).filter((l) => l.time >= f);
-  const rows = (turns.length ? track(bars.join("") + marks(land(turns)), s.m) : "") + (n ? track(small.join("") + marks(land(loose), y + 3), s.m, y + 18) : "");
-  return `<div class="lane row${has(s) ? " has" : ""}">${label(s)}<div>${rows}</div></div>`;
+  return `<div class="lane row${hasSel ? " has" : ""}${hit ? " hit" : ""}" data-task="${esc(task.key)}">${taskLabel(task)}<div class="track">${staleBar}${inner}${marks(landings)}</div></div>`;
 }
-function drawLine() {
-  const h = M.map((m) => {
-    if (fold.has(m.key)) return machHead(m);
-    const [ss, n] = sessionsOf(m);
-    return machHead(m) + (ss.map(lane).join("") + more(m, n) || `<p class="none">${nothing(m)}</p>`);
-  });
-  const any = (f) => S.some((s) => s.turns.some(f));
-  const key = [["停下了", "blk"], ["正在做", "blk run"], ["停下了，后台还在跑", "blk wait", any((q) => q.state === "waiting")], ["中断，或没看到结束", "blk cut", any((q) => q.state === "failed" || q.state === "lost")],
-    ["和主干冲突", "blk bad", S.some((s) => s.changes.some((c) => c.open && c.conflict))], ["落地", "land"], ["落地了，还没共享给别的机器", "land own", S.some((s) => [...s.turns, ...s.changes].some((x) => x.landings.some((l) => l.shared === false)))],
-    ["没同步，不知道", "dark", M.some((m) => m.seen < NOW - STALE)]].filter((k) => k[2] !== false);
-  $("rows").innerHTML = h.join("") + `<details id="key"${wide.has("key") ? " open" : ""}><summary>图例</summary><div>${key.map((k) => `<span><i class="${k[1]}"></i>${k[0]}</span>`).join("")}</div></details>`;
+
+function paginate(tasks) {
+  if (find || pathFilter || wide.has("all-tasks") || tasks.length <= FEW + 2) return [tasks, 0];
+  const keep = tasks.filter((t, i) => i < FEW || isLive(t) || isQueued(t) || isBad(t) || sel === t.key || t.turns.some((q) => q.id === sel));
+  return [keep, tasks.length - keep.length];
 }
-const changeWord = (c) => c.landings.length ? `落地 ${c.landings.length} 次` : !c.open ? "关闭了，没有落地" : c.conflict ? "和主干冲突" : "还没落地";
-function drawList() {
-  const item = (id, t, text, reply, bits) => [t, `<button type="button" class="item${id === sel ? " sel" : ""}${find && nodes[id].words.includes(find) ? " hit" : ""}" data-id="${esc(id)}"><time>${when(t)}</time><b>${esc(text.slice(0, 110))}</b><span class="soft">${bits || ""}</span>${reply ? `<p>${esc(reply.slice(0, 110))}</p>` : ""}</button>`];
-  $("rows").innerHTML = M.map((m) => {
-    if (fold.has(m.key)) return machHead(m);
-    const [ss, n] = sessionsOf(m);
-    const g = ss.map((s) => {
-      const rows = [
-        ...s.turns.filter((q) => q.stop >= from() && q.start <= at()).map((q) => item(q.id, q.start, said(q) || "没有原话", line(q.reply)[0], doing(q) ? '<span class="run">进行中</span>' : q.landings.length ? `落地 ${q.landings.length}` : "")),
-        ...s.loose.filter((c) => c.end >= from() && c.start <= at()).map((c) => item(c.id, c.start, c.landings[0]?.subject || c.title || "没有标题", "", c.open && c.conflict ? '<span class="you">冲突</span>' : c.landings.length ? "落地 " + c.landings.length : changeWord(c))),
-      ].sort((a, b) => b[0] - a[0]);
-      return rows.length ? `<div class="list">${label(s)}${rows.map((r) => r[1]).join("")}</div>` : "";
-    }).join("");
-    return machHead(m) + (g + more(m, n) || `<p class="none">${nothing(m)}</p>`);
+
+function drawLine(tasks) {
+  const [shown, hidden] = paginate(tasks);
+  const body = shown.length
+    ? shown.map(taskLane).join("") + (hidden ? `<button type="button" class="more" data-wide="all-tasks">还有 ${hidden} 个较早的任务</button>` : "")
+    : `<p class="none">${emptyHint()}</p>`;
+  const any = (fn) => TASKS.some(fn);
+  const key = [
+    ["正在做", "blk run"],
+    ["已完成", "blk"],
+    ["排队等待", "span queue", any((t) => t.state === "queued")],
+    ["冲突或失败", "blk bad", any(isBad)],
+    ["中断或没看到结束", "blk cut", any((t) => t.turns.some((q) => q.state === "failed" || q.state === "lost"))],
+    ["落地", "land"],
+    ["落地了，还没共享", "land own", any((t) => (t.landings || []).some((l) => l.shared === false))],
+  ].filter((k) => k[2] !== false);
+  $("rows").innerHTML = body + `<details id="key"${wide.has("key") ? " open" : ""}><summary>图例</summary><div>${key.map((k) => `<span><i class="${k[1]}"></i>${k[0]}</span>`).join("")}</div></details>`;
+}
+
+function drawList(tasks) {
+  const [shown, hidden] = paginate(tasks);
+  if (!shown.length) { $("rows").innerHTML = `<p class="none">${emptyHint()}</p>`; return; }
+  const html = shown.map((task) => {
+    const [st, cls] = taskStateText(task);
+    const hasSel = sel === task.key || task.turns.some((q) => q.id === sel);
+    const summary = linesOf(task.result)[0] || "";
+    const landings = (task.landings || []).length;
+    const right = [
+      `<span class="${cls || "soft"}">${esc(st)}</span>`,
+      landings ? `落地 ${landings}` : "",
+      M.length > 1 ? task.m.name : "",
+    ].filter(Boolean).join(" · ");
+    return `<div class="item${hasSel ? " sel" : ""}" data-task="${esc(task.key)}">${whoBadge(task)}<div class="item-body"><div class="item-head"><button type="button" class="lab-title" data-id="${esc(task.key)}">${esc(task.title)}</button>${task.auto ? '<span class="tag">自动</span>' : ""}</div>${areaPills(task)}${summary ? `<p>${esc(summary.slice(0, 120))}</p>` : ""}</div><div class="item-right">${right}</div></div>`;
   }).join("");
+  $("rows").innerHTML = `<div class="list">${html}</div>` + (hidden ? `<button type="button" class="more" data-wide="all-tasks">还有 ${hidden} 个较早的任务</button>` : "");
 }
 
-function drawTop() {
-  const t = at(), busy = S.filter((s) => s.turns.some(doing)).length, f = Math.max(from(), D.since);
-  const landed = S.flatMap((s) => [...s.turns, ...s.changes]).flatMap((x) => x.landings).filter((l) => l.time >= f && l.time <= t).length;
-  const land = `${range === "day" ? "今天" : "两周"}落地 ${landed} 次`;
-  // 没有请求记录就不知道有没有人在做，不说。
-  $("sum").innerHTML = busy || D.recording ? `${busy ? `${busy} 个会话在做` : "没有会话在做"}<span>，${land}</span>` : land;
-  $("when").textContent = T === null ? hm(t) : "正在看 " + when(t); $("back").hidden = T === null; $("live").hidden = T !== null;
+function emptyHint() {
+  if (pathFilter) return `这一段时间没有影响 ${pathFilter} 的任务。`;
+  if (find) return "没有找到匹配的任务或文件。";
+  return T !== null ? "那时还没有任务记录。" : range === "day" ? "今天还没有任务记录。" : "两周内没有任务记录。";
+}
+
+function drawTop(timeTasks) {
+  const t = at(), f = Math.max(from(), D.since);
+  const liveCount = timeTasks.filter(isLive).length;
+  const queuedCount = timeTasks.filter(isQueued).length;
+  const commits = new Set();
+  for (const task of TASKS) for (const l of task.landings || []) if (l.time >= f && l.time <= t) commits.add(l.commit);
+  const land = `${range === "day" ? "今天" : "两周"}落地 ${commits.size} 次`;
+  const partsTop = [];
+  if (liveCount) partsTop.push(`${liveCount} 个任务在做`);
+  if (queuedCount) partsTop.push(`${queuedCount} 个排队`);
+  $("sum").innerHTML = partsTop.length ? `${partsTop.join("，")}<span>，${land}</span>` : `没有进行中的任务<span>，${land}</span>`;
+  $("when").textContent = T === null ? hm(t) : "正在看 " + when(t);
+  $("back").hidden = T === null; $("live").hidden = T !== null;
+
+  // 顶部轻状态条：目录筛选胶囊 + 多机同步异常提醒。
+  const chips = [];
+  if (pathFilter) {
+    chips.push(`<span class="pill-filter">目录筛选：<code>${esc(pathFilter)}</code><button type="button" data-clear-path="1" aria-label="清除目录筛选">×</button></span>`);
+  }
+  for (const m of M) {
+    if (!m.local && m.seen && NOW - m.seen >= STALE) {
+      chips.push(`<span class="mach-warn">${esc(m.name)} 最后同步于 ${esc(when(m.seen))}</span>`);
+    } else if (!m.local && (m.ahead || m.behind)) {
+      const gap = [m.ahead && `领先 ${m.ahead}`, m.behind && `落后 ${m.behind}`].filter(Boolean).join(" / ");
+      chips.push(`<span>${esc(m.name)} 主干${esc(gap)}</span>`);
+    }
+  }
+  $("banner").hidden = !chips.length;
+  $("banner").innerHTML = chips.join("");
+
   const h = [], row = (tag, title, note) => `<${tag}><i></i><b>${esc(title)}</b><span class="soft">${esc(note)}</span></${tag.split(" ")[0]}>`;
   if (T === null && D.has_overview !== false) (D.decisions || []).forEach((d) => h.push(row('a href="/overview#sec-decisions"', d.title, d.since ? span(NOW - d.since) : "")));
-  const left = S.flatMap((s) => s.changes).filter((c) => c.open && c.conflict && c.start <= t && t - c.end > LEFT && !c.s.turns.some(doing));
-  if (left.length) h.push(row(`button type="button" data-id="${esc(left[0].id)}"`, `${left.length} 个冲突的改动没人接手`, span(t - Math.max(...left.map((c) => c.end)))));
+  const stuck = timeTasks.filter((task) => task.state === "open" && task.conflict?.length && t - task.stop > LEFT && !task.turns.some(doingTurn));
+  if (stuck.length) h.push(row(`button type="button" data-id="${esc(stuck[0].key)}"`, `${stuck.length} 个冲突任务没人接手`, span(t - Math.max(...stuck.map((x) => x.stop)))));
   $("wait").innerHTML = h.join("");
 }
 
-// 回复里常用的几种写法：段落、列表、标题、加粗、代码。别的原样显示。
 const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
 function rich(s) {
   let h = "", ul = false, pre = null;
@@ -215,157 +463,254 @@ function long(key, s, cut) {
   const big = s.length > 320 || s.split("\n").length > 9, on = wide.has(key);
   return `<div class="text${big && !on ? " clip" : ""}">${rich(s)}${cut && (on || !big) ? '<p class="soft">后面的没有记下来。</p>' : ""}</div>${big ? `<button type="button" class="toggle" data-wide="${esc(key)}">${on ? "收起" : "展开全文"}</button>` : ""}`;
 }
-const fileList = (fs) => `<div class="files">${fs.map((f) => { const i = f.lastIndexOf("/", f.length - 2) + 1; return `<button type="button" data-find="${esc(f)}" title="${esc(f)}，点一下看谁动过它"><bdi>${esc(f.slice(0, i))}<b>${esc(f.slice(i))}</b></bdi></button>`; }).join("")}</div>`;
-const files = (key, fs, total) => {
+const fileList = (fs) => `<div class="files">${fs.map((f) => { const i = f.lastIndexOf("/", f.length - 2) + 1; return `<button type="button" data-path-filter="${esc(f)}" title="${esc(f)} · 点击只看涉及它的任务"><bdi>${esc(f.slice(0, i))}<b>${esc(f.slice(i))}</b></bdi></button>`; }).join("")}</div>`;
+const filesFold = (key, fs, total) => {
   if (!fs?.length) return ["", ""];
   const on = wide.has(key);
-  return [`<button type="button" class="${on ? "open" : ""}" data-wide="${esc(key)}" aria-expanded="${on}">${icon(CHEV, "chev")}${total || fs.length} 个文件</button>`,
-    on ? fileList(fs) : ""];
+  return [`<button type="button" class="${on ? "open" : ""}" data-wide="${esc(key)}" aria-expanded="${on}">${icon(CHEV, "chev")}${total || fs.length} 个文件</button>`, on ? fileList(fs) : ""];
 };
-const landing = (l, title) => {
-  const [head, body] = files("f/" + l.commit, l.files, l.files_total);
+const landingRow = (l, title) => {
+  const [head, body] = filesFold("f/" + l.commit, l.files, l.files_total);
   return `<div class="stop${l.shared === false ? " own" : ""}">${l.subject === title ? "" : `<b>${esc(l.subject || "标题读不到")}</b>`}<div class="meta"><span>${when(l.time)}</span>${head}<span>${esc(l.commit.slice(0, 8))}</span>${l.shared === false ? "<span>还没共享</span>" : ""}${l.conflicts ? `<span>撞过 ${l.conflicts} 次</span>` : ""}${l.rejected ? `<span>被拒 ${l.rejected} 次</span>` : ""}</div>${body}</div>`;
 };
-const h3 = (t, n) => `<h3>${t}${n > 1 ? `<span>${n}</span>` : ""}</h3>`;
-const landed = (ls, title) => ls.length ? h3("落地", ls.length) + `<div class="stops">${ls.map((l) => landing(l, title)).join("")}</div>` : "";
+const h3 = (t, n) => `<h3>${t}${n > 0 ? `<span>${n}</span>` : ""}</h3>`;
 const PILL = { running: ["进行中", "run"], waiting: ["后台还在跑", "run"], done: ["已停下", ""], failed: ["中断", "you"], lost: ["没看到结束", ""] };
 const period = (a, b) => when(a) + (hm(a) === hm(b) ? "" : " – " + (new Date(a * 1000).getDate() === new Date(b * 1000).getDate() ? hm(b) : when(b)));
 
-function cardDetail(card) {
-  const state = { open: "进行中", done: "完成", dropped: "已放弃", replaced: "已换卡", queued: "排队中", failed: "没做成" }[card.state];
-  const planned = (file) => card.files.some((f) => f === file || f.endsWith("/") && file.startsWith(f));
-  const extra = card.files.length ? card.actual.filter((file) => !planned(file)) : [];
-  let h = h3("任务卡") + `<div class="stop"><b>${esc(card.goal)}</b><div class="meta">${[state, period(card.start, card.end ?? at()), card.to && `派给 ${card.to} ${card.model} ${card.effort}`, card.minutes && `预计 ${card.minutes} 分钟`].filter(Boolean).join(" · ")}</div>`;
-  for (const [name, value] of [["怎样算做完", card.done_when], ["边界", (card.bounds || []).join("\n")], ["结果", card.result], ["走不通的路", card.lessons.join("\n")]]) {
-    if (value) h += `<p class="text">${name}　${esc(value)}</p>`;
+function taskDetail(task) {
+  const [word, pillCls] = isBad(task) ? [task.conflict?.length ? "有冲突" : "没做成", "you"]
+    : task.order?.stopped && (task.state === "open" || task.state === "queued") ? ["已停下", ""]
+    : CARD_STATE[task.state] || [task.state, ""];
+  const restGoal = linesOf(task.goal).slice(1).join("\n");
+  const sub = [
+    M.length > 1 && task.m.name,
+    task.agent && host(task.agent),
+    task.to && `派给 ${task.to}${task.model ? " " + task.model : ""}${task.effort ? " " + task.effort : ""}`,
+    period(task.first, task.stop),
+    task.minutes && `预计 ${task.minutes} 分钟`,
+  ].filter(Boolean).join(" · ");
+
+  let h = `<div class="bar"><span class="pill ${pillCls}">${esc(word)}</span>${task.auto ? '<span class="tag">自动建卡</span>' : ""}<span class="soft">${esc(task.id)}</span></div>`;
+  h += `<h2>${esc(task.title)}</h2><p class="sub">${esc(sub)}</p>`;
+  if (restGoal) h += `<div class="say">${long("g/" + task.key, restGoal, false)}</div>`;
+
+  if (task.conflict?.length) {
+    h += h3("冲突的文件", task.conflict.length) + fileList(task.conflict);
   }
-  h += "</div>";
-  if (card.files.length) h += h3("预计要改", card.files.length) + fileList(card.files);
-  if (extra.length) h += h3("预计之外也改了", extra.length) + fileList(extra);
-  return h;
+
+  const plannedMatch = (f) => task.planPaths.some((p) => pathMatches(f, p));
+  const extra = task.planPaths.length ? task.actualPaths.filter((f) => !plannedMatch(f)) : [];
+  if (task.actualPaths.length) {
+    h += h3("实际影响的文件", task.actual_total || task.actualPaths.length) + fileList(task.actualPaths);
+  }
+  if (task.planPaths.length) {
+    h += h3("预计要改", task.planPaths.length) + fileList(task.planPaths);
+  }
+  if (extra.length) {
+    h += h3("预计之外也改了", extra.length) + fileList(extra);
+  }
+
+  const kvs = [
+    ["怎样算做完", task.done_when],
+    ["打算", task.plan],
+    ["边界", (task.bounds || []).join("；")],
+    ["约定变化", (task.alters || []).join("；")],
+    ["结果", task.result],
+    ["走不通的路", (task.lessons || []).join("\n")],
+  ].filter(([, v]) => v);
+  if (kvs.length) {
+    h += h3("任务说明", 0) + `<div class="kv">${kvs.map(([k, v]) => `<div class="kv-row text"><b>${esc(k)}</b>${rich(v)}</div>`).join("")}</div>`;
+  }
+
+  const links = [...(task.after || []).map((id) => ["等", id]), ...(task.follows ? [["接着", task.follows]] : [])];
+  if (links.length) {
+    h += h3("关联任务", links.length) + `<div class="refs">${links.map(([kind, id]) => {
+      const ref = taskById[id];
+      return ref
+        ? `<button type="button" class="ref-btn" data-id="${esc(ref.key)}">${kind} ${esc(id)} · ${esc(ref.title.slice(0, 24))}</button>`
+        : `<span class="ref-btn">${kind} ${esc(id)}</span>`;
+    }).join("")}</div>`;
+  }
+
+  if (task.landings?.length) {
+    h += h3("落地提交", task.landings.length) + `<div class="stops">${task.landings.map((l) => landingRow(l, task.title)).join("")}</div>`;
+  }
+
+  if (task.turns.length) {
+    h += h3("对话轮次", task.turns.length) + `<div class="stops">${task.turns.map((q) => {
+      const [tw, tc] = PILL[q.state] || [q.state, ""];
+      return `<div class="stop ${tc}"><button type="button" data-id="${esc(q.id)}">${esc(said(q).slice(0, 120) || "没有原话")}</button><div class="meta"><span>${tw}</span><span>${period(q.start, q.stop)}</span>${q.landings?.length ? `<span>落地 ${q.landings.length} 次</span>` : ""}</div></div>`;
+    }).join("")}</div>`;
+  }
+  return h + (task.dir ? `<p class="foot">${esc(task.dir)}</p>` : "");
 }
+
 function turnDetail(q) {
-  const s = q.s, f = s.m.local ? full.get(q.id) : null, t = f || q, [word, c] = PILL[q.state], i = s.turns.indexOf(q), text = (t.text || "").trim();
-  const head = plain(text).split("\n").find((l) => l.trim())?.trim() || q.card?.goal || s.name, rest = text.split("\n").slice(text.split("\n").findIndex((l) => l.trim()) + 1).join("\n").trim();
+  const task = q.task, f = task.m.local ? full.get(q.id) : null, t = f || q;
+  const [word, c] = PILL[q.state] || [q.state, ""];
+  const i = task.turns.indexOf(q), text = (t.text || "").trim();
+  const ls = linesOf(text), head = ls[0] || task.title;
+  const rest = text.split("\n").slice(text.split("\n").findIndex((l) => l.trim()) + 1).join("\n").trim();
   const step = (d, n, name) => `<button type="button" data-id="${esc(n?.id)}" aria-label="${name}"${n ? "" : " disabled"}>${icon(d)}</button>`;
-  let h = `<div class="bar"><span class="pill ${c}">${word}</span><span>${q.state === "lost" ? "" : span(q.stop - q.start)}</span><span class="step">${s.turns.length > 1 ? step("M10 3 5 8l5 5", s.turns[i - 1], "上一次请求") + `${i + 1} / ${s.turns.length}` + step(CHEV, q.next, "下一次请求") : ""}</span></div>`;
-  h += `<h2>${esc(head)}</h2><p class="sub">${[head !== s.name && esc(s.name), M.length > 1 && esc(s.m.name), q.state === "running" ? when(q.start) + " 开始" : period(q.start, q.stop)].filter(Boolean).join(" · ")}</p>`;
-  if (!q.text) h += `<p class="sub">${s.m.local ? "没有收到原话。" : "原话留在那台机器上。"}</p>`;
+
+  let h = `<button type="button" class="back-task" data-id="${esc(task.key)}">← 回到任务：${esc(task.title.slice(0, 28))}</button>`;
+  h += `<div class="bar"><span class="pill ${c}">${word}</span><span>${q.state === "lost" ? "" : span(Math.max(0, q.stop - q.start))}</span><span class="step">${task.turns.length > 1 ? step("M10 3 5 8l5 5", task.turns[i - 1], "上一轮") + `${i + 1} / ${task.turns.length}` + step(CHEV, task.turns[i + 1], "下一轮") : ""}</span></div>`;
+  h += `<h2>${esc(head)}</h2><p class="sub">${[M.length > 1 && task.m.name, task.agent && host(task.agent), q.state === "running" ? when(q.start) + " 开始" : period(q.start, q.stop)].filter(Boolean).join(" · ")}</p>`;
+  if (!q.text) h += `<p class="sub">${task.m.local ? "没有收到原话。" : "原话留在那台机器上。"}</p>`;
   if (rest) h += `<div class="say">${long("t/" + q.id, rest, f?.text_cut)}</div>`;
-  if (q.reply) h += h3("回复") + long("r/" + q.id, t.reply, f?.reply_cut);
-  if (q.card) h += cardDetail(q.card);
-  h += landed(q.landings);
-  if (q.open.length) h += h3("还没落地", q.open.length) + `<div class="stops">${q.open.map((c) => `<div class="stop ${c.conflict ? "bad" : "own"}"><button type="button" data-id="${esc(c.id)}">${esc(c.title || "没有标题")}</button><div class="meta">${changeWord(c)}</div></div>`).join("")}</div>`;
-  return h + (s.dir ? `<p class="foot">${esc(s.dir)}</p>` : "");
+  if (q.reply) h += h3("回复", 0) + long("r/" + q.id, t.reply, f?.reply_cut);
+  if (q.landings?.length) h += h3("本轮落地", q.landings.length) + `<div class="stops">${q.landings.map((l) => landingRow(l, head)).join("")}</div>`;
+  return h + (task.dir ? `<p class="foot">${esc(task.dir)}</p>` : "");
 }
-function changeDetail(c) {
-  const s = c.s, title = c.landings[0]?.subject || c.title || "没有标题", turn = s.turns.find((q) => q.start === c.turn);
-  let h = `<div class="bar"><span class="pill ${c.open && c.conflict ? "you" : ""}">${changeWord(c)}</span></div><h2>${esc(title)}</h2><p class="sub">${[s.session ? esc(host(s.agent)) : "不知道是谁改的", M.length > 1 && esc(s.m.name), period(c.start, c.end)].filter(Boolean).join(" · ")}</p>`;
-  if (c.conflict?.length) h += h3("冲突的文件", c.conflict.length) + `<div class="files">${c.conflict.map((f) => `<button type="button" data-find="${esc(f)}"><bdi>${esc(f)}</bdi></button>`).join("")}</div>`;
-  h += landed(c.landings, title);
-  if (turn) h += h3("来自这次请求") + `<div class="stops"><div class="stop"><button type="button" data-id="${esc(turn.id)}">${esc(said(turn).slice(0, 120) || "没有原话")}</button><div class="meta">${when(turn.start)}</div></div></div>`;
-  else if (s.title) h += h3("所在会话") + `<p class="text">${esc(s.name)}</p>`;
-  return h + (s.dir ? `<p class="foot">${esc(s.dir)}</p>` : "");
-}
-function machineDetail(m) {
-  const n = S.filter((s) => s.m === m).sort((a, b) => b.last - a.last), note = [...synced(m), ...trunk(m)];
-  return `<div class="bar"><span class="pill">${m.local ? "本机" : note.length ? "有落差" : "已同步"}</span></div><h2>${esc(m.name)}</h2><p class="sub">${note.join(" · ") || (m.local ? "主干和别的机器一致" : span(NOW - m.seen) + "前同步，主干一致")}</p>` +
-    h3("两周内的会话", n.length) + (n.length ? `<div class="stops">${n.map((s) => `<div class="stop"><button type="button" data-id="${esc((s.turns.at(-1) || s.changes.at(-1)).id)}">${esc(s.name)}</button><div class="meta"><span>${esc(host(s.agent))}</span><span>${when(s.last)}</span></div></div>`).join("")}</div>` : `<p class="text">${nothing(m)}</p>`) +
-    (m.site ? `<p class="foot">${esc(m.site)}</p>` : "");
-}
-let shown = "";
+
+let shownDetail = "";
 function drawDetail() {
-  const n = nodes[sel], h = !n ? '<p class="sub">还没有工作记录。</p>' : n.kind === "turn" ? turnDetail(n.q) : n.kind === "change" ? changeDetail(n.c) : machineDetail(n.m);
-  if (h !== shown) $("detail").innerHTML = shown = h;
-  // 总表只带开头，长的再取全文。
-  if (n?.kind !== "turn" || !n.q.s.m.local) return;
+  const n = nodes[sel];
+  const h = !n ? '<p class="sub">还没有任务记录。</p>' : n.kind === "turn" ? turnDetail(n.q) : taskDetail(n.task);
+  if (h !== shownDetail) $("detail").innerHTML = shownDetail = h;
+  if (n?.kind !== "turn" || !n.task.m.local || !n.task.agent || !n.task.session) return;
   const q = n.q, mark = q.end + q.state, had = full.get(q.id);
   if (had?.mark === mark || Math.max((q.text || "").length, (q.reply || "").length) < 390) return;
   const id = q.id; full.set(id, { ...(had || q), mark });
-  fetch("/api/turn?" + new URLSearchParams({ agent: q.s.agent, session: q.s.session, start: q.start })).then((r) => r.json())
-    .then((r) => { if (r.ok) { full.set(id, { ...r.turn, mark }); if (sel === id) drawDetail(); } }).catch(() => full.delete(id));
+  fetch("/api/turn?" + new URLSearchParams({ agent: n.task.agent, session: n.task.session, start: q.start }))
+    .then((r) => r.json())
+    .then((r) => { if (r.ok) { full.set(id, { ...r.turn, mark }); if (sel === id) drawDetail(); } })
+    .catch(() => full.delete(id));
 }
 
-function drawAxis() {
-  // 要紧的标签先放：正在看的时刻、换了一天、每段开头，再是整点；会碰到已有标签的不画。
+function drawAxis(tasks) {
   const put = [], all = [];
   if (T !== null) all.push([X(T), hm(T), "run"]);
   parts.forEach((p, i) => { if (p.a < DAY) all.push([X(p.a + 60), when(p.a + 60), "day"]); else if (i) all.push([X(p.a + 60), hm(p.a + 60), ""]); });
   for (const step of [3600, 1800]) parts.forEach((p) => { for (let t = Math.ceil(p.a / step) * step; t < p.b; t += step) all.push([X(t), hm(t), ""]); });
   const ok = all.filter((k) => {
-    const t = k[1], r = (t.length * 3.6 + 12) / W, x = k[3] = k[2] === "day" ? Math.max(k[0], r) : k[0]; if (x - r < -.03 || x + r > 1.03 || put.some((q) => Math.abs(q[0] - x) < q[1] + r)) return false;
+    const t = k[1], r = (t.length * 3.6 + 12) / W, x = k[3] = k[2] === "day" ? Math.max(k[0], r) : k[0];
+    if (x - r < -.03 || x + r > 1.03 || put.some((q) => Math.abs(q[0] - x) < q[1] + r)) return false;
     put.push([x, r]); return true;
   });
   $("ticks").innerHTML = ok.map(([, t, c, x]) => `<span class="${c}" style="left:${pc(x)}">${t}</span>`).join("");
   const gaps = parts.slice(1).map((p, i) => `<i class="gap" style="left:${pc(parts[i].x + parts[i].w)};width:${pc(p.x - parts[i].x - parts[i].w)}"></i>`);
   $("over").innerHTML = ok.filter((k) => k[2] !== "run").map(([x]) => `<i style="left:${pc(x)}"></i>`).join("") + gaps.join("") + `<i class="at" style="left:${pc(X(at()))}"></i>`;
-  // 波形：每一格里同时有几个会话在动，正在做的另外着色。
-  const iv = S.flatMap(active), n = Math.max(1, Math.floor(W / 5)), H = 40;
+
+  const iv = tasks.flatMap(taskIntervals), n = Math.max(1, Math.floor(W / 5)), H = 40;
   const bins = Array.from({ length: n }, (_, i) => {
     const x = (i + .5) / n; if (!parts.some((p) => x >= p.x && x <= p.x + p.w)) return null;
     const t = back(x), half = (back(Math.min(1, x + .5 / n)) - t) || 30, on = iv.filter((v) => v[0] <= t + half && v[1] >= t - half);
     return { x: i * (W / n), t, all: on.length, hot: on.filter((v) => v[2]).length };
   }).filter(Boolean), top = Math.max(3, ...bins.map((b) => b.all));
-  const bar = (b, from, to, c) => to > from ? `<rect class="${c}" x="${(b.x + 1).toFixed(1)}" y="${(H - to / top * H).toFixed(1)}" width="3" height="${((to - from) / top * H).toFixed(1)}" rx="1"/>` : "";
+  const bar = (b, a, z, c) => z > a ? `<rect class="${c}" x="${(b.x + 1).toFixed(1)}" y="${(H - z / top * H).toFixed(1)}" width="3" height="${((z - a) / top * H).toFixed(1)}" rx="1"/>` : "";
   $("wave").innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bins.map((b) => bar(b, 0, b.hot, b.t <= at() ? "hot" : "off") + bar(b, b.hot, b.all, b.t <= at() ? "on" : "off")).join("")}</svg>`;
   if (document.activeElement !== $("cursor") || T === null) $("cursor").value = Math.round(X(at()) * 1000);
   $("cursor").setAttribute("aria-valuetext", when(at()));
 }
-const ERROR = { "agent turns": "读不到请求记录，aigit-agent 可能要升级", "message turns": "读不到别的机器的请求记录，aigit-message 可能要升级", events: "读不到改动的经过" };
+
+const ERROR = { "agent turns": "读不到请求记录，aigit-agent 可能要升级", "message turns": "读不到别的机器的请求记录，aigit-message 可能要升级", "card ls": "读不到任务卡，请检查 aigit-card 是否正常", events: "读不到改动的经过" };
+
 function draw() {
   if (!D) return;
-  axis(); W = $("ticks").clientWidth || 600; $("tip").hidden = true;
+  const timeTasks = sortedTasks(visibleByTime());
+  const shownTasks = timeTasks.filter((t) => (!find || t.words.includes(find)) && taskTouches(t, pathFilter));
+  axis(shownTasks.length ? shownTasks : timeTasks);
+  W = $("ticks").clientWidth || 600;
+  $("tip").hidden = true;
   for (const [id, v] of [["range", range], ["view", view]]) $(id).querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === v));
-  drawTop(); drawAxis(); $("over").hidden = view !== "line";
-  // 重画会换掉所有按钮，键盘焦点要还回去。
-  const e = document.activeElement?.closest?.("#rows button, #detail button"), k = e && ["id", "fold", "wide", "find"].find((k) => e.dataset[k]), box = e?.closest("#rows, #detail").id, v = k && e.dataset[k];
-  view === "line" ? drawLine() : drawList(); $("left").classList.toggle("dim", !!find); $("left").classList.toggle("all", range === "all"); drawDetail();
-  if (k && !document.contains(e)) $(box).querySelector(`[data-${k}="${CSS.escape(v)}"]`)?.focus({ preventScroll: true });
-  $("errors").hidden = !D.errors.length; $("errors").innerHTML = D.errors.map((e) => `<div title="${esc(e.message)}">${ERROR[e.what] || `${esc(e.what)}：${esc(String(e.message).split("\n")[0].slice(0, 160))}`}</div>`).join("");
+  drawTop(timeTasks);
+  drawAxis(shownTasks.length ? shownTasks : timeTasks);
+  $("over").hidden = view !== "line";
+  drawTree(timeTasks);
+  view === "line" ? drawLine(shownTasks) : drawList(shownTasks);
+  $("left").classList.toggle("dim", !!find);
+  drawDetail();
+  applyHighlight();
+  if (hoverPath) applyPathHover(hoverPath);
+  $("errors").hidden = !(D.errors || []).length;
+  $("errors").innerHTML = (D.errors || []).map((e) => `<div title="${esc(e.message)}">${ERROR[e.what] || `${esc(e.what)}：${esc(String(e.message).split("\n")[0].slice(0, 160))}`}</div>`).join("");
 }
+
 function pick(id, go) {
   if (!nodes[id]) return;
   if (id !== sel) $("detail").scrollTop = 0;
-  sel = id; const n = nodes[id]; if ((n.q?.stop ?? n.c?.end ?? NOW) < DAY) range = "all"; draw();
-  if (go && matchMedia("(max-width:1080px)").matches) $("detail").scrollIntoView({ block: "start" });
+  sel = id;
+  const task = nodes[id].task;
+  if (task && task.stop < DAY && task.state !== "open" && task.state !== "queued") range = "all";
+  draw();
+  if (go && matchMedia("(max-width:1020px)").matches) $("detail").scrollIntoView({ block: "start" });
 }
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button"); if (!b || !D) return;
-  const flip = (set, k) => { set.has(k) ? set.delete(k) : set.add(k); draw(); };
-  if (b.dataset.fold) flip(fold, b.dataset.fold);
-  else if (b.dataset.wide) flip(wide, b.dataset.wide);
-  else if (b.dataset.id) pick(b.dataset.id, !b.closest("#detail"));
-  else if (b.dataset.find) { find = b.dataset.find.toLowerCase(); $("q").value = b.dataset.find; draw(); }
-  else if (b.id === "back") { T = null; draw(); }
-  else if (b.dataset.v) {
+  if (b.dataset.treeToggle) {
+    const p = b.dataset.treeToggle;
+    const isOpen = b.getAttribute("aria-expanded") === "true";
+    if (isOpen) { treeOpened.delete(p); treeClosed.add(p); } else { treeClosed.delete(p); treeOpened.add(p); }
+    draw();
+  } else if (b.dataset.pathFilter) {
+    const p = normPath(b.dataset.pathFilter);
+    pathFilter = pathFilter === p ? "" : p;
+    draw();
+  } else if (b.id === "scope-clear" || b.dataset.clearPath) {
+    pathFilter = "";
+    draw();
+  } else if (b.dataset.wide) {
+    wide.has(b.dataset.wide) ? wide.delete(b.dataset.wide) : wide.add(b.dataset.wide);
+    draw();
+  } else if (b.dataset.id) {
+    pick(b.dataset.id, !b.closest("#detail"));
+  } else if (b.id === "back") {
+    T = null; draw();
+  } else if (b.dataset.v) {
     b.parentNode.id === "range" ? range = b.dataset.v : view = b.dataset.v;
-    try { localStorage.setItem("aigit-work", JSON.stringify({ range, view })); } catch { /* 存不了就只管这一次 */ }
+    try { localStorage.setItem("aigit-work", JSON.stringify({ range, view })); } catch {}
     draw();
   }
 });
+
 document.addEventListener("toggle", (e) => { if (e.target.id === "key") e.target.open ? wide.add("key") : wide.delete("key"); }, true);
 $("q").addEventListener("input", (e) => { find = e.target.value.trim().toLowerCase(); draw(); });
 $("cursor").addEventListener("input", (e) => { const v = +e.target.value; T = v >= 998 ? null : back(v / 1000); draw(); });
+
 document.addEventListener("keydown", (e) => {
   if (e.key === "/" && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName)) { e.preventDefault(); $("q").focus(); return; }
-  if (e.key === "Escape" && find) { find = $("q").value = ""; draw(); return; }
+  if (e.key === "Escape" && (find || pathFilter)) { find = $("q").value = ""; pathFilter = ""; draw(); return; }
   if (!/^Arrow(Left|Right)$/.test(e.key) || !document.activeElement?.classList.contains("blk")) return;
-  const q = nodes[sel]?.q, n = q && q.s.turns[q.s.turns.indexOf(q) + (e.key === "ArrowRight" ? 1 : -1)]; if (!n) return;
+  const q = nodes[sel]?.q, n = q && q.task.turns[q.task.turns.indexOf(q) + (e.key === "ArrowRight" ? 1 : -1)];
+  if (!n) return;
   e.preventDefault(); pick(n.id); $("rows").querySelector(`[data-id="${CSS.escape(n.id)}"]`)?.focus();
 });
-// 移到一段上：这次请求说了什么、多久、落地几次。
-document.addEventListener("pointerover", (e) => {
-  const b = e.pointerType === "mouse" && e.target.closest?.(".blk[data-id]"), n = b && nodes[b.dataset.id], tip = $("tip"); tip.hidden = !n; if (!n) return;
-  const x = n.q || n.c, end = n.q ? n.q.stop : n.c.end;
-  tip.innerHTML = `<b>${esc((n.q ? said(n.q) || "没有原话" : n.c.landings[0]?.subject || n.c.title || "没有标题").slice(0, 200))}</b><span>${[period(x.start, end), n.q && PILL[n.q.state][0], x.landings.length && `落地 ${x.landings.length} 次`].filter(Boolean).join(" · ")}</span>`;
+
+// 双向悬停感应：悬停任务 → 目录树高亮；悬停目录 → 任务行高亮。均只切换 CSS 类，不重建 DOM。
+$("rows").addEventListener("pointerover", (e) => {
+  if (e.pointerType !== "mouse") return;
+  const row = e.target.closest("[data-task]");
+  const next = row ? row.dataset.task : null;
+  if (next !== hoverTaskId) { hoverTaskId = next; applyHighlight(); }
+  const b = e.target.closest(".blk[data-id],.span[data-id]"), n = b && nodes[b.dataset.id], tip = $("tip");
+  tip.hidden = !n; if (!n) return;
+  if (n.kind === "turn") {
+    const q = n.q;
+    tip.innerHTML = `<b>${esc((said(q) || "没有原话").slice(0, 200))}</b><span>${[period(q.start, q.stop), PILL[q.state]?.[0], q.landings?.length && `落地 ${q.landings.length} 次`].filter(Boolean).join(" · ")}</span>`;
+  } else {
+    const t = n.task;
+    tip.innerHTML = `<b>${esc(t.title.slice(0, 200))}</b><span>${[period(t.first, t.stop), taskStateText(t)[0], t.actual_total && `${t.actual_total} 个文件`].filter(Boolean).join(" · ")}</span>`;
+  }
   const r = b.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
-  tip.style.left = Math.max(12, Math.min(r.left, innerWidth - w - 12)) + "px"; tip.style.top = (r.bottom + h + 16 > innerHeight ? r.top - h - 8 : r.bottom + 8) + "px";
+  tip.style.left = Math.max(12, Math.min(r.left, innerWidth - w - 12)) + "px";
+  tip.style.top = (r.bottom + h + 16 > innerHeight ? r.top - h - 8 : r.bottom + 8) + "px";
 });
+$("rows").addEventListener("pointerleave", () => {
+  $("tip").hidden = true;
+  if (hoverTaskId !== null) { hoverTaskId = null; applyHighlight(); }
+});
+$("tree").addEventListener("pointerover", (e) => {
+  if (e.pointerType !== "mouse") return;
+  const tn = e.target.closest(".tn[data-path]");
+  const next = tn ? tn.dataset.path : "";
+  if (next !== hoverPath) applyPathHover(next);
+});
+$("tree").addEventListener("pointerleave", () => { if (hoverPath) applyPathHover(""); });
 addEventListener("scroll", () => { $("tip").hidden = true; }, { passive: true });
 addEventListener("resize", () => draw());
 
-// 服务说变了就取一次；正在取时又变了，取完再取一次。
 let busy = false, again = false;
 async function refresh() {
   if (busy) { again = true; return; }
@@ -390,7 +735,6 @@ function connect() {
   es.addEventListener("work", refresh);
   es.onerror = () => { live(false, "· 和服务断开了，正在重连"); if (es.readyState === EventSource.CLOSED) setTimeout(connect, 3000); };
 }
-// 只让“做了多久”往前走，不取数据。
 setInterval(() => { if (D && !document.hidden) { const was = D.time; NOW = Math.floor(Date.now() / 1000); if (NOW - was > 20) { load({ ...D, time: NOW }); draw(); } } }, 30000);
 refresh();
 connect();

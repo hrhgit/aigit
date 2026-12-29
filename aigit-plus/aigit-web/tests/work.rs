@@ -128,6 +128,10 @@ fn work_reuses_card_rows_until_the_card_revision_changes() {
         lab.bin_dir.join("aigit-card"),
         &format!(
             r#"#!/bin/sh
+if [ "$1" = "status" ]; then
+  echo '{{"ok":true,"installed":true,"sent":[],"alarms":[],"held":[]}}'
+  exit 0
+fi
 if [ -f '{}' ]; then
   echo '{{"ok":false,"message":"暂时读不到"}}'
   exit 1
@@ -271,6 +275,25 @@ fn same_cards_on_web_and_bare_site() {
     };
     assert_eq!(cards(&web)[0]["goal"], "扫描", "{web}");
     assert_eq!(cards(&web), cards(&site.json));
+    let task_of = |view: &Value| {
+        let t = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["goal"] == "扫描")
+            .unwrap();
+        (
+            t["id"].clone(),
+            t["goal"].clone(),
+            t["state"].clone(),
+            t["files"].clone(),
+            t["actual"].clone(),
+            t["machine"].clone(),
+            t["agent"].clone(),
+            t["session"].clone(),
+        )
+    };
+    assert_eq!(task_of(&web), task_of(&site.json));
 }
 
 /// 问题页读主干上的内容；没装插件时说清楚，页面照样打得开。
@@ -304,4 +327,34 @@ fn the_issues_page_shows_what_main_has() {
     let said = get_json(addr, "/api/issues");
     assert_eq!(said["issues"][0]["title"], "慢", "{said}");
     assert_eq!(said["issues"][0]["body"], "**现象：** 要一分钟");
+}
+
+/// 插件依赖：`aigit-web` 要求 `aigit-card` 已安装并在当前仓库启用。
+#[test]
+fn web_requires_card_plugin_installed_and_enabled() {
+    let lab = Lab::new("require-card");
+    lab.remove_plugin("card");
+    // 没装 aigit-card 程序时，install 和 start 都拒绝并返回 missing_dependency。
+    let (ok, inst) = lab.try_aigit(&lab.repo(), &["web", "install"], None);
+    assert!(!ok, "{inst}");
+    assert_eq!(inst["error"], "missing_dependency", "{inst}");
+    let (ok, st) = lab.try_aigit(&lab.repo(), &["web", "start"], None);
+    assert!(!ok, "{st}");
+    assert_eq!(st["error"], "missing_dependency", "{st}");
+
+    // 放上真实 aigit-card 程序，但尚未 `card install` 启用，同样拒绝。
+    lab.real_plugin("aigit-card", "aigit-card");
+    let (ok, inst) = lab.try_aigit(&lab.repo(), &["web", "install"], None);
+    assert!(!ok, "{inst}");
+    assert_eq!(inst["error"], "missing_dependency", "{inst}");
+    let (ok, st) = lab.try_aigit(&lab.repo(), &["web", "start"], None);
+    assert!(!ok, "{st}");
+    assert_eq!(st["error"], "missing_dependency", "{st}");
+
+    // 运行 `aigit card install` 启用后，web 的 install 和 start 立刻可用。
+    lab.aigit(&lab.repo(), &["card", "install"]);
+    let (ok, inst) = lab.try_aigit(&lab.repo(), &["web", "install"], None);
+    assert!(ok, "{inst}");
+    let addr = lab.start();
+    assert_eq!(get_json(addr, "/api/work")["ok"], true);
 }

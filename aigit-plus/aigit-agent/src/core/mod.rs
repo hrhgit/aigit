@@ -13,7 +13,7 @@ pub mod area;
 mod caught_up;
 mod caught_up_diff;
 mod check_cmd;
-mod config;
+pub(crate) mod config;
 pub(crate) mod config_cache;
 mod conflict;
 mod context;

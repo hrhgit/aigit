@@ -49,7 +49,7 @@ aigit card install / uninstall / status
 
 - **这张卡实际改了什么。** 同一会话、版本时间从开卡起，到写完结果后这个会话的下一次请求之前，改动都算它的。写结果常常早于这一轮的落地，所以不在写结果那一刻截止。由此得到实际文件、落地提交、还没落地的改动。会话未知时按目录和时间对。
 - **没写结果的卡。** 用请求记录里它最后一次停下时说的话顶上，标 `result_from: "reply"`。
-- **没写卡的事。** 一次请求带来了改动，却不属于任何卡，看卡时就当作一张自动的卡列出，目标是原话，标 `auto: true`。不写文件，不提醒，不拦。
+- **没写卡时的自动兜底。** 登记了 `aigit-agent.onWrite.card = v1` 后，AI 写文件前（`BeforeTool`）或通过 shell 实际改完文件时（`AfterTool`），若当前会话还没有开着的卡，会自动生成并落盘一张 `auto: true` 的任务卡（目标取当前请求原话首行，没有原话时取修改路径，预计文件填本次路径），并在上下文里告知卡号和重合提醒；后续 `aigit card edit` 补充计划会转为正式手写卡。对于更早未走 hook 的遗留改动，查询时仍按请求临时兜底为自动卡。
 
 ## 写完卡当场告诉它
 
@@ -81,6 +81,7 @@ aigit card install / uninstall / status
 | Git 配置 | 值 | 意思 |
 |---|---|---|
 | `aigit-agent.turnStart.<名字>` | `v1` | 每次请求开头问一次 `aigit-<名字> agent-turn-start --json` |
+| `aigit-agent.onWrite.<名字>` | `v1` | 写文件前（`phase: "before"`）或 shell 等未申报写路径的工具改完文件后（`phase: "after"`）问一次 `aigit-<名字> agent-on-write --json` |
 
 标准输入和标准输出各一个 JSON：
 
@@ -130,7 +131,7 @@ aigit card install / uninstall / status
 
 ## 登记
 
-`install` 登记 `aigit.status` 和 `aigit-agent.turnStart.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
+`install` 登记 `aigit.status`、`aigit-agent.turnStart.card` 和 `aigit-agent.onWrite.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
 
 不装 `aigit-agent` 时命令照常能用，只是没有开头那句话，会话要靠 `AIGIT_AGENT`。
 
@@ -153,7 +154,7 @@ aigit card install / uninstall / status
 {"format":1,"cards":[{"id":"c81f03aa","goal":"…","files":[],"actual":[],"landed":[],"last":1798384600,"…":"…"}]}
 ```
 
-**发哪些：** 14 天内动过的手写卡，和还开着的卡（含自动的）。已结束的自动卡只是把请求又说一遍，不发。最多 200 张，先留最近动过的。每张带卡上写的全部，加上算出来的 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。单个文字字段最多 1000 个字符，`actual` 最多 100 个文件，另记 `actual_total`。不带请求原话的列表。远端 `show` 给出这份摘要，`requests` 为空，`turns_available` 为 `false`。
+**发哪些：** 14 天内动过的卡，和还开着的卡（均含自动建卡）。最多 200 张，先留最近动过的。每张带卡上写的全部，加上算出来的 `actual`、`landed`、`pending`、`result`、`result_from`、`auto`、`last`。单个文字字段最多 1000 个字符，`actual` 最多 100 个文件，另记 `actual_total`。不带请求原话的列表。远端 `show` 给出这份摘要，`requests` 为空，`turns_available` 为 `false`。
 
 ### 收到以后
 

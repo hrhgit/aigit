@@ -10,16 +10,25 @@
 <body>
 <header>
   <nav><b aria-current="page">工作记录</b><a id="overview" href="/overview">仓库状况</a><a id="issues" href="/issues">问题记录</a></nav>
-  <label id="find"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><input id="q" type="search" placeholder="找一句话或一个文件" aria-label="找一句话或一个文件"><kbd>/</kbd></label>
+  <label id="find"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg><input id="q" type="search" placeholder="找任务、目录或文件" aria-label="找任务、目录或文件"><kbd>/</kbd></label>
   <div class="seg" id="range" role="group" aria-label="时间范围"><button type="button" data-v="day">今天</button><button type="button" data-v="all">两周</button></div>
   <div class="seg" id="view" role="group" aria-label="显示方式"><button type="button" data-v="line">时间线</button><button type="button" data-v="list">清单</button></div>
 </header>
 <div id="errors" hidden></div>
 <section id="top">
-  <div><h1 id="sum">&nbsp;</h1><p id="asof"><span id="when"></span><span id="no-conflicts" hidden>这里不算冲突</span><span id="live">连接中</span><button id="back" type="button" hidden>回到现在</button></p></div>
+  <div>
+    <h1 id="sum">&nbsp;</h1>
+    <p id="asof"><span id="when"></span><span id="no-conflicts" hidden>这里不算冲突</span><span id="live">连接中</span><button id="back" type="button" hidden>回到现在</button></p>
+    <div id="banner" hidden></div>
+  </div>
   <div id="wait" aria-live="polite"></div>
 </section>
 <main>
+  <aside id="scope" aria-label="影响范围">
+    <div class="scope-head"><h2>影响范围</h2><span id="scope-meta" class="soft"></span><button id="scope-clear" type="button" hidden>清除</button></div>
+    <div id="scope-hint" class="soft" hidden></div>
+    <div id="tree"></div>
+  </aside>
   <div id="left">
     <div id="board">
       <div id="over" aria-hidden="true"></div>
