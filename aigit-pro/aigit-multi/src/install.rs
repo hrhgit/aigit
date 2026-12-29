@@ -106,14 +106,17 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
             "步骤 1（核对本机）失败：当前只共用主干。增加只拉来源时请用 --no-drafts 共享现状单，或用 --drafts 同时共享草稿",
         );
     }
+    let programs = crate::Programs::default();
     if let Some(name) = &existing_cfg.check {
         crate::check::require_sheets(effective_versions)
             .map_err(|e| step_err(1, "核对推前检查", e))?;
-        repo.locate_plugin(name)
+        programs
+            .find(repo, name)
             .map_err(|e| step_err(1, "核对推前检查", e))?;
     }
     if effective_versions && let Some(name) = opts.provider(&existing_cfg) {
-        repo.locate_plugin(name)
+        programs
+            .find(repo, name)
             .map_err(|e| step_err(1, "核对版本提供方", e))?;
     }
 

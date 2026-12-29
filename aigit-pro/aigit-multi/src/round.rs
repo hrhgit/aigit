@@ -114,8 +114,10 @@ fn run_one_body(
     st: &mut State,
 ) -> Result<RoundOutcome> {
     let main_info = center.main_info(false)?;
+    let programs = crate::Programs::default();
     let fact_failures = crate::facts::refresh(
         repo,
+        &programs,
         cfg,
         &main_info.machine,
         run.started_at,
@@ -150,6 +152,7 @@ fn run_one_body(
 
     let ctx = RoundCtx {
         repo,
+        programs,
         cfg,
         remote_name: run.remote_name,
         main_info: &main_info,

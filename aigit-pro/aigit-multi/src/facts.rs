@@ -24,6 +24,7 @@ pub enum Capability {
 
 pub(crate) fn refresh(
     repo: &Repo,
+    programs: &crate::Programs,
     cfg: &Config,
     machine: &str,
     now: i64,
@@ -49,7 +50,13 @@ pub(crate) fn refresh(
         }
         let mut args = json!({"protocol":1,"op":"refresh","machine":machine});
         let provider = fact_provider(cfg, name, &mut args);
-        if let Err(error) = invoke_provider(repo, provider, &args, cfg.remote_timeout_duration()) {
+        if let Err(error) = invoke_provider(
+            repo,
+            programs,
+            provider,
+            &args,
+            cfg.remote_timeout_duration(),
+        ) {
             failures.push(error.message);
         }
         last.insert(name.clone(), now);
@@ -206,17 +213,18 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
 }
 
 pub(crate) fn invoke(ctx: &RoundCtx<'_>, name: &str, args: &Value) -> Result<Value> {
-    invoke_provider(ctx.repo, name, args, ctx.timeout())
+    invoke_provider(ctx.repo, &ctx.programs, name, args, ctx.timeout())
 }
 
 fn invoke_provider(
     repo: &Repo,
+    programs: &crate::Programs,
     name: &str,
     args: &Value,
     timeout: Option<std::time::Duration>,
 ) -> Result<Value> {
     let input = serde_json::to_vec(args)?;
-    let program = repo.locate_plugin(name)?;
+    let program = programs.find(repo, name)?;
     let mut command = aigit::command_with(&repo.common_dir, Some(program.as_os_str()));
     command
         .env("AIGIT_EXE", aigit::exe())

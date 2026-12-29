@@ -19,7 +19,7 @@ pub fn receive(start: &Path, request: Value) -> Result<Value> {
         return err("protocol", "aigit-board 需要 multi-facts v1 receive");
     }
     let git = Git::discover(start, false)?;
-    let sources: Vec<_> = request.sources.into_iter().collect();
-    let merged = store::merge_sources(&git, &sources)?;
+    let merged = request.sources.len();
+    store::STORE.receive(&git, request.sources.into_values().collect())?;
     Ok(json!({"ok":true,"protocol":1,"op":"receive","result":{"merged_sources":merged}}))
 }

@@ -86,6 +86,8 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 `message recent` 读取对方刷新时从活跃会话收集的近期对话和工具调用，`snapshot_at` 给出快照时间。两次刷新之间就结束的任务也能从请求记录查看原话和回复。`--last` 从现有记录里分别取最近几条对话和工具调用。
 
+采集时用 `agent status --summary` 读取当前会话。请求和空闲时间都没变化的闲置会话直接沿用记录。`agent sessions --json` 声明 `recent_batch: true` 时，同一宿主的待查会话用一次 `agent recent <宿主名> --batch` 查询。某个会话读取失败时只保留该会话原有的活动。
+
 发给已有会话时，`--path` 可多次填写，收件机将留言挂到这些文件上，目标会话下次处理文件时提醒。`--todo` 按本机待办规则投递。这两种操作都使用现有会话，离线时等待它重新活跃。文件留言使用 `@note:v1:` 前缀的会话地址和 `note_v1`，旧程序会等待匹配地址，升级后由新版处理。
 
 发送时仍可直接给完整机器号，适合脚本和需要避免名称变化的场景。发件身份依次取 `--from-agent`、非空的 `AIGIT_AGENT`、[当前会话](../plus/agent/identity.md)。Codex 会话里直接运行 `aigit message send <机器> <正文> --to-agent codex` 就会附带当前会话号。普通终端、身份未能确定或显式传入 `--from-agent ""` 时只记录发件机器。
@@ -167,3 +169,5 @@ aigit message sessions
 `aigit-max-kit` 只保存黑板和消息的数据模型、确定性合并规则。黑板和消息插件各自拥有状态文件、锁和事实引用，分别是 `refs/aigit/facts/board` 与 `refs/aigit/facts/message`。它们都不知道自建服务器的钩子或 GitHub API。GitHub 集成位于 `aigit-integrations/aigit-github`，当前暂停扩展。
 
 当前两个状态文件都是新的独立格式。遇到无法解析或不支持的格式会报错并保留原文件，不自动把旧的合并状态拆分。黑板记录和消息不会自动清理。
+
+每家在自己的目录用 `received-cache.json` 记住本机状态文件摘要、发布的对象号和上次已合并的来源对象号。下次接收先核对本机内容，再用一次 Git 查询核对已知对象、读取新对象。同一对象从多台机器传来只合并一次。缺失或指错的发布引用会补发。状态文件和发布内容都没变化时跳过写入，待投递的消息仍按回执继续处理。删除缓存后会从本轮来源重新合并。

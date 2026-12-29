@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 /// 一轮同步内各步骤共享的只读上下文（全轮只算一次机器显示名和 `site`）。
 pub(crate) struct RoundCtx<'a> {
     pub repo: &'a Repo,
+    pub programs: crate::Programs,
     pub cfg: &'a Config,
     pub remote_name: &'a str,
     pub main_info: &'a MainInfo,

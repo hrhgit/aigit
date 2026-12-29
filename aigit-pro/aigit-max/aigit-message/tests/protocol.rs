@@ -16,6 +16,10 @@ mod recovery;
 #[path = "protocol/reply.rs"]
 mod reply;
 
+#[cfg(unix)]
+#[path = "protocol/recent.rs"]
+mod recent;
+
 fn mail(sender: &str) -> Value {
     let id = format!("{sender}:1");
     json!({"format":1,"clock":1,"messages":{
@@ -145,6 +149,55 @@ fn mixed_optional_reports_and_minimal_mail_survive_repeated_receive_and_republis
 }
 
 #[test]
+fn unchanged_sources_reuse_the_merge_and_repair_a_missing_or_wrong_publication() {
+    let repo = TestRepo::new("aigit-message", "reuse", PROGRAM);
+    let states = [("a", mail("a")), ("c", mail("c"))];
+    assert_eq!(receive(&repo, &states).code, 0);
+    let original = saved(&repo);
+    let path = repo.data_dir().join("message/state.json");
+    let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(unchanged)
+        .unwrap();
+    let modified = || fs::metadata(&path).unwrap().modified().unwrap();
+    let stamp = modified();
+
+    // A machine leaving or returning cannot cause an old message to disappear.
+    for sources in [&states[..], &states[..1], &[], &states[..]] {
+        let reply = receive(&repo, sources);
+        assert_eq!(reply.code, 0, "{reply:?}");
+        assert_eq!(reply.json["result"]["merged_sources"], sources.len());
+        assert_eq!(saved(&repo), original);
+        assert_eq!(modified(), stamp);
+    }
+    repo.git(&repo.repo, &["update-ref", "-d", MESSAGE_REF]);
+    assert_eq!(receive(&repo, &states).code, 0);
+    assert_eq!(saved(&repo), original);
+    let other = repo.exec(
+        git_program(),
+        &repo.repo,
+        &["hash-object", "-w", "--stdin"],
+        &[],
+        Some(b"other"),
+    );
+    repo.git(&repo.repo, &["update-ref", MESSAGE_REF, other.out.trim()]);
+    assert_eq!(receive(&repo, &states).code, 0);
+    assert_eq!(saved(&repo), original);
+    assert_eq!(modified(), stamp);
+
+    // A restored state file invalidates the receipt even with the same sources.
+    fs::write(&path, mail("a").to_string()).unwrap();
+    assert_eq!(receive(&repo, &states).code, 0);
+    assert_eq!(saved(&repo), original);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(receive(&repo, &states).code, 0);
+    assert_eq!(saved(&repo), original);
+}
+
+#[test]
 fn incompatible_base_rejects_batch_without_replacing_local_or_published_state() {
     let repo = TestRepo::new("aigit-message", "base", PROGRAM);
     let initial = receive(&repo, &[("a", mail("a"))]);
@@ -244,7 +297,7 @@ done
 test -f started-sessions && test -f started-status && test -f started-turns || exit 3
 case "$*" in
   "agent sessions --json") echo '{"ok":true,"sessions":[]}' ;;
-  "agent status --json") echo '{"ok":true,"dirs":[]}' ;;
+  "agent status --summary --json") echo '{"ok":true,"dirs":[]}' ;;
   "agent turns --since "*" --json")
     echo "$4" > query-since
     cat turn-reply.json

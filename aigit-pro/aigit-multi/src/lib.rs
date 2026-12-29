@@ -41,6 +41,7 @@ pub mod yield_msg;
 pub use aigit_multi_kit::{
     CenterConn, MANIFEST_FORMAT, MainInfo, change_owner, is_own_change, landed, manifest, refs,
 };
+use aigit_plugin_kit::aigit::PluginLocator;
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::{Git, normalize_repo_path};
@@ -48,6 +49,7 @@ use aigit_plugin_kit::platform;
 pub use aigit_plugin_kit::{Error, Result, err, format_age, format_duration, now, short_id};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// 本插件在 aigit 里的名字。
@@ -93,6 +95,32 @@ pub struct Repo {
     pub state_dir: PathBuf,
 }
 
+/// 每轮第一次用到插件时读取一次登记表。下一轮重新读取，空转不增加查询。
+#[derive(Default)]
+pub(crate) struct Programs(OnceLock<(PluginLocator, std::ffi::OsString)>);
+
+impl Programs {
+    pub fn find(&self, repo: &Repo, name: &str) -> Result<PathBuf> {
+        let (locator, search) = self.0.get_or_init(|| {
+            let locator = PluginLocator::load(repo);
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            // 登录服务的 PATH 可能没有用户的 bin 目录，从登记的同步程序旁也找一遍。
+            let sibling = locator
+                .find(NAME)
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let search =
+                std::env::join_paths(std::env::split_paths(&path).chain(sibling)).unwrap_or(path);
+            (locator, search)
+        });
+        locator.find_with_path(name, Some(search)).ok_or_else(|| {
+            Error::new(
+                "plugin_not_found",
+                format!("找不到已选用的提供方 aigit-{name}，请安装该程序或调整 aigit-multi 的登记"),
+            )
+        })
+    }
+}
+
 impl Deref for Repo {
     type Target = Git;
 
@@ -119,23 +147,6 @@ impl Repo {
 
     pub fn state_path(&self) -> PathBuf {
         self.state_dir.join("state.json")
-    }
-
-    /// 登录服务的 PATH 可能没有用户的 bin 目录，从登记的同步程序旁也找一遍。
-    pub(crate) fn locate_plugin(&self, name: &str) -> Result<PathBuf> {
-        let locator = aigit_plugin_kit::aigit::PluginLocator::load(self);
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let sibling = locator
-            .find(NAME)
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let search =
-            std::env::join_paths(std::env::split_paths(&path).chain(sibling)).unwrap_or(path);
-        locator.find_with_path(name, Some(&search)).ok_or_else(|| {
-            Error::new(
-                "plugin_not_found",
-                format!("找不到已选用的提供方 aigit-{name}，请安装该程序或调整 aigit-multi 的登记"),
-            )
-        })
     }
 
     pub fn daemon_log_path(&self) -> PathBuf {

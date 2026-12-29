@@ -3,7 +3,7 @@
 use crate::alarms::Alarm;
 use crate::round::RoundCtx;
 use crate::state::State;
-use crate::{Error, Repo, Result, err};
+use crate::{Error, Result, err};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::platform::{TimedOutput, run_with_timeout};
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &st
             ready = false;
             continue;
         }
-        match invoke(ctx.repo, name, &input) {
+        match invoke(ctx, name, &input) {
             Ok(()) => {
                 progress.failures.remove(name);
             }
@@ -132,9 +132,9 @@ pub(crate) fn prepare(ctx: &RoundCtx<'_>, state: &mut State, from: &str, to: &st
     Ok(ready)
 }
 
-fn invoke(repo: &Repo, name: &str, input: &[u8]) -> Result<()> {
-    let program = repo.locate_plugin(name)?;
-    let mut command = aigit::command_with(&repo.common_dir, Some(program.as_os_str()));
+fn invoke(ctx: &RoundCtx<'_>, name: &str, input: &[u8]) -> Result<()> {
+    let program = ctx.programs.find(ctx.repo, name)?;
+    let mut command = aigit::command_with(&ctx.repo.common_dir, Some(program.as_os_str()));
     command
         .env("AIGIT_EXE", aigit::exe())
         .args(["before-advance", "--json"]);

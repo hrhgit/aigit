@@ -24,10 +24,10 @@ pub fn receive(start: &Path, request: Value) -> Result<Value> {
     let git = Git::discover(start, false)?;
     let result = match request.op.as_str() {
         "receive" => {
-            let sources: Vec<_> = request.sources.into_iter().collect();
-            let state = store::merge_sources(&git, &sources)?;
+            let merged = request.sources.len();
+            let state = store::STORE.receive(&git, request.sources.into_values().collect())?;
             let deliveries = delivery::automatic(&git, start, &state, &request.machine)?;
-            json!({"merged_sources":sources.len(),"deliveries":deliveries})
+            json!({"merged_sources":merged,"deliveries":deliveries})
         }
         "refresh" if !request.machine.is_empty() => {
             let errors = sessions::refresh(&git, start, &request.machine)?;

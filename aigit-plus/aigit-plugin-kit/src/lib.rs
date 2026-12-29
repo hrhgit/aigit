@@ -11,6 +11,7 @@ pub mod center;
 pub mod cli;
 pub mod daemon;
 pub mod diagnostics;
+pub mod fact_store;
 pub mod fileclass;
 pub mod fsutil;
 pub mod git;

@@ -16,7 +16,7 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
         let live = live(start);
         (history.join().unwrap(), live, turns.join().unwrap())
     });
-    let (records, mut errors, unavailable) = match &history {
+    let (records, mut errors, unavailable, capabilities, recent_batch) = match &history {
         Some((true, reply)) if reply["ok"] == true => (
             reply["sessions"]
                 .as_array()
@@ -26,20 +26,22 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
                 .collect(),
             reply["errors"].as_array().cloned().unwrap_or_default(),
             false,
+            serde_json::from_value::<BTreeMap<String, AgentCapabilities>>(
+                reply["capabilities"].clone(),
+            )
+            .unwrap_or_default(),
+            reply["recent_batch"] == true,
         ),
         _ => (
             Vec::new(),
             vec![json!({"error":"agent_history","message":"无法读取 aigit agent sessions"})],
             true,
+            BTreeMap::new(),
+            false,
         ),
     };
-    let capabilities: BTreeMap<String, AgentCapabilities> = match &history {
-        Some((true, reply)) if reply["ok"] == true => {
-            serde_json::from_value(reply["capabilities"].clone()).unwrap_or_default()
-        }
-        _ => BTreeMap::new(),
-    };
-    let activity = crate::recent::collect(start, git, machine, &live, turns.as_deref())?;
+    let activity =
+        crate::recent::collect(start, git, machine, &live, turns.as_deref(), recent_batch)?;
     let default_agent = match git.config("aigit-message.defaultAgent")? {
         Some(agent) if !valid_agent_type(&agent) => {
             errors.push(
@@ -117,15 +119,15 @@ pub fn directory(git: &Git) -> Result<Directory> {
 }
 
 pub fn live(start: &Path) -> Vec<AgentSession> {
-    live_rows(start)
+    live_rows(start, &["agent", "status", "--summary", "--json"])
         .into_iter()
         .filter(|row| row.get("session_ended").is_none_or(Value::is_null))
         .filter_map(|row| entry(&row))
         .collect()
 }
 
-fn live_rows(start: &Path) -> Vec<Value> {
-    match aigit::json(start, &["agent", "status", "--json"]) {
+fn live_rows(start: &Path, args: &[&str]) -> Vec<Value> {
+    match aigit::json(start, args) {
         Some((true, status)) if status["ok"] == true => {
             status["dirs"].as_array().cloned().unwrap_or_default()
         }
@@ -143,7 +145,7 @@ pub fn retry_target(
     key: &str,
     attempted_at: i64,
 ) -> Option<AgentSession> {
-    let rows = live_rows(start);
+    let rows = live_rows(start, &["agent", "status", "--json"]);
     let mut matches = rows.iter().filter(|row| {
         row["agent"] == agent && row["session"] == session && row["session_ended"].is_null()
     });

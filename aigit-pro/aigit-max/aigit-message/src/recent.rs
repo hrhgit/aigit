@@ -21,6 +21,7 @@ pub fn collect(
     machine: &str,
     live: &[AgentSession],
     turns: Option<&[SharedTurn]>,
+    recent_batch: bool,
 ) -> Result<BTreeMap<String, Value>> {
     let mut updates = BTreeMap::new();
     if live.is_empty() {
@@ -34,6 +35,7 @@ pub fn collect(
         let address = format!("{}/{}", turn.agent, turn.session);
         activity.insert(address, record.last_seen.or(turn.end).unwrap_or(turn.start));
     }
+    let mut queries = BTreeMap::<&str, BTreeMap<&str, Value>>::new();
     for session in live {
         let address = format!("{}/{}", session.agent, session.session);
         let old = previous.and_then(|entries| entries.get(&address));
@@ -41,34 +43,78 @@ pub fn collect(
         if session.idle_since.is_some() && old.is_some_and(|v| v["tick"] == tick) {
             continue;
         }
-        let Some((true, reply)) = aigit::json(
-            start,
-            &[
-                "agent",
-                "recent",
-                &session.agent,
-                &session.session,
-                "--json",
-            ],
-        ) else {
-            continue;
-        };
-        if reply["ok"] != true
-            || reply["agent"] != session.agent
-            || reply["session"] != session.session
-            || !reply["recent"].is_array()
-        {
-            continue;
+        queries
+            .entry(&session.agent)
+            .or_default()
+            .insert(&session.session, tick);
+    }
+    for (agent, sessions) in queries {
+        let ids: Vec<_> = sessions.keys().copied().collect();
+        for (session, recent) in read_recent(start, agent, &ids, recent_batch) {
+            let address = format!("{agent}/{session}");
+            let tick = &sessions[session];
+            let old = previous.and_then(|entries| entries.get(&address));
+            if old.is_some_and(|v| v["tick"] == *tick && v["recent"] == recent) {
+                continue;
+            }
+            updates.insert(
+                address,
+                json!({"tick":tick,"seen_at":now(),"recent":recent}),
+            );
         }
-        if old.is_some_and(|v| v["tick"] == tick && v["recent"] == reply["recent"]) {
-            continue;
-        }
-        updates.insert(
-            address,
-            json!({"tick":tick,"seen_at":now(),"recent":reply["recent"]}),
-        );
     }
     Ok(updates)
+}
+
+/// 同一宿主每次只查一批。逐条核对会话号，单条失败时保留上次读到的活动。
+fn read_recent<'a>(
+    start: &Path,
+    agent: &str,
+    ids: &[&'a str],
+    batch: bool,
+) -> Vec<(&'a str, Value)> {
+    if !batch {
+        return ids
+            .iter()
+            .filter_map(|&id| {
+                let (true, mut reply) =
+                    aigit::json(start, &["agent", "recent", agent, id, "--json"])?
+                else {
+                    return None;
+                };
+                if reply["agent"] != agent {
+                    return None;
+                }
+                activity_row(id, &mut reply)
+            })
+            .collect();
+    }
+    let input = json!({"sessions": ids}).to_string();
+    let Some(out) = aigit::run(
+        start,
+        &["agent", "recent", agent, "--batch", "--json"],
+        Some(input.as_bytes()),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut reply) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    if !out.status.success() || reply["ok"] != true || reply["agent"] != agent {
+        return Vec::new();
+    }
+    let Some(rows) = reply.get_mut("results").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    ids.iter()
+        .zip(rows)
+        .filter_map(|(&id, row)| activity_row(id, row))
+        .collect()
+}
+
+fn activity_row<'a>(id: &'a str, row: &mut Value) -> Option<(&'a str, Value)> {
+    (row["ok"] == true && row["session"] == id && row["recent"].is_array())
+        .then(|| (id, row["recent"].take()))
 }
 
 pub fn command(global: &Global, git: &Git, start: &Path, args: &Args) -> Result<()> {

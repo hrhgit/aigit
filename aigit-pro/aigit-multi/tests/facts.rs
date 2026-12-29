@@ -42,6 +42,34 @@ fn read(m: &Machine, name: &str) -> Value {
 }
 
 #[test]
+fn a_round_uses_one_plugin_directory_and_the_next_round_picks_up_new_paths() {
+    let c = Cluster::new("fact-programs", &["one"]);
+    let machine = &c.machines[0];
+    machine.install_origin();
+    receiver(machine, "second", 1);
+    receiver(machine, "replacement", 1);
+    let programs = &machine.inner.bin_dir;
+    machine.inner.write_exec(
+        programs.join("aigit-first"),
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+git config --local aigit.second.program "$(dirname "$0")/aigit-replacement"
+echo '{"protocol":1,"op":"receive","ok":true,"result":{}}'
+"#,
+    );
+    machine.config("aigit-multi.fact.first", "v1:receive");
+    machine.config("aigit-multi.fact.second", "v1:receive");
+    machine.run_once_ok();
+    assert_eq!(read(machine, "second")["sources"], json!({}));
+    assert!(!programs.join("aigit-replacement.input").exists());
+    machine.config_unset("aigit-multi.fact.first");
+    machine.run_once_ok();
+    assert_eq!(read(machine, "replacement")["sources"], json!({}));
+    c.stop_and_assert_clean();
+}
+
+#[test]
 fn local_capabilities_select_the_recipient_and_one_bad_reply_does_not_hide_the_other() {
     let c = Cluster::new("fact-capabilities", &["publisher", "reader"]);
     let (a, b) = (&c.machines[0], &c.machines[1]);
