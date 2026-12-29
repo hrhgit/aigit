@@ -254,15 +254,23 @@ impl Machine {
         replies
     }
 
-    /// 经单次 `aigit request --stream` 批量发布 `count` 个独立改动，返回 `(change_id, commit_oid)` 列表。
-    pub fn batch_publish(&self, prefix: &str, count: usize) -> Vec<(String, String)> {
-        let git = aigit_plugin_kit::platform::git_program();
+    /// 同批提交都直接基于同一主干，按输入顺序一次写入 Git，避免每条启动一次 commit-tree。
+    fn batch_commits(&self, prefix: &str, count: usize) -> Vec<(String, String)> {
         let base = self.main_commit();
-        let base_tree = self
+        let tree = self
             .inner
             .git(self.repo(), &["rev-parse", &format!("{base}^{{tree}}")]);
+        let author = self.inner.git(self.repo(), &["var", "GIT_AUTHOR_IDENT"]);
+        let committer = self.inner.git(self.repo(), &["var", "GIT_COMMITTER_IDENT"]);
+        let header =
+            format!("tree {tree}\nparent {base}\nauthor {author}\ncommitter {committer}\n\n");
         let mid = self.machine_id();
-        let mut created = Vec::with_capacity(count);
+
+        // 临时文件在本机仓库的 .git 下，不出现在工作树中，也不创建额外引用。
+        let dir = ".git/test-batch-commits";
+        fs::create_dir(self.repo().join(dir)).unwrap();
+        let mut ids = Vec::with_capacity(count);
+        let mut paths = Vec::with_capacity(count);
         for i in 0..count {
             let cid = format!("{prefix}{i:016x}");
             let cid = cid[..32.min(cid.len())].to_string();
@@ -270,17 +278,24 @@ impl Machine {
                 "batch {prefix} {i}\n\nAigit-Change: {cid}\nAigit-Machine: {mid} {}\n",
                 self.name
             );
-            let c = self.inner.exec(
-                git,
-                self.repo(),
-                &["commit-tree", base_tree.trim(), "-p", &base],
-                &[],
-                Some(msg.as_bytes()),
-            );
-            assert_eq!(c.code, 0, "commit-tree {i}: {}", c.err);
-            let oid = c.out.trim().to_string();
-            created.push((cid, oid));
+            let path = format!("{dir}/{i}");
+            fs::write(self.repo().join(&path), format!("{header}{msg}")).unwrap();
+            ids.push(cid);
+            paths.push(path);
         }
+        let mut args = vec!["hash-object", "-w", "-t", "commit"];
+        args.extend(paths.iter().map(String::as_str));
+        let oids = self.inner.git(self.repo(), &args);
+        assert_eq!(oids.lines().count(), count, "batch {prefix}: {oids}");
+        fs::remove_dir_all(self.repo().join(dir)).unwrap();
+        ids.into_iter()
+            .zip(oids.lines().map(str::to_owned))
+            .collect()
+    }
+
+    /// 经单次 `aigit request --stream` 批量发布 `count` 个独立改动，返回 `(change_id, commit_oid)` 列表。
+    pub fn batch_publish(&self, prefix: &str, count: usize) -> Vec<(String, String)> {
+        let created = self.batch_commits(prefix, count);
         self.request_batch(
             created.iter().map(
                 |(cid, oid)| json!({"op": "publish", "change": cid, "commit": oid, "dir": null}),
@@ -326,12 +341,16 @@ impl Machine {
         r.json
     }
 
-    pub fn open_changes(&self) -> Vec<Value> {
-        let ans = self.request(&json!({
+    pub fn open_changes_request() -> Value {
+        json!({
             "op": "changes",
             "open": true,
             "with": ["dir", "conflicts"],
-        }));
+        })
+    }
+
+    pub fn open_changes(&self) -> Vec<Value> {
+        let ans = self.request(&Self::open_changes_request());
         ans["changes"].as_array().cloned().unwrap_or_default()
     }
 

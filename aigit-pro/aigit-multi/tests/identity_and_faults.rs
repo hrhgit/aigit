@@ -523,17 +523,13 @@ fn offline_works_normally_without_alarms_and_catches_up_on_reconnect() {
     assert_eq!(st2["alarms"], json!([]));
     assert_eq!(st2["trunk"]["relation"], "same");
     assert_eq!(st2["trunk"]["unshared_landings"], 0);
+    let refs = cluster.remote_refs();
     assert_eq!(
-        cluster
-            .remote_refs()
-            .get("refs/heads/main")
-            .map(String::as_str),
+        refs.get("refs/heads/main").map(String::as_str),
         Some(local_main.as_str())
     );
     assert!(
-        cluster
-            .remote_refs()
-            .keys()
+        refs.keys()
             .any(|k| k.starts_with(&format!("refs/aigit/v/{open_cid}/")))
     );
 }

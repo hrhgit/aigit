@@ -171,7 +171,8 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
     assert_eq!(b.open_changes().len(), 2);
 
     // 整张现状单不在远端时：乙一个都不关，status 标出 missing_on_remote。
-    let a_mref = format!("refs/aigit/machines/{}", a.machine_id());
+    let a_id = a.machine_id();
+    let a_mref = format!("refs/aigit/machines/{a_id}");
     cluster.delete_remote_ref(&a_mref);
     b.run_once_ok();
     assert_eq!(b.open_changes().len(), 2);
@@ -180,7 +181,7 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["machine"] == a.machine_id())
+        .find(|m| m["machine"] == a_id)
         .expect("alpha row in beta status");
     assert_eq!(a_row["missing_on_remote"], true, "{a_row}");
     assert!(aigit_multi::status::render(&st_missing).contains("远端上不见了"));
@@ -197,8 +198,7 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
     let enq = b.request(&json!({"op": "enqueue", "change": c2, "version": v2}));
     assert_eq!(enq["ok"], true, "{enq}");
 
-    a.request(&json!({"op": "close", "change": c1, "reason": "closed"}));
-    a.request(&json!({"op": "close", "change": c2, "reason": "closed"}));
+    a.batch_close(&[c1.clone(), c2.clone()]);
     a.run_once_ok();
 
     b.run_once_ok();
@@ -239,22 +239,21 @@ fn landed_version_stays_in_landed_and_keep_days_zero_drops_shared() {
     a.run_once_ok();
 
     let kept_ref = format!("refs/aigit/v/{c0}/{v0}");
+    let refs = cluster.remote_refs();
     assert!(
-        cluster.remote_refs().contains_key(&kept_ref),
+        refs.contains_key(&kept_ref),
         "landed version should be retained in landed when keepDays=14"
     );
-    let m_json = cluster.remote_manifest_json(&a.machine_id());
+    let a_id = a.machine_id();
+    let m_json = cluster.remote_manifest_json(&a_id);
     assert!(
         m_json.get("kept").is_none(),
         "no legacy kept field: {m_json}"
     );
     assert_eq!(m_json["landed"][&landing_sha]["change"], c0);
     assert_eq!(m_json["landed"][&landing_sha]["commit"], v0);
-    let direct = format!("refs/aigit/machines/{}", a.machine_id());
-    assert_eq!(
-        a.local_refs(&direct)[&direct],
-        cluster.remote_refs()[&direct]
-    );
+    let direct = format!("refs/aigit/machines/{a_id}");
+    assert_eq!(a.local_refs(&direct)[&direct], refs[&direct]);
 
     // keepDays = 0：进了共有主干就不留，下一轮自动删掉远端版本引用。
     a.config("aigit-multi.keepDays", "0");

@@ -39,7 +39,11 @@ fn round(machine: &Machine) -> Value {
 }
 
 fn snapshot(machine: &Machine) -> Value {
-    let replies = machine.request_batch([json!({"op":"events","since":0}), json!({"op":"queue"})]);
+    let replies = machine.request_batch([
+        json!({"op":"events","since":0}),
+        json!({"op":"queue"}),
+        Machine::open_changes_request(),
+    ]);
     let events = &replies[0]["events"];
     let rows = events.as_array().unwrap();
     assert!(!rows.is_empty());
@@ -51,7 +55,7 @@ fn snapshot(machine: &Machine) -> Value {
     json!({
         "main": machine.main_commit(),
         "events": events,
-        "open": machine.open_changes(),
+        "open": replies[2]["changes"].as_array().cloned().unwrap_or_default(),
         "versions": machine.local_refs("refs/aigit/v/"),
         "reverted": machine.status_json()["recent_yields"],
     })

@@ -82,9 +82,8 @@ impl Cluster {
             run_git(
                 &seed,
                 &gitconfig,
-                &["remote", "add", "origin", remote.to_str().unwrap()],
+                &["push", "-q", remote.to_str().unwrap(), "main"],
             );
-            run_git(&seed, &gitconfig, &["push", "-q", "origin", "main"]);
         }
 
         let mut machines = Vec::new();
