@@ -191,6 +191,44 @@ fn synced_change_without_a_path_leaves_local_and_queued_cards_alone() {
 }
 
 #[test]
+fn incompatible_card_source_does_not_abort_the_round_and_recovers_on_replacement() {
+    let seed = TestRepo::new("card", "old-source", BIN);
+    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    let remote = seed.root.join("remote.git");
+    let path = remote.to_str().unwrap();
+    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
+    seed.git(&seed.repo, &["push", "-q", path, "main"]);
+    let a = machine(&seed, &remote, "alpha");
+    let b = machine(&seed, &remote, "beta");
+    let aid = a.aigit(&a.repo, &["status"])["machine"].clone();
+    let old = blob(&a, r#"{"format":1,"cards":[]}"#);
+    a.git(
+        &a.repo,
+        &["config", "--unset-all", "aigit-multi.factRefresh.card"],
+    );
+    a.git(&a.repo, &["update-ref", REF, &old]);
+    sync(&a);
+    let round = b.aigit(&b.repo, &["multi", "run", "--once"]);
+    assert_eq!(round["peer_errors"][0]["machine"], aid, "{round}");
+    let status = b.aigit(&b.repo, &["multi", "status"]);
+    assert_eq!(status["last_round"]["ok"], true);
+    assert!(
+        status["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "peer_error")
+    );
+    assert_eq!(list(&b), json!([]));
+    new(&a, "新版");
+    sync(&a);
+    sync(&b);
+    let status = b.aigit(&b.repo, &["multi", "status"]);
+    assert_eq!(status["last_round"]["peer_errors"], json!([]));
+    assert_eq!(list(&b)[0]["machine"], aid);
+}
+
+#[test]
 fn unchanged_refresh_and_bad_sources_keep_previous_snapshot() {
     let repo = solo();
     new(&repo, "甲");
@@ -216,8 +254,12 @@ fn unchanged_refresh_and_bad_sources_keep_previous_snapshot() {
     let bad = receive(
         json!({(&a):blob(&repo,"{"),(&b):blob(&repo,r#"{"format":1,"cards":[]}"#),(&c):oid}),
     );
-    assert_ne!(bad.code, 0);
-    assert!(bad.out.contains(&a) && bad.out.contains(&b), "{bad:?}");
+    assert_eq!(bad.code, 0, "{bad:?}");
+    let errors = bad.json["result"]["peer_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(errors[0]["machine"], a);
+    assert_eq!(errors[1]["machine"], b);
+    assert_eq!(errors[1]["error"], "format");
     let rows = list(&repo);
     assert_eq!(rows.as_array().unwrap().len(), 3);
     assert!(
@@ -474,8 +516,10 @@ fn old_received_snapshot_is_kept_on_replace_and_forget() {
             "multi-facts",
             json!({"protocol":1,"op":"receive","sources":sources}),
         );
-        assert_ne!(answer.code, 0);
-        assert!(answer.out.contains(&machine));
+        assert_eq!(answer.code, 0, "{answer:?}");
+        let error = &answer.json["result"]["peer_errors"][0];
+        assert_eq!(error["machine"], machine);
+        assert_eq!(error["error"], "format");
         assert_eq!(fs::read(&path).unwrap(), old);
     }
 }

@@ -555,7 +555,7 @@ fn finish_round(
         ctx.remote_name,
         ctx.started_at,
         ms,
-        s.peer_errors,
+        s.peer_errors.clone(),
         s.shared_main,
         synced_shared,
     );
@@ -584,6 +584,7 @@ fn finish_round(
         closed: s.theirs_res.closed.len(),
         waiting: s.theirs_res.waiting,
         swept_refs: s.swept_refs,
+        peer_errors: s.peer_errors,
         ms,
         start_event: ctx.main_info.last_event,
         attempted_push: s.attempted_push,

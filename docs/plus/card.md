@@ -164,7 +164,7 @@ aigit card install / uninstall / status [--all-machines]
 | `aigit-multi.factRefresh.card` | `60` |
 
 - **发。** `aigit card multi-facts --json` 答 `refresh`：把本机要发的卡写成一个 blob，引用是 `refs/aigit/facts/card`。内容没变就不动引用。`new`、`edit`、`done`、`drop` 写完卡也更新一次，别的机器不用等满一分钟。更新失败只写标准错误，卡照样写成。
-- **收。** 答 `receive`：把每个来源的 blob 存成 `<AIGIT_DIR>/card/received/<机器号>.json`，这次没列出的来源就删掉。某一家读不懂时报出机器号，留着它上一份，别家照收。
+- **收。** 答 `receive`：把每个来源的 blob 存成 `<AIGIT_DIR>/card/received/<机器号>.json`，这次没列出的来源就删掉。某一家读不懂时在 `result.peer_errors` 报出机器号和原因，留着它上一份，别家照收。同步继续收尾，`aigit multi status` 报 `peer_error`，收到可用的新快照后撤掉警报。
 - **只发自己机器的卡，不转发收来的。** 同一卡号由各端各自上报本地记录。额外请求和答复放在 `relay` 里。
 
 ```json

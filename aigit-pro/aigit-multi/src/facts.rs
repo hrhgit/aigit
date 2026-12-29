@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::manifest::{self, ParsedManifest};
 use crate::peer_sync::PeerSyncOutcome;
 use crate::round_outcome::RoundCtx;
+use crate::state::PeerError;
 use crate::{Error, Repo, Result, err};
 use aigit_plugin_kit::{
     aigit,
@@ -121,6 +122,12 @@ pub(crate) fn outgoing(repo: &Repo, cfg: &Config) -> Result<BTreeMap<String, Str
     Ok(result)
 }
 
+#[derive(Deserialize)]
+struct SourceError {
+    machine: String,
+    text: String,
+}
+
 /// 只从收下的现状单取事实。缺失、注销、乱序的单子照常走 peer_sync 的规则。
 pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcome) -> Result<()> {
     if !ctx.cfg.versions
@@ -162,8 +169,29 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
         }
         let mut args = json!({"protocol":1,"op":"receive","machine":ctx.main_info.machine,"main":main,"sources":sources});
         let provider = fact_provider(ctx.cfg, name, &mut args);
-        if let Err(e) = invoke(ctx, provider, &args) {
-            failures.push(e.message);
+        match invoke(ctx, provider, &args) {
+            Ok(result) => {
+                if let Some(errors) = result.get("peer_errors") {
+                    let errors: Vec<SourceError> =
+                        serde_json::from_value(errors.clone()).map_err(|e| {
+                            Error::new(
+                                "protocol",
+                                format!("aigit {provider} 的 peer_errors 无效：{e}"),
+                            )
+                        })?;
+                    for error in errors {
+                        peers.peer_errors.push(PeerError {
+                            text: format!(
+                                "机器 {} 的 {name} 未接收：{}",
+                                error.machine, error.text
+                            ),
+                            machine: error.machine,
+                            since: ctx.started_at,
+                        });
+                    }
+                }
+            }
+            Err(e) => failures.push(e.message),
         }
     }
     if !failures.is_empty() {

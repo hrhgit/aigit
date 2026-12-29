@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::manifest::{self, ParsedManifest};
 use crate::refs;
 use crate::remote::{RemoteError, RemoteRefs, SyncError};
-use crate::state::{RoundFingerprint, State};
+use crate::state::{PeerError, RoundFingerprint, State};
 use crate::trunk::Relation;
 use crate::{Error, MainInfo, Repo, Result};
 use serde_json::{Value, json};
@@ -100,6 +100,7 @@ pub struct RoundOutcome {
     pub closed: usize,
     pub waiting: usize,
     pub swept_refs: usize,
+    pub peer_errors: Vec<PeerError>,
     pub ms: u64,
     /// 本轮开头读到的本机事件序号（供常驻循环推进游标，不吞并发事件）。
     pub start_event: i64,
@@ -129,6 +130,7 @@ impl RoundOutcome {
             "closed": self.closed,
             "waiting": self.waiting,
             "swept_refs": self.swept_refs,
+            "peer_errors": self.peer_errors,
             "ms": self.ms,
         })
     }
@@ -137,7 +139,7 @@ impl RoundOutcome {
         if self.noop {
             format!("aigit-multi：没有变化（{} ms）", self.ms)
         } else {
-            format!(
+            let mut text = format!(
                 "aigit-multi：完成一轮（{} ms；推主干={}、跟主干={}、并主干={}、让路={}、推现状单={}、推版本={}、删引用={}、收={}、关={}、等主干={}、清扫={}）",
                 self.ms,
                 if self.pushed_main { "是" } else { "否" },
@@ -151,7 +153,12 @@ impl RoundOutcome {
                 self.closed,
                 self.waiting,
                 self.swept_refs,
-            )
+            );
+            for error in &self.peer_errors {
+                text.push('\n');
+                text.push_str(&error.text);
+            }
+            text
         }
     }
 }

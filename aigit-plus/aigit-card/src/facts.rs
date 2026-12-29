@@ -209,10 +209,10 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
     fs::create_dir_all(dir)?;
     let mut errors = vec![];
     for (machine, oid) in sources {
+        if machine.len() != 32 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return err("machine", "机器号有误");
+        }
         let result = (|| -> Result<()> {
-            if machine.len() != 32 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return err("machine", "机器号有误");
-            }
             let data = git.checked(&["cat-file", "blob", oid])?.stdout;
             parse(&data, machine)?;
             let path = dir.join(format!("{machine}.json"));
@@ -221,7 +221,7 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
             Ok(())
         })();
         if let Err(error) = result {
-            errors.push(format!("{machine}：{error}"))
+            errors.push(json!({"machine":machine,"error":error.code,"text":error.message}))
         }
     }
     for entry in fs::read_dir(dir)? {
@@ -232,14 +232,13 @@ fn receive(git: &Git, dir: &Path, sources: &BTreeMap<String, String>) -> Result<
         {
             match check_snapshot(&path) {
                 Ok(()) => fs::remove_file(path)?,
-                Err(error) => errors.push(format!("{id}：{error}")),
+                Err(error) => {
+                    errors.push(json!({"machine":id,"error":error.code,"text":error.message}))
+                }
             }
         }
     }
-    if !errors.is_empty() {
-        return err("fact", errors.join("\n"));
-    }
-    Ok(json!({"sources":sources.len()}))
+    Ok(json!({"sources":sources.len(),"peer_errors":errors}))
 }
 
 pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {

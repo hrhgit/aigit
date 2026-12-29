@@ -164,7 +164,7 @@ aigit setup --remote origin --machine-name desktop
 | `branch_mismatch` | 远端活跃机器用的主分支名与本机不同（`install` 动手前亦用同一规则拦截） | 统一主分支与 `aigit.main`（如 `git checkout <分支> && git config aigit.main <分支>`） | 已做 |
 | `config` | 运行中读配置失败（留用旧配置） | 修好 git 里的 `aigit-multi.*` | 已做 |
 | `center` | 常驻同步程序连不上本机中心（找不到 `aigit` 或请求流起不来） | 检查 `aigit` 安装位置与 `PATH`，查看 `daemon.log` | 已做 |
-| `peer_error` | 某台对端现状单或版本处理失败（已隔离不挡别台） | 查看该机现状单与改动 | 已做 |
+| `peer_error` | 某台对端现状单、版本或插件数据处理失败（已隔离不挡别台） | 查看该机现状单与改动 | 已做 |
 | `unrelated` | `install` 时主干无共同提交（安装出错码） | 人工决定留哪边 | 已做（安装报错） |
 | `main_conflict` | 分叉冲突且本机主干段含第三类提交（手工提交、人工撤回等） | 在检出 `main` 的目录里 `git revert <提交>` | 已做 |
 | `remote_rewritten` | 拉下的共有主干不是 `synced_shared` 的后代（远端被强推改写） | 还没定，先别动远端，叫负责人看 | 已做 |

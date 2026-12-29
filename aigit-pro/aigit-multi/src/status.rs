@@ -463,6 +463,7 @@ fn last_round_json(lr: &LastRound) -> Value {
         "ok": lr.ok,
         "error_code": lr.error_code,
         "error": lr.error,
+        "peer_errors": lr.peer_errors,
     })
 }
 
