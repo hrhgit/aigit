@@ -1,7 +1,7 @@
 use crate::checks::{Facts, Probes};
 use crate::history::{self, History, Landing, Park};
 use crate::state::{Journal, Problem, Store};
-use crate::{Advance, advance, handoff, trees, work};
+use crate::{Advance, advance, handoff, trees, upgrade, work};
 use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::{Result, now};
 use serde_json::{Value, json};
@@ -27,6 +27,7 @@ impl Decision {
             Self::Ready(plan) => json!({
                 "ok":true, "main":main, "will_park":true, "id":plan.park.id, "candidate":plan.park.commit,
                 "parked":plan.park.parked,
+                "upgrade":plan.park.upgrade,
                 "paths":plan.landings.iter().flat_map(|landing| &landing.paths)
                     .collect::<std::collections::BTreeSet<_>>(),
             }),
@@ -136,7 +137,14 @@ pub fn plan(
         tree = merged.tree;
         current = trees::commit(git, &facts.main, &tree, "aigit-park: 计算停下内容")?;
     }
+    let upgrade = upgrade::declared(git, client, origin, &facts.main, &checks)?;
     let mut message = format!("停下编译失败的落地\n\nAigit-Park: {id}\n");
+    if let Some(upgrade) = &upgrade {
+        message.push_str(&format!(
+            "Aigit-Park-Upgrade: {}\n",
+            serde_json::to_string(upgrade)?
+        ));
+    }
     for landing in &landings {
         message.push_str(&format!("Aigit-Parked: {}\n", landing.oid));
     }
@@ -155,6 +163,7 @@ pub fn plan(
                 parent: facts.main.clone(),
                 parked: landings.iter().map(|landing| landing.oid.clone()).collect(),
                 checks,
+                upgrade,
                 since: now(),
             },
             landings,
@@ -181,7 +190,7 @@ pub fn apply(
     let park = &plan.park;
     let id = &park.id;
     let name = format!("{id}.json");
-    let mut journal = Journal::default();
+    let mut journal = Journal::new(park);
     work::authors(client, &plan.landings, &mut journal)?;
     let versions = work::versions(client)?;
     work::touched(git, &versions, &mut journal)?;
@@ -201,6 +210,7 @@ pub fn apply(
     })();
     match &result {
         Ok(Advance::Landed) => {
+            upgrade::notify(git, store, park, &mut journal)?;
             if let Err(error) = handoff::open(git, park, &journal) {
                 eprintln!("aigit-park：修复交接 {id}：{error}");
             }

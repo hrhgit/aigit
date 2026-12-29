@@ -26,6 +26,12 @@ aigit park install
 
 放回遇到冲突、没有修好或引入新的编译错误时，继续停着。若停下的候选本身判不过，主干继续采用现有提交，`aigit-test` 照常通知。牵连别的机器时也继续使用原通知。
 
+## 事先声明的接口升级
+
+升级前在任务卡上用 `--alters` 写明约定变化。若这次落地引起编译失败并被停下，插件给报错文件最近落地的目录发待办。各目录运行 `aigit park join <编号>`，改好分到的文件后运行 `aigit publish`。插件等各目录都交齐改动，再合到最新主干复编，一起放回。
+
+`aigit park status --json` 的 `upgrade.targets` 列出每个目录要改的文件，`waiting` 列出还在等的目录，`upgrade.unassigned` 列出找不到本机目录的文件，`tell_errors` 列出未送达的待办。
+
 ## 查看和管理
 
 | 命令 | 用途 |

@@ -64,10 +64,8 @@ pub fn reconstruct(git: &Git, client: &Client, park: &Park) -> Result<Journal> {
         .iter()
         .map(|oid| Landing::from_commit(git, oid, &mut scope, machine))
         .collect::<Result<Vec<_>>>()?;
-    let mut journal = Journal {
-        stop: Some(park.commit.clone()),
-        ..Journal::default()
-    };
+    let mut journal = Journal::new(park);
+    journal.stop = Some(park.commit.clone());
     authors(client, &landings, &mut journal)?;
     let dirs = client.json(&["dirs"])?;
     for dir in dirs["dirs"]
@@ -185,6 +183,7 @@ pub fn while_judging<T>(store: &Store, run: impl FnOnce() -> Result<T>) -> Resul
 
 pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result<()> {
     let closed = handoff::close(git, id);
+    crate::upgrade::clear(git, id, &journal.notified)?;
     let incorporated = if catch_up
         && let Some(repair) = &journal.repair
         && let Some(main) = git.main_commit()?

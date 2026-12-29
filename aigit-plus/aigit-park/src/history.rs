@@ -1,9 +1,10 @@
 use crate::checks::Check;
 use crate::trees::{self, Paths, Scope};
+use crate::upgrade::Upgrade;
 use aigit_plugin_kit::git::{Git, trailers};
 use aigit_plugin_kit::{Error, Result, err};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const DROPPED: &str = "refs/aigit/park/dropped/";
 
@@ -14,7 +15,18 @@ pub struct Park {
     pub parent: String,
     pub parked: Vec<String>,
     pub checks: Vec<Check>,
+    #[serde(default)]
+    pub upgrade: Option<Upgrade>,
     pub since: i64,
+}
+
+impl Park {
+    pub fn adapters(&self) -> BTreeSet<String> {
+        self.upgrade
+            .iter()
+            .flat_map(|upgrade| upgrade.targets.keys().cloned())
+            .collect()
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -61,6 +73,10 @@ impl History {
                         parent: step.parents[0].clone(),
                         parked,
                         checks,
+                        upgrade: trailers(&step.message, "Aigit-Park-Upgrade")
+                            .pop()
+                            .map(|text| serde_json::from_str(&text))
+                            .transpose()?,
                         since: step.time,
                     },
                 );

@@ -8,6 +8,7 @@ mod restore;
 mod state;
 mod stop;
 mod trees;
+mod upgrade;
 mod work;
 
 use aigit_plugin_kit::aigit::{self, Point};
@@ -376,7 +377,32 @@ fn render(answer: &Value) -> String {
             lines.push("没有停着的落地".into());
         }
         for park in parks {
-            for (key, label) in [("parked", "落地"), ("paths", "文件"), ("dirs", "目录")] {
+            if let Some(card) = park["upgrade"]["card"].as_str() {
+                lines.push(format!("  接口升级（任务卡 {card}）"));
+                for path in park["upgrade"]["unassigned"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(path) = path.as_str() {
+                        lines.push(format!("  未找到最近落地的目录 {path}"));
+                    }
+                }
+                if let Some(errors) = park["tell_errors"].as_object() {
+                    for (dir, reason) in errors {
+                        lines.push(format!(
+                            "  待办未送达 {dir}（{}）",
+                            reason.as_str().unwrap_or_default()
+                        ));
+                    }
+                }
+            }
+            for (key, label) in [
+                ("parked", "落地"),
+                ("paths", "文件"),
+                ("dirs", "目录"),
+                ("waiting", "待适配"),
+            ] {
                 let entries: Vec<_> = park[key]
                     .as_array()
                     .into_iter()

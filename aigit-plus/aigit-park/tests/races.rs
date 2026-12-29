@@ -4,7 +4,7 @@ use std::fs;
 
 /// Interpose only on the first advance. Forward it to the real CLI and keep
 /// the real result for assertions while the worker retries.
-fn race(lab: &Lab, run_other_landing: impl FnOnce() -> String) -> Value {
+pub fn race(lab: &Lab, run_other_landing: impl FnOnce() -> String) -> Value {
     let wrapper = lab.wrapper(
         r#"
 case " $* " in

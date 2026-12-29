@@ -14,11 +14,19 @@ pub fn open(git: &Git, park: &Park, journal: &Journal) -> Result<BTreeSet<String
         .map(|check| check.name.as_str())
         .collect::<Vec<_>>()
         .join("、");
-    let mut text = format!(
-        "编译失败 {names}。来源提交 {origin} 已停放（{id}）。\n\
+    let mut text = if let Some(upgrade) = &park.upgrade {
+        format!(
+            "任务卡 {} 的接口升级已停放（{id}）。{}。各调用方用 `aigit park join {id}` 接手，适配完并通过检查后一起放回。用 `aigit park status` 看进度。",
+            upgrade.card,
+            upgrade.alters.join("、")
+        )
+    } else {
+        format!(
+            "编译失败 {names}。来源提交 {origin} 已停放（{id}）。\n\
          目录里已有停下内容的作者可以直接修。其他接手人先运行 `aigit park join {id}`，把停下的内容合进自己的目录。\n\
          修好后提交或运行 `aigit publish` 记下版本。停放插件会复编并自动放回，用 `aigit park status` 看判定。放回后再结束修复任务。"
-    );
+        )
+    };
     if let Some(attempt) = &journal.attempt {
         text.push_str(&format!(
             "\n最近一次放回遇到的问题：{}",

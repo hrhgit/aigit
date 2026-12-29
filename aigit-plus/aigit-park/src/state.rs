@@ -1,5 +1,5 @@
 use crate::checks::Check;
-use crate::history::History;
+use crate::history::{History, Park};
 use crate::trees::Paths;
 use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::fsutil::write_private_atomic;
@@ -142,6 +142,12 @@ pub struct Journal {
     pub dirs: BTreeSet<String>,
     #[serde(default)]
     pub joined: BTreeSet<String>,
+    #[serde(default)]
+    pub waiting: BTreeSet<String>,
+    #[serde(default)]
+    pub notified: BTreeSet<String>,
+    #[serde(default)]
+    pub tell_errors: BTreeMap<String, String>,
     pub paths: Paths,
     pub attempt: Option<Attempt>,
     pub tests: BTreeSet<Check>,
@@ -149,6 +155,15 @@ pub struct Journal {
     /// Holds and repair handoff are ready. An advance of this commit may still be in flight.
     pub stop: Option<String>,
     pub repair: Option<Repair>,
+}
+
+impl Journal {
+    pub fn new(park: &Park) -> Self {
+        Self {
+            waiting: park.adapters(),
+            ..Self::default()
+        }
+    }
 }
 
 pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
@@ -186,6 +201,7 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
         parks.push(json!({
             "id":id, "commit":park.commit, "parked":park.parked, "paths":journal.paths,
             "dirs":journal.dirs, "author":journal.author, "joined":journal.joined, "attempt":attempt,
+            "upgrade":park.upgrade, "waiting":journal.waiting, "tell_errors":journal.tell_errors,
             "tests":journal.tests, "tell_reason":Value::Null,
         }));
     }
