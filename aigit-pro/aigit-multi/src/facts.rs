@@ -46,13 +46,23 @@ pub(crate) fn refresh(
         }) {
             continue;
         }
-        let args = json!({"protocol":1,"op":"refresh","machine":machine});
-        if let Err(error) = invoke_provider(repo, name, &args, cfg.remote_timeout_duration()) {
+        let mut args = json!({"protocol":1,"op":"refresh","machine":machine});
+        let provider = fact_provider(cfg, name, &mut args);
+        if let Err(error) = invoke_provider(repo, provider, &args, cfg.remote_timeout_duration()) {
             failures.push(error.message);
         }
         last.insert(name.clone(), now);
     }
     failures
+}
+
+fn fact_provider<'a>(cfg: &'a Config, name: &'a str, args: &mut Value) -> &'a str {
+    if let Some(provider) = cfg.fact_providers.get(name) {
+        args["name"] = json!(name);
+        provider
+    } else {
+        name
+    }
 }
 
 pub(crate) fn provider(key: &str, value: Option<&str>) -> Result<Option<String>> {
@@ -150,8 +160,9 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
                 sources.insert(machine, blob);
             }
         }
-        let args = json!({"protocol":1,"op":"receive","machine":ctx.main_info.machine,"main":main,"sources":sources});
-        if let Err(e) = invoke(ctx, name, &args) {
+        let mut args = json!({"protocol":1,"op":"receive","machine":ctx.main_info.machine,"main":main,"sources":sources});
+        let provider = fact_provider(ctx.cfg, name, &mut args);
+        if let Err(e) = invoke(ctx, provider, &args) {
             failures.push(e.message);
         }
     }

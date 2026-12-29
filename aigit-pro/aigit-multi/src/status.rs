@@ -73,6 +73,7 @@ fn collect_uninstalled(
     let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
+        "fact_aliases": true,
         "installed": false,
         "paused": cfg.paused,
         "remote": cfg.remote,
@@ -219,6 +220,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
     let (version, daemon_version, daemon_outdated) = daemon_version_fields(running, state);
     Ok(json!({
         "ok": true,
+        "fact_aliases": true,
         "installed": true,
         "paused": cfg.paused,
         "remote": remote_name,

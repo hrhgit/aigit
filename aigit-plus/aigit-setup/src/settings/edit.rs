@@ -85,15 +85,9 @@ fn machine(git: &Git, start: &Path, name: &str) -> Result<String> {
     let status = aigit::json(start, &["multi", "status", "--json"]);
     let status = status.map(|(_, said)| said).unwrap_or_default();
     let rows = status["machines"].as_array().cloned().unwrap_or_default();
-    let mut rows: Vec<_> = rows.iter().filter(|m| m["forgotten"] != true).collect();
-    let names: Vec<_> = rows.iter().filter_map(|m| m["name"].as_str()).collect();
-    let names = names.join("、");
-    rows.retain(|m| m["name"] == name);
-    match rows[..] {
-        [only] => Ok(only["machine"].as_str().unwrap_or_default().into()),
-        [] => err("usage", format!("找不到机器 {name}，现有：{names}")),
-        _ => err("usage", format!("不止一台机器叫 {name}，请写完整的机器号")),
-    }
+    let row = aigit_plugin_kit::machines::resolve(&rows, name)
+        .map_err(|error| Error::new("usage", error.message))?;
+    Ok(row["machine"].as_str().unwrap_or_default().into())
 }
 
 /// 开关的简写：`crosscheck` 是装不装这个插件，不归仓库装卸的是它仅有的那个开关。

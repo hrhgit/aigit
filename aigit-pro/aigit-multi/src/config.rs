@@ -32,6 +32,8 @@ pub struct Config {
     /// 只拉来源，保留配置顺序。主干始终只认 remote。
     pub also: Vec<String>,
     pub facts: BTreeMap<String, crate::facts::Capability>,
+    /// Optional local provider when one plugin owns several independent facts.
+    pub fact_providers: BTreeMap<String, String>,
     pub fact_refresh: BTreeMap<String, u64>,
     /// 具备 offer 和 receive 两种能力的版本提供方。off 时仍可收发其余事实。
     pub drafts: Option<String>,
@@ -60,6 +62,7 @@ impl Default for Config {
             remote: None,
             also: Vec::new(),
             facts: BTreeMap::new(),
+            fact_providers: BTreeMap::new(),
             fact_refresh: BTreeMap::new(),
             drafts: Some("versions".into()),
             check: None,
@@ -237,6 +240,14 @@ impl Config {
         if let Some(name) = key.strip_prefix("aigit-multi.fact.") {
             validate_plugin_name(name)?;
             if val != Some("off") {
+                let val = match val.and_then(|s| s.rsplit_once(':')) {
+                    Some((mode, provider)) if mode.contains(':') => {
+                        validate_plugin_name(provider)?;
+                        self.fact_providers.insert(name.into(), provider.into());
+                        Some(mode)
+                    }
+                    _ => val,
+                };
                 let capability = crate::facts::Capability::parse(name, val)?;
                 self.facts.insert(name.to_string(), capability);
             }
@@ -453,6 +464,22 @@ mod tests {
         let cfg = Config::from_pairs(&kept).unwrap();
         assert_eq!(cfg.facts.keys().collect::<Vec<_>>(), ["board"]);
         assert!(cfg.check.is_none() && cfg.fact_refresh.is_empty());
+    }
+
+    #[test]
+    fn a_named_fact_can_share_a_local_provider() {
+        let key = "aigit-multi.fact.test-jobs";
+        let cfg = Config::from_pairs(&pairs(&[(key, Some("v1:both:test"))])).unwrap();
+        assert_eq!(cfg.fact_providers["test-jobs"], "test");
+        assert_eq!(cfg.facts["test-jobs"], crate::facts::Capability::Both);
+        for bad in [
+            "v1:both:",
+            "v1:both:../other",
+            "v2:both:test",
+            "v1:bad:test",
+        ] {
+            assert!(Config::from_pairs(&pairs(&[(key, Some(bad))])).is_err());
+        }
     }
 
     #[test]

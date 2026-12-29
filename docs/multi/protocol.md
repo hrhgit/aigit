@@ -13,6 +13,8 @@
 
 版本、事实和检查由仓库统一定。本机还登记 `aigit-multi.fact.test` 和 `aigit-multi.fact.settings`。`fact.<名字>` 写 `off` 等于没登记。[统一设置](../plus/settings.md)
 
+同一个插件可以独立收发多份事实。`aigit multi status --json` 报 `fact_aliases: true` 时，登记值末尾可加 `:<插件名>`。例如 `aigit-multi.fact.test-jobs = v1:both:test` 使用 `refs/aigit/facts/test-jobs`，调用本机 `aigit-test multi-facts`，在刷新和接收时附上 `"name":"test-jobs"`。省略插件名时沿用原请求格式。
+
 名字由小写字母、数字和连字符组成，首字符为字母或数字。按本机插件定位规则和安装目录找 `aigit-<名字>`。程序在仓库的公共 Git 目录里运行，可通过 `AIGIT_EXE` 调用本机中心。版本、事实和检查共用 `aigit-<名字> multi-facts --json`，推进前的命令见本页末节。
 
 `multi-facts` 从标准输入读一个 JSON 对象，标准输出写一个对象。成功须退出 0，回显 `protocol: 1` 和相同的 `op`。失败带 `ok: false`、`error` 和 `message`。未知协议、缺程序或答复不匹配会报错。`message`、`detail` 只给人看。
