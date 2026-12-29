@@ -45,13 +45,14 @@ fn main() {
             || arg == "quota"
             || arg == "stop-reason"
             || arg == "recent"
+            || arg == "recent-batch"
             || arg == "steer"
     );
     let n = (0..)
         .find(|n| !program.with_extension(format!("{n}.in")).exists())
         .unwrap();
     let file = |suffix: &str| program.with_extension(format!("{n}.{suffix}"));
-    if arg == "quota" || arg == "stop-reason" {
+    if arg == "quota" || arg == "stop-reason" || arg == "recent-batch" {
         fs::write(file("op"), arg.to_str().unwrap()).unwrap();
     }
     let mode = fs::read_to_string(file("mode")).unwrap_or_default();

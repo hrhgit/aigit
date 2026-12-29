@@ -14,7 +14,7 @@ use crate::{
 };
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -169,6 +169,7 @@ fn metadata(host: &dyn Host) -> Value {
     }
     if host.can_read_recent() {
         metadata["session_recent"] = json!(true);
+        metadata["session_recent_batch"] = json!(true);
         metadata["session_recent_window"] = json!(true);
     }
     add_steer_capability(host, &mut metadata);
@@ -217,24 +218,43 @@ fn stop_reason(host: &dyn Host) -> Result<i32, String> {
     answer(host, "stop_reason", result.map(|stop| json!(stop)))
 }
 
-fn recent(host: &dyn Host) -> Result<i32, String> {
-    let frame: RecentFrame = frame::read_line(&mut io::stdin().lock(), "读取会话记录请求")?;
+fn recent(host: &dyn Host, batch: bool) -> Result<i32, String> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    loop {
+        let request: RecentFrame = frame::read_line(&mut input, "读取会话记录请求")?;
+        let mut reply = recent_reply(host, &request)?;
+        if batch {
+            reply["session"] = Value::String(request.session);
+        }
+        frame::send(&mut output, &reply)?;
+        if !batch || input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+            return Ok(0);
+        }
+    }
+}
+
+fn recent_reply(host: &dyn Host, frame: &RecentFrame) -> Result<Value, String> {
     if frame.version != CONTRACT_VERSION || frame.id != host.name() {
         return Err("会话记录请求的宿主名或版本不匹配".into());
     }
-    if let Some(marker) = frame.marker {
+    if let Some(marker) = &frame.marker {
         if marker.trim().is_empty() || marker.contains(['\n', '\r']) {
             return Err("会话标记需要是一行非空文本".into());
         }
-        let found = host.recent_marker(&frame.session, &marker, frame.window);
-        return answer(host, "marker_match", found.map(|found| json!(found)));
+        let found = host.recent_marker(&frame.session, marker, frame.window.clone());
+        return Ok(response(
+            host,
+            "marker_match",
+            found.map(|found| json!(found)),
+        ));
     }
     let said = host.recent(&frame.session, frame.last);
-    answer(host, "said", said.map(|said| json!(said)))
+    Ok(response(host, "said", said.map(|said| json!(said))))
 }
 
 /// Success carries its value under `key`; a refusal carries a code and a message.
-fn answer(host: &dyn Host, key: &str, result: Result<Value, LaunchError>) -> Result<i32, String> {
+fn response(host: &dyn Host, key: &str, result: Result<Value, LaunchError>) -> Value {
     let mut reply = json!({"version": CONTRACT_VERSION, "id": host.name()});
     match result {
         Ok(value) => {
@@ -247,7 +267,11 @@ fn answer(host: &dyn Host, key: &str, result: Result<Value, LaunchError>) -> Res
             reply["message"] = json!(error.message);
         }
     }
-    frame::send(&mut io::stdout().lock(), &reply)?;
+    reply
+}
+
+fn answer(host: &dyn Host, key: &str, result: Result<Value, LaunchError>) -> Result<i32, String> {
+    frame::send(&mut io::stdout().lock(), &response(host, key, result))?;
     Ok(0)
 }
 
@@ -289,7 +313,9 @@ pub fn run_with_hook(
         Some("launch") if args.len() == 1 => launch(host),
         Some("quota") if args.len() == 1 => quota(host),
         Some("stop-reason") if args.len() == 1 => stop_reason(host),
-        Some("recent") if args.len() == 1 => recent(host),
+        Some(op @ ("recent" | "recent-batch")) if args.len() == 1 => {
+            recent(host, op == "recent-batch")
+        }
         Some("models") if args.len() == 1 => {
             answer(host, "list", host.models().map(|list| json!(list)))
         }
@@ -302,7 +328,7 @@ pub fn run_with_hook(
         }
         Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(
-            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | current-session | sessions | launch | models | quota | stop-reason | recent",
+            "用法：aigit-agent-{} hook [事件] | setup | wake | queue | steer | metadata | current-session | sessions | launch | models | quota | stop-reason | recent | recent-batch",
             host.name()
         )),
     }

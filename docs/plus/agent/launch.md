@@ -69,10 +69,11 @@ aigit agent models --publish [--json]
 
 [派工](../dispatch.md)发卡时用目标机器的清单核对，网页表单按机器列出选项。
 
-## 看一个会话最近做了什么
+## 看会话最近做了什么
 
 ```text
 aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
+aigit agent recent <宿主ID> --batch [--last <条数>] [--json]
 ```
 
 从宿主自己存的会话记录里读最近的几句话和几次工具调用，默认各 5 条，按先后排。不打扰会话，也不另存一份。
@@ -82,6 +83,12 @@ aigit agent recent <宿主ID> <会话ID> [--last <条数>] [--json]
 ```
 
 `who` 是 `user`、`agent` 或 `tool`。工具只给名字和参数的开头（300 字），别的每条最多 2000 字。工具的输出、思考过程和子 agent 的内容不给。
+
+本机 `aigit agent sessions --json` 返回 `recent_batch: true` 时，调用方可按宿主合并查询。`--batch` 从标准输入读取 `{"sessions":["s1","s2"]}`，每个会话分别取 `--last` 指定的条数。`results` 按请求顺序返回，一个会话读取失败时仍返回其他会话的内容。
+
+```json
+{"ok":true,"agent":"demo","results":[{"session":"s1","ok":true,"recent":[]},{"session":"s2","ok":false,"error":"session_not_found","message":"找不到会话 s2 的记录"}]}
+```
 
 `aigit agent recent <宿主ID> <会话ID> --find <标记> --json` 在原始记录中查找输入里单独成行的标记。`marker_match: "found"` 表示找到了。`--after <Unix 毫秒>` 要求核对投递之后的回合记录，可同时给 `--route <steer|queue|next_tool|tell>` 和 `--turn <回合号>`。`missing` 表示适配器有足够的记录确认该投递缺失，证据不足时返回 `unknown`。是否适合补发由调用方根据会话当前状态决定。
 
@@ -128,6 +135,13 @@ Codex 明确返回速度拒绝码时，上报 `service_tier_not_allowed`。Codex
 ```json
 {"version":1,"id":"demo","session":"s1","last":10}
 {"version":1,"id":"demo","ok":true,"said":[{"at":1798465039,"who":"agent","text":"…"}]}
+```
+
+同一宿主的批量查询只问一次 `metadata`。适配器同时声明 `session_recent_batch: true` 时，启动一次 `<program> recent-batch`。每个会话的请求沿用上面的格式，标准输入一行一个 JSON 对象，写完后关闭。标准输出按同一顺序逐行返回，每条响应须带对应的 `session`。每行沿用单条请求的 4 MiB 上限，整批共用各次查询原有的等待时间。只声明 `session_recent` 的适配器仍逐个调用 `recent`。
+
+```json
+{"version":1,"id":"demo","session":"s1","ok":true,"said":[]}
+{"version":1,"id":"demo","session":"s2","ok":false,"error":"session_not_found","message":"找不到会话 s2 的记录"}
 ```
 
 查标记时请求带 `marker`，响应在 `marker_match` 中给结论。声明 `"session_recent_window":true` 的适配器也接收 `window`，其中 `after` 为必填的 Unix 毫秒，`route` 和 `turn` 为可选的投递方式和回合号。该窗口内有能覆盖原投递的回合记录时才报告 `missing`。旧适配器的 `found` 仍有效，其 `missing` 在带窗口的查询中按 `unknown` 处理。

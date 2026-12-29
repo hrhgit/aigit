@@ -125,13 +125,71 @@ pub(crate) fn stop_reason(
     accepted(reply, id, "stop_reason").map(Some)
 }
 
-pub(crate) fn recent(
+fn recent_adapter(cwd: &Path, id: &str) -> Result<(PathBuf, Value), LaunchError> {
+    let (program, metadata) = declared(cwd, id)?;
+    if metadata["session_recent"] != true {
+        return Err(LaunchError::new(
+            "recent_unsupported",
+            format!("宿主 {id} 不能读会话记录"),
+        ));
+    }
+    Ok((program, metadata))
+}
+
+fn recent_frame(id: &str, session: &str, last: usize) -> RecentFrame {
+    RecentFrame {
+        version: CONTRACT_VERSION,
+        id: id.to_owned(),
+        session: session.to_owned(),
+        last,
+        marker: None,
+        window: None,
+    }
+}
+
+fn read_recent(program: &Path, cwd: &Path, frame: &RecentFrame) -> Result<Value, LaunchError> {
+    process::invoke_typed(program, "recent", cwd, frame)
+        .map_err(|error| LaunchError::new("recent_failed", error.message()))
+}
+
+type RecentActivity = Result<Vec<Said>, LaunchError>;
+
+pub(crate) fn recent(cwd: &Path, id: &str, session: &str, last: usize) -> RecentActivity {
+    let (program, _) = recent_adapter(cwd, id)?;
+    let reply = read_recent(&program, cwd, &recent_frame(id, session, last))?;
+    accepted(reply, id, "said")
+}
+
+pub(crate) fn recent_batch(
     cwd: &Path,
     id: &str,
-    session: &str,
+    sessions: &[String],
     last: usize,
-) -> Result<Vec<Said>, LaunchError> {
-    recent_reply(cwd, id, session, last, None, None, "said")
+) -> Result<Vec<RecentActivity>, LaunchError> {
+    let (program, metadata) = recent_adapter(cwd, id)?;
+    let frames: Vec<_> = sessions
+        .iter()
+        .map(|session| recent_frame(id, session, last))
+        .collect();
+    if metadata["session_recent_batch"] != true {
+        return Ok(frames
+            .iter()
+            .map(|frame| {
+                let reply = read_recent(&program, cwd, frame)?;
+                accepted(reply, id, "said")
+            })
+            .collect());
+    }
+    let replies = process::invoke_batch(&program, "recent-batch", cwd, &frames)
+        .map_err(|message| LaunchError::new("recent_failed", message))?;
+    let mut results = Vec::with_capacity(sessions.len());
+    for (reply, session) in replies.into_iter().zip(sessions) {
+        if reply["session"].as_str() != Some(session) {
+            return Err(invalid_reply(id));
+        }
+        results.push(accepted(reply, id, "said"));
+    }
+    Ok(results)
 }
 
 pub(crate) fn recent_marker(
@@ -141,40 +199,17 @@ pub(crate) fn recent_marker(
     marker: &str,
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
-    recent_reply(cwd, id, session, 1, Some(marker), window, "marker_match")
-}
-
-fn recent_reply<T: DeserializeOwned>(
-    cwd: &Path,
-    id: &str,
-    session: &str,
-    last: usize,
-    marker: Option<&str>,
-    window: Option<MarkerWindow>,
-    key: &str,
-) -> Result<T, LaunchError> {
-    let (program, metadata) = declared(cwd, id)?;
-    if metadata["session_recent"] != true {
-        return Err(LaunchError::new(
-            "recent_unsupported",
-            format!("宿主 {id} 不能读会话记录"),
-        ));
-    }
+    let (program, metadata) = recent_adapter(cwd, id)?;
     let window_supported = metadata["session_recent_window"] == true;
-    let frame = RecentFrame {
-        version: CONTRACT_VERSION,
-        id: id.to_owned(),
-        session: session.to_owned(),
-        last,
-        marker: marker.map(str::to_owned),
-        window: window.clone().filter(|_| window_supported),
-    };
-    let mut reply: Value = process::invoke_typed(&program, "recent", cwd, &frame)
-        .map_err(|error| LaunchError::new("recent_failed", error.message()))?;
-    if window.is_some() && !window_supported && reply["marker_match"] == "missing" {
+    let unknown_window = window.is_some() && !window_supported;
+    let mut frame = recent_frame(id, session, 1);
+    frame.marker = Some(marker.to_owned());
+    frame.window = window.filter(|_| window_supported);
+    let mut reply = read_recent(&program, cwd, &frame)?;
+    if unknown_window && reply["marker_match"] == "missing" {
         reply["marker_match"] = Value::String("unknown".into());
     }
-    accepted(reply, id, key)
+    accepted(reply, id, "marker_match")
 }
 
 fn declared(cwd: &Path, id: &str) -> Result<(PathBuf, Value), LaunchError> {
@@ -187,7 +222,7 @@ fn declared(cwd: &Path, id: &str) -> Result<(PathBuf, Value), LaunchError> {
 }
 
 /// The value under `key` of a successful reply, or the adapter's own refusal.
-fn accepted<T: DeserializeOwned>(reply: Value, id: &str, key: &str) -> Result<T, LaunchError> {
+fn accepted<T: DeserializeOwned>(mut reply: Value, id: &str, key: &str) -> Result<T, LaunchError> {
     verify_reply(&reply, id)?;
     if let (Some(false), Some(code), Some(message)) = (
         reply["ok"].as_bool(),
@@ -199,7 +234,7 @@ fn accepted<T: DeserializeOwned>(reply: Value, id: &str, key: &str) -> Result<T,
     if reply["ok"] != true {
         return Err(invalid_reply(id));
     }
-    serde_json::from_value(reply[key].clone()).map_err(|_| invalid_reply(id))
+    serde_json::from_value(reply[key].take()).map_err(|_| invalid_reply(id))
 }
 
 fn verify_reply(reply: &Value, id: &str) -> Result<(), LaunchError> {

@@ -28,7 +28,7 @@ fn program_help() -> String {
   whoami      查看本机与当前会话身份
   sessions    查看本机或各机器上的会话
   turns       查看本机请求记录
-  recent      看一个会话最近说了什么、调了什么工具
+  recent      看一个或多个会话最近说了什么、调了什么工具
   quota       查宿主对指定模型的可用额度
   stop-reason 查指定会话这一轮停下的原因
   models      列出宿主能用的模型和思考强度

@@ -1,13 +1,13 @@
-//! One request per process, including the full lifetime of all three pipes.
+//! Run one adapter command, including the full lifetime of all three pipes.
 
 use crate::platform::ProcessGroupChild;
-use aigit_host_kit::frame::{MAX_FRAME, decode, encode};
+use aigit_host_kit::frame::{MAX_FRAME, decode, encode, read_line};
 use aigit_plugin_kit::{aigit, fsutil};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::{ChildStdout, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -19,9 +19,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 const DIAGNOSTIC_BYTES: u64 = 4096;
 
-struct Response {
+struct Response<T> {
     status: ExitStatus,
-    reply: Result<String, String>,
+    reply: Result<T, String>,
     stderr: Vec<u8>,
 }
 
@@ -136,15 +136,89 @@ fn run_with_reply<T: DeserializeOwned>(
     index_only: bool,
     limit: Duration,
 ) -> Result<T, InvokeError> {
+    let out = exchange(program, op, cwd, bytes, index_only, limit, |pipe| {
+        read_frame(pipe)
+    })?;
+    let call = format!("{} {op}", program.display());
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reply = out
+            .reply
+            .ok()
+            .and_then(|s| decode::<Value>(s.as_bytes()).ok());
+        let message = reply
+            .as_ref()
+            .and_then(|r| r["message"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| stderr.trim());
+        return Err(InvokeError {
+            started: true,
+            message: format!("{call} 退出失败（{}）{message}", out.status),
+            reply,
+        });
+    }
+    out.reply
+        .and_then(|s| decode(s.as_bytes()))
+        .map_err(|why| InvokeError {
+            started: true,
+            message: format!("{call} 的标准输出无效：{why}"),
+            reply: None,
+        })
+}
+
+/// Every request keeps its own frame. The combined transcript can exceed MAX_FRAME.
+pub(super) fn invoke_batch(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    frames: &[impl Serialize],
+) -> Result<Vec<Value>, String> {
+    let count = frames.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend(encode(frame)?);
+    }
+    let limit = Duration::from_secs(TIMEOUT.as_secs() * count as u64);
+    let out = exchange(program, op, cwd, bytes, false, limit, move |pipe| {
+        let mut input = BufReader::new(pipe);
+        let mut replies = Vec::with_capacity(count);
+        for _ in 0..count {
+            replies.push(read_line(&mut input, "读取宿主的批量响应")?);
+        }
+        if !input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+            return Err("宿主批量响应多于请求".into());
+        }
+        Ok(replies)
+    })
+    .map_err(|e| e.message)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "{} {op} 退出失败（{}）{}",
+            program.display(),
+            out.status,
+            stderr.trim()
+        ));
+    }
+    out.reply
+}
+
+fn exchange<T: Send + 'static>(
+    program: &Path,
+    op: &str,
+    cwd: &Path,
+    bytes: Vec<u8>,
+    index_only: bool,
+    limit: Duration,
+    read_reply: impl FnOnce(&mut ChildStdout) -> Result<T, String> + Send + 'static,
+) -> Result<Response<T>, InvokeError> {
     let not_sent = |message: String| InvokeError {
         started: false,
         message,
         reply: None,
-    };
-    let started = |message: String, reply: Option<Value>| InvokeError {
-        started: true,
-        message,
-        reply,
     };
     check_nested(op).map_err(not_sent)?;
     let call = format!("{} {op}", program.display());
@@ -160,43 +234,29 @@ fn run_with_reply<T: DeserializeOwned>(
         .stderr(Stdio::piped());
     let mut child = ProcessGroupChild::spawn(&mut cmd)
         .map_err(|e| not_sent(format!("{call} 启动失败：{e}")))?;
-    let out = communicate(&mut child, bytes, limit).map_err(|e| {
+    communicate(&mut child, bytes, limit, read_reply).map_err(|e| {
         let _ = child.kill_tree();
-        started(format!("{call}：{e}"), None)
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let reply = out
-            .reply
-            .ok()
-            .and_then(|s| decode::<Value>(s.as_bytes()).ok());
-        let message = reply
-            .as_ref()
-            .and_then(|r| r["message"].as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| stderr.trim());
-        return Err(started(
-            format!("{call} 退出失败（{}）{message}", out.status),
-            reply,
-        ));
-    }
-    out.reply
-        .and_then(|s| decode(s.as_bytes()))
-        .map_err(|why| started(format!("{call} 的标准输出无效：{why}"), None))
+        InvokeError {
+            started: true,
+            message: format!("{call}：{e}"),
+            reply: None,
+        }
+    })
 }
 
-fn communicate(
+fn communicate<T: Send + 'static>(
     child: &mut ProcessGroupChild,
     data: Vec<u8>,
     limit: Duration,
-) -> io::Result<Response> {
+    read_reply: impl FnOnce(&mut ChildStdout) -> Result<T, String> + Send + 'static,
+) -> io::Result<Response<T>> {
     let mut stdin = child.take_stdin().expect("piped stdin");
     let stdout = child.take_stdout().expect("piped stdout");
     let mut stderr = child.take_stderr().expect("piped stderr");
     let writer = thread::Builder::new().spawn(move || stdin.write_all(&data))?;
     let reader = thread::Builder::new().spawn(move || {
         let mut pipe = stdout;
-        let reply = read_frame(&mut pipe);
+        let reply = read_reply(&mut pipe);
         // Drain any excess without allocating; the peer may be blocked writing.
         if reply.is_err() {
             let _ = io::copy(&mut pipe, &mut io::sink());

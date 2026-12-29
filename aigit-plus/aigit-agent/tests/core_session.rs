@@ -495,6 +495,7 @@ fn all_machine_sessions_prefer_live_local_history_without_refreshing() {
     repo.write(&home, "sessions/thread.jsonl", &record.to_string());
     let run = |args: &[&str]| repo.exec(PROGRAM, &repo.repo, args, &[], None).json;
     let plain = run(&["sessions", "--json"]);
+    assert_eq!(plain["recent_batch"], true);
     assert_eq!(plain["sessions"][0]["session"], "new-local", "{plain}");
     assert!(plain["sessions"][0].get("machine").is_none());
     let local = run(&["sessions", "--on", "self", "--json"]);

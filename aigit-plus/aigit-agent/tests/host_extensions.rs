@@ -14,6 +14,8 @@ mod identity;
 mod launch;
 #[path = "host_extensions/quota.rs"]
 mod quota;
+#[path = "host_extensions/recent_batch.rs"]
+mod recent_batch;
 #[path = "host_extensions/validation.rs"]
 mod validation;
 use fixture::{recorded, script};

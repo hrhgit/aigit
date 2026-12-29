@@ -243,6 +243,7 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
     }
     Ok(json!({
         "ok": true,
+        "recent_batch": true,
         "sessions": sessions,
         "errors": errors,
         "capabilities": capabilities,
