@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 ruihuas-MacBook-Air.local 1e7e6abe
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local 1e7e6abe
 **影响：** 迟到请求能打断已按新安排开工的会话，并把工作交给先前指定的机器。
 
 **已知原因：** relay::apply 核对 generation 后对 Move 免查 order，直接暂停当前执行者并尝试交接。应区分首次处理旧请求与续办同一请求已经发起的暂停。
+
+**修复：** 在 `relay::Outbox` 中按请求键记录进行中换机的阶段与原任务快照；首次处理对 `Move` 同样严格核对轮次与指令时间，过期请求直接以 `changed` 拒绝；已受理等待旧进程退出的换机按进度续办，交接失败时恢复原任务并把原因答复给请求方。

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 claude-code-dev f9ca87a2
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 claude-code-dev f9ca87a2
 **影响：** 接手的 agent 看不到最新要求。修复卡换机后会被当成普通卡，读代码判断不再有时限和落地前复验，这一步没有实跑。
 
 **已知原因：** handoff::pass 调用 resume(None) 清掉补充的话。assign::adopt 用 Card::queue 新建一张再逐项抄，漏了 message。
+
+**修复：** `handoff::pass` 保留 `order.say`（暂停等待旧进程退出期间亦先保存再还原）；`assign::adopt` 改用 `Card::adopt_for_local` 整卡克隆保留全部内容（含 `order.say`、`message`、原 `published` 与计划字段），只重设执行目录、会话、日志等本机字段。

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 claude-code-dev f9ca87a2
 ---
@@ -14,4 +14,4 @@ seen: 2026-12-29 claude-code-dev f9ca87a2
 
 **已知原因：** assign::start 只清接手机那份补丁，原机器的 handoff 没人清。relay::queue 只替换旧的读取请求，stop、continue、move 的请求一直留着，后一点只读了代码。
 
-**进展：** 交接部分已修复：交接不再携带补丁，只传基线、版本提交号与结构化记录，且接手完成后原机器在 `assign::follow` 中清除 `handoff`，刷新后快照不再携带交接内容并变小。`relay.requests` 里 `stop`/`continue`/`move` 请求不清理的部分归下一张任务卡处理，因此本问题保持 open。
+**修复：** 交接不再携带补丁，接手后原机器清除 `handoff`；请求方收到执行机答复后将已答复的停续、换机、放弃请求移入本机 `settled` 并从待发快照 `relay.requests` 移除，执行机随后在请求消失后清理对应 `relay.answers`，保证答复先让请求方看到再从双方快照清理。

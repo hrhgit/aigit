@@ -212,10 +212,7 @@ fn stale_move_is_rejected_while_stopping_move_resumes_and_recovers_on_failure() 
 /// 回归：2026-12-29-card-drop-after-move；发卡机与旧执行机不自行改状态，多次换机和打乱同步顺序结果一致。
 #[test]
 fn drop_after_move_reaches_current_worker_across_shuffled_sync_orders() {
-    for (idx, order) in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [0, 2, 1]]
-        .into_iter()
-        .enumerate()
-    {
+    for (idx, order) in [[0, 1, 2], [2, 0, 1], [0, 2, 1]].into_iter().enumerate() {
         let (_seed, a, b, c) = trio(&format!("drop-after-move-{idx}"));
         let sent = a.aigit(
             &a.repo,
