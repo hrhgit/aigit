@@ -42,14 +42,20 @@ fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
 fn open(session: &str) -> Result<File, LaunchError> {
     let path = super::config_dir()
         .filter(|_| is_session_uuid(session))
-        .and_then(|dir| fs::read_dir(dir.join("projects")).ok())
-        .into_iter()
-        .flatten()
+        .and_then(|dir| find_session_file(&dir, session))
+        .ok_or_else(|| unknown_session(session))?;
+    File::open(path).map_err(unreadable)
+}
+
+pub(super) fn find_session_file(
+    config_dir: &std::path::Path,
+    session: &str,
+) -> Option<std::path::PathBuf> {
+    fs::read_dir(config_dir.join("projects"))
+        .ok()?
         .flatten()
         .map(|project| project.path().join(format!("{session}.jsonl")))
         .find(|path| path.is_file())
-        .ok_or_else(|| unknown_session(session))?;
-    File::open(path).map_err(unreadable)
 }
 
 fn delivered(record: &Value, marker: &str) -> bool {

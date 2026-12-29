@@ -7,7 +7,9 @@
 
 mod launch;
 mod models;
+mod quota;
 mod recent;
+mod stop_reason;
 mod wake;
 pub use wake::wake;
 pub mod session_history;
@@ -20,6 +22,7 @@ use aigit_host_kit::fields::{self, Obj, RawTurnEnd, exit_code, listed, object, o
 use aigit_host_kit::files::read_json;
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
+use aigit_host_kit::quota::{Quota, TurnSelector, TurnStop};
 use aigit_host_kit::recent::{MarkerMatch, Said};
 use serde::Deserialize;
 use serde_json::Value;
@@ -73,6 +76,22 @@ impl Host for Claude {
 
     fn models(&self) -> Result<ModelList, LaunchError> {
         models::list()
+    }
+
+    fn can_quota(&self) -> bool {
+        true
+    }
+
+    fn quota(&self, model: Option<&str>) -> Result<Quota, LaunchError> {
+        quota::query(model)
+    }
+
+    fn can_stop_reason(&self) -> bool {
+        true
+    }
+
+    fn stop_reason(&self, session: &str, selector: &TurnSelector) -> Result<TurnStop, LaunchError> {
+        stop_reason::query(session, selector)
     }
 
     fn sessions(&self) -> Result<Value, String> {

@@ -110,7 +110,21 @@ Windows 版 Claude 打开 `\\wsl.localhost\<发行版>\…`（或 `\\wsl$\…`�
 - **还不支持**：闲着时叫醒（退回下一轮送达）、映射成盘符的共享目录、改过 `/mnt` 挂载位置的发行版，
   以及会话开在 Windows 目录却去改 WSL 里的文件。
 
-## 5. 已知局限
+## 5. 额度查询与停止原因
+
+适配器在 `metadata` 中声明 `"quota":true` 与 `"stop_reason":true`，协议与字段约束见 [../quota.md](../quota.md)。
+
+- **额度查询（`quota`）**：通过官方非交互流式接口运行本地命令 `/usage`（`claude --print --verbose --input-format=stream-json --output-format=stream-json --no-session-persistence --strict-mcp-config --settings={"disableAllHooks":true}`，按需附带 `--model=<模型>`），向 stdin 发送 `{"type":"user","message":{"role":"user","content":"/usage"}}`。该命令本地完成（`local_command: "usage"`、`duration_api_ms: 0`），不发起模型推理，不调用未公开内部接口。
+  - 解析助手消息的实验性字段 `usage_report.rate_limits.limits[]`：按 `kind` 识别 5 小时（`session`/`five_hour` → `18000` 秒）与 7 天（`weekly_all`/`weekly_scoped`/`seven_day` → `604800` 秒）窗口，按 `scope.model` 对请求或当前默认模型过滤；多窗口同时耗尽时取最晚 `resets_at`；结合 `extra_usage` 区分可用（`extra_usage`）、已耗尽（`extra_usage_exhausted`）与无上限未知（`extra_usage_unknown`）。
+  - 实验性字段缺失或条件不满足时降级为 `state: "unknown", complete: false`，给出固定原因码（`not_logged_in`、`api_key_no_plan_quota`、`usage_report_missing`、`rate_limits_missing`、`partial`、`no_known_windows`）。
+- **停止原因（`stop-reason`）**：只读 `<CLAUDE_CONFIG_DIR>/projects/<项目>/<会话>.jsonl` 的主线程记录（忽略 `isSidechain` 子 agent 记录与纯 `tool_result`），按 `--turn`（`promptId`/`turnPromptId`/`uuid`/`user_message_uuid`）或 `--start`（±5 秒或落入轮次区间；多轮命中判歧义返 `unknown`）匹配单轮。
+  - 无人值守启动保持 `--print --permission-mode=bypassPermissions`，不改输出格式：实测两种输出写入 `.jsonl` 的结构化记录一致；改成 `stream-json` 会让 `aigit-dispatch` 截断 300 字符的 `last_line` 看到原始 JSON，且 `stop-reason` 只传会话与轮次、不传派工日志路径。
+  - 仅按结构化字段归类，不匹配报错文本：`rate_limit_event.rate_limit_info` 的 `status == "rejected"`（`errorCode == "credits_required"` → `billing`，其余 → `quota` 并带 `resetsAt`）；`assistant.error` / `apiError`（`authentication_failed`/`oauth_org_not_allowed`/`account_on_hold`/`cloud_credential_error`/`no_credential` → `auth`；`billing_error` → `billing`；`rate_limit` 仅在同轮有 `rate_limit_event` 拒绝或 `system/api_retry.usage_limit.resets_at` 时判 `quota`，单独 `rate_limit`/429 或 `overloaded` 判 `rate_limit`；`server_error` 结合 `api_retry` 的 `overloaded`/`no_response` 细分 `rate_limit`/`network`/`other`）；`result` 的 `startup_failure_reason`、`api_error_status`、`subtype`、`terminal_reason`。仅有中间重试、警告事件、后续恢复正常或纯文本报错均答 `unknown`。
+- **实测与文档边界**：
+  - **本机实测（Mac，`claude 2.1.357`，未登录、只读）**：`claude auth status --json` 约 215 ms 确认未登录；`aigit-agent-claude quota` 单次端到端约 2.5 s（暖态直调 `/usage` 约 640–700 ms），`duration_api_ms: 0`，返回 `state: "unknown", reason: "not_logged_in"`；隔离临时 `CLAUDE_CONFIG_DIR` 下实测无人值守 `--print` 落盘 `.jsonl` 的 `assistant.error = "authentication_failed"` / `apiError = "no_credential"`，`aigit-agent-claude stop-reason` 约 15 ms 返回 `reason: "auth"`。
+  - **仅来自官方文档与脱敏单元测试（未实测在线订阅与耗尽）**：已登录 claude.ai 订阅的 `usage_report.rate_limits` 在线返回与网络耗时；`rate_limit_event`、`system/api_retry`（含 `usage_limit`/`no_response`/`overloaded`）、`billing_error` 及 `result` 错误字段的映射均依据 Claude Code 与 Agent SDK TypeScript 官方文档并以脱敏样例单测覆盖；历史 `.jsonl` 在真实耗尽时是否完整保留 `rate_limit_event` 与 `api_retry` 尚未经已登录订阅实测证实。
+
+## 6. 已知局限
 
 - 旧版 `Stop` 缺 `background_tasks` 时为 `Unverified`，记为未确认空闲且不主动释放已有后台占位；
   没有确认过的后台占位时回合结束照常落地，有就等它放掉（新回合结束报空清单或 `backgroundHold` 到期）。
