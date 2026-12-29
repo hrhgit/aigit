@@ -157,7 +157,14 @@ pub(crate) fn add(common: &Path, name: &str, points: Points, events: &[String]) 
     let found = if !record {
         pinned
     } else {
-        locate::find_plugin(&git, name).map(|path| path.to_string_lossy().into_owned())
+        // Reinstalling a plugin must keep the executable that handled the request.
+        before
+            .as_ref()
+            .filter(|path| Path::new(path).is_file())
+            .cloned()
+            .or_else(|| {
+                locate::find_plugin(&git, name).map(|path| path.to_string_lossy().into_owned())
+            })
     };
     for (_, key) in &list {
         if !git.config_local_all(key)?.iter().any(|v| v == name) {

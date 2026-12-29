@@ -157,6 +157,9 @@ fn a_registered_plugin_is_found_where_it_was_registered() {
 
     // Gone from where it was: said so, not looked for on PATH.
     lab.plugin("gate", STATUS);
+    let again = lab.ok(&repo, &["plugin", "add", "gate", "--status"]);
+    assert_eq!(again["program"], program.to_str().unwrap(), "{again}");
+    assert_eq!(again["changed"], false);
     std::fs::remove_file(&program).unwrap();
     let st = lab.ok(&dir, &["status"]);
     let error = st["plugins"][0]["error"].as_str().unwrap();

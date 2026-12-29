@@ -18,7 +18,7 @@
 
 **插件程序在哪。** 三个插件点、`plugin ls` 和外部命令 `aigit <名字>` 共用 `crates/aigit/src/plugin/locate.rs`。先读用户指定的 `aigit.<名字>.program`，再读自动登记的 `aigit.<名字>.registered`。命中任一项就只用这条路径，文件丢失时报告对应配置名。两项都没有时按 `aigit.pluginPath` 的顺序找，最后搜调用者的 `PATH`。`aigit.pluginPath` 里的相对路径和不存在的目录被跳过，`aigit status` 在 `plugin_path_warnings` 列出原因。
 
-`aigit plugin add` 尊重显式路径。没有指定时，它按 `aigit.pluginPath` 和 `PATH` 查找并记下完整路径，后台程序因而不依赖调用者的环境。再登记可以刷新自动路径，没找到则保留先前的登记。撤掉本地最后一个点只清自动路径。旧版自动写入的 `.program` 与手填路径无法可靠区分，按显式路径处理。
+`aigit plugin add` 尊重显式路径。已有登记且程序还在时，重跑安装沿用原路径。首次登记或旧入口已丢失时，依次从底座 `bin/`、`aigit.pluginPath` 和 `PATH` 查找并记下完整路径，没找到则保留先前的登记。换版由 `aigit plugins` 对齐入口。撤掉本地最后一个点只清自动路径。旧版自动写入的 `.program` 与手填路径无法可靠区分，按显式路径处理。
 
 `aigit plugin ls` 列出三个点上登记的每个程序：找到的程序在哪里，找不到是为什么；被告诉事件的程序订阅了哪些种类（`events`，空数组表示全部）、还有多少个事件没送到，上次为什么没送成。`aigit status` 并行问 `status` 点上的每个程序（[状态快照](../plugins/status.md#状态快照)可用时直接读取，否则运行 `aigit-<名字> status --json`，单个时限 `aigit.pluginStatusTimeout`，默认 10 秒），把警报和未交出的话汇总到 `plugins` 字段；找不到程序、超时或输出不是 JSON 对象时记为 `ok: false` 并写明原因。只接事件、只在落地前被问的插件不用写 `status`，也就不被问；`status` 点上一个都没有时就不问谁。
 

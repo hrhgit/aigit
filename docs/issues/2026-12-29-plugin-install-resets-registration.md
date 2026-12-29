@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit
 seen: 2026-12-29 ruihuas-MacBook-Air.local fe552c83
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local fe552c83
 **影响：** 消息已同步到收件机，无法开新会话。重新登记两个独立包入口后，同样的双仓库测试可自动开工且只派一次。
 
 **已知原因：** card 和 dispatch 安装时都会经 aigit plugin add 登记，需核对重选程序时对已登记路径的处理。
+
+**处理：** 重跑登记沿用仍存在的程序入口，原入口丢失时可重新查找。回归覆盖同名旧程序在搜索路径中和原入口被移除两种情形。
