@@ -287,8 +287,21 @@ struct Change {
 }
 #[derive(Deserialize)]
 struct Directory {
+    // 同步来的设置等改动没有工作目录，沿用 dir 缺省时的空路径。
+    #[serde(default)]
     path: String,
 }
+
+#[test]
+fn synced_change_without_a_worktree_has_no_path() {
+    let change: Change = serde_json::from_value(json!({
+        "id": "98f021d6", "state": "closed", "versions": [],
+        "dir": {"attached": false, "gone": true, "machine": "other"}
+    }))
+    .unwrap();
+    assert!(change.dir.unwrap().path.is_empty());
+}
+
 #[derive(Deserialize)]
 struct Version {
     commit: String,
