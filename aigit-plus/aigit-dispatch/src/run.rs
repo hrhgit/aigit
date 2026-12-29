@@ -69,7 +69,7 @@ fn run(
             writeln!(files.open_log(id)?, "任务卡 {id}：{error}")?;
             let flag = if error.is_code("repair_abandoned") {
                 "--dropped"
-            } else if error.is_code("no_result") {
+            } else if error.is_code("no_result") || error.is_code("launch_blocked") {
                 "--blocked"
             } else {
                 "--error"
@@ -315,6 +315,9 @@ fn work(
         } else {
             session(cwd, id)?
         };
+        if attempt["resume_only"] == true && session.is_none() {
+            return err("launch_blocked", "找不到原会话，无法按新配置续做");
+        }
         check_stop(files, id)?;
         *attempt = claim(cwd, attempt, &slot.dir, &log, session.is_none())?;
         let started = now();
@@ -347,6 +350,14 @@ fn work(
         }
         let this_turn = latest_turn(cwd, &current, started, session.as_deref())?
             .filter(|turn| Some(turn) != previous_turn.as_ref());
+        if let Some(code) = current["launch"]["error"].as_str() {
+            let reason = if code == "service_tier_not_allowed" && current["speed"] == "fast" {
+                format!("宿主拒绝快速模式，请运行 aigit card continue {id} --speed standard")
+            } else {
+                format!("宿主拒绝启动：{code}")
+            };
+            return err("launch_blocked", reason);
+        }
         if !status.success() {
             let model = card["model"]
                 .as_str()
@@ -358,6 +369,7 @@ fn work(
         // A rejected resume with no turn and no edits leaves the same repair
         // card free to open a fresh session. A running author is never replaced here.
         if verified.is_some()
+            && attempt["resume_only"] != true
             && !fresh
             && !status.success()
             && card["agent"].is_string()
@@ -468,6 +480,7 @@ fn launch(
         .args(["--unattended", "--prompt", &prompt])
         // 发卡的可能是另一个会话，它的身份不能带给干活的。
         .env_remove("AIGIT_AGENT")
+        .env("AIGIT_CARD_ID", id)
         .env("AIGIT_CARD_EXECUTION", text(card, "execution"))
         .env("PATH", aigit_plugin_kit::card::search_path(git)?)
         .stdin(stdin(running)?);
@@ -482,6 +495,9 @@ fn launch(
         .or(verified.and_then(|r| r.effort.as_deref()))
     {
         agent.args(["--effort", effort]);
+    }
+    if let Some(speed) = card["speed"].as_str() {
+        agent.args(["--speed", speed]);
     }
     if let Some(session) = session {
         agent.args(["--resume", session]);

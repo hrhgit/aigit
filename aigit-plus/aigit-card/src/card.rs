@@ -43,6 +43,8 @@ pub struct Plan {
     /// 思考强度
     #[arg(long)]
     pub effort: Option<String>,
+    #[arg(long, value_parser = ["standard", "fast"])]
+    pub speed: Option<String>,
     /// 在哪台机器上做，默认本机
     #[arg(long)]
     pub on: Option<String>,
@@ -58,6 +60,7 @@ impl Plan {
         self.to = patch.to.or(self.to.take());
         self.model = patch.model.or(self.model.take());
         self.effort = patch.effort.or(self.effort.take());
+        self.speed = patch.speed.or(self.speed.take());
         self.on = patch.on.or(self.on.take());
         if !patch.bounds.is_empty() {
             self.bounds = patch.bounds
@@ -80,7 +83,11 @@ impl Plan {
         self.goal.as_deref()?.trim().lines().next()
     }
     pub fn assigns(&self) -> bool {
-        self.to.is_some() || self.model.is_some() || self.effort.is_some() || self.on.is_some()
+        self.to.is_some()
+            || self.model.is_some()
+            || self.effort.is_some()
+            || self.speed.is_some()
+            || self.on.is_some()
     }
 }
 
@@ -130,6 +137,10 @@ pub struct Card {
     /// 每次实际启动都换号，恢复同一会话也一样。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<crate::launch::Evidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_results: Vec<ExecutionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +228,8 @@ impl Card {
             log: None,
             generation: 0,
             execution: None,
+            launch: None,
+            resume_only: false,
             execution_results: vec![],
             assigned_by: None,
             handoff: None,
@@ -272,6 +285,8 @@ impl Card {
         card.log = None;
         card.assigned_by = source;
         card.execution = None;
+        card.launch = None;
+        card.resume_only = false;
         card.moving = None;
         card.move_results.clear();
         card.handoff_receipts.clear();

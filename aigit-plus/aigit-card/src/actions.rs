@@ -168,7 +168,14 @@ pub fn route(
                 blocked: blocked.clone(),
             },
         ),
-        Action::Continue { id, say } => (id, Operation::Resume { say: say.clone() }),
+        Action::Continue { id, say, settings } if settings.requested() => (
+            id,
+            Operation::ResumeConfigured {
+                say: say.clone(),
+                settings: settings.clone(),
+            },
+        ),
+        Action::Continue { id, say, .. } => (id, Operation::Resume { say: say.clone() }),
         Action::Move { id, on } => (id, Operation::Move { on: on.clone() }),
         Action::Drop {
             id: Some(id),

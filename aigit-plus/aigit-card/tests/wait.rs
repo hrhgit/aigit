@@ -680,3 +680,53 @@ fn cross_machine_facts_show_wait_support_remote_continue_and_clear_on_move() {
     );
     assert_eq!(claimed_c["card"]["state"], "active");
 }
+
+#[test]
+fn launch_reports_are_bound_to_the_current_execution_and_original_session() {
+    let lab = Lab::new("launch-report");
+    let id = lab.new_dispatched("核对续做身份");
+    let first = lab.start_with_session(&id, "s1");
+    let report = |dir: &Path, card: &str, execution: &Value, body: Value| {
+        lab.repo.aigit_raw(
+            dir,
+            &["card", "launched"],
+            &[
+                ("AIGIT_CARD_ID", card),
+                ("AIGIT_CARD_EXECUTION", execution.as_str().unwrap()),
+            ],
+            Some(body.to_string().as_bytes()),
+        )
+    };
+    let token = &first["execution"];
+    let evidence = json!({"protocol":1,"host":"codex","session":"s1","model":"m1","effort":"high","speed":"fast","confirmed":true});
+    for (dir, host, session) in [
+        (&lab.repo.repo, "codex", "s1"),
+        (&lab.dir, "other", "s1"),
+        (&lab.dir, "codex", "s2"),
+    ] {
+        let mut wrong = evidence.clone();
+        wrong["host"] = json!(host);
+        wrong["session"] = json!(session);
+        let out = report(dir, &id, token, wrong);
+        assert_eq!(out.json["error"], "changed", "{out:?}");
+    }
+    let out = report(&lab.dir, &id, token, evidence.clone());
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(lab.show(&id)["launch"]["confirmed"], true);
+    lab.repo.aigit(&lab.repo.repo, &["card", "stop", &id]);
+    lab.repo.aigit(
+        &lab.repo.repo,
+        &["card", "continue", &id, "--speed", "standard"],
+    );
+    let second = lab.start_with_session(&id, "s1");
+    assert_ne!(second["execution"], *token);
+    assert_eq!(lab.show(&id)["launch"]["confirmed"], false);
+    let stale = report(&lab.dir, &id, token, evidence.clone());
+    assert_eq!(stale.json["error"], "changed", "{stale:?}");
+    let mismatch = report(&lab.dir, &id, &second["execution"], evidence);
+    assert_eq!(mismatch.code, 0, "{mismatch:?}");
+    let current = lab.show(&id);
+    assert_eq!(current["launch"]["confirmed"], false);
+    assert_eq!(current["launch"]["speed"], "fast");
+    assert_eq!(current["launch"]["reason"], "mismatch");
+}

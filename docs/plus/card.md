@@ -11,14 +11,14 @@ aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
                [--bound <不能越过的边界>]…
                [--file <路径>]… [--alters <会改变的约定>]… [--test <已有测试：预期怎么变>]…
                [--minutes <预计分钟>] [--after <卡号>]… [--follows <卡号>]
-               [--to <宿主> --model <模型> --effort <强度> [--on <机器>]]
+               [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]]
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
 aigit card edit [<卡号>] …       # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
 aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]] [--full] [--log]
 aigit card say <卡号> --text <补充> / move <卡号> --on <机器>
 aigit card stop [<卡号>] [--blocked <原因>]
-aigit card continue <卡号> [--say <补充>]
+aigit card continue <卡号> [--model <模型>] [--effort <强度>] [--speed standard|fast] [--say <补充>]
 aigit card install / uninstall / status [--all-machines]
 ```
 
@@ -132,7 +132,7 @@ aigit card install / uninstall / status [--all-machines]
 - 本机排着的卡到达 `wait.check_at` 且所有 `--after` 前置条件满足后可以开工。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。到点后由定时核对（`aigit daemon` 每分钟调 `_tick`）、写卡和请求开头的检查通知派工。
 - agent 运行 `done` 只写下结果，卡仍是 `active`。改动落到主干后由派工插件运行 `end`，这时才是 `closed/done`，等它的卡也才开工。
 - 本机没有登记派工插件时，`new --to` 报 `no_dispatcher`，不留下没人管的卡。
-- 派工把 `start` 返回的 `execution` 通过 `AIGIT_CARD_EXECUTION` 传给宿主。卡用它核对目录和会话。会话可在本轮第一次请求开头认上。
+- 派工通过 `AIGIT_CARD_ID` 和 `AIGIT_CARD_EXECUTION` 把卡号和执行号传给宿主。卡用它核对目录和会话。会话可在本轮第一次请求开头认上。
 
 | Git 配置 | 值 | 意思 |
 |---|---|---|
@@ -147,6 +147,12 @@ aigit card install / uninstall / status [--all-machines]
 | `aigit card end <卡号> --expect <执行版本> [--error <原因> \| --blocked <原因> \| --dropped <原因>]` | 收场为 `closed/done`。出错记 `paused/failed`，未写结果退出记 `paused/blocked`，修复被放弃记 `closed/dropped` |
 
 `end` 和 `retry` 都用本轮查到的 `dispatch_revision` 写入。任务卡已经换机、换轮或收到新指令时会拒绝迟到的操作。
+
+宿主在工作目录调用 `aigit card launched --json` 上报本轮启动。标准输入是一行 JSON，可先报会话，再报告实际配置。失败时用 `error` 给出原因码，未知字段可省略。
+
+```json
+{"protocol":1,"host":"codex","session":"原会话号","model":"codex/gpt-6.2-sol","effort":"xhigh","speed":"standard","confirmed":true}
+```
 
 **指定别的机器时**，发卡和执行两端沿用同一个卡号，各写自己这边的记录。列表只显示一张，详情会带上实际会话、目录、改动、落地提交和执行机器。接单确认看 `confirmed`，实际程序运行情况看 `running`，未上报时为 `null`。跨机器的往返靠定时同步。
 

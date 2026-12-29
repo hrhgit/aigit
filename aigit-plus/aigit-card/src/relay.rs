@@ -21,6 +21,10 @@ pub enum Operation {
     Resume {
         say: Option<String>,
     },
+    ResumeConfigured {
+        say: Option<String>,
+        settings: crate::launch::Settings,
+    },
     Move {
         on: String,
     },
@@ -381,13 +385,20 @@ fn apply_first(
         return Ok(None);
     }
     let mut next = card.clone();
+    let mut note = None;
     match &request.operation {
         Operation::Stop { blocked } => {
             progress::stop(&mut next, blocked.clone());
         }
-        Operation::Resume { say } => {
+        Operation::Resume { say } | Operation::ResumeConfigured { say, .. } => {
             if !card.can_resume() {
                 return err("not_stopped", "这张卡没有暂停或定时等待");
+            }
+            next.resume_only = false;
+            if let Operation::ResumeConfigured { settings, .. } = &request.operation {
+                note = settings.prepare(card)?;
+                settings.apply(&mut next.plan);
+                next.resume_only = true;
             }
             next.resume(say.clone());
         }
@@ -402,7 +413,11 @@ fn apply_first(
     if matches!(request.operation, Operation::Drop { .. }) {
         dropped.push(card.id.clone());
     }
-    Ok(Some(ok_json(card)))
+    let mut answer = ok_json(card);
+    if let Some(note) = note {
+        answer["note"] = json!(note);
+    }
+    Ok(Some(answer))
 }
 
 pub fn read(

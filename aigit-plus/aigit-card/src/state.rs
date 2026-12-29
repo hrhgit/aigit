@@ -136,6 +136,7 @@ impl Card {
         self.order(None);
     }
     pub fn resume(&mut self, say: Option<String>) {
+        self.launch = None;
         self.execution = None;
         self.state = State::Waiting;
         self.wait = None;

@@ -483,3 +483,86 @@ fn answered_relay_requests_are_cleaned_from_snapshots_after_requester_observes_r
 
 #[path = "relay/recovery.rs"]
 mod recovery;
+
+#[test]
+fn configured_resume_is_validated_by_the_worker_and_rejects_old_orders() {
+    let (_seed, a, b, c) = trio("configured-resume");
+    let sent = a.aigit(
+        &a.repo,
+        &[
+            "card",
+            "new",
+            "--goal",
+            "原会话续做",
+            "--on",
+            "beta",
+            "--to",
+            "demo",
+            "--model",
+            "before",
+            "--effort",
+            "high",
+        ],
+    );
+    let id = sent["card"]["id"].as_str().unwrap();
+    sync(&a);
+    sync(&b);
+    let start = b.aigit(
+        &b.repo,
+        &["card", "start", id, "--dir", b.repo.to_str().unwrap()],
+    );
+    let out = b.aigit_raw(
+        &b.repo,
+        &["card", "launched"],
+        &[
+            ("AIGIT_CARD_ID", id),
+            (
+                "AIGIT_CARD_EXECUTION",
+                start["card"]["execution"].as_str().unwrap(),
+            ),
+        ],
+        Some(br#"{"protocol":1,"host":"demo","session":"same","confirmed":false}"#),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    b.aigit(&b.repo, &["card", "stop", id]);
+    sync(&b);
+    sync(&a);
+    sync(&c);
+    b.write_exec(
+        b.bin_dir.join("aigit-agent"),
+        r#"#!/bin/sh
+echo '{"ok":true,"complete":true,"models":[{"model":"after","efforts":["xhigh"]}]}'"#,
+    );
+    let stale = c.aigit(&c.repo, &["card", "continue", id, "--speed", "fast"]);
+    let bad = a.aigit(&a.repo, &["card", "continue", id, "--model", "wrong"]);
+    sync_rounds(&[&a, &b], &[0, 1], 2);
+    sync(&a);
+    assert_eq!(
+        show_card(&a, id)["operations"][bad["request"].as_str().unwrap()]["response"]["error"],
+        "model"
+    );
+    assert_eq!(show_card(&b, id)["state"], "paused");
+    a.aigit(
+        &a.repo,
+        &[
+            "card", "continue", id, "--model", "after", "--effort", "xhigh", "--speed", "standard",
+        ],
+    );
+    sync_rounds(&[&a, &b], &[0, 1], 2);
+    sync_rounds(&[&c, &b], &[0, 1], 2);
+    sync(&c);
+    assert_eq!(
+        show_card(&c, id)["operations"][stale["request"].as_str().unwrap()]["response"]["error"],
+        "changed"
+    );
+    sync(&a);
+    for repo in [&a, &b, &c] {
+        let card = show_card(repo, id);
+        assert_eq!(card["model"], "after", "{card}");
+        assert_eq!(card["effort"], "xhigh");
+        assert_eq!(card["speed"], "standard");
+        assert_eq!(card["agent"], "demo/same");
+        assert_eq!(card["state"], "waiting");
+        assert_eq!(card["launch"]["confirmed"], false);
+    }
+}

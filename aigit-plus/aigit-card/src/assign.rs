@@ -19,8 +19,12 @@ const READY: &str = r"^aigit-card\.ready\.";
 /// 核对派工的几项，把 `--on` 换成机器号。写的就是本机时清掉，按本机的卡处理。
 pub fn check(git: &Git, work: &Path, plan: &mut Plan) -> Result<()> {
     if plan.to.is_none() {
-        if plan.model.is_some() || plan.effort.is_some() || plan.on.is_some() {
-            return err("usage", "--model、--effort、--on 要和 --to 一起用");
+        if plan.model.is_some()
+            || plan.effort.is_some()
+            || plan.speed.is_some()
+            || plan.on.is_some()
+        {
+            return err("usage", "--model、--effort、--speed、--on 要和 --to 一起用");
         }
         return Ok(());
     }
@@ -102,6 +106,7 @@ pub fn follow_up(
                 to: previous.plan.to.clone(),
                 model: previous.plan.model.clone(),
                 effort: previous.plan.effort.clone(),
+                speed: previous.plan.speed.clone(),
                 bounds: previous.plan.bounds.clone(),
                 ..plan
             };
@@ -303,7 +308,11 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             && there.start == card.start
             && there.end == card.end
             && there.lessons == card.lessons
-            && there.execution_results == card.execution_results;
+            && there.execution_results == card.execution_results
+            && there.plan.model == card.plan.model
+            && there.plan.effort == card.plan.effort
+            && there.plan.speed == card.plan.speed
+            && there.launch == card.launch;
         let state_unchanged = stale_peer || same;
         if state_unchanged && !clear_handoff {
             continue;
@@ -317,6 +326,12 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
         let execution_results = there.execution_results.clone();
         let delivery = there.complete_delivery();
+        let settings = (
+            there.plan.model.clone(),
+            there.plan.effort.clone(),
+            there.plan.speed.clone(),
+        );
+        let launch = there.launch.clone();
         let card = &mut cards.items[i];
         if clear_handoff {
             card.handoff = None;
@@ -331,6 +346,8 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             card.lessons = lessons;
             card.execution_results = execution_results;
             card.delivery = delivery;
+            (card.plan.model, card.plan.effort, card.plan.speed) = settings;
+            card.launch = launch;
             if notify_change {
                 card.mark_report();
             }
@@ -442,6 +459,9 @@ pub fn start(
     log: Option<String>,
     fresh_session: bool,
 ) -> Result<()> {
+    if card.resume_only && (fresh_session || card.agent.is_none()) {
+        return err("no_session", "找不到原会话，无法按新配置续做");
+    }
     let execution = getrandom::u64().map_err(|e| Error::new("random", e.to_string()))?;
     let dir = fs::canonicalize(dir)?;
     if let Err(error) = crate::handoff::restore(git, card, &dir) {
@@ -458,6 +478,7 @@ pub fn start(
         return err("dir", "继续时要使用原工作目录");
     }
     card.execution = Some(format!("{execution:016x}"));
+    card.launch = None;
     card.result = None;
     card.lessons.clear();
     if fresh_session {

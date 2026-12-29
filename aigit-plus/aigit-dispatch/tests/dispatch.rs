@@ -3,6 +3,8 @@
 
 #[path = "dispatch/quota.rs"]
 mod quota;
+#[path = "dispatch/switch.rs"]
+mod switch;
 
 use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, copy_bin, wait_for};
 use serde_json::{Value, json};
@@ -34,6 +36,17 @@ native)
   }
   echo "agent=[$AIGIT_AGENT]"
   case "$2" in
+  switch) begin "$3"
+    printf '{"protocol":1,"host":"demo","session":"s%s","confirmed":false}\n' "$$" | aigit card launched --json || exit 1
+    echo saved > kept.txt; aigit card stop "$4" --blocked 等切换 ;;
+  switched|refused)
+    [ "$AIGIT_CARD_ID" = "$4" ] && [ -n "$3" ] && [ -f kept.txt ] || exit 1
+    if [ "$2" = refused ]; then
+      printf '{"protocol":1,"host":"demo","session":"%s","confirmed":false,"error":"service_tier_not_allowed"}\n' "$3" | aigit card launched --json
+      exit 1
+    fi
+    printf '{"protocol":1,"host":"demo","session":"%s","model":"switched","effort":"xhigh","speed":"standard","confirmed":true}\n' "$3" | aigit card launched --json || exit 1
+    aigit land -m saved; aigit card done "$4" --result 完成 ;;
   writes) echo done > made.txt; aigit land -m made; aigit card done "$4" --result 写好了 ;;
   finds) only-here && aigit card done "$4" --result 找到了 ;;
   waits) while [ ! -e "$0.go" ]; do sleep 0.05; done; aigit card done "$4" --result 等完了 ;;

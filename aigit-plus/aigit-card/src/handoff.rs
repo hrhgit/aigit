@@ -235,6 +235,7 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
     card.agent = None;
     card.log = None;
     card.execution = None;
+    card.resume_only = false;
     card.resume(say);
     Ok(())
 }

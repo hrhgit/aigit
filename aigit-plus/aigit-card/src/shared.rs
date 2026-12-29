@@ -50,6 +50,10 @@ impl Cards {
         let machine = worker.plan.on.as_ref().or(worker.machine.as_ref());
         row["worker_machine"] = json!(machine);
         row["worker_id"] = json!(worker.id);
+        row["launch"] = worker.launch_view();
+        row["model"] = json!(worker.plan.model);
+        row["effort"] = json!(worker.plan.effort);
+        row["speed"] = json!(worker.plan.speed);
         row["running"] = json!(worker.running);
         row["worker_available"] = json!(!worker.unavailable);
         if card.plan.on.is_some() {

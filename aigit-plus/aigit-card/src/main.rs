@@ -5,6 +5,7 @@ mod delivery;
 mod facts;
 mod handoff;
 mod history;
+mod launch;
 mod listing;
 mod on_write;
 mod origin;
@@ -85,6 +86,8 @@ enum Action {
     /// 让停着的或没做成的卡在原来的会话里接着做
     Continue {
         id: String,
+        #[command(flatten)]
+        settings: launch::Settings,
         /// 补充告诉它的话
         #[arg(long)]
         say: Option<String>,
@@ -168,6 +171,8 @@ enum Action {
         all_machines: bool,
     },
     #[command(hide = true)]
+    Launched,
+    #[command(hide = true)]
     AgentTurnStart,
     #[command(hide = true)]
     AgentOnWrite,
@@ -241,7 +246,8 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         (Some(work), _) => work,
         (
             None,
-            Action::AgentTurnStart
+            Action::Launched
+            | Action::AgentTurnStart
             | Action::AgentOnWrite
             | Action::AgentOrigin
             | Action::New { .. }
@@ -252,6 +258,11 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         ) => return err("not_a_worktree", "请在工作目录中运行"),
         (None, _) => &start,
     };
+    if matches!(action, Action::Launched) {
+        let answer = launch::receive(&git, &root, work)?;
+        global.say(&answer, &answer);
+        return Ok(());
+    }
     if matches!(action, Action::AgentTurnStart) {
         return opening(&git, &root, work);
     }
@@ -297,6 +308,18 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         match &mut action {
             Action::New { plan, .. } | Action::Edit { plan, .. } => plan.on = whole.on,
             _ => unreachable!(),
+        }
+    }
+    let mut resume = None;
+    if let Action::Continue { id, settings, .. } = &action
+        && settings.requested()
+    {
+        let mut cards = Cards::load(&root)?;
+        facts::load(&root, &mut cards)?;
+        let worker = cards.worker(&cards.items[cards.find(id)?]);
+        if worker.here() {
+            vetted = settings.prepare(worker)?;
+            resume = Some(worker.dispatch_revision());
         }
     }
     if let Action::Move { id, on } = &mut action {
@@ -386,6 +409,23 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         } else {
             false
         };
+        if let Action::Continue { id, settings, .. } = &action
+            && settings.requested()
+        {
+            let Some(revision) = resume else {
+                return err("changed", "执行机已变化，请重新核对续做配置");
+            };
+            let index = cards.find(id)?;
+            if !std::ptr::eq(cards.worker(&cards.items[index]), &cards.items[index]) {
+                return err("changed", "任务卡执行机已经更换");
+            }
+            let card = &mut cards.items[index];
+            card.expect_dispatch(&revision)?;
+            if card.moving.is_some() {
+                return err("changed", "任务卡正在交接，请等执行机确认");
+            }
+            settings.apply(&mut card.plan);
+        }
         let index = match write(&git, &root, &mut cards, action, agent, work) {
             Ok(index) => index,
             Err(error)
@@ -464,6 +504,15 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
                 let card = &cards.items[cards.find(&id)?];
                 answer["card"] = history.detail(card);
                 cards.observe(card, &mut answer["card"]);
+                if card.plan.to.is_some() {
+                    let row = &mut answer["card"];
+                    row["execution_machine"] = if row["worker_machine"].is_null() {
+                        aigit_plugin_kit::center::request(work, &json!({"op":"main"}))?["machine"]
+                            .clone()
+                    } else {
+                        row["worker_machine"].clone()
+                    };
+                }
                 if let Some(hint) = wait::hint(&git, card, &mut None) {
                     answer["card"]["wait_hint"] = json!(hint);
                 }
@@ -643,6 +692,7 @@ fn write(
                         }
                         cards.items[index].state = State::Waiting;
                         cards.items[index].execution = None;
+                        cards.items[index].launch = None;
                         cards.items[index].result = None;
                     }
                     merged.update(plan);
@@ -676,7 +726,11 @@ fn write(
                         card.report_pending &= agent != card.by;
                     }
                 }
-                Action::Continue { say, .. } => cards.items[index].resume(say),
+                Action::Continue { say, settings, .. } => {
+                    let card = &mut cards.items[index];
+                    card.resume_only = settings.requested();
+                    card.resume(say);
+                }
                 Action::Retry {
                     wait_reason,
                     check_at,

@@ -100,6 +100,7 @@ pub fn retry(
     }
     if card.active() {
         card.state = State::Waiting;
+        card.launch = None;
         card.result = None;
         card.lessons.clear();
         card.wait = spec.map(|(reason, check_at)| Wait {

@@ -12,6 +12,7 @@ aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effo
 ```
 
 - `--to`、`--model`、`--effort` 三项都要写，缺了报 `usage`。`--to` 是[宿主 ID](agent/launch.md)，可以写什么用 `aigit agent models <宿主>` 查。发卡时会核对，宿主、模型或强度不对就不发（`host`、`model`、`effort`）。宿主没列全或答不上时照发，回答里带 `note` 说明。跨机时按指定机器上报的模型和强度核对。确认对方未启用派工会报 `no_dispatcher`，尚未上报时给出 `note`。
+- 新派卡可用 `--speed standard` 或 `--speed fast` 指定速度。不填时沿用宿主默认设置。
 - `--on <机器>` 指定在哪台机器上做，写机器名或机器号的前几位，不写就是本机。那台机器也要启用派工。用 `--on auto` 可以从确认有该模型和强度的机器中选工作量较小的一台，工作量相同时优先本机。
 - `--goal` 可以写多行，第一行当标题，列表和提醒里只显示它。
 - `--bound <边界>` 写不能越过的，可以写多条，比如“不推送”。发出后立刻开工，所以要在发卡时写好，事后补的 agent 看不到。
@@ -63,7 +64,7 @@ aigit card move <卡号> --on <目标机器>
 aigit card stop <卡号>
 aigit card stop <卡号> --blocked "做不下去的原因"
 aigit card edit <卡号> --after <前置卡号>
-aigit card continue <卡号> [--say "补充的话"]
+aigit card continue <卡号> [--model <模型>] [--effort <强度>] [--speed standard|fast] [--say "补充的话"]
 ```
 
 - **叫停。** 卡变为 `paused/stopped`。正在做的 agent 和它起的程序当场结束，先给 3 秒自己退出。卡停着，不会被自动续上。改动、会话和工作目录都留着。还没开工的停了就不开工。
@@ -76,6 +77,12 @@ aigit card continue <卡号> [--say "补充的话"]
 - 不是发卡人自己停的、放弃的，会告诉发卡的会话。
 - 网页上每张派出去的卡旁边有“停止”或“继续”。
 - 跨机按换机代次和来源自己的快照顺序核对进展。最新执行机的快照暂缺时保留最后确认的去向，操作会报 `worker_unavailable`，等那台机器的事实回来再发。`confirmed` 表示当前执行机已确认。
+
+### 按卡号换配置
+
+暂停或等待额度的派工卡可以用 `aigit card continue <卡号> --model codex/gpt-6.2-sol --effort xhigh --speed standard` 在原会话续做。只填写要改的项。卡号、目录、未落地的文件和前置任务都保留。跨机由当前执行机核对配置和会话，两台机器都需要支持按卡号改配置。卡的 `operations` 显示答复。找不到原会话时会报告原因，卡保留原状态。
+
+`aigit card show <卡号>` 的 `execution_machine`、`agent` 显示执行机和会话，`model`、`effort`、`speed` 显示要求的配置。`launch` 显示宿主本轮报告的实际配置、确认状态和未确认原因。宿主未上报时显示 `no_report`。换轮重新核对。快速模式被宿主拒绝时卡会暂停，可按卡上的命令改用 `standard` 续做。
 
 ## 自动接着做
 
