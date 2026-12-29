@@ -52,8 +52,8 @@ aigit card install / uninstall / status [--all-machines]
 | `closed` 关闭 | 无需继续 | `done` 做完、`dropped` 放弃、`replaced` 同一会话开新卡替换了旧卡 |
 
 - 做不下去用 `aigit card stop --blocked "缺少接口约定"`。所有暂停的卡都能 `continue`。派出去的先回到 `waiting`，保留已有目录和会话。关闭的卡要接着改，用 `new --follows <卡号>`。
-- `--after` 只认 `closed` 且 `reason` 为 `done`。前置卡暂停时继续等。前置卡被放弃或替换时，后续卡暂停为 `blocked`，结果写明卡号和原因。可先 `edit --after` 换掉前置卡再继续。中途需要等别的卡也用 `edit --after`。`waiting_for` 由查询当场列出尚未完成的前置卡。
-- 自己做的卡写了结果后，程序核对工作目录和未落地的改动。还有改动时保持 `active`，下次查询、写卡或定时核对时再检查。派出去的由派工程序收场。
+- `--after` 只认 `closed` 且 `reason` 为 `done`，且前置卡的落地已在本机主干上仍然生效（没有改动的卡做完就能放行）。前置卡暂停或落地尚未到达本机主干时继续等；前置卡被放弃、被替换，或它的落地被撤回、被停放时，后续卡暂停为 `blocked`，结果写明卡号和原因。可先 `edit --after` 换掉前置卡再继续。中途需要等别的卡也用 `edit --after`。`waiting_for` 由查询当场列出尚未满足的前置卡。
+- 自己做的卡写了结果后，程序按这张卡名下的版本核对是否还有未落地的改动（同目录别人的改动不影响，目录已删但改动都已落地的也能正常结束）。还有改动时保持 `active`，下次查询、写卡或定时核对时再检查。派出去的由派工程序收场。
 - 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`、`by_dir`、`published`（发出时间）和 `log`。`start` 是首次开工时间。`order` 存指令时间 `at` 和补充的话 `say`。输出中的 `order.stopped` 由暂停状态计算。
 - 进程是否在跑见 `aigit dispatch status`。发到别的机器的卡用 `confirmed` 表示对方是否已接到最新指令。`landed` 列出落地记录，`live_landings` 列出仍然生效的提交。这三项独立显示。
 - **会话由观察得到。** 先看 `AIGIT_AGENT`。没有时问 [`aigit agent whoami`](agent/identity.md)，由宿主报出会话号，报不出就记 `null`。记 `null` 的卡按目录对，同一处还有会话对得上的卡时先归那张。
@@ -61,8 +61,8 @@ aigit card install / uninstall / status [--all-machines]
 
 ## 算出来的，不另存
 
-- **这张卡实际改了什么。** 同一会话、版本时间从开卡起，到写完结果后这个会话的下一次请求之前，改动都算它的。写结果常常早于这一轮的落地，所以不在写结果那一刻截止。由此得到实际文件、落地提交、还没落地的改动。会话未知时按目录和时间对。
-- **没写结果的卡。** 用请求记录里它最后一次停下时说的话顶上，标 `result_from: "reply"`。
+- **这张卡实际改了什么。** 同一会话、版本时间从开卡起，到写完结果后这个会话的下一次请求之前，改动都算它的。写结果常常早于这一轮的落地，所以不在写结果那一刻截止。没有会话标识的版本，同目录只有一张开着的卡（或写完结果后同一轮才落地的原卡）时归它，分不清时不归任何卡，不能算到已结束的旧卡。查询、收场和放行都用这一处结果。
+- **没写结果的卡。** 被替换等未写结果的卡在查询时用请求记录里最后一次停下时说的话展示，标 `result_from: "reply"`。派出去的卡正常退出却没写结果时记为 `paused/blocked`，把最后一句话写进原因，不算完成也不放行后续卡。
 - **没写卡时的自动兜底。** 登记了 `aigit-agent.onWrite.card = v1` 后，AI 写文件前（`BeforeTool`）或通过 shell 实际改完文件时（`AfterTool`），若当前会话还没有开着的卡，会自动生成并落盘一张 `auto: true` 的任务卡（目标取当前请求原话首行，没有原话时取修改路径，预计文件填本次路径），并在上下文里告知卡号和重合提醒；后续 `aigit card edit` 补充计划会转为正式手写卡。对于更早未走 hook 的遗留改动，查询时仍按请求临时兜底为自动卡。
 
 ## 写完卡当场告诉它
@@ -125,7 +125,7 @@ aigit card install / uninstall / status [--all-machines]
 怎么用、怎么启动 agent，见[派工](dispatch.md)。这里只讲卡这一边和给派工插件的接口。
 
 - `new --to` 不会换掉发卡人现在开着的卡。没开工前 `dir` 是空的，`edit` 可以改派给谁，开工后不能改。
-- 能开工的是：在本机排着、没指定别的机器、`--after` 的卡都是 `closed/done`。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。
+- 能开工的是：在本机排着、没指定别的机器、`--after` 的卡都是 `closed/done` 且其落地已在本机主干上仍然生效。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。
 - agent 运行 `done` 只写下结果，卡仍是 `active`。改动落到主干后由派工插件运行 `end`，这时才是 `closed/done`，等它的卡也才开工。
 - 本机没有登记派工插件时，`new --to` 报 `no_dispatcher`，不留下没人管的卡。
 - 会话在 agent 的第一次请求开头认上。请求开头没有 hook 的宿主（agy）按目录对。
@@ -140,7 +140,7 @@ aigit card install / uninstall / status [--all-machines]
 |---|---|
 | `aigit card start <卡号> --dir <目录> [--log <文件>]` | 认领，`waiting` 变成 `active`。只有一次能成，之后得到 `not_queued` |
 | `aigit card retry <卡号>` | 自动续跑前回到 `waiting`，再次开工用 `start` |
-| `aigit card end <卡号> [--error <原因> 或 --dropped <原因>] [--order-at <时间>]` | 收场为 `closed/done`。出错记 `paused/failed`，修复被放弃记 `closed/dropped`。指令时间已变就忽略旧回执 |
+| `aigit card end <卡号> [--error <原因> \| --blocked <原因> \| --dropped <原因>] [--order-at <时间>]` | 收场为 `closed/done`。出错记 `paused/failed`，未写结果退出记 `paused/blocked`，修复被放弃记 `closed/dropped`。指令时间已变就忽略旧回执 |
 
 **指定别的机器时**，发卡和执行两端沿用同一个卡号，各写自己这边的记录。列表只显示一张，详情会带上实际会话、目录、改动、落地提交和执行机器。接单确认看 `confirmed`，实际程序运行情况看 `running`，未上报时为 `null`。跨机器的往返靠定时同步。
 

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 ruihuas-MacBook-Air.local f8cc0fd3
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 ruihuas-MacBook-Air.local f8cc0fd3
 **影响：** 任务卡的文件清单和落地归属可能错误。本次 Git 主干内容已核对。
 
 **已知原因：** 本次版本 5c114cb9 的 who.agent 为空。Card::owns 对具名卡要求会话匹配，无会话卡按目录匹配。History::closes 按请求记录推算结束时间，旧卡仍可能参与匹配。
+
+**处理：** 版本与落地归属统一在一处计算。没有会话标识的版本，同目录只有一张开着的卡时归它，分不清时不归任何卡，不能算到已结束的旧卡；写完结果后同一轮才落地的仍归原卡。

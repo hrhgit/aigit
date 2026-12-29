@@ -654,3 +654,138 @@ fn a_third_machine_reads_logs_pauses_resumes_and_takes_over_a_card() {
         "active"
     );
 }
+
+#[test]
+fn cross_machine_prerequisite_waits_for_trunk_landing_and_blocks_on_revert() {
+    let seed = TestRepo::new("card", "seed-after-live", BIN);
+    seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    let remote = seed.root.join("remote.git");
+    let path = remote.to_str().unwrap();
+    seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
+    seed.git(&seed.repo, &["push", "-q", path, "main"]);
+    let a = machine(&seed, &remote, "alpha");
+    let b = machine(&seed, &remote, "beta");
+    let aid = a.aigit(&a.repo, &["status"])["machine"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bid = b.aigit(&b.repo, &["status"])["machine"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 甲的前置卡落地并完成。
+    let prev = new(&a, "新增接口");
+    let pid = prev["card"]["id"].as_str().unwrap().to_owned();
+    a.write(&a.repo, "api.txt", "v1");
+    let landed = a.aigit_raw(
+        &a.repo,
+        &["land", "-m", "add api"],
+        &[("AIGIT_AGENT", "codex/s")],
+        None,
+    );
+    assert_eq!(landed.code, 0, "{landed:?}");
+    let m1 = a.main_commit();
+    a.aigit_raw(
+        &a.repo,
+        &["card", "done", &pid, "--result", "api 已落地"],
+        &[("AIGIT_AGENT", "codex/s")],
+        None,
+    );
+
+    // 任务卡状态先同步到乙，但主干提交尚未到达乙。
+    let fact_blob = a.git(&a.repo, &["cat-file", "blob", REF]);
+    let oid = blob(&b, &fact_blob);
+    let received = call(
+        &b,
+        "multi-facts",
+        json!({"protocol":1,"op":"receive","machine":bid,"sources":{(&aid):oid}}),
+    );
+    assert_eq!(received.code, 0, "{received:?}");
+    let remote_prev = b.aigit(&b.repo, &["card", "show", &pid])["card"].clone();
+    assert_eq!(remote_prev["state"], "closed");
+    assert_eq!(remote_prev["reason"], "done");
+    assert_eq!(remote_prev["live_landings"], json!([m1]));
+
+    // 乙建两张等它的卡（一张派工卡、一张手写卡）：主干未到前都不能放行。
+    b.config("aigit-card.ready.noop", "v1");
+    let dispatched = b.aigit(
+        &b.repo,
+        &[
+            "card",
+            "new",
+            "--goal",
+            "使用接口",
+            "--to",
+            "demo",
+            "--model",
+            "m",
+            "--effort",
+            "high",
+            "--after",
+            &pid,
+        ],
+    );
+    let did = dispatched["card"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(dispatched["card"]["state"], "waiting", "{dispatched}");
+    assert_eq!(dispatched["card"]["waiting_for"], json!([pid]));
+    let early_start = b.aigit_raw(
+        &b.repo,
+        &["card", "start", &did, "--dir", b.repo.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(early_start.json["error"], "not_queued", "{early_start:?}");
+
+    let manual = b.aigit_raw(
+        &b.repo,
+        &["card", "new", "--goal", "手写后续", "--after", &pid],
+        &[("AIGIT_AGENT", "codex/b")],
+        None,
+    );
+    let mid = manual.json["card"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(manual.json["card"]["state"], "waiting", "{manual:?}");
+    assert_eq!(manual.json["card"]["waiting_for"], json!([pid]));
+
+    // 主干同步到乙后，两张后续卡都能放行且主干上确有 api.txt。
+    sync(&a);
+    sync(&b);
+    assert_eq!(b.on_main("api.txt"), "v1");
+    assert_eq!(
+        b.aigit(&b.repo, &["card", "show", &mid])["card"]["state"],
+        "active"
+    );
+    let ready = b.aigit(&b.repo, &["card", "show", &did])["card"].clone();
+    assert_eq!(ready["waiting_for"], json!([]), "{ready}");
+    let started = b.aigit(
+        &b.repo,
+        &["card", "start", &did, "--dir", b.repo.to_str().unwrap()],
+    );
+    assert_eq!(started["card"]["state"], "active", "{started}");
+
+    // 若前置卡的落地随后在甲被撤回并同步到乙，乙新发的后续卡应转为 paused/blocked 并说明原因。
+    a.aigit(&a.repo, &["revert", &m1]);
+    sync(&a);
+    sync(&b);
+    let blocked = b.aigit(
+        &b.repo,
+        &[
+            "card",
+            "new",
+            "--goal",
+            "撤回后后续",
+            "--to",
+            "demo",
+            "--model",
+            "m",
+            "--effort",
+            "high",
+            "--after",
+            &pid,
+        ],
+    );
+    assert_eq!(blocked["card"]["state"], "paused", "{blocked}");
+    assert_eq!(blocked["card"]["reason"], "blocked");
+    let why = blocked["card"]["result"].as_str().unwrap();
+    assert!(why.contains(&pid) && why.contains("撤回"), "{blocked}");
+}

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 ruihuas-MacBook-Air.local 495b9579
 seen: 2026-12-29 claude-code-dev f9ca87a2
@@ -16,3 +16,5 @@ seen: 2026-12-29 claude-code-dev f9ca87a2
 **已知原因：** 目前 live_landings 只供查询，派工依据任务卡状态和原因判断。
 
 **跨机的另一种情形（2026-12-29，f9ca87a2 复现）：** 甲给主干推送设了检查，检查一直是 pending。甲的前置卡落地并完成后，任务卡先同步到乙，主干还没有。乙看到前置卡为 closed/done，后续卡 `card start` 成功，开工目录里没有前置卡新增的 api.txt。原因相同：只看卡上的完成记录，没有核对前置卡的落地是否已在本机主干且仍然生效。
+
+**处理：** 放行前核对前置卡名下的落地是否已在本机主干上且未被撤回或停放。未到达本机主干时继续等待，被撤回或停放时暂停为 blocked 并写明原因，无改动的卡做完即放行。

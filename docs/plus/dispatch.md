@@ -15,7 +15,7 @@ aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effo
 - `--on <机器>` 指定在哪台机器上做，写机器名或机器号的前几位，不写就是本机。那台机器也要启用派工。用 `--on auto` 可以从确认有该模型和强度的机器中选工作量较小的一台，工作量相同时优先本机。
 - `--goal` 可以写多行，第一行当标题，列表和提醒里只显示它。
 - `--bound <边界>` 写不能越过的，可以写多条，比如“不推送”。发出后立刻开工，所以要在发卡时写好，事后补的 agent 看不到。
-- `--after <卡号>` 只在前置卡为 `closed/done` 时开工。前置卡暂停时继续等，放弃或被替换时后续卡转为 `paused/blocked`，`result` 里写明哪张卡出了什么事。
+- `--after <卡号>` 只在前置卡为 `closed/done` 且它的落地已在本机主干上仍然生效时开工（没有改动的卡做完就能放行）。前置卡暂停或落地尚未到达本机主干时继续等；前置卡被放弃、被替换，或它的落地被撤回、被停放时，后续卡转为 `paused/blocked`，`result` 里写明哪张卡出了什么事。
 - 网页在“仓库状况”的“派出去的任务卡”里发。
 - `aigit dispatch status` 看在跑的和中断的。它从 `aigit card status` 的本机派工列表取卡，再核对进程是否还在。加 `--all-machines` 可以查看各机已同步的派工情况，`cards` 每张卡一行。
 
@@ -31,8 +31,8 @@ aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effo
 2. 每次写卡或收到别的机器的卡以后，`aigit-card` 把能开工的卡告诉登记了 `aigit-card.ready.<名字>` 的插件，见[任务卡](card.md#派出去的卡)。
 3. `aigit-dispatch` 为每张卡起一个后台进程，随即返回。没有常驻服务。
 4. 后台进程找一个空着的工作目录，认领这张卡（`active`），再运行 `aigit agent start <宿主> --unattended`。
-5. agent 照常记版本和落地，做完运行 `aigit card done <卡号> --result "一句结果"` 写下结果，卡号写在开工的提示里。没写结果就退出的，用它最后一句话顶上。
-6. agent 退出后，后台进程看它的工作目录。仍在 `active` 且改动都落到主干了，卡才变成 `closed/done`。修复交接还要等复验，放弃交接时记为 `closed/dropped`。
+5. agent 照常记版本和落地，做完运行 `aigit card done <卡号> --result "一句结果"` 写下结果，卡号写在开工的提示里。
+6. agent 正常退出后，后台进程看它的工作目录和结果。仍在 `active`、改动都落到主干且已写结果，卡才变成 `closed/done`；正常退出却没写结果时记为 `paused/blocked`，不放行后续卡，把最后一句话写进原因。修复交接以复验为准，放弃交接时记为 `closed/dropped`。
 
 同一张卡可能被告诉几次。每张卡有一把锁，认领也只有一次能成，所以只会有一个 agent 在做。
 

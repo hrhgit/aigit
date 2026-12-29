@@ -758,3 +758,6 @@ fn a_manual_result_waits_for_the_recorded_change_to_land() {
     assert_eq!(lab.show(&a["card"]["id"])["reason"], "done");
     assert_eq!(lab.show(&b["card"]["id"])["state"], "active");
 }
+
+#[path = "cards/landings.rs"]
+mod landings;

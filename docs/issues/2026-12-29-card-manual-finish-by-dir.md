@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-29 claude-code-dev f9ca87a2
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 claude-code-dev f9ca87a2
 **影响：** 等它的卡不会开工。第一种不会自己恢复，可用 card drop 结束，但那样记成放弃。
 
 **已知原因：** Cards::finish_manual 按整个目录核对有没有未落地的改动和未提交的文件，没有按这张卡名下的版本核对。
+
+**处理：** Cards::finish_manual 改为复用统一的版本与落地归属，只核对本卡名下的未落地改动。同目录别人的改动不影响，目录已删但改动都已落地的也能正常结束。

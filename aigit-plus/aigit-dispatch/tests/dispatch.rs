@@ -32,8 +32,10 @@ native)
   echo "agent=[$AIGIT_AGENT]"
   case "$2" in
   writes) echo done > made.txt; aigit land -m made; aigit card done "$4" --result 写好了 ;;
-  finds) only-here ;;
-  waits) while [ ! -e "$0.go" ]; do sleep 0.05; done ;;
+  finds) only-here && aigit card done "$4" --result 找到了 ;;
+  waits) while [ ! -e "$0.go" ]; do sleep 0.05; done; aigit card done "$4" --result 等完了 ;;
+  slow) begin "$3"; : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; aigit card done "$4" --result 做完了 ;;
+  quiet) aigit card done "$4" --result 完成 ;;
   clashes) begin "$3"
     if [ -z "$3" ]; then
       echo mine > a.txt; aigit publish; aigit card done "$4" --result 第一轮
@@ -41,7 +43,7 @@ native)
     else
       aigit merge; echo both > a.txt; aigit land -m both; aigit card done "$4" --result 解好了
     fi ;;
-  flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; } ;;
+  flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; }; aigit card done "$4" --result 续跑完成 ;;
   mail|"") begin "$3"; aigit card done "$4" --result 收到 ;;
   late) begin "$3"
     aigit card done "$4" --result 收到
@@ -54,7 +56,8 @@ native)
       aigit-agent host hook demo "$0" ;;
   stubborn) begin "$3"; echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
   killed) begin "$3"
-    if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; fi ;;
+    if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done
+    else aigit card done "$4" --result 续上了; fi ;;
   runsout) begin "$3"
     [ -e "$0.go" ] || { echo 没有额度了; exit 1; }
     aigit card done "$4" --result 有额度了 ;;
@@ -64,6 +67,15 @@ native)
   depends) begin "$3"
     if [ -z "$3" ]; then aigit card edit "$4" --after "$(cat "$0.after")"
     else aigit card done "$4" --result 接着完成; fi ;;
+  silent) begin "$3"
+    if [ -z "$3" ]; then echo 缺权限，没法做
+    else aigit card done "$4" --result 有权限了; fi ;;
+  silent_reply)
+    printf '{"version":1,"event":{"host":"demo","moment":"session_start","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
+      aigit-agent host hook demo "$0"
+    begin "$3"
+    printf '{"version":1,"event":{"host":"demo","moment":"turn_end","session":"%s","turn_end":{"reply":"最后一句：缺权限没法继续"}},"replies":{}}\n' "${3:-s$$}" |
+      aigit-agent host hook demo "$0" ;;
   breaks) echo 没有额度了; exit 3 ;;
   esac ;;
 esac
@@ -588,7 +600,7 @@ fn the_sender_can_look_in_and_is_told_the_result() {
     lab.wait(&id, "failed");
     let id = lab.send("breaks", &[]);
     lab.wait(&id, "failed");
-    let watched = lab.send("killed", &[]);
+    let watched = lab.send("slow", &[]);
     wait_for("agent 在干活", || {
         Path::new(&format!("{}.up", lab.host.display())).exists()
     });
@@ -775,4 +787,41 @@ fn waiting_mid_task_keeps_the_original_session_and_directory() {
     assert_eq!(done["dir"], waiting["dir"]);
     assert_eq!(done["result"], "接着完成");
     assert!(lab.requests()[1]["session"].is_string());
+}
+
+#[test]
+fn exit_without_result_blocks_card_with_last_message_and_holds_dependents() {
+    let lab = Lab::new("no-result");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("silent", &[]);
+    let after = lab.send("mail", &["--after", &id]);
+    let paused = lab.wait(&id, "blocked");
+    assert!(
+        paused["result"]
+            .as_str()
+            .is_some_and(|r| r.contains("缺权限，没法做")),
+        "{paused}"
+    );
+    lab.card(&["_tick"]);
+    assert_eq!(lab.show(&after)["state"], "waiting");
+    assert_eq!(lab.requests().len(), 1);
+
+    // 继续并写结果后才放行后续卡。
+    let resumed = lab.card(&["continue", &id]);
+    assert_eq!(resumed.code, 0, "{resumed:?}");
+    let done = lab.wait(&id, "done");
+    assert_eq!(done["result"], "有权限了");
+    lab.wait(&after, "done");
+
+    // 宿主记录了 turn reply 时优先把最后一句话写进阻塞原因。
+    let id2 = lab.send("silent_reply", &[]);
+    let after2 = lab.send("mail", &["--after", &id2]);
+    let paused2 = lab.wait(&id2, "blocked");
+    assert!(
+        paused2["result"]
+            .as_str()
+            .is_some_and(|r| r.contains("最后一句：缺权限没法继续")),
+        "{paused2}"
+    );
+    assert_eq!(lab.show(&after2)["state"], "waiting");
 }
