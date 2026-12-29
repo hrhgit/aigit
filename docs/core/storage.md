@@ -73,7 +73,7 @@ Aigit-Label: task=login
 | `mainhook.json`（及 `.tmp`） | 命令行 | 主检出提交重放和自动跟随的写入记录。分支目录在自己的 git 目录用同格式的 `aigit-apply.json` |
 | `tmp/` | 命令行 | 外调程序标准输入/输出/错误暂存（`hook-*`/`event-<编码>-<pid>`/`status-*`/`follow-*` 各带 `.in`/`.out`/`.err`，事件临时文件按订阅者隔离） |
 | `hooks/pre-land`、`hooks/on-event`、`hooks/status` | 仓库 | 三个数据目录 hook 程序（不在工作目录里，改动碰不到） |
-| `<插件名>/`（含 `<插件名>/status.json`） | 各插件 | 各插件状态目录与 `aigit status` 原子状态文件 |
+| `<插件名>/`（含 `<插件名>/status-snapshot.json`） | 各插件 | 各插件状态目录与[状态快照](../plugins/status.md#状态快照) |
 
 ## 内核 Native store（`.git/aigit/state.db`）
 
