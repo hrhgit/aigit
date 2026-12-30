@@ -5,6 +5,7 @@ use super::Snapshot;
 use super::ignore::pack_nul_paths;
 use super::walk::check_wt_on_err;
 use crate::workdir::WorkDir;
+use crate::workdir::private_index;
 use crate::workdir::state::STATE;
 use aigit_core::error::Result;
 use aigit_core::platform::failpoint;
@@ -22,7 +23,7 @@ fn copy_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<()> {
     copied.set_modified(modified)
 }
 
-/// Scoped temporary private index (`aigit-index.tmp.<pid>`).
+/// Scoped temporary private index (`aigit-index.tmp.*`).
 /// Atomically renames onto `aigit-index` only after the snapshot succeeds and
 /// the worktree is verified live; cleans itself up on drop otherwise so no
 /// half-written or mid-unmount index is ever left behind.
@@ -36,9 +37,7 @@ pub(in crate::workdir) struct TempIndex {
 impl TempIndex {
     fn prepare(gitdir: &Path, readonly: bool) -> Result<Self> {
         let final_path = gitdir.join(INDEX);
-        let tmp_path = gitdir.join(format!("{INDEX}.tmp.{}", std::process::id()));
-        let _ = fs::remove_file(&tmp_path);
-        let _ = fs::remove_file(format!("{}.lock", tmp_path.display()));
+        let tmp_path = private_index::path(gitdir, "tmp")?;
         if !readonly {
             let _ = fs::remove_file(gitdir.join(format!("{INDEX}.lock")));
         }
@@ -99,8 +98,7 @@ impl TempIndex {
 impl Drop for TempIndex {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = fs::remove_file(&self.tmp_path);
-            let _ = fs::remove_file(format!("{}.lock", self.tmp_path.display()));
+            private_index::remove(&self.tmp_path);
         }
     }
 }

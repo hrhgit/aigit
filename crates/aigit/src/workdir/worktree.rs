@@ -439,7 +439,7 @@ fn parse_dot_git_pointer(root: &Path, text: &str) -> Option<PathBuf> {
     Some(clean_path(&join_relative(root, Path::new(raw))))
 }
 
-fn read_head_symref(gitdir: &Path) -> Option<String> {
+pub(super) fn read_head_symref(gitdir: &Path) -> Option<String> {
     let text = fs::read_to_string(gitdir.join("HEAD")).ok()?;
     text.trim()
         .strip_prefix("ref:")

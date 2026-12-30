@@ -81,6 +81,9 @@ fn center_status(center: &Center) -> Result<Value> {
         "machine": info.machine, "merge_rules": info.merge_rules, "base": null,
         "head": null, "behind": null, "mirror": mirror, "queue": queue["entries"],
         "status": null, "record": null, "record_dirs": [], "unpublished": null,
+        "git_locks": super::git_locks::observed(
+            &center.git.common, &center.git.common, Some(&mirror::branch::branch_ref(center))
+        ),
         "unfinished_write": false, "unfinished_write_detail": null,
         "reverted": [], "reverted_total": 0, "reverted_superseded": 0,
         "reverted_skipped": 0, "missed_landing": null, "events": [],

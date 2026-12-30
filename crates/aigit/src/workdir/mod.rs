@@ -12,12 +12,14 @@ mod dirs;
 mod done;
 mod follow;
 pub(crate) mod follow_steps;
+pub(crate) mod git_locks;
 pub mod hold;
 mod land;
 mod markers;
 mod origin;
 mod paths;
 mod peer_conflicts;
+mod private_index;
 mod publish;
 mod real_index;
 mod record_check;
@@ -296,6 +298,7 @@ impl WorkDir {
         };
         wd.load(center, quiet, !do_recover)?;
         if do_recover {
+            private_index::collect(&wd.gitdir);
             wd.recover_index_lock()?;
             wd.recover(center)?;
         }
@@ -308,7 +311,7 @@ impl WorkDir {
     fn recover(&mut self, center: &Center) -> Result<()> {
         if let Err(e) = self.recover_files(center) {
             if e.code == "unfinished_write" {
-                return Err(e);
+                return Err(self.explain_git_locks(e));
             }
             complain!(
                 "aigit: 恢复工作目录 {} 时受阻，下次重试：{}",

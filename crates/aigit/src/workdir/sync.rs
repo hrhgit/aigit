@@ -23,6 +23,15 @@ pub fn sync(
     markers: bool,
     describe: &Describe,
 ) -> Result<Value> {
+    sync_inner(center, wd, markers, describe).map_err(|e| wd.explain_git_locks(e))
+}
+
+fn sync_inner(
+    center: &Center,
+    wd: &mut WorkDir,
+    markers: bool,
+    describe: &Describe,
+) -> Result<Value> {
     wd.check_idle()?;
     if wd.branch()?.as_deref() == Some(branch_ref(center).as_str()) {
         ensure_intake_synced(center, wd)?;

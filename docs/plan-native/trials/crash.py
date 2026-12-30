@@ -52,14 +52,28 @@ edit(A, "init"); run(A, "git", "add", "-A"); run(A, "git", "commit", "-qm", "ini
 if MODE == "aigit":
     print("试验程序", shutil.which("aigit"), "种子", SEED, flush=True)
     run(A, "aigit", "init"); run(A, "aigit", "connect", B); idle()
+    gitdirs = {d: run(d, "git", "rev-parse", "--absolute-git-dir") for d in (A, B)}
+    branches = {d: run(d, "git", "symbolic-ref", "HEAD") for d in (A, B)}
+    lock_paths = {f"{gitdirs[A]}/packed-refs.lock"}
+    for d in (A, B):
+        lock_paths.update((f"{gitdirs[d]}/HEAD.lock", f"{gitdirs[d]}/index.lock",
+                           f"{gitdirs[A]}/{branches[d]}.lock"))
+    ref_lock_paths = {p for p in lock_paths if not p.endswith("/index.lock")}
+    def private_scratch():
+        paths = []
+        for gd in gitdirs.values():
+            with os.scandir(gd) as entries:
+                paths.extend(e.path for e in entries if e.name.startswith(("aigit-index.tmp.", "aigit-index.edit."))
+                             and e.is_file(follow_symlinks=False))
+        return paths
     def cmd(): return ["aigit", "land", "-m", "x"]
     def places():
         t = run(A, "git", "rev-parse", "refs/aigit/main")
         def q(d, *args):
             res = sp.run(["git", *args], cwd=d, env=env, capture_output=True, text=True)
             return res.stdout.strip() if res.returncode == 0 else None
-        return {"main 分支": q(A, "rev-parse", "main") == t, "主检出的文件或索引": q(A, "status", "--porcelain") == "" and q(A, "rev-parse", "HEAD") == t,
-                "干活目录的分支或索引": q(B, "status", "--porcelain") == "" and q(B, "rev-parse", "HEAD^{tree}") == q(B, "rev-parse", t + "^{tree}")}
+        return {"main 分支": q(A, "rev-parse", "main") == t, "主检出的文件或索引": q(A, "--no-optional-locks", "status", "--porcelain") == "" and q(A, "rev-parse", "HEAD") == t,
+                "干活目录的分支或索引": q(B, "--no-optional-locks", "status", "--porcelain") == "" and q(B, "rev-parse", "HEAD^{tree}") == q(B, "rev-parse", t + "^{tree}")}
     def repair():
         for d in (B, A): run(d, "aigit", "sync", ok=False)
         run(B, "aigit", "land", "-m", "x", ok=False); idle(); run(A, "aigit", "sync", ok=False); idle()
@@ -117,10 +131,19 @@ ds = []
 for i in range(4):
     edit(B, f"warm{i}"); t = time.time(); p = start(); wait(p); idle(); ds.append(time.time() - t)
 T = sorted(ds)[1]; seen = collections.Counter(); bad = 0; behind = collections.Counter(); done = killed = 0; miss = collections.Counter(); extra = collections.Counter(); stale = collections.Counter()
+locks_seen = collections.Counter(); ref_lock_rounds = 0; moved_lock_rounds = 0; private_rounds = 0
 for i in range(N):
     edit(B, f"{MODE}{i}"); p = start(); time.sleep(rnd.uniform(0, T)); kill_all(p.pid if MODE == "aigit" else p)
     if wait(p) == -signal.SIGKILL: killed += 1
     idle()
+    if MODE == "aigit":
+        locks = {p for p in lock_paths if os.path.isfile(p)}
+        private_rounds += bool(private_scratch())
+        if locks & ref_lock_paths: ref_lock_rounds += 1
+        if locks:
+            found = {os.path.relpath(p, root): os.stat(p).st_size for p in sorted(locks)}
+            locks_seen.update(found.keys())
+            print(f"第 {i+1} 次留下 Git 锁", found, flush=True)
     off = [k for k, v in places().items() if not v]; landed = trunk()[1].startswith(f"{MODE}{i} "); done += 1
     seen[("已进主干" if landed else "没进主干", "、".join(off) or "都一致")] += 1; behind[len(off)] += 1
     repair(); pl = places()
@@ -133,6 +156,22 @@ for i in range(N):
         why = "aigit 说判断不了，要手工 --recover" if r and "--recover" in r.stderr else "其他：" + str([k for k, v in pl.items() if not v])
         same = MODE == "aigit" and tree(A) == tree(B) and run(B, "git", "write-tree") == run(B, "git", "rev-parse", "refs/aigit/main^{tree}")
         miss[why + ("；其实文件和暂存区都已是新版本" if same else "")] += 1; bad += 1
+        if MODE == "aigit" and any(os.path.isfile(p) for p in locks & ref_lock_paths):
+            idle()
+            saved = f"{root}/captured-locks/{i+1}"
+            for p in locks:
+                if os.path.isfile(p):
+                    dst = os.path.join(saved, os.path.relpath(p, root))
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    os.rename(p, dst)
+            moved_lock_rounds += 1
+            repair()
+            pl = places()
+            if all(pl.values()) and trunk()[1].startswith(f"{MODE}{i} ") and tree(A) == tree(B) == expected:
+                print("挪走锁后核对通过，原锁保存在", saved, flush=True)
+                continue
+            print("挪走锁仍未恢复，保留现场", root, flush=True)
+            break
         if r and "--recover" in r.stderr:
             import re
             t = sp.run(["aigit", "sync", "--recover"], cwd=B, env=env, capture_output=True, text=True); m = re.search(r"--recover ([0-9a-f]{8,})", t.stdout + t.stderr)
@@ -152,6 +191,9 @@ for i in range(N):
             if not ok: break
 
 print(f"{MODE}：落地一次约 {T*1000:.0f} 毫秒，随机杀 {done} 次（前台被杀 {killed} 次），照常再跑一次后仍没恢复 {bad}", dict(miss), "又跑几遍", dict(extra), dict(stale))
+if MODE == "aigit":
+    print(f"留下引用锁 {ref_lock_rounds} 轮，手动挪走 {moved_lock_rounds} 轮，各路径计数", dict(locks_seen))
+    print(f"观察到私有临时索引 {private_rounds} 轮，最后剩 {len(private_scratch())} 个文件")
 for k, v in seen.most_common(): print("  ", v, *k)
 if not bad: shutil.rmtree(root, ignore_errors=True)
 else: sys.exit(1)

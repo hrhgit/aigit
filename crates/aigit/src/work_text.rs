@@ -271,6 +271,9 @@ fn bare_center_text(r: &Value) -> String {
     let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
     lines.extend(record_dirs_line(r));
     lines.extend(inline_mirror);
+    if let Some(locks) = r["git_locks"].as_array() {
+        lines.extend(workdir::git_locks::lines(locks));
+    }
     lines.extend(main_note_lines(&r["main_note"], true));
     lines.extend(notified_dirs(r));
     let entries: Vec<String> = items(&r["queue"]).map(entry_line).collect();
@@ -375,6 +378,10 @@ fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<Str
     let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     let detail = &r["unfinished_write_detail"];
+    let locks = r["git_locks"].as_array().filter(|locks| !locks.is_empty());
+    if let Some(locks) = locks {
+        lines.extend(workdir::git_locks::lines(locks));
+    }
     if r["unfinished_write"] == true && detail["verdict"] == "unsettled" {
         lines.push(format!(
             "有一步写盘没做完，判断不了做完没有（{}）。{}",
@@ -383,6 +390,10 @@ fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<Str
         ));
         return lines;
     } else if r["unfinished_write"] == true {
+        if locks.is_some() {
+            lines.push("有一步写盘没做完。".into());
+            return lines;
+        }
         lines.push("有一步写盘没做完，运行 aigit sync 接着做。".to_string());
     }
     if !unresolved.is_empty() {

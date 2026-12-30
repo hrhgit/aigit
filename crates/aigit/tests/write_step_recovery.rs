@@ -466,6 +466,12 @@ fn w22_w23_w25_readonly_status_abandon_ahead_and_index_lock_busy() {
     let fail = lab3.run(&w3, &["abandon"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(fail.code, 1, "{}", fail.out);
     assert_eq!(fail.json["error"], "busy", "{}", fail.out);
+    let lock = &fail.json["data"]["git_locks"][0];
+    assert_eq!(lock["kind"], "index", "{}", fail.out);
+    assert_eq!(
+        lock["path"],
+        gd3.join("index.lock").to_string_lossy().as_ref()
+    );
     let shown = lab3.ok(&repo3, &["show", &cid3]);
     assert_eq!(shown["change"]["state"], "open", "{shown}");
     fs::remove_file(gd3.join("index.lock")).unwrap();

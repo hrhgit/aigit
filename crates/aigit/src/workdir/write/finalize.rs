@@ -1,6 +1,7 @@
 //! Finalizing `merging` records and moving a worktree's HEAD and index onto
 //! main (delegating `aigit.main` moves to `mirror::branch::advance`).
 use super::super::WorkDir;
+use super::super::git_locks;
 use super::super::state::Merging;
 use super::apply::IndexMove;
 use super::recover_files::{MAIN_JOURNAL, WriteStep, raced_past};
@@ -158,10 +159,7 @@ impl WorkDir {
                 "busy",
                 "这个目录的 HEAD 在中途被别的 git 操作改了，稍后再试",
             ),
-            AdvanceOutcome::Busy { .. } => err(
-                "busy",
-                "这个目录里有别的 git 操作正在更新引用或索引，稍后再试",
-            ),
+            AdvanceOutcome::Busy { detail } => Err(self.explain_git_locks(git_locks::busy(detail))),
             AdvanceOutcome::Blocked { why, .. } => err("blocked", why),
         }
     }
@@ -425,12 +423,9 @@ impl WorkDir {
                     FinalizeOutcome::Moved
                 })
             }
-            AdvanceOutcome::Busy { .. } => {
+            AdvanceOutcome::Busy { detail } => {
                 if who == Who::User {
-                    err(
-                        "busy",
-                        "这个目录里有别的 git 操作正在更新引用或索引，稍后再试",
-                    )
+                    Err(self.explain_git_locks(git_locks::busy(detail)))
                 } else {
                     Ok(FinalizeOutcome::Busy)
                 }

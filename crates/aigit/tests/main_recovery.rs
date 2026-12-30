@@ -22,6 +22,7 @@ mod mirror_races;
 mod nested_locks;
 mod power;
 mod prop_main_and_merge;
+mod recover_git_locks;
 mod recover_ref_moved;
 mod recover_rollback;
 mod recover_unsettled;

@@ -85,6 +85,86 @@ pub fn process_alive(pid: u32) -> bool {
     pid != 0 && imp::process_alive(pid)
 }
 
+/// Group inherited by synchronously launched programs, when the OS supports
+/// proving that the whole group has exited. A zero ID provides no proof.
+pub fn current_process_group() -> u32 {
+    #[cfg(unix)]
+    {
+        imp::current_process_group()
+    }
+    #[cfg(windows)]
+    {
+        0
+    }
+}
+
+/// Process-group numbers are comparable only within the same running OS and
+/// PID namespace, even when repository files are visible elsewhere.
+pub fn process_group_scope() -> Option<&'static str> {
+    static SCOPE: OnceLock<Option<String>> = OnceLock::new();
+    SCOPE.get_or_init(process_group_scope_local).as_deref()
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_scope_local() -> Option<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let ns = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    let ns = ns.to_str()?.strip_prefix("pid:[")?.strip_suffix(']')?;
+    let ns: u64 = ns.parse().ok()?;
+    Some(format!("l{}-{ns}", boot.trim()))
+}
+
+#[cfg(target_os = "macos")]
+fn process_group_scope_local() -> Option<String> {
+    let mut buf = [0u8; 37];
+    let mut len = buf.len();
+    // SAFETY: the key is NUL-terminated, oldp points to len writable bytes,
+    // and a null newp requests a read without changing the setting.
+    let rc = unsafe {
+        sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc != 0 || len != buf.len() || buf[36] != 0 {
+        return None;
+    }
+    let boot = std::str::from_utf8(&buf[..36]).ok()?;
+    Some(format!("m{boot}"))
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sysctlbyname(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *const std::ffi::c_void,
+        newlen: usize,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_group_scope_local() -> Option<String> {
+    None
+}
+
+/// True only when the OS reports that no process belongs to this group.
+pub fn process_group_gone(group: u32) -> bool {
+    #[cfg(unix)]
+    {
+        imp::process_group_gone(group)
+    }
+    #[cfg(windows)]
+    {
+        let _ = group;
+        false
+    }
+}
+
 pub(crate) fn raw_hostname() -> Option<String> {
     imp::hostname()
 }
@@ -246,6 +326,19 @@ mod imp {
     pub(super) fn group_target(pid: u32) -> Option<std::ffi::c_int> {
         std::ffi::c_int::try_from(pid).ok().filter(|&pgid| pgid > 1)
     }
+    pub fn current_process_group() -> u32 {
+        // SAFETY: getpgrp has no arguments and only reads the current process state.
+        u32::try_from(unsafe { getpgrp() }).unwrap_or(0)
+    }
+    pub fn process_group_gone(group: u32) -> bool {
+        let Some(group) = group_target(group) else {
+            return false;
+        };
+        const ESRCH: i32 = 3;
+        // SAFETY: group > 1; signal zero delivers no signal to any process.
+        let rc = unsafe { kill(-group, 0) };
+        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+    }
     pub fn kill_group(pid: u32) {
         const SIGKILL: std::ffi::c_int = 9;
         if let Some(pgid) = group_target(pid) {
@@ -310,6 +403,7 @@ mod imp {
     unsafe extern "C" {
         fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        fn getpgrp() -> std::ffi::c_int;
     }
     pub fn hostname() -> Option<String> {
         let mut buf = [0u8; 256];

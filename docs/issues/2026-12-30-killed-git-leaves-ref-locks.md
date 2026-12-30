@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev 20e01e2b
 **影响：** 这个目录停住，直到有人删锁。确认没有 git 在跑后，把两个锁都挪走，再跑一次 aigit sync 就恢复，实测内容没丢。
 
 **已知原因：** Git 更新分支时同时持有 HEAD.lock 和分支的锁，被 SIGKILL 就留下，Git 自己也不会清。报错在 crates/aigit/src/workdir/write/finalize.rs，没说是哪个锁、放了多久。至少应写出锁的路径和存在时间。能不能自动清掉，要看怎样确认没有 Git 还在用它。
+
+**已补诊断：** `aigit status` 和受阻的 `aigit sync` 会列出各锁的路径、距上次写入的时间和处理步骤。对 Git 的共享锁还没有可靠的归属证据，仍需在确认仓库里的 Git 都退出后由人挪走。实测与平台核对见[中断试验](../plan-native/native-trials.md)。

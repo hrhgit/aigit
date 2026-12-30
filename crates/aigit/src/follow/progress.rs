@@ -55,26 +55,10 @@ impl BusyLock {
         {
             return BusyLock::Flock(branch_lock);
         }
-        let idx = gitdir.join("index.lock");
-        if idx.exists() {
-            return BusyLock::DotLock(idx);
-        }
-        if let Some(b) = branch {
-            let rlock = center.git.common.join(format!("{b}.lock"));
-            if rlock.exists() {
-                return BusyLock::DotLock(rlock);
-            }
-        } else {
-            let hlock = gitdir.join("HEAD.lock");
-            if hlock.exists() {
-                return BusyLock::DotLock(hlock);
-            }
-        }
-        let packed = center.git.common.join("packed-refs.lock");
-        if packed.exists() {
-            return BusyLock::DotLock(packed);
-        }
-        BusyLock::AlreadyFreed
+        crate::workdir::git_locks::paths(&center.git.common, gitdir, branch)
+            .into_iter()
+            .find(|(_, path)| path.exists())
+            .map_or(BusyLock::AlreadyFreed, |(_, path)| BusyLock::DotLock(path))
     }
 }
 

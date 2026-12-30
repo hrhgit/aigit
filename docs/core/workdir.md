@@ -68,6 +68,8 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 
 **先核对写盘记录。** `aigit-apply.json` 和 `mainhook.json` 仅接受当前格式 `format = 2`，`git_dir` 必须指向 `.` 或 `worktrees/<名称>`。缺少格式号、格式不符或记录结构无法识别时，写命令与 `sync --recover` 报 `unfinished_write`，保留现场，不导入、回退或归档。工作目录自己的写盘记录无法识别时，`status` 给出 `unfinished_write_detail.verdict = unreadable` 和原因。
 
+**Git 的锁还在。** 工作目录自己的 `HEAD.lock`、`index.lock` 和共用 Git 目录里的 `refs/heads/<分支>.lock`、`packed-refs.lock` 都可能挡住续跑。主检出也按自己的 Git 目录查，使用 reftable 时另查对应的 `reftable/tables.list.lock`。挪普通分支时，Git 还可能为写 HEAD 的变动记录一起拿 `HEAD.lock`。`packed-refs.lock` 通常来自打包或删除引用，锁在那里也不一定会挡住这次移动。`aigit status --json` 的 `git_locks` 与受阻的 `sync --json` 的 `data.git_locks` 列出当时看到的锁，包含路径 `path`、种类 `kind`、距最后写入的秒数 `age_seconds`（取不到时为 `null`）、`owner: "unknown"` 和 `action: "move_aside_after_git_exits"`。带有下文硬链接见证的暂存区锁显示 `owner: "aigit"` 和 `action: "retry_sync"`，由下一条写命令核对并清理。没有看到锁时列表为空。先等该仓库所有检出里的 Git 操作结束，确认后台也没在用，移走仍挡路的锁，再运行 `aigit sync`。日志和锁的年龄都不足以确认是谁拿的，来源不明的锁留在原处。
+
 写文件中断后，`aigit status` 只读核对写盘记录，在 `unfinished_write_detail.verdict` 给出 `done`、`received`、`not_started`、`undone` 或 `unsettled`。前四种提示运行 `aigit sync` 接着做。证据不足时给出 `why`、`branch`、`expected`、`actual`、`paths`、`next` 和 `hint`。下一条会写的命令打开目录时，普通目录和主检出都按 `workdir/write/step_verdict.rs` 核对。
 
 - **做完了**：这一步动的引用——记下的分支，或者这一步动的分离的 HEAD（HEAD 后来挂到了某个分支上就不算，新分支不是那个分离的 HEAD）——就在 `ref_to`，或者 `ref_to` 在它的第一父历史上（之后照常提交了几个）。只做可重复的收尾，收尾成功后再删记录，绝不把后继提交的文件或暂存区退回去。不移动引用的动作各有落定点：`Merge` 有冲突时为 `aigit-work.json` 的 `merging` 已记下 `main == to`（冲突标记留在盘上）；`Abandon` 不用挪 HEAD 时为记下的暂存区条目已不是原样；`Adopt` 为 `last_version` 已是那个版本。定稿时引用被别人抢先移动、而对方的第一父历史上已有 `ref_to` 的，同样算做完，不退暂存区。
@@ -106,6 +108,8 @@ HEAD 怎么动：
 普通写入和回退都在安装副本前排他取得 `index.lock`，主检出在 `read-tree -m -u` 之前就取锁。锁内核对原索引的文件身份、时间、权限和全部字节，核对通过后才记录回退条目、原子改名覆盖 `index`。期间索引变过，即使只暂存了无关路径或刚好等于目标值，也按 `busy` 停下，已有的文件写入记录留给下次恢复。`abandon` 同样只放弃预检时看见的暂存内容。
 
 `aigit-index.owner` 和 `index.lock` 通过硬链接指向同一个文件。中断后下次写命令（以及确认执行的 `aigit sync --recover`）在目录锁里核对普通文件身份，只清理自己留下的锁，不触碰来源不明或真实 git 的 `index.lock`、目录或符号链接。文件系统不支持硬链接时明确报错。`aigit-index.install` 是写入日志前准备好的待安装普通文件副本，原子替换成功时这个名字随之消失。它还在就说明本步没装上索引，恢复和失败重试期间保留这份证明并跳过索引回退；日志结清并删除后（或写命令打开目录确认已无未结日志时）清理该普通文件，只读 `status` 与 `--recover` 预演不动它，同名目录或符号链接也不碰、不覆盖。
+
+快照和编辑用的 `aigit-index.tmp.*`、`aigit-index.edit.*` 文件名带进程号、所在进程组和每次运行单独生成的编号。Linux 和 macOS 的写命令在目录锁内确认是同一次系统启动下的编号（Linux 还核对是不是同一个进程编号空间），且整个原进程组都已退出，才清理这些普通文件和各自的 `.lock`。Git 子进程跟随该组，AIGit 的进程号先消失也不足以清理。进程号重用时新文件仍有独立名字，进程组号重用时等该组退出再查。旧文件名没记组号，Windows 也没有等价的进程组退出核对，两种情况都保留。只读检查不做这项清理。
 
 ## 工作目录跟上主干
 

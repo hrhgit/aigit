@@ -442,6 +442,11 @@ pub(super) fn report_listing(
         "events": events,
     });
     if let Some(mirror) = mirror {
+        report["git_locks"] = json!(super::git_locks::observed(
+            &wd.git.common,
+            &wd.gitdir,
+            branch.as_deref()
+        ));
         report["record"] = json!(record);
         report["mirror"] = mirror;
         let unpub = unpublished::detect(

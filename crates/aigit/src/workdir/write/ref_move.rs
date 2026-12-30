@@ -2,12 +2,13 @@
 //! completed update followed by reset --soft. Bind a local witness to this
 //! exact journal and the Git reflog at the point just before update-ref.
 use super::super::WorkDir;
+use super::super::git_locks;
 use super::recover_files::{MAIN_JOURNAL, WriteStep};
 use crate::center::Center;
 use crate::mirror::branch::{branch_lock, branch_ref};
-use aigit_core::Git;
 use aigit_core::error::{Result, err};
 use aigit_core::platform::file_stamp;
+use aigit_core::{Git, RefUpdate};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::ErrorKind;
@@ -81,6 +82,9 @@ impl WriteStep {
             wd.git
                 .update_ref(name, target, Some(&self.from), Some("aigit: resume sync"))?;
         wd.clear_position();
+        if let RefUpdate::LockBusy { detail } = result {
+            return Err(git_locks::busy(detail));
+        }
         if !result.is_at_target() {
             return err("busy", "恢复期间无法移动分支，稍后再试");
         }

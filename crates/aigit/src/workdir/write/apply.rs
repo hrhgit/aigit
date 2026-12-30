@@ -1,5 +1,6 @@
 //! Applying worktree files and installing a checked copy of Git's real index.
 use super::super::WorkDir;
+use super::super::private_index;
 use super::super::scan::test_edit;
 use super::super::snapshot::{INDEX, files_below};
 use super::index_undo::IndexPathRecord;
@@ -13,7 +14,6 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Reason for moving a worktree's index together with its HEAD.
@@ -245,6 +245,10 @@ fn regular_id(path: &Path) -> Option<FileIdentity> {
     }
 }
 
+pub(in crate::workdir) fn witnessed_index_lock(path: &Path) -> bool {
+    regular_id(path).is_some_and(|id| regular_id(&path.with_file_name(WITNESS)) == Some(id))
+}
+
 fn index_changed() -> Error {
     Error::new("busy", "核对后暂存区又被改了，本步没有更新索引，请重试")
 }
@@ -324,12 +328,8 @@ impl Drop for IndexCopy {
 
 impl IndexCopy {
     pub(super) fn new(wd: &WorkDir) -> Result<Self> {
-        static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let real = wd.gitdir.join("index");
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = wd
-            .gitdir
-            .join(format!("aigit-index.edit.{}.{serial}", std::process::id()));
+        let path = private_index::path(&wd.gitdir, "edit")?;
         let mut file = File::create_new(&path)?;
         let mut copy = Self {
             real,

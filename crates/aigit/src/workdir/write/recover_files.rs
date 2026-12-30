@@ -580,6 +580,6 @@ impl WorkDir {
             ),
         );
         data["journal"] = left.to_string_lossy().into();
-        Err(e.with(data))
+        Err(self.explain_git_locks(e.with(data)))
     }
 }
