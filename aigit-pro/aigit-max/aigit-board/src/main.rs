@@ -83,7 +83,7 @@ fn main() {
 
 fn dispatch(cli: &Cli) -> Result<()> {
     if matches!(cli.command, Command::Settings) {
-        let all = [shared("board", false, "共享黑板")];
+        let all = [shared("board", true, "共享黑板")];
         cli.global.say(settings::answer(&all), settings::text(&all));
         return Ok(());
     }

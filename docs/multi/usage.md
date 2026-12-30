@@ -4,7 +4,7 @@
 
 ## 上手：每件事一条命令
 
-装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后即可直接用，升级和退回时随 `current` 一起切换。升级后同步程序下一轮自己换成新版本，不用手工停。
+默认的安装包带着 `aigit-multi`（支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后即可直接用，升级和退回时随 `current` 一起切换。升级后同步程序下一轮自己换成新版本，不用手工停。
 
 两台机器可从一个空的专用裸仓库开始。下面用两台都能访问的路径演示，远程机器可换成 SSH 地址。
 
@@ -35,7 +35,7 @@ aigit setup --remote origin --machine-name desktop
 
 普通远端初次安装默认共享草稿，`setup --remote` 和 `multi install` 重跑时沿用原选择。切换模式请明确给出一个模式选项。`--main-only` 限制以后的收发，早先已推到远端的引用仍然存在。需要清掉原来的草稿与现状单时，在仍启用现状单时先 `multi uninstall`，再按所需模式接入。启用 `--also` 和推前候选检查需要现状单。
 
-`--also` 可重复指定，先用 `git remote add` 登记对应远端。每个来源各用一条连接。订阅失败的来源改用轮询。升级顺序和各连接的状态见[自建远端](server.md#升级顺序)。要让同步程序在登录后自动启动、被杀后再起来，再跑一次 `aigit daemon install`，见[后台底座](../plugins/daemon.md)。暂停期间不会自己起来。
+`--also` 可重复指定，先用 `git remote add` 登记对应远端。每个来源各用一条连接。订阅失败的来源改用轮询。升级顺序和各连接的状态见[自建远端](server.md#升级顺序)。同步程序在登录后自动启动、被杀后再起来，靠 `aigit setup` 默认装的[后台底座](../plugins/daemon.md)。暂停期间不会自己起来。
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
 

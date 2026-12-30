@@ -155,7 +155,7 @@ func (r *Repo) env() []string {
 		"PATH=" + strings.Join(path, string(filepath.ListSeparator)),
 		"HOME=" + r.Root, "USERPROFILE=" + r.Root, "XDG_CONFIG_HOME=" + filepath.Join(r.Root, ".config"),
 		"GIT_CONFIG_GLOBAL=" + filepath.Join(r.Root, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1",
-		"AIGIT_NO_RUNNER=1",
+		"AIGIT_NO_RUNNER=1", "AIGIT_NO_SERVICE=1",
 	}
 	for _, name := range []string{"SystemRoot", "PATHEXT", "TMPDIR", "TEMP", "TMP", "AIGIT_NO_LIB"} {
 		if value, set := os.LookupEnv(name); set {

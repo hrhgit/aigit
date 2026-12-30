@@ -116,7 +116,7 @@ fn main() {
 fn dispatch(cli: &Cli) -> Result<()> {
     if matches!(cli.command, Command::Settings) {
         let all = [
-            shared("message", false, "跨机器消息"),
+            shared("message", true, "跨机器消息"),
             shared_refresh("message", REFRESH_SECONDS, "隔多少秒整理一次会话名单"),
             Setting::new(
                 Scope::Machine,

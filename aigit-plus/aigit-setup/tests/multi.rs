@@ -331,11 +331,11 @@ fn dry_run_lists_remote_machine_name_and_multi_without_mutating() {
 #[test]
 fn missing_multi_binary_fails_without_degrading_to_local() {
     let env = Env::new("missing-multi");
-    // 故意不调用 env.link_multi()，模拟普通（未带 --with-multi）安装包。
+    // 故意不调用 env.link_multi()，模拟普通（打包时用了 --without-multi）安装包。
     let bare = init_bare_remote(&env, "remote.git");
     let bare_str = bare.to_str().unwrap();
 
-    // 1. 真实运行：立即报错，说明用 --with-multi 包重装，且绝不把仓库初始化成单机。
+    // 1. 真实运行：立即报错，说明换成带多机插件的包重装，且绝不把仓库初始化成单机。
     let fail = env.setup(&["--remote", bare_str, "--machine-name", "m1"]);
     assert_eq!(fail.code, 1, "expected failure: {}", fail.out);
     assert_eq!(fail.json["ok"], false, "{}", fail.out);
@@ -344,8 +344,8 @@ fn missing_multi_binary_fails_without_degrading_to_local() {
     assert_eq!(fail.json["error"], "plugin_not_found", "{}", fail.out);
     let msg = fail.json["message"].as_str().unwrap_or("");
     assert!(
-        msg.contains("--with-multi"),
-        "message should mention --with-multi: {msg}"
+        msg.contains("多机插件"),
+        "message should name the missing plugin: {msg}"
     );
     assert!(
         !env.repo.data_dir().exists(),
@@ -515,6 +515,8 @@ fn main_only_applies_before_the_first_push_and_survives_a_setup_refresh() {
         "--main-only",
         "--notify",
     ];
+    // 订阅默认开着，关过的用 --notify 打开。
+    m.repo.config("aigit-multi.notify", "false");
     let dry = m.setup(&[&args[..], &["--dry-run"]].concat());
     assert_eq!(dry.code, 0, "{}", dry.out);
     assert!(dry.out.contains("--main-only"));

@@ -9,6 +9,8 @@ aigit daemon uninstall   # 本仓库不再由它管，最后一个仓库撤掉�
 aigit daemon run --once  # 不装底座，手动核对本仓库一次
 ```
 
+`aigit setup` 默认会装它。当前环境没有 systemd 用户服务，或设了 `AIGIT_NO_SERVICE=1` 时，`install` 报 `unsupported`，不写任何东西，`status --json` 的 `unsupported` 写原因，`installed` 说本仓库有没有交给它。
+
 ## 底座管什么
 
 - **开机启动。** 由系统在登录时启动，退出一分钟后再叫起来。Linux 用用户级 systemd，macOS 用 LaunchAgents，Windows 用计划任务。

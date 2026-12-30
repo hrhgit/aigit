@@ -2,14 +2,14 @@
 
 目的是在真的跳过测试之前，先弄清两件事：有多少测试是重复跑的，直接沿用上次的结论会不会错。每条命令都照常全跑，这里只记录。来由见[合并重复测试、缩小范围](../plan-native/test-scheduling-merge.md)。
 
-## 打开和查看
+## 开关和查看
 
 ```sh
-git config aigit-test.shadow true   # 默认关，本仓库在 .aigit/config 里打开了
+git config aigit-test.shadow false  # 默认开着，这样关掉
 aigit test repeats                  # 最近 14 天，--days 改天数，--json 给程序读
 ```
 
-打开后，每次最外层的 `aigit test exec` 都留一条。测试里再启动的那些不单独记，被中断的不记。
+每次最外层的 `aigit test exec` 都留一条。测试里再启动的那些不单独记，被中断的不记。
 
 `repeats` 分几种情形数：
 

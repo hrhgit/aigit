@@ -11,6 +11,44 @@ fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
         .and_then(|s| s["status"].as_str())
 }
 
+/// 后台底座和停放默认也装。装不了登录服务的环境说明原因，别的照装，检查也算通过。
+#[test]
+#[cfg(target_os = "linux")]
+fn the_background_service_and_park_come_with_setup_where_they_can() {
+    let mut env = Env::new("background");
+    let bare = env.setup(&[]);
+    assert_eq!(bare.code, 0, "{} {}", bare.out, bare.err);
+    for id in ["plugin:daemon", "plugin:park"] {
+        let step = crate::common::step(&bare.json, id);
+        let note = step["note"].as_str().unwrap_or_default();
+        assert!(note.contains("AIGIT_NO_SERVICE"), "{step}");
+    }
+    assert_eq!(env.setup(&["--check"]).code, 0);
+    assert_eq!(env.setup(&[]).json["changed"], false);
+
+    // 这台机器后来装得了，重跑就补上。
+    env.write_bin("systemctl", "#!/bin/sh\nexit 0\n");
+    env.repo.set_env("AIGIT_NO_SERVICE", "0");
+    let state = env.repo.root.join("state");
+    env.repo.set_env("XDG_STATE_HOME", state.to_str().unwrap());
+    let full = env.setup(&[]);
+    assert_eq!(full.code, 0, "{} {}", full.out, full.err);
+    for id in ["plugin:daemon", "plugin:park"] {
+        assert_eq!(step_status(&full.json, id), Some("done"), "{}", full.out);
+    }
+    let unit = env
+        .repo
+        .root
+        .join(".config/systemd/user/aigit-daemon.service");
+    assert!(unit.is_file());
+    assert_eq!(env.setup(&["--check"]).code, 0);
+    assert_eq!(env.setup(&[]).json["changed"], false);
+
+    let gone = env.setup(&["--remove"]);
+    assert_eq!(gone.code, 0, "{} {}", gone.out, gone.err);
+    assert!(!unit.exists());
+}
+
 #[test]
 fn local_role_setup_rerun_repair_and_check() {
     let env = Env::new("local");
@@ -48,7 +86,7 @@ fn local_role_setup_rerun_repair_and_check() {
     assert_eq!(chk.json["ok"], true);
     assert_eq!(chk.json["center"]["ok"], true);
     assert_eq!(chk.json["versions"]["consistent"], true);
-    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 12);
+    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 14);
 
     // 4. 卸掉 bigfile，--check 必须认出少装的插件。
     env.repo.aigit(&env.repo.repo, &["bigfile", "uninstall"]);

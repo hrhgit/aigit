@@ -180,7 +180,7 @@
 | `aigit-test.report` | 无 | 整套测试的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
 | `aigit-test.rerun` | 无 | 整套的单条重跑命令（需配 `report`，占位符 `{class}`、`{name}`、`{file}`，见[`test-failures.md`](test-failures.md)） |
 | `aigit-test.block.<名字>.cmd` | 无 | 分块测试命令；只配块、不配 `aigit-test.cmd` 时，“整套跑”会依次跑全部块 |
-| `aigit-test.shareFast` | `false` | 允许本机独立仓库共用同样的 Cargo 快检，见[本机共用快检](test-fast.md#本机共用快检) |
+| `aigit-test.shareFast` | `true` | 允许本机独立仓库共用同样的 Cargo 快检，见[本机共用快检](test-fast.md#本机共用快检) |
 | `aigit-test.block.<名字>.paths` | 无 | 该块依赖的路径通配（可多值，支持 `*`、`?`、`**`、`[...]`、目录前缀） |
 | `aigit-test.block.<名字>.report` | 无 | 该块的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
 | `aigit-test.block.<名字>.rerun` | 无 | 该块的单条重跑命令（需配同块 `report`，见[`test-failures.md`](test-failures.md)） |

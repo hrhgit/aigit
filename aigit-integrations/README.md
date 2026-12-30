@@ -4,4 +4,4 @@
 
 - `aigit-github/` 是 GitHub 连接插件。现有代码和测试保留在工作区中，这一轮暂缓 GitHub 专属功能的扩展。
 
-插件是否进入发行包由 `release/package.sh` 的选项控制。当前 `--with-multi` 会把它和多机工具一起打包。
+插件是否进入发行包由 `release/package.sh` 的选项控制。默认把它和多机工具一起打包，`--without-multi` 一起去掉。

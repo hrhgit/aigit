@@ -77,6 +77,8 @@ pub enum Plugin {
     Files,
     Disk,
     Web,
+    Daemon,
+    Park,
     /// 从用户本地独立包发现的插件。
     ///
     /// 每次发现只为字符串保留一份静态存储，让 setup 现有的数据结构继续保持 `Copy`。
@@ -89,8 +91,8 @@ pub enum Plugin {
 }
 
 impl Plugin {
-    /// 按安装先后排：派工和网页要用任务卡，排在它后面。
-    pub const ALL: [Self; 12] = [
+    /// 按安装先后排：派工和网页要用任务卡，停放要用测试和底座，各排在后面。
+    pub const ALL: [Self; 14] = [
         Self::Agent,
         Self::Crosscheck,
         Self::Bigfile,
@@ -103,6 +105,8 @@ impl Plugin {
         Self::Files,
         Self::Disk,
         Self::Web,
+        Self::Daemon,
+        Self::Park,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -119,6 +123,8 @@ impl Plugin {
             Self::Files => "files",
             Self::Disk => "disk",
             Self::Web => "web",
+            Self::Daemon => "daemon",
+            Self::Park => "park",
             Self::Dynamic { id, .. } => id,
         }
     }
@@ -137,6 +143,8 @@ impl Plugin {
             Self::Files => "aigit-files",
             Self::Disk => "aigit-disk",
             Self::Web => "aigit-web",
+            Self::Daemon => "aigit-daemon",
+            Self::Park => "aigit-park",
             Self::Dynamic { program, .. } => program,
         }
     }

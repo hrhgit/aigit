@@ -96,6 +96,7 @@ def plan(
 
     go = go_programs(manifest, workspace_root)
     manifest.pop("go", None)
+    manifest.pop("frozen", None)
     rows = []
     versions = set()
     for name in entrypoints:

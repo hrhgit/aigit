@@ -61,7 +61,7 @@ impl Watch {
         let taking = {
             let (dir, dirs) = (dir.to_owned(), dirs.clone());
             std::thread::spawn(move || {
-                let on = Git::discover(&dir, false)?.config_bool("aigit-test.shadow", false)?;
+                let on = Git::discover(&dir, false)?.config_bool("aigit-test.shadow", true)?;
                 on.then(|| Snapshot::take(&dirs)).transpose()
             })
         };

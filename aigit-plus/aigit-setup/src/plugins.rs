@@ -26,6 +26,8 @@ pub struct PluginInspection {
     pub refresh_note: Option<String>,
     pub problem: Option<String>,
     pub hint: Option<String>,
+    /// 插件说这个环境装不上它的原因。不算出错，跳过它接着装别的。
+    pub unsupported: Option<String>,
     /// 最近一次 `aigit <插件> status --json` 的原始返回（供后续提示复用，避免重复调用）。
     pub status: Option<Value>,
 }
@@ -109,6 +111,7 @@ pub fn inspect_plugin_for(
         refresh_note,
         problem,
         hint,
+        unsupported: None,
         status: None,
     };
     if ctx.git.is_none() {
@@ -155,6 +158,10 @@ pub fn inspect_plugin_for(
         insp.refresh_note = Some(notice.to_owned());
     }
     if !insp.registered && insp.problem.is_none() {
+        let said = insp.status.as_ref().and_then(|v| v["unsupported"].as_str());
+        insp.unsupported = said.map(str::to_owned);
+    }
+    if !insp.registered && insp.problem.is_none() && insp.unsupported.is_none() {
         let partial = insp
             .status
             .as_ref()

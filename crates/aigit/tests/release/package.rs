@@ -1,5 +1,5 @@
-//! `release/package.sh` 的默认排除 `aigit-readfs` / `aigit-multi`、`--with-readfs` /
-//! `--with-multi` 选项、非 Linux 拒绝与全量级真打包测试。
+//! `release/package.sh` 默认排除 `aigit-readfs`、带上多机插件，`--with-readfs` /
+//! `--without-multi` 选项、非 Linux 拒绝与全量级真打包测试。
 use crate::common::{self, Lab};
 use crate::{assert_valid_version_output, native_target, repo_root, run_install};
 use std::fs;
@@ -216,14 +216,14 @@ fn package_script_dry_run_multi_defaults_and_flag() {
     let dry_rel = lab.root.join("dry-rel");
     let dry_rel_str = dry_rel.to_str().unwrap();
 
-    // 1. 所有平台默认都不含 aigit-multi，且排除说明提示 --with-multi。
+    // 1. 所有平台都能用 --without-multi 去掉多机插件，并说明原因。
     for target in [
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-gnu",
         "aarch64-apple-darwin",
     ] {
         let (code, out, err) = run_package_sh(
-            &["--dry-run", "--target", target],
+            &["--dry-run", "--target", target, "--without-multi"],
             &[("AIGIT_RELEASE_DIR", dry_rel_str)],
         );
         assert_eq!(code, 0, "target={target} out={out} err={err}");
@@ -254,16 +254,16 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         assert!(
             out.contains("排除程序：")
                 && out.contains("aigit-multi")
-                && out.contains("--with-multi"),
-            "default {target} dry-run must explain --with-multi:\n{out}"
+                && out.contains("--without-multi"),
+            "{target} dry-run must explain --without-multi:\n{out}"
         );
 
-        // 2. 加 --with-multi 后 Linux、Windows、macOS 均带入 aigit-multi。
+        // 2. 默认 Linux、Windows、macOS 都带多机插件。
         let (code, out, err) = run_package_sh(
-            &["--dry-run", "--target", target, "--with-multi"],
+            &["--dry-run", "--target", target],
             &[("AIGIT_RELEASE_DIR", dry_rel_str)],
         );
-        assert_eq!(code, 0, "target={target} --with-multi out={out} err={err}");
+        assert_eq!(code, 0, "target={target} default out={out} err={err}");
         let inc = included_line(&out);
         for name in pro {
             assert!(
@@ -272,19 +272,18 @@ fn package_script_dry_run_multi_defaults_and_flag() {
             );
         }
         assert!(
-            !out.contains("aigit-multi (默认不包含"),
-            "--with-multi on {target} must not exclude aigit-multi:\n{out}"
+            !out.contains("aigit-multi ("),
+            "default on {target} must not exclude aigit-multi:\n{out}"
         );
     }
 
-    // 3. Linux 同时带 --with-readfs --with-multi：两者都在，无排除程序一节。
+    // 3. Linux 带 --with-readfs：全都在，无排除程序一节。
     let (code, out, err) = run_package_sh(
         &[
             "--dry-run",
             "--target",
             "x86_64-unknown-linux-gnu",
             "--with-readfs",
-            "--with-multi",
         ],
         &[("AIGIT_RELEASE_DIR", dry_rel_str)],
     );
@@ -296,7 +295,7 @@ fn package_script_dry_run_multi_defaults_and_flag() {
     );
     assert!(
         !out.contains("排除程序："),
-        "both flags on Linux should leave nothing excluded:\n{out}"
+        "--with-readfs on Linux should leave nothing excluded:\n{out}"
     );
 }
 
@@ -545,11 +544,11 @@ pub(super) fn assert_default_linux_archive(
     }
     assert!(
         !entries.contains("/plugins/readfs/")
-            && !entries.contains("/plugins/multi/")
+            && entries.contains("/plugins/multi/")
             && !entries.contains("aigit-plugins")
             && !entries.contains("aigit-upgrade")
             && !entries.contains("aigit-upstream"),
-        "default archive must exclude readfs, multi, retired crates and upstream:\n{entries}"
+        "default archive must include multi and exclude readfs, retired crates and upstream:\n{entries}"
     );
     let archive = out_default.join(archive_name);
     assert_agy_hooks(&archive, pkg_root);
@@ -576,8 +575,7 @@ pub(super) fn assert_default_linux_archive(
         release_txt.contains("excluded:")
             && release_txt.contains("aigit-readfs")
             && release_txt.contains("--with-readfs")
-            && release_txt.contains("aigit-multi")
-            && release_txt.contains("--with-multi"),
+            && release_txt.contains("- aigit-multi\n"),
         "default RELEASE.txt:\n{release_txt}"
     );
     release_txt
@@ -597,7 +595,7 @@ fn package_script_real_linux_build_and_install() {
     let pkg_root = format!("aigit-{ver}-{target}");
     let archive_name = format!("{pkg_root}.tar.gz");
 
-    // 1. 默认包：不含 aigit-readfs 和 aigit-multi，RELEASE.txt 写清未带原因及参数
+    // 1. 默认包：不含 aigit-readfs，RELEASE.txt 写清未带原因及参数
     let (code, out, err) = run_package_sh(
         &["--target", target, "--out", out_default.to_str().unwrap()],
         &[],
@@ -623,7 +621,7 @@ fn package_script_real_linux_build_and_install() {
         "{readfs_entries}"
     );
     let readfs_txt = read_archive_release_txt(&out_readfs.join(&archive_name), &pkg_root);
-    // `excluded:` 一节现在总在（列着 aigit-multi），只看它里面没有 aigit-readfs。
+    // `excluded:` 一节可以没有，只看它里面没有 aigit-readfs。
     let readfs_excluded = readfs_txt
         .split_once("excluded:")
         .map_or("", |(_, rest)| rest.split("\n\n").next().unwrap_or(""));
@@ -687,16 +685,10 @@ fn package_script_real_native_multi_build_and_install() {
     let archive_name = format!("{pkg_root}.tar.gz");
 
     let (code, out, err) = run_package_sh(
-        &[
-            "--target",
-            target,
-            "--with-multi",
-            "--out",
-            out_multi.to_str().unwrap(),
-        ],
+        &["--target", target, "--out", out_multi.to_str().unwrap()],
         &[],
     );
-    assert_eq!(code, 0, "--with-multi package.sh failed:\n{out}\n{err}");
+    assert_eq!(code, 0, "default package.sh failed:\n{out}\n{err}");
     let entries = verify_archive_sha(&out_multi, &archive_name);
     for name in [
         "board", "message", "multi", "versions", "github", "server", "site",
@@ -716,7 +708,7 @@ fn package_script_real_native_multi_build_and_install() {
         release_txt.contains("- aigit-multi\n")
             && !excluded.contains("aigit-multi")
             && excluded.contains("aigit-readfs"),
-        "with-multi RELEASE.txt:\n{release_txt}"
+        "default RELEASE.txt with multi:\n{release_txt}"
     );
 
     let home = lab.root.join("multi-home");

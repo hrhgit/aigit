@@ -28,6 +28,9 @@ pub fn isolate_test_env(cmd: &mut Command) {
     ] {
         cmd.env_remove(name);
     }
+    // `aigit setup` installs the background service. A test must never reach the
+    // one of the machine it runs on.
+    cmd.env("AIGIT_NO_SERVICE", "1");
     // The host can inject Git configuration through a counted environment
     // block.  Test repositories must not inherit those entries because they
     // bypass the isolated global config above.

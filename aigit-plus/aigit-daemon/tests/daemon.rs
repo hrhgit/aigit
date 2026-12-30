@@ -17,13 +17,14 @@ fn lab(name: &str) -> TestRepo {
 }
 
 /// 两个仓库共用的一个用户。
-fn user(home: &Path) -> [(&'static str, &str); 3] {
+fn user(home: &Path) -> [(&'static str, &str); 4] {
     let home = home.to_str().unwrap();
     let config = Box::leak(format!("{home}/gitconfig").into_boxed_str());
     [
         ("XDG_CONFIG_HOME", home),
         ("XDG_STATE_HOME", home),
         ("GIT_CONFIG_GLOBAL", config),
+        ("AIGIT_NO_SERVICE", "0"),
     ]
 }
 
@@ -83,6 +84,13 @@ fn one_service_for_all_repositories() {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$XDG_CONFIG_HOME/operations\"\n",
         );
     }
+    let no_service = [&user(&home)[..3], &[("AIGIT_NO_SERVICE", "1")]].concat();
+    let refused = a.aigit_raw(&a.repo, &["daemon", "install"], &no_service, None);
+    assert_eq!(refused.json["error"], "unsupported", "{refused:?}");
+    let told = a.aigit_raw(&a.repo, &["daemon", "status"], &no_service, None);
+    assert!(told.json["unsupported"].is_string(), "{told:?}");
+    assert_eq!(run(&a, "status").json["repos"], json!([]));
+
     let first = run(&a, "install");
     assert_eq!((first.code, &first.json["changed"]), (0, &json!(true)));
     let dir = home.join("systemd/user");
@@ -96,7 +104,9 @@ fn one_service_for_all_repositories() {
     let status = run(&a, "status").json;
     assert_eq!(status["repos"].as_array().unwrap().len(), 2, "{status}");
     assert_eq!(status["running"], false);
+    assert_eq!(status["installed"], true);
     run(&a, "uninstall");
+    assert_eq!(run(&a, "status").json["installed"], false);
     assert!(file.exists());
     let ours = fs::read(&file).unwrap();
     fs::write(&file, "我改过").unwrap();

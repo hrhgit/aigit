@@ -21,9 +21,9 @@ pub const MULTI_NAME: &str = "multi";
 pub const MULTI_PROGRAM: &str = "aigit-multi";
 
 pub const MULTI_MISSING_MSG: &str =
-    "PATH 上找不到程序 aigit-multi：这个安装包没带多机插件，请用带 --with-multi 的包重装";
+    "PATH 上找不到程序 aigit-multi：这个安装包没带多机插件，请换成带多机插件的包重装";
 pub const MULTI_MISSING_HINT: &str =
-    "重新打包时加 --with-multi（release/package.sh --with-multi），装好后再重跑同一条命令";
+    "默认的包都带着。自己打包时去掉 --without-multi，装好后再重跑同一条命令";
 
 #[derive(clap::Args, Clone, Default)]
 pub struct Options {
@@ -388,6 +388,9 @@ pub fn install_multi(
                 "远端是 github.com，已将 aigit-multi.pushInterval 设为 {secs} 秒"
             ));
         }
+        if val["versions"] == true {
+            notices.extend(share_defaults(ctx).map_err(|e| (e, None))?);
+        }
         let note = if url.is_empty() {
             Some(format!("已接上远端 {remote_name}"))
         } else {
@@ -401,6 +404,44 @@ pub fn install_multi(
     let msg = extract_error_message(&val, &out.stderr, &fallback);
     let hint = hint_for_multi_error(code, remote_name);
     Err((Error::new(code, msg), hint))
+}
+
+/// 接上多机后默认共享的几样，和各自打开它的命令。
+const SHARED: [(&str, &[&str]); 3] = [
+    ("board", &["setup", "--json"]),
+    ("message", &["setup", "--json"]),
+    ("logs", &["--enable-remote", "--json"]),
+];
+
+/// 打开还没选过的共享。选过的（含关掉的）不动，这个安装包没带的跳过，返回要告诉人的话。
+fn share_defaults(ctx: &RepoContext) -> Result<Vec<String>> {
+    let Some(git) = &ctx.git else {
+        return Ok(Vec::new());
+    };
+    let mut notices = Vec::new();
+    for (name, args) in SHARED {
+        if git.config(&format!("aigit-multi.fact.{name}"))?.is_some() {
+            continue;
+        }
+        let program = program::resolve_at(Some(git), name, Some(&ctx.start))?;
+        if !program.can_run() {
+            continue;
+        }
+        let out = program.run_plugin(ctx.aigit_cwd(), args)?;
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        // 仓库统一管设置时由仓库决定，默认就开着。
+        if said["error"] == "managed" {
+            continue;
+        }
+        if !out.status.success() || said["ok"] != true {
+            let why = extract_error_message(&said, &out.stderr, "没有给出原因");
+            notices.push(format!(
+                "没打开跨机的 {name}：{why}。之后可运行 aigit {name} {}",
+                args[0]
+            ));
+        }
+    }
+    Ok(notices)
 }
 
 fn announce_before_multi_install(
@@ -537,6 +578,7 @@ pub fn check_multi_if_configured(
         ok,
         problem: (!ok).then_some(insp.problem).flatten(),
         hint: (!ok).then_some(insp.hint).flatten(),
+        unsupported: None,
     };
     Ok(Some((check, ver)))
 }

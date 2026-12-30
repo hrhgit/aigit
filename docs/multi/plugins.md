@@ -31,7 +31,7 @@
 
 ## 装卸与升级
 
-- 发行包用 `release/package.sh --with-multi` 带上多机程序、`aigit-board` 和 `aigit-message`。`multi install` 按所选能力核对本机程序，缺少所需程序会在安装时说明。
+- 发行包默认带上多机程序、`aigit-board` 和 `aigit-message`，`release/package.sh --without-multi` 去掉它们。`multi install` 按所选能力核对本机程序，缺少所需程序会在安装时说明。
 - `aigit versions uninstall` 暂停本机草稿收发，下轮现状单写 `drafts_paused`。其它机器暂存已见的改动，收到新单后按最新状态接续。`aigit versions install` 恢复。
 - `aigit test install --runner local` 恢复各机单独测试。`aigit github uninstall` 撤掉本机的 GitHub 接入和检查登记。远端管理员管理服务器的钩子与规则集。
 - 可执行程序独立升级。v1 的调用者检查操作名和协议号，按结构化结果处理。各程序的进程、远端连接、状态文件和安装位置见 [上手](usage.md)。

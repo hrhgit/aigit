@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use transport::Transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -116,6 +116,8 @@ impl Notifications {
                         mode: Mode::Connecting,
                         ..Default::default()
                     },
+                    tries: 0,
+                    retry_at: None,
                 };
                 stream.connect(repo, cfg);
                 streams.push(stream);
@@ -183,7 +185,8 @@ impl Notifications {
     pub fn on_poll(&mut self, repo: &Repo, cfg: &Config) -> bool {
         let mut started = false;
         for stream in &mut self.streams {
-            if stream.connection.is_none() && stream.status.mode != Mode::Poll {
+            let due = stream.retry_at.is_none_or(|at| Instant::now() >= at);
+            if stream.connection.is_none() && stream.status.mode != Mode::Poll && due {
                 stream.connect(repo, cfg);
                 started |= stream.connection.is_some();
             }
@@ -269,6 +272,9 @@ struct Stream {
     // 每个引用已推成、尚未在订阅中看到的提交，按推送顺序排列。
     pushed: BTreeMap<String, Vec<String>>,
     status: ConnectionStatus,
+    // 上次听到远端以后连了几次，最早什么时候再连。
+    tries: u32,
+    retry_at: Option<Instant>,
 }
 
 struct Connection {
@@ -316,6 +322,11 @@ impl Connection {
 impl Stream {
     fn connect(&mut self, repo: &Repo, cfg: &Config) {
         self.pushed.clear();
+        // 默认就试着订阅，不少远端没有这个入口。照常轮询，连接的间隔逐次加倍。
+        let wait = cfg.poll_interval.saturating_mul(1 << self.tries.min(10));
+        self.retry_at =
+            (self.tries > 0).then(|| Instant::now() + Duration::from_secs(wait.min(300)));
+        self.tries += 1;
         let opened =
             receive::baseline(repo, &self.name, &self.want, self.tips.clone()).and_then(|have| {
                 self.tips = have.clone();
@@ -385,6 +396,7 @@ impl Stream {
                         mode: Mode::Listening,
                         ..Default::default()
                     };
+                    (self.tries, self.retry_at) = (0, None);
                     wake = true;
                 }
                 Err(TryRecvError::Empty) => return wake,

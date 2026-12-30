@@ -17,7 +17,7 @@ pub fn setup_bin() -> &'static str {
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 16] = [
+const REAL_PLUGINS: [(&str, &str); 18] = [
     ("aigit-host-agy", "aigit-agent-agy"),
     ("aigit-host-claude", "aigit-agent-claude"),
     ("aigit-host-codex", "aigit-agent-codex"),
@@ -34,6 +34,8 @@ const REAL_PLUGINS: [(&str, &str); 16] = [
     ("aigit-files", "aigit-files"),
     ("aigit-disk", "aigit-disk"),
     ("aigit-web", "aigit-web"),
+    ("aigit-daemon", "aigit-daemon"),
+    ("aigit-park", "aigit-park"),
 ];
 
 /// 按需缓存编译好的全部真实插件路径，整个测试进程只检查/编一次。

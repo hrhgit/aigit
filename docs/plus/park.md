@@ -6,6 +6,8 @@
 
 把 `aigit-park`、`aigit-test` 和 `aigit-daemon` 放在 aigit 能找到的目录。源码可用 `cargo build -p aigit-park -p aigit-test -p aigit-daemon` 构建，独立包可用 `release/package.sh --plugin park` 打包。[插件查找规则](../plugins/README.md#怎么找到插件程序)
 
+`aigit setup` 默认装好底座和停放，能登记登录服务的机器不用再跑下面的 `install`。
+
 在已接入的仓库中配置编译命令。下面是 Rust 的写法，按块检查也可以配置各块的 `fastCmd`。[快速编译](test-fast.md)
 
 ```sh

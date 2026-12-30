@@ -65,7 +65,7 @@ func run(app *kit.App, on *string, enableRemote bool, want filter) error {
 	}
 	if command == "settings" {
 		app.SaySettings(
-			kit.SharedFact("logs", false, "跨机日志查询"),
+			kit.SharedFact("logs", true, "跨机日志查询"),
 			kit.SharedRefresh("logs", refreshSeconds, "隔多少秒登记日志查询能力"),
 		)
 		return nil

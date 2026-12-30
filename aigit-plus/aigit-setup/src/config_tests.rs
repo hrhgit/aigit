@@ -25,6 +25,8 @@ fn role_defaults_match_design() {
             Plugin::Files,
             Plugin::Disk,
             Plugin::Web,
+            Plugin::Daemon,
+            Plugin::Park,
         ]
     );
 }
@@ -47,6 +49,8 @@ fn resolve_preserves_saved_and_updates_filters() {
             Plugin::Files,
             Plugin::Disk,
             Plugin::Web,
+            Plugin::Daemon,
+            Plugin::Park,
         ],
         repo: None,
     };

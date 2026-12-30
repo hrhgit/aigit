@@ -50,6 +50,9 @@ pub struct PluginCheck {
     pub ok: bool,
     pub problem: Option<String>,
     pub hint: Option<String>,
+    /// 这个环境装不上它的原因，不算出错。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
 }
 
 /// 单个工作目录的宿主 hook 检查结果。
@@ -414,7 +417,10 @@ fn build_plugin_check(
     ver: &ProgramVersion,
     resolved: &config::ResolvedConfig,
 ) -> PluginCheck {
-    let ok = insp.on_path && insp.registered && !insp.needs_reinstall && !insp.blocked_custom;
+    let ok = insp.on_path
+        && (insp.registered || insp.unsupported.is_some())
+        && !insp.needs_reinstall
+        && !insp.blocked_custom;
     let hint = if ok {
         None
     } else if insp.on_path && !insp.needs_reinstall && !insp.blocked_custom && !insp.registered {
@@ -434,6 +440,7 @@ fn build_plugin_check(
         ok,
         problem: (!ok).then(|| insp.problem.clone()).flatten(),
         hint,
+        unsupported: insp.unsupported.clone(),
     }
 }
 

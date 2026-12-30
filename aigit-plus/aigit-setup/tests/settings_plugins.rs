@@ -56,9 +56,9 @@ fn a_plugin_is_switched_for_the_whole_repository() {
     // 别的机器关的、开的，这里跟着变。
     arrives(&env, Some(&plugin("bigfile", false)));
     assert!(!registered(&env, "bigfile"));
-    // 装在整台电脑上的不归仓库开关。
-    let daemon = settings(&env, &["on", "daemon"]);
-    assert_eq!(daemon.json["error"], "unknown_setting", "{}", daemon.out);
+    // 不归 setup 装的没有这个开关。
+    let frozen = settings(&env, &["on", "readfs"]);
+    assert_eq!(frozen.json["error"], "unknown_setting", "{}", frozen.out);
 }
 
 /// 缺一个程序不影响别的设置；程序装上后自动登记。
@@ -86,14 +86,57 @@ fn a_missing_program_is_reported_and_registered_once_it_is_there() {
     assert_eq!(checked.code, 0, "{} {}", checked.out, checked.err);
 }
 
+/// 做好的功能默认打开。要默认关，先把开关和原因写进这里。
+#[test]
+fn every_switch_is_on_by_default_unless_listed_here() {
+    let off = [
+        // 靠已冻结的 aigit-readfs 记读集，没有它就退回全跑。
+        "aigit-test.autoBlocks",
+        // 换一种继承环境的办法，会让靠自定变量编译的仓库编不过，不是多出来的功能。
+        "aigit-test.isolateFastCargo",
+        // 只对配了全仓快检的块有意义，由写测试块的人选。
+        "aigit-test.block.*.useGlobalFast",
+    ];
+    let env = installed("plugins-default-on", None, &[]);
+    env.link_all_plugins();
+    env.link_multi();
+    for name in ["aigit-board", "aigit-message"] {
+        env.repo
+            .link_bin(build_bin(Path::new(setup_bin()), name, name), name);
+    }
+    let mut seen = Vec::new();
+    for plugin in [
+        "test",
+        "agent",
+        "issue",
+        "crosscheck",
+        "multi",
+        "board",
+        "message",
+        "daemon",
+        "park",
+        "web",
+    ] {
+        let program = env.repo.bin_dir.join(format!("aigit-{plugin}"));
+        let said = env
+            .repo
+            .exec(&program, &env.repo.repo, &["settings", "--json"], &[], None);
+        for setting in said.json["settings"].as_array().unwrap() {
+            if setting["type"] == "switch" && setting["default"] != "true" {
+                seen.push(setting["key"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    seen.sort();
+    let mut off = off.to_vec();
+    off.sort();
+    assert_eq!(seen, off);
+}
+
 /// 共享什么、合并用不用自家的驱动，都由仓库定，本机写的不算。
 #[test]
 fn sharing_and_the_merge_driver_follow_the_repository() {
-    let env = installed(
-        "plugins-shared",
-        None,
-        &[("aigit-multi.fact.board", "v1:both")],
-    );
+    let env = installed("plugins-shared", None, &[("aigit-multi.fact.board", "off")]);
     env.link_all_plugins();
     for name in ["aigit-board", "aigit-message", "aigit-versions"] {
         env.repo
@@ -102,8 +145,8 @@ fn sharing_and_the_merge_driver_follow_the_repository() {
     arrives(&env, Some("[aigit-bigfile]\n\tdays = 3\n"));
     assert_eq!(effective(&env, "aigit-multi.fact.card"), "v1:both");
     assert_eq!(effective(&env, "aigit-multi.factRefresh.card"), "60");
-    assert_eq!(effective(&env, "aigit-multi.fact.board"), "off");
-    assert_eq!(effective(&env, "aigit-multi.fact.message"), "off");
+    assert_eq!(effective(&env, "aigit-multi.fact.board"), "v1:both");
+    assert_eq!(effective(&env, "aigit-multi.fact.message"), "v1:both");
     assert_eq!(effective(&env, "aigit-multi.drafts"), "v1:versions");
     assert_eq!(effective(&env, "merge.default"), "aigit-mergedriver");
     // 归仓库的不再往本机写。
@@ -111,11 +154,11 @@ fn sharing_and_the_merge_driver_follow_the_repository() {
     assert_eq!(local(&env, "merge.default"), "");
     assert!(registered(&env, "card") && registered(&env, "mergedriver"));
 
-    set(&env, &["on", "aigit-multi.fact.board"]);
-    assert_eq!(effective(&env, "aigit-multi.fact.board"), "v1:both");
+    set(&env, &["off", "aigit-multi.fact.board"]);
+    assert_eq!(effective(&env, "aigit-multi.fact.board"), "off");
     assert_eq!(
         row(&env, "aigit-multi.fact.board")["values"],
-        json!(["true"])
+        json!(["false"])
     );
     set(&env, &["off", "merge.default"]);
     assert_eq!(effective(&env, "merge.default"), "text");

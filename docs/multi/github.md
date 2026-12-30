@@ -4,7 +4,7 @@
 
 ## 建仓和接入
 
-使用带 `--with-multi` 的安装包，并让 Git 和 `gh` 都能以有权限的账号访问 `github.com`。首次登录可用 `gh auth login --hostname github.com`。使用 HTTPS 且需要 Git 复用当前 `gh` 登录时，可运行 `gh auth setup-git --hostname github.com`。插件只调用当前登录，账号权限由 GitHub 管理。
+默认的安装包带着它。先让 Git 和 `gh` 都能以有权限的账号访问 `github.com`。首次登录可用 `gh auth login --hostname github.com`。使用 HTTPS 且需要 Git 复用当前 `gh` 登录时，可运行 `gh auth setup-git --hostname github.com`。插件只调用当前登录，账号权限由 GitHub 管理。
 
 在已有提交的 Git 仓库或克隆里执行，示例中的 `OWNER/demo-sync` 要替换成实际的私有仓库名。
 

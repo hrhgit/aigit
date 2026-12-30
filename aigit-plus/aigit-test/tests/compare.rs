@@ -164,7 +164,7 @@ fn named_block_hashes_working_files_using_existing_paths_and_globals() {
 }
 
 #[test]
-fn shadow_records_count_repeats_only_where_they_are_switched_on() {
+fn shadow_records_count_repeats_unless_switched_off() {
     let lab = Lab::new("shadow-exec");
     let repo = lab.repo();
     fs::create_dir_all(repo.join("app/src")).unwrap();
@@ -176,9 +176,11 @@ fn shadow_records_count_repeats_only_where_they_are_switched_on() {
     let args = ["exec", "--", "sh", "-c", script.as_str()];
     let report = || lab.test_cmd(&["repeats", "--json"]).json;
 
+    // 默认开着，关掉就不记。
+    lab.git(&repo, &["config", "aigit-test.shadow", "false"]);
     assert_eq!(lab.test_cmd(&args).code, 0);
     assert_eq!(report()["runs"], 0);
-    lab.git(&repo, &["config", "aigit-test.shadow", "true"]);
+    lab.git(&repo, &["config", "--unset", "aigit-test.shadow"]);
 
     assert_eq!(lab.test_cmd(&args).code, 0);
     assert_eq!(lab.test_cmd(&args).code, 0);

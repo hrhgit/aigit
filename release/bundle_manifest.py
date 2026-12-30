@@ -9,27 +9,6 @@ from pathlib import Path
 
 from plugin_package import validate_requires
 
-DEFAULT_SET = [
-    "agent",
-    "bigfile",
-    "card",
-    "crosscheck",
-    "daemon",
-    "disk",
-    "dispatch",
-    "files",
-    "graph",
-    "issue",
-    "line",
-    "mergedriver",
-    "parallel",
-    "park",
-    "platform",
-    "review",
-    "setup",
-    "test",
-    "web",
-]
 MULTI_SET = ["board", "github", "message", "multi", "server", "site", "versions"]
 
 
@@ -106,10 +85,13 @@ def build_bundle(
     )
 
     plugins_out = {}
+    frozen = set()
     manifests_dir = repo_root / "release" / "plugins"
     for manifest_path in sorted(manifests_dir.glob("*.json")):
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
         pid = raw["id"]
+        if raw.get("frozen", False):
+            frozen.add(pid)
         platforms = raw.get("platforms", ["linux", "windows", "macos"])
         if platform not in platforms:
             continue
@@ -156,7 +138,8 @@ def build_bundle(
         }
 
     sets = {
-        "default": [pid for pid in DEFAULT_SET if pid in plugins_out],
+        # Everything in the bundle except what its manifest marks as frozen.
+        "default": [pid for pid in sorted(plugins_out) if pid not in frozen],
     }
     multi_present = [pid for pid in MULTI_SET if pid in plugins_out]
     if multi_present:

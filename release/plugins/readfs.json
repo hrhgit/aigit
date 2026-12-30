@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "id": "readfs",
+  "frozen": true,
   "entrypoints": ["aigit-readfs"],
   "interfaces": {},
   "capabilities": {"commands": ["readfs"], "points": []},

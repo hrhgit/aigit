@@ -17,7 +17,7 @@ on:
         default: true
         type: boolean
       with_multi:
-        description: "发行包包含多机插件（--with-multi）"
+        description: "发行包包含多机插件"
         required: false
         default: true
         type: boolean
@@ -226,8 +226,8 @@ jobs:
           else
             args+=(--dev)
           fi
-          if [ "$WITH_MULTI" = "true" ]; then
-            args+=(--with-multi)
+          if [ "$WITH_MULTI" != "true" ]; then
+            args+=(--without-multi)
           fi
           bash release/package.sh "${args[@]}"
 

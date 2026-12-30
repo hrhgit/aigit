@@ -562,6 +562,9 @@ fn run_one_action(
         Action::InstallPlugin(plugin) => {
             let insp =
                 plugins::inspect_plugin_for(ctx, plugin, opts.repair).map_err(|e| (e, None))?;
+            if let Some(why) = insp.unsupported {
+                return Ok((false, Some(format!("跳过：{why}"))));
+            }
             let out = plugins::install_inspected(ctx, &insp, opts.repair).map_err(|e| {
                 let hint =
                     hint_for_error(&e.code, Some(plugin), cfg.role).or_else(|| insp.hint.clone());

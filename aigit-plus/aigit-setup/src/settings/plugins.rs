@@ -93,8 +93,20 @@ pub fn used_here(git: &Git, all: &[Setting]) -> Result<Values> {
     if !on_event::is_registered_any(git)? {
         return Ok(used);
     }
+    // 没装上的可能只是这台机器装不了，说过不要的才算关。
+    let saved = SavedConfig::load(Some(git))?;
+    let listed = |list: &Option<Vec<Plugin>>, name: &str| {
+        list.as_ref()
+            .map(|list| list.iter().any(|p| p.as_str() == name))
+    };
     for (name, default) in choices(all, &Values::new()) {
-        let here = registered_here(git, &name)?;
+        let refused =
+            listed(&saved.skip, &name) == Some(true) || listed(&saved.only, &name) == Some(false);
+        let here = if default {
+            !refused
+        } else {
+            registered_here(git, &name)?
+        };
         if here != default {
             let key = normalize_key(&enabled_key(&name));
             used.insert(key, vec![here.to_string()]);

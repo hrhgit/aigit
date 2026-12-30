@@ -15,9 +15,9 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 | 角色 | 默认安装的插件 | 说明 |
 |---|---|---|
-| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`issue`、`dispatch`、`line`、`files`、`disk`、`web` | 一台机器上多个工作目录 |
+| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`issue`、`dispatch`、`line`、`files`、`disk`、`web`、`daemon`、`park` | 一台机器上多个工作目录 |
 
-要登记的插件默认都装，2026-12-30 负责人定。例外是后台底座和停放。底座会给整台电脑装登录服务，没有 systemd 的环境装不上，停放又要靠底座续占位，所以仍用 `aigit daemon install`、`aigit park install` 单独启用。
+做好的插件默认都装，2026-12-30 负责人定，只有已冻结和已停用的除外。[后台底座](../plugins/daemon.md)（`daemon`）会给当前用户登记一个登录服务，[停放](park.md)（`park`）靠它续占位。没有 systemd 用户服务的环境（容器、部分 WSL）装不上底座，这两项写明原因后跳过，其余照装，`--check` 也算通过，环境能用了再跑一次 `aigit setup` 就补上。不要登录服务时用 `--skip daemon,park`，整台机器都不要时设环境变量 `AIGIT_NO_SERVICE=1`。
 
 `web` 装上只登记，不起服务。`disk` 装上后，空间紧时会清旧编译缓存。`dispatch` 只在任务卡写明派给谁时启动 agent。
 
@@ -37,7 +37,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit setup --remove --only disk` 只撤销仓库里的插件登记和配置，独立包文件由
 `aigit plugins remove disk` 单独卸载。没有独立清单的名字不会被 setup 解析为插件。
 
-主干上有 `.aigit/config` 的仓库，装哪些插件由仓库定，用 `aigit settings on|off <插件>` 改，对所有机器生效，见[统一设置](settings.md)。`--only` 和 `--skip` 在这样的仓库里报 `managed`。后台底座和停放仍由各机自己装卸。下面讲没有这个文件的仓库。
+主干上有 `.aigit/config` 的仓库，装哪些插件由仓库定，用 `aigit settings on|off <插件>` 改，对所有机器生效，见[统一设置](settings.md)。`--only` 和 `--skip` 在这样的仓库里报 `managed`。下面讲没有这个文件的仓库。
 
 **增删托管插件（`--skip` / `--only` 与 `--no-skip` / `--no-only`）**：
 - 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选上表里的名字）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `platform`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
@@ -72,9 +72,9 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 传入 `--remote <远端>` 时，`aigit setup` 在装好中心、本机插件和宿主 hook 之后，最后一步通过命令和 JSON 调用 `aigit multi install <远端名>`，把“接上多机同步”并进一条命令（详看 `../multi/usage.md`）：
 
 - **远端名或地址**：`<远端>` 是本机已有的 git 远端名就直接用；是地址（URL、本地路径、`host:path`）时，若没有 `origin` 就执行 `git remote add origin <地址>` 再用 `origin`，若 `origin` 已存在且地址不同则立即停下说清（不覆盖）。
-- **同步内容**　`--main-only` 只共用主干，`--no-drafts` 增加现状单和已登记的事实，`--drafts` 还会共享未落地版本。普通远端第一次默认共享草稿，重跑时沿用原选择。用 `--also <远端名>` 增加只拉来源，可重复。`--notify` 订阅变化。以上选项都与 `--remote` 一起给出，详见 [接入模式](../multi/usage.md)。
+- **同步内容**　`--main-only` 只共用主干，`--no-drafts` 增加现状单和已登记的事实，`--drafts` 还会共享未落地版本。普通远端第一次默认共享草稿，重跑时沿用原选择。用 `--also <远端名>` 增加只拉来源，可重复。变化默认订阅，远端不支持时自动轮询，关掉过的用 `--notify` 再打开。黑板、消息和跨机日志没选过时一并打开。以上选项都与 `--remote` 一起给出，详见 [接入模式](../multi/usage.md)。
 - **机器名（`--machine-name <名>`）**：写入本仓库 `aigit.machineName`；不给时沿用已有配置，都没有时默认用主机名，并在输出里说明本机叫什么、怎么改。
-- **不降级、分支预检与幂等**：机器上没装 `aigit-multi` 时在动手改仓库前立即停下报错，说明需用带 `--with-multi` 的安装包重装，绝不悄悄配成单机。动手建中心前还会核对远端分支：若本机目标分支还没有任何提交（如刚克隆了未出生的空分支）而远端已有其它分支或已接入机器，或本机主分支名与远端已有分支不一致，立即停下说清并不建中心、不造空根提交（只有远端完全为空且本机无提交时才照常起头）。已接上同一远端且无需补配置时重跑跳过；`--dry-run` 列出每一步（含 `git remote add`、写机器名、`aigit multi install`）且不改任何文件。
+- **不降级、分支预检与幂等**：机器上没装 `aigit-multi` 时在动手改仓库前立即停下报错，说明需换成带多机插件的安装包重装，绝不悄悄配成单机。动手建中心前还会核对远端分支：若本机目标分支还没有任何提交（如刚克隆了未出生的空分支）而远端已有其它分支或已接入机器，或本机主分支名与远端已有分支不一致，立即停下说清并不建中心、不造空根提交（只有远端完全为空且本机无提交时才照常起头）。已接上同一远端且无需补配置时重跑跳过；`--dry-run` 列出每一步（含 `git remote add`、写机器名、`aigit multi install`）且不改任何文件。
 - **`--check` 核对 `multi`**：仓库已接多机（配置了 `aigit-multi.remote` 或登记了 `multi`）时，`aigit setup --check` 一并核对 `aigit-multi` 的登记与版本，并将其纳入版本一致性检查；没接多机的单机仓库不列出也不报。
 
 ## Agent 宿主 hook 与新工作目录自动接入

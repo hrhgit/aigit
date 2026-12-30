@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: release
 seen: 2026-12-30 claude-code-dev 4d42253a
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev 4d42253a
 **影响：** 新用户照文档跑 aigit logs 会找不到命令。绕过：aigit plugins install logs。
 
 **已知原因：** DEFAULT_SET 是手写名单，加 aigit-logs 时没有一起加。
+
+**怎么修的：** 默认组合改为照清单算，包里有的全装，只去掉清单里标了 `frozen` 的。

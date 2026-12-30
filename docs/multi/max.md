@@ -13,7 +13,7 @@ aigit board setup
 aigit message setup
 ```
 
-两个命令分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。没有这个文件时，两个插件的 `setup` 只做本机登记。
+`aigit setup --remote` 会替没选过的仓库跑好这两个命令，关掉过的不动。它们分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。没有这个文件时，两个插件的 `setup` 只做本机登记。
 
 默认直接读已同步的内容。看黑板、会话、收件箱或回执都不会启动同步或投递。发消息、写黑板保存后立即返回，JSON 的 `pending: true` 表示交给已有的后台服务交换。后台同步暂停时，记录保留在本机，恢复同步后继续交换。
 

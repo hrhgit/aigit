@@ -20,7 +20,7 @@
 
 1. 在根 `Cargo.toml` 的 `[workspace.package].version` 填好目标版本号并提交到主干（若已是该版本则跳过）。
 2. 在那个主干提交上打带说明的 tag：`git tag -a vX.Y.Z -m "<版本说明>"`。
-3. 推送主干与标签：`git push origin main && git push origin vX.Y.Z`。[`.github/workflows/release.yml`](../.github/workflows/release.yml) 会自动核对版本号、为 5 个平台编译并打包（含 `--with-multi`）后发布到 GitHub Releases；本机离线打包仍可直接运行 `release/package.sh`（默认输出到 `~/aigit-releases/<版本>/`）。
+3. 推送主干与标签：`git push origin main && git push origin vX.Y.Z`。[`.github/workflows/release.yml`](../.github/workflows/release.yml) 会自动核对版本号、为 5 个平台编译并打包后发布到 GitHub Releases；本机离线打包仍可直接运行 `release/package.sh`（默认输出到 `~/aigit-releases/<版本>/`）。
 
 ## 版本号与 `--version`
 
@@ -57,12 +57,11 @@
 直接运行 `release/package.sh` 即可按目标平台自动执行 release 编译并打包，**不需要事先运行 `cargo build --release`**（`cargo build --release` 输出在 `target/release/`，而带 `--target` 的构建输出在 `target/<triple>/release/`，提前手编会白编一遍）。
 
 ```sh
-# 打包本机 Linux 版（默认走 cargo zigbuild，要求 glibc 2.28 以上；默认不含 aigit-readfs、多机和外部集成程序）
+# 打包本机 Linux 版（默认走 cargo zigbuild，要求 glibc 2.28 以上；默认不含已冻结的 aigit-readfs）
 release/package.sh --target x86_64-unknown-linux-gnu
 
-# 带上多机工具（含 aigit-board、aigit-message 与独立目录中的 aigit-github；Linux、Windows、macOS 目标均支持）
-release/package.sh --target x86_64-unknown-linux-gnu --with-multi
-release/package.sh --target x86_64-pc-windows-gnu --with-multi
+# 不要多机工具（aigit-board、aigit-message 与独立目录中的 aigit-github 也一起去掉）
+release/package.sh --target x86_64-unknown-linux-gnu --without-multi
 
 # 如需在 Linux 包里一并带上已冻结的 aigit-readfs
 release/package.sh --target x86_64-unknown-linux-gnu --with-readfs
@@ -70,7 +69,7 @@ release/package.sh --target x86_64-unknown-linux-gnu --with-readfs
 # 显式改用本机 cargo build（不走 zigbuild；会在 RELEASE.txt 写明实测最低 glibc）
 release/package.sh --target x86_64-unknown-linux-gnu --native-glibc
 
-# 交叉打包 Windows 版（默认不含多机和外部集成程序），同样落到 ~/aigit-releases/<版本>/
+# 交叉打包 Windows 版，同样落到 ~/aigit-releases/<版本>/
 release/package.sh --target x86_64-pc-windows-gnu
 
 # 预演打包计划，不编译、不写文件
@@ -94,7 +93,7 @@ release/package.sh --plugin agent --target x86_64-pc-windows-gnu
   - 编译完成后，脚本自动用 `objdump -T`（或 `readelf`）检查包内每个 ELF 程序所需的最高 `GLIBC_x.y`：默认模式下超过 `2.28`（或含 `GLIBC_PRIVATE`）直接失败；通过后在 `RELEASE.txt` 写明 `Linux 需要 glibc 2.28 以上`（`--native-glibc` 模式下写明实测最低 glibc 版本）。
 
 - **默认输出位置**：不给 `--out` 时默认输出到 `~/aigit-releases/<版本>/`（可用 `AIGIT_RELEASE_DIR` 改根目录，或用 `--out <目录>` 直接指定目录），压缩包和 `.sha256` 并排放。
-- **动态程序清单、`--with-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；插件通过 release/plugins/ 下的定义列出入口与资源。用 Go 写的程序由定义里的 `go` 指明目录，改用 `go build` 静态编译，不走 zigbuild，也不核对 glibc（见 [用 Go 写插件](plugins/go.md)）。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。通过工作区路径识别 `aigit-pro/` 和 `aigit-integrations/` 下的可执行程序。传 `--with-multi` 时一并带上多机工具、`aigit-board`、`aigit-message` 与独立集成目录中的 `aigit-github`，见 [多机插件](multi/plugins.md)（Linux、Windows、macOS 目标均支持）。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
+- **动态程序清单、`--without-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；插件通过 release/plugins/ 下的定义列出入口与资源。用 Go 写的程序由定义里的 `go` 指明目录，改用 `go build` 静态编译，不走 zigbuild，也不核对 glibc（见 [用 Go 写插件](plugins/go.md)）。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。通过工作区路径识别 `aigit-pro/` 和 `aigit-integrations/` 下的可执行程序。默认一并带上多机工具、`aigit-board`、`aigit-message` 与独立集成目录中的 `aigit-github`，见 [多机插件](multi/plugins.md)（Linux、Windows、macOS 目标均支持），传 `--without-multi` 去掉。默认安装组合照清单算：包里有的全装，清单里写了 `"frozen": true` 的除外，新插件不用另外加名字。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
 - **产物**：输出 `aigit-<版本>-<目标>.tar.gz`（Windows 为 `.zip`）及同目录的 `<压缩包>.sha256`。
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 采用统一底座格式（见 [插件管理底座](plugins/base.md)）：
   - `release.json`（`schema: 1`）：大包总清单、内容校验和与组合定义（`default`、`multi`、`all`）；
@@ -107,13 +106,13 @@ release/package.sh --plugin agent --target x86_64-pc-windows-gnu
 
 | 目标平台 | 包格式 | 排除的程序与说明 |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | 默认排除 `aigit-pro/` 下的程序（传 `--with-multi` 可带入）与 `aigit-readfs`（已冻结，传 `--with-readfs` 可带入）；默认走 `cargo zigbuild --target <triple>.2.28`（需 `cargo-zigbuild` 与 `zig`，要求 glibc 2.28 以上），传 `--native-glibc` 可改用本机 `cargo build` |
-| `x86_64-pc-windows-gnu` | `.zip` | 默认排除 `aigit-pro/` 下的程序（传 `--with-multi` 可带入）与 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；Linux/WSL 下经 mingw-w64 交叉编译 |
-| `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 默认排除 `aigit-pro/` 下的程序（传 `--with-multi` 可带入）与 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；脚本保留目标参数，Linux/WSL 机器无法编译，需在 macOS 上或配好交叉 SDK 的环境构建 |
+| `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | 默认排除 `aigit-readfs`（已冻结，传 `--with-readfs` 可带入）；默认走 `cargo zigbuild --target <triple>.2.28`（需 `cargo-zigbuild` 与 `zig`，要求 glibc 2.28 以上），传 `--native-glibc` 可改用本机 `cargo build` |
+| `x86_64-pc-windows-gnu` | `.zip` | 默认排除 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；Linux/WSL 下经 mingw-w64 交叉编译 |
+| `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 默认排除 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；脚本保留目标参数，Linux/WSL 机器无法编译，需在 macOS 上或配好交叉 SDK 的环境构建 |
 
 ### 独立插件包
 
-`--plugin <名字>` 从 `release/plugins/<名字>.json` 读发行单元。版本取该单元入口的 Cargo 版本，所有入口须同版。`--dry-run` 可预览选中的程序、资源和产物位置。`--with-multi`、`--with-readfs` 用于聚合包。
+`--plugin <名字>` 从 `release/plugins/<名字>.json` 读发行单元。版本取该单元入口的 Cargo 版本，所有入口须同版。`--dry-run` 可预览选中的程序、资源和产物位置。`--without-multi`、`--with-readfs` 用于聚合包。
 
 - 源清单的 `entrypoints` 列 Cargo 可执行目标名，`interfaces` 记录使用的版本化协议，`capabilities` 列公开命令和 aigit 登记点。`platforms` 可限制系统，例如 `readfs` 只支持 Linux。`assets` 把包内目录名映射到仓库内的资源目录。`agent` 的发行单元含 `aigit-who`、四家适配程序和 `hosts/`。
 - 产物为 `aigit-<名字>-<版本>-<目标平台>.<后缀>` 和对应的 `.sha256`，默认放在 `~/aigit-releases/plugins/<名字>/<版本>/`。`AIGIT_RELEASE_DIR` 可换根目录，`--out` 可指定最终输出目录。
@@ -180,7 +179,7 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 推送符合 SemVer 的 `v*` 标签（例如 `git tag -a v0.4.1 -m "<版本说明>" && git push origin v0.4.1`）后，[`.github/workflows/release.yml`](../.github/workflows/release.yml) 会自动执行：
 
 1. **版本校验**：核对标签号符合 SemVer 且与根 `Cargo.toml` 的 `[workspace.package].version` 一致；带 `-` 预发布后缀的标签自动标为 Pre-release。
-2. **五平台并行打包与自检**：依次构建 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（均经 `cargo zigbuild` 锁定 glibc 2.28 基线）、`x86_64-pc-windows-gnu`、`aarch64-apple-darwin` 与 `x86_64-apple-darwin`（默认带 `--with-multi`），核对 `.sha256` 并对原生平台运行 `--version --json` 自检。
+2. **五平台并行打包与自检**：依次构建 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`（均经 `cargo zigbuild` 锁定 glibc 2.28 基线）、`x86_64-pc-windows-gnu`、`aarch64-apple-darwin` 与 `x86_64-apple-darwin`（默认带多机插件），核对 `.sha256` 并对原生平台运行 `--version --json` 自检。
 3. **发布产物**：创建或更新对应标签的 GitHub Release（已有 Release 时仅覆盖上传产物，不覆写手写说明），附带各平台压缩包、同名 `.sha256`、汇总 `SHA256SUMS.txt` 以及 `install.sh` / `install.ps1`。也可在 GitHub Actions 页面手动触发 `workflow_dispatch`：留空 `tag` 会给所选提交编出[自用版](#自用版)安装包，不发布 Release。`targets` 可只编要用的平台（如 `gh workflow run release.yml -f targets=x86_64-unknown-linux-gnu`），留空编全部，填了 `tag` 时须留空。编好后用 `gh run download <运行号> -n dist-<目标平台>` 下载后以 `aigit plugins apply --from <包>` 正常升级；填入已有 `tag` 可补发或重传产物。
 
 终端用户可直接从 GitHub Releases 在线安装（替换 `<版本>`，例如 `0.4.1`）：

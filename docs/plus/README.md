@@ -9,7 +9,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 **这一层不另起 AI。** 只把话交给已经在跑的 agent；要另派一个 AI 去做的事（比如替作者解冲突）
 不在这里。
 
-**一个安装包，几个插件。** aigit-plus 是安装包的名字，一次把默认包含的插件都装上（已冻结的 `aigit-readfs` 默认不装，见下表）。
+**一个安装包，几个插件。** aigit-plus 是安装包的名字，做好的插件一次都装上、功能都打开。例外只有已冻结的 `aigit-readfs` 和已停用的 `aigit-upstream`（见下表），以及[这几个默认关着的开关](settings.md#默认关着的开关)。
 用的时候没有 `aigit plus` 这条命令：每个插件是自己的程序 `aigit-<名字>`，有自己的命令
 （`aigit <名字> …`）、自己的 `install` 和 `uninstall`，单装、单拿掉都行。有接口依赖的插件在各自的说明里列出启用条件。
 它们只经 `docs/plugins/README.md` 的接口和 aigit 来往，不改内核。
@@ -31,7 +31,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 |---|---|---|---|
 | `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
 | `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
-| `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 不装，要先有后台底座，用 `aigit park install` 启用 | [park.md](park.md) |
+| `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 装，和后台底座一起 | [park.md](park.md) |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
 | `aigit-platform` | 查看本机能力、Git 文件设置与进程占用检查状态 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
@@ -40,7 +40,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |
 | `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
 | `aigit-settings` | 看和改设置，归仓库的改一次各机都采用 | 和 `aigit-setup` 同一个包，就是 `aigit settings` 这条命令 | `settings.md` |
-| `aigit-daemon` | 后台底座：常驻一个进程，登录时启动，叫各插件把中断的工作接着做 | 不装，用 `aigit daemon install` 启用 | [后台底座](../plugins/daemon.md) |
+| `aigit-daemon` | 后台底座：常驻一个进程，登录时启动，叫各插件把中断的工作接着做 | 装，没有 systemd 用户服务的环境跳过 | [后台底座](../plugins/daemon.md) |
 | `aigit-web` | 网页：工作记录、仓库状况与操作入口 | 装，只登记。要看时 `aigit web start` | `work.md`、`web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
@@ -79,7 +79,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 `plugins` 里，默认文字分别展示本目录、主干和中心消息，其他目录警报合计一行。`--all` 展开全部警报（见[状态与查看](../plugins/status.md)）。插件找不到、超时或输出非 JSON 时显式报错。落地后测试结果写成主干上的 git notes，
 在 `aigit status` 的 `main_note` 里看得到。
 
-主干编译失败时，`aigit-test` 按条目查找来源并通知作者。启用 `aigit-park` 后，本机上由整次落地引入的编译错误若能通过停放解决，插件先让主干恢复编译，作者修好后自动放回。[失败归因](test-failures.md) · [停下和放回](park.md)
+主干编译失败时，`aigit-test` 按条目查找来源并通知作者。有 `aigit-park` 时，本机上由整次落地引入的编译错误若能通过停放解决，插件先让主干恢复编译，作者修好后自动放回。[失败归因](test-failures.md) · [停下和放回](park.md)
 
 ## 不做的
 

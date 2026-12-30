@@ -11,7 +11,7 @@ pub fn settings_bin() -> &'static str {
 }
 const FILE: &str = ".aigit/config";
 /// 默认要装、[`installed`] 没有链接程序的。
-pub const NOT_LINKED: [&str; 9] = [
+pub const NOT_LINKED: [&str; 11] = [
     "agent",
     "card",
     "mergedriver",
@@ -21,6 +21,8 @@ pub const NOT_LINKED: [&str; 9] = [
     "files",
     "disk",
     "web",
+    "daemon",
+    "park",
 ];
 
 /// 主干上有 `config`，本机先写好 `local`，再装上。主干上有设置时装哪些由它定，

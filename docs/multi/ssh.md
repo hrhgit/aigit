@@ -1,6 +1,6 @@
 # 经 SSH 的远端
 
-在[自建远端](server.md)开放订阅后，用 `aigit multi install origin --notify` 接入。同步程序负责建连和保活，无需修改 SSH 配置。`aigit multi status` 可查看每个来源的连接状态。
+在[自建远端](server.md)开放订阅后，用 `aigit multi install origin` 接入，默认就订阅。同步程序负责建连和保活，无需修改 SSH 配置。`aigit multi status` 可查看每个来源的连接状态。
 
 - 默认 OpenSSH 每条订阅启用 `ServerAliveInterval=15`。非零的 `aigit-multi.remoteTimeout` 同时给出握手时限。订阅可以持续运行，单条远端 Git 命令仍各自计时。
 - Linux 和 macOS 上，主远端的推拉地址相同时，等待进程持有专用的 `ControlMaster` 连接，推送通过本次连接的 `ControlPath` 借用。推送超时只终止该命令的进程组。停止同步时关闭等待进程并清理控制套接字。

@@ -143,7 +143,7 @@ fn plugin_plan_refuses_unknown_plugins_invalid_options_and_targets() {
         (&["--plugin", "missing-plugin"][..], "missing-plugin.json"),
         (&["--plugin", ""], "插件名不合法"),
         (&["--plugin", "disk", "--plugin", "agent"], "只能指定一个"),
-        (&["--plugin", "disk", "--with-multi"], "--with-multi"),
+        (&["--plugin", "disk", "--without-multi"], "--without-multi"),
         (&["--plugin", "disk", "--version", "99.0.0"], "99.0.0"),
         (&["--plugin", "readfs", "--target", WINDOWS], WINDOWS),
     ] {
@@ -357,4 +357,42 @@ fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() 
     );
     assert_eq!(code, 0, "out={out} err={err}");
     assert!(out.contains("-dev."), "{out}");
+}
+
+/// 默认组合照清单算：包里有的都装，写明冻结的除外。新插件不用另外加名字。
+#[test]
+fn the_default_set_is_everything_but_frozen_plugins() {
+    let lab = Lab::empty("default-set");
+    let (bin, bundle) = (lab.root.join("bin"), lab.root.join("bundle"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bin.join("aigit"), "").unwrap();
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(repo_root().join("release/plugins")).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let manifest: Value = serde_json::from_str(&text).unwrap();
+        for name in manifest["entrypoints"].as_array().unwrap() {
+            std::fs::write(bin.join(name.as_str().unwrap()), "").unwrap();
+        }
+        ids.push(manifest["id"].as_str().unwrap().to_owned());
+    }
+    let out = Command::new("python3")
+        .arg(repo_root().join("release/bundle_manifest.py"))
+        .args([&repo_root(), &bin, &bundle])
+        .args(["1.0.0", LINUX, "linux", "", "abc", "0", "1.0.0"])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let release = std::fs::read_to_string(bundle.join("release.json")).unwrap();
+    let release: Value = serde_json::from_str(&release).unwrap();
+    ids.sort();
+    assert_eq!(release["sets"]["all"], json!(ids));
+    ids.retain(|id| id != "readfs");
+    assert_eq!(release["sets"]["default"], json!(ids));
+    let logs = std::fs::read_to_string(bundle.join("plugins/logs/plugin.json")).unwrap();
+    assert!(
+        !logs.contains("\"go\"") && !logs.contains("frozen"),
+        "{logs}"
+    );
 }

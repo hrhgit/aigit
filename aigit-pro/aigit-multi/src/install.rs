@@ -381,7 +381,7 @@ fn step4_configure_and_register(
         repo.set_local_config("aigit-multi.drafts", "v1:versions")?;
         changed = true;
     }
-    if opts.notify && !repo.config_bool("aigit-multi.notify", false)? {
+    if opts.notify && !repo.config_bool("aigit-multi.notify", true)? {
         repo.set_local_config("aigit-multi.notify", "true")?;
         changed = true;
     }

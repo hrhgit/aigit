@@ -19,6 +19,20 @@ fn run(command: &mut Command) -> Result<()> {
     Err(service_error(format!("{program} 失败：{}", text.trim())))
 }
 
+/// 这里登记不了登录服务的原因。登记得了时答 `None`。
+pub fn unsupported() -> Option<&'static str> {
+    if std::env::var_os("AIGIT_NO_SERVICE").is_some_and(|v| v == "1") {
+        return Some("设了 AIGIT_NO_SERVICE=1，不登记登录服务");
+    }
+    (cfg!(target_os = "linux") && systemctl(&["show-environment"]).is_err())
+        .then_some("这里没有可用的 systemd 用户服务，后台底座装不上。中断的工作要手动接着做")
+}
+
+/// 登记过登录服务，服务文件也还在。
+pub fn installed(home: &Path) -> bool {
+    home.join("service").is_file() && (cfg!(windows) || file().is_ok_and(|file| file.is_file()))
+}
+
 fn systemctl(args: &[&str]) -> Result<()> {
     run(Command::new("systemctl").arg("--user").args(args))
 }

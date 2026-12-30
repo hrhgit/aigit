@@ -184,7 +184,7 @@ impl Config {
         let mut config = Config {
             global_fast_blocks: BTreeSet::new(),
             fast_commands: BTreeMap::new(),
-            share_fast: false,
+            share_fast: true,
             isolate_fast_cargo: false,
             fingerprint: aigit_diagnostics_kit::fingerprint(&fields)?,
             comparison_config: aigit_diagnostics_kit::fingerprint(

@@ -35,7 +35,7 @@ pub fn all() -> Vec<Setting> {
             "shareFast",
             "在本机的独立仓库间共用同样的 Cargo 快检",
         )
-        .default("false"),
+        .default("true"),
         repo(Kind::Choice, "mode", "落地后测哪些")
             .choices(&["part", "all", "off"])
             .default("part"),
@@ -53,7 +53,7 @@ pub fn all() -> Vec<Setting> {
             "shadow",
             "记下每次 exec 的输入指纹和结果，用来核对能省多少重复测试",
         )
-        .default("false"),
+        .default("true"),
         repo(
             Kind::Switch,
             "narrow",

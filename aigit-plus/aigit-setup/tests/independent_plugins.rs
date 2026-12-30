@@ -153,7 +153,9 @@ fn aggregate_default_plugin_selection_stays_static() {
             "line",
             "files",
             "disk",
-            "web"
+            "web",
+            "daemon",
+            "park"
         ])
     );
 }

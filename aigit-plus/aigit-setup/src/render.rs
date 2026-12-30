@@ -283,6 +283,9 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
         if let Some(prob) = &p.problem {
             lines.push(format!("    原因：{prob}"));
         }
+        if let Some(why) = &p.unsupported {
+            lines.push(format!("    没装：{why}"));
+        }
         if let Some(hint) = &p.hint {
             lines.push(format!("    怎么修：{hint}"));
         }

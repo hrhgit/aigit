@@ -19,6 +19,7 @@ use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::fsutil::{lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::registration::{RegistrationItem, RegistrationSpec, check_registration};
+use aigit_plugin_kit::settings::{self, Setting};
 use aigit_plugin_kit::{Global, Result, daemon, err, platform};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -51,6 +52,8 @@ enum Command {
     Uninstall,
     /// 查看停下的落地和最近的判定
     Status,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 试算这次会不会停下
     Check,
     /// 放弃放回，释放占位
@@ -85,7 +88,15 @@ fn main() {
     }
 }
 
+fn settings() -> [Setting; 1] {
+    let title = "落地弄坏主干时先停下它，修好再放回";
+    [Setting::enabled(NAME, true, title)]
+}
+
 fn run(cli: &Cli) -> Result<Value> {
+    if matches!(cli.command, Command::Settings) {
+        return Ok(settings::answer(&settings()));
+    }
     let git = Git::discover(&cli.global.start()?, false)?;
     let store = Store::new(&git);
     let client = Client::new(&git.common_dir);
@@ -134,6 +145,13 @@ fn run(cli: &Cli) -> Result<Value> {
             )?;
             answer["installed"] = json!(registration.complete);
             answer["registration"] = registration.to_json();
+            // 停放靠底座续占位，底座装不上的地方也装不上。
+            if !registration.complete
+                && let Ok(base) = client.json(&["daemon", "status"])
+                && base["unsupported"].is_string()
+            {
+                answer["unsupported"] = base["unsupported"].clone();
+            }
             Ok(answer)
         }
         Command::Check => {
@@ -158,6 +176,7 @@ fn run(cli: &Cli) -> Result<Value> {
             id,
             resolve.as_deref(),
         ),
+        Command::Settings => unreachable!("上面已经答完"),
         Command::OnEvent => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;

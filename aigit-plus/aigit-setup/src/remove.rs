@@ -259,6 +259,10 @@ fn build_remove_plan(
             }
         }
     }
+    if !partial && multi::is_multi_configured(git)? {
+        // 多机同步还接着，靠底座在登录后接着跑。
+        targets.retain(|plugin| *plugin != Plugin::Daemon);
+    }
     targets.reverse();
     for plugin in targets {
         let installed = plugins::is_installed_any(ctx, plugin)?;

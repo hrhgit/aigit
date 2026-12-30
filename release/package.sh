@@ -12,7 +12,7 @@ OUT_DIR=""
 PLUGIN=""
 RELEASE_ROOT="${AIGIT_RELEASE_DIR:-$HOME/aigit-releases}"
 WITH_READFS=0
-WITH_MULTI=0
+WITH_MULTI=1
 NATIVE_GLIBC=0
 LINUX_GLIBC_VERSION="2.28"
 DRY_RUN=0
@@ -34,7 +34,7 @@ usage() {
                             macOS（aarch64-apple-darwin / x86_64-apple-darwin，需在 macOS 或配好交叉工具链）
   --out <目录>              输出目录（默认在 ~/aigit-releases/ 下，单插件位于 plugins/<名字>/<版本>/）
   --with-readfs             把已冻结的 aigit-readfs 一并打进包（默认所有目标都不带；仅限 Linux 目标）
-  --with-multi              把 aigit-pro 多机插件一并打进包（默认所有目标都不带；支持 Linux、Windows、macOS 目标）
+  --without-multi           不带多机和外部集成插件（默认都带）
   --native-glibc            Linux gnu 目标改用本机 cargo build，不走 cargo zigbuild（会在 RELEASE.txt 写明实际最低 glibc）
   --dry-run                 只打印打包计划，不编译、不写文件
   --allow-version-mismatch  允许聚合包的 --version 与 Cargo.toml 版本不同（仅供测试）
@@ -81,8 +81,8 @@ while [ $# -gt 0 ]; do
             WITH_READFS=1
             shift
             ;;
-        --with-multi)
-            WITH_MULTI=1
+        --without-multi)
+            WITH_MULTI=0
             shift
             ;;
         --native-glibc)
@@ -116,8 +116,8 @@ if [ "$DEV" -eq 1 ] && [ -n "$VERSION" ]; then
 fi
 
 if [ -n "$PLUGIN" ]; then
-    if [ "$WITH_READFS" -eq 1 ] || [ "$WITH_MULTI" -eq 1 ] || [ "$ALLOW_VERSION_MISMATCH" -eq 1 ]; then
-        die "检查参数" "--plugin 不能与 --with-readfs、--with-multi 或 --allow-version-mismatch 一起使用"
+    if [ "$WITH_READFS" -eq 1 ] || [ "$WITH_MULTI" -eq 0 ] || [ "$ALLOW_VERSION_MISMATCH" -eq 1 ]; then
+        die "检查参数" "--plugin 不能与 --with-readfs、--without-multi 或 --allow-version-mismatch 一起使用"
     fi
     PLUGIN_MANIFEST="$SCRIPT_DIR/plugins/$PLUGIN.json"
     [ -f "$PLUGIN_MANIFEST" ] || die "读取插件清单" "找不到插件 $PLUGIN 的清单：$PLUGIN_MANIFEST" \
@@ -293,7 +293,7 @@ for pkg, b, series in rows:
     while IFS=$'\t' read -r pkg bin series; do
         [ -n "$pkg" ] || continue
         if [ "$series" = "pro" ] && [ "$WITH_MULTI" -eq 0 ]; then
-            EXCLUDED_LINES+=("$bin (默认不包含；属于多机或外部集成程序，如需带上请传 --with-multi)")
+            EXCLUDED_LINES+=("$bin (传了 --without-multi，不带多机和外部集成程序)")
             continue
         fi
         if [ "$pkg" = "aigit-readfs" ] && [ "$WITH_READFS" -eq 0 ]; then
@@ -322,18 +322,6 @@ if [ "$WITH_READFS" -eq 1 ]; then
     [ "$found_readfs" -eq 1 ] || die "收集程序清单" \
         "已指定 --with-readfs，但未在 workspace 中找到 aigit-readfs 可执行目标" \
         "检查 Cargo.toml 的 workspace.members 是否包含 aigit-plus/aigit-readfs"
-fi
-
-if [ "$WITH_MULTI" -eq 1 ]; then
-    found_multi=0
-    if [ "${#INCLUDED_PKGS[@]}" -gt 0 ]; then
-        for pkg in "${INCLUDED_PKGS[@]}"; do
-            if [ "$pkg" = "aigit-multi" ]; then found_multi=1; break; fi
-        done
-    fi
-    [ "$found_multi" -eq 1 ] || die "收集程序清单" \
-        "已指定 --with-multi，但未在 workspace 中找到 aigit-multi 可执行目标" \
-        "检查 Cargo.toml 的 workspace.members 是否包含 aigit-pro/aigit-multi"
 fi
 
 [ "${#INCLUDED_BINS[@]}" -gt 0 ] || die "收集程序清单" "未在 workspace 成员中找到可打包的程序" "检查 Cargo.toml 的 workspace.members"

@@ -271,6 +271,21 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection, repair: bool) ->
             disclose_global: false,
         };
     }
+    if let Some(why) = &insp.unsupported {
+        let record = StepRecord::simple(
+            format!("plugin:{name}"),
+            "plugin_install",
+            name,
+            StepStatus::Skip,
+            command,
+        )
+        .with_note(Some(format!("跳过：{why}")));
+        return PlannedStep {
+            record,
+            action: None,
+            disclose_global: false,
+        };
+    }
     let needs_repair = insp
         .status
         .as_ref()

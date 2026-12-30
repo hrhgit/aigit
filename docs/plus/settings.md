@@ -63,9 +63,21 @@ git 配置格式，键名和本机配置一样。
 | `aigit-agent` | 叫醒空闲的 agent（`wake`）、哪些命令算检查（`check`） | 各种等待时间 |
 | `aigit-mergedriver` | `merge.default` 用不用它。关着时是 git 平常的合并 | 驱动命令 |
 | 共享 | `aigit-multi.versions` 总开关，`drafts`、任务卡、黑板、消息，推前检查 | 接哪个远端、同步间隔、超时 |
-| 插件 | 装哪些：`aigit-setup.<插件>.enabled` | 后台底座和停放，用它们自己的 `install`、`uninstall` |
+| 插件 | 装哪些：`aigit-setup.<插件>.enabled` | 底座的间隔 |
 
-插件默认都开着，名单见 [`aigit setup`](setup.md#角色与插件)。后台底座和停放不在里面，各机用 `aigit daemon install`、`aigit park install` 启用。共享里默认开着草稿和任务卡，黑板和消息默认关着。
+插件默认都开着，名单见 [`aigit setup`](setup.md#角色与插件)。某台机器装不上的（比如没有 systemd 时的后台底座）只在那台跳过，不改仓库的选择。共享里草稿、任务卡、黑板、消息和日志默认都开着。
+
+### 默认关着的开关
+
+做好的功能默认打开。下面几个例外都要写明原因，`tests/settings_plugins.rs` 核对名单，多一个就失败。
+
+| 开关 | 为什么默认关 |
+|---|---|
+| `aigit-test.autoBlocks` | 靠已冻结的 `aigit-readfs` 记读集，没有它就退回全跑 |
+| `aigit-test.isolateFastCargo` | 换一种继承环境的办法，靠自定变量编译的仓库会编不过，不是多出来的功能 |
+| `aigit-test.block.<名字>.useGlobalFast` | 只对配了全仓快检的块有意义，由写测试块的人选 |
+
+要人填内容的项（测试命令、接哪个远端、用哪家检查）没有能猜的默认值，不算在内。
 
 ## 各机怎么采用
 
