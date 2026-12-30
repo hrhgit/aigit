@@ -221,7 +221,10 @@ sys.exit(1)
         .stderr(Stdio::piped());
     scene.env(&mut cmd);
     cmd.env("AIGIT_EXE", &fake);
-    assert_eq!(cmd.get_current_dir(), Some(scene.root.as_path()));
+    assert_eq!(
+        cmd.get_current_dir(),
+        Some(scene.repo.join(".git").as_path())
+    );
     let mut child = cmd.spawn().unwrap();
     let ev = json!({"seq": 10, "kind": "closed", "change": "unknown-chg"});
     writeln!(child.stdin.take().unwrap(), "{ev}").unwrap();
@@ -281,6 +284,7 @@ sys.exit(1)
         .stderr(Stdio::piped());
     scene.env(&mut cmd);
     cmd.env("AIGIT_EXE", &fake);
+    assert_eq!(cmd.get_current_dir(), Some(scene.root.as_path()));
     let mut child = cmd.spawn().unwrap();
     child
         .stdin
