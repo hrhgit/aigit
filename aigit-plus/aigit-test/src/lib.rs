@@ -6,6 +6,7 @@ pub mod auto;
 pub mod bisect;
 pub mod case_store;
 mod changed;
+pub mod compare;
 pub mod config;
 pub mod coverage;
 pub mod deliver;

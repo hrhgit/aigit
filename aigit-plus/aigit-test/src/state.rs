@@ -162,6 +162,18 @@ pub fn repair_format(repo: &crate::git::Repo) -> Result<Vec<std::path::PathBuf>>
 }
 
 impl StateDb {
+    /// Compare against recorded inputs without initializing or repairing state.
+    pub(crate) fn open_for_comparison(state_dir: &Path) -> Result<Option<Self>> {
+        let path = state_dir.join(DB_FILE);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(open_readonly(&path)?.map(|conn| Self {
+            conn,
+            db_dir: state_dir.to_path_buf(),
+        }))
+    }
+
     /// Open or create `<state_dir>/state.db`. Format mismatches return an explicit
     /// `format` error without modifying the file; corrupted databases are moved aside
     /// and recreated.

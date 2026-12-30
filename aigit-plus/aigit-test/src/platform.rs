@@ -16,6 +16,18 @@ use std::time::Duration;
 /// Longer than `aigit-readfs`'s 2s `STOP_GRACE` so FUSE unmounts cleanly.
 pub(crate) const TERM_GRACE: Duration = Duration::from_millis(3500);
 
+pub(crate) fn file_mode(permissions: &std::fs::Permissions) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.mode()
+    }
+    #[cfg(windows)]
+    {
+        u32::from(permissions.readonly())
+    }
+}
+
 pub use aigit_plugin_kit::platform::{is_process_alive, kill_pid, shell_program as shell};
 pub use imp::{
     Interrupts, alternates_path, children_cpu, exit_code, prepare, spawn, terminate_stale_group,

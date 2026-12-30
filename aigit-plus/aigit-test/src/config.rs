@@ -108,6 +108,20 @@ pub struct TestUnit {
     pub merge: Option<(String, String)>,
 }
 
+impl TestUnit {
+    pub(crate) fn includes_input(
+        &self,
+        globals: &[String],
+        extra: &BTreeSet<String>,
+        path: &str,
+    ) -> bool {
+        self.whole_tree
+            || glob::matches_any(&self.paths, path)
+            || glob::matches_any(globals, path)
+            || extra.contains(path)
+    }
+}
+
 impl BlockConfig {
     /// The block as a unit. When `auto_blocks` is off, a block without paths
     /// depends on everything; when on, its read set & graph define its scope.

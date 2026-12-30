@@ -1,5 +1,7 @@
 //! CLI entry point for `aigit-test`.
 
+mod exec_args;
+
 use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
 use aigit_test::{REGISTER_POINTS, Result, remote, status, worker};
@@ -93,10 +95,7 @@ enum Cmd {
         plan: bool,
     },
     /// 在当前目录运行一次测试并收回它的进程和临时文件，不登记主干测试结果
-    Exec {
-        #[arg(last = true, required = true, value_name = "命令及参数")]
-        command: Vec<std::ffi::OsString>,
-    },
+    Exec(exec_args::ExecArgs),
     /// 清掉这个工作目录的 target 里不会再用到的旧编译结果，exec 编译后会自动做
     Trim {
         /// 只说会清什么，不动手
@@ -172,10 +171,7 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             // `run` 出错就是没测成，和测试失败分开。
-            let is_run = matches!(
-                cli.cmd,
-                Cmd::Run { .. } | Cmd::Exec { .. } | Cmd::Local { .. }
-            );
+            let is_run = matches!(cli.cmd, Cmd::Run { .. } | Cmd::Exec(_) | Cmd::Local { .. });
             cli.global
                 .fail("aigit-test", &e, if is_run { EXIT_NOT_TESTED } else { 1 });
         }
@@ -187,7 +183,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let start = cli.global.start()?;
     let discover = || Repo::discover(&start);
     let job = match &cli.cmd {
-        Cmd::Exec { .. } => Some(("exec", None)),
+        Cmd::Exec(_) => Some(("exec", None)),
         Cmd::Local { plan: false } => Some(("local", None)),
         Cmd::Run { on: None, .. } => Some(("run", None)),
         Cmd::FastCheck { commit, .. } => Some(("fast", Some(commit.as_str()))),
@@ -225,7 +221,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             _ => None,
         };
         let command = match &cli.cmd {
-            Cmd::Exec { command } => Some(command.as_slice()),
+            Cmd::Exec(args) => Some(args.command.as_slice()),
             _ => options.as_deref(),
         };
         match schedule::enter_command(&start, source, commit, command)? {
@@ -277,7 +273,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             json["dry_run"] = (*dry_run).into();
             (json.to_string(), done.to_string(), 0)
         }
-        Cmd::Exec { command } => return aigit_test::owned::exec(&start, command, cli.global.json),
+        Cmd::Exec(args) => return args.run(&start, cli.global.json),
         Cmd::Repair => {
             aigit_test::repair::run(&discover()?)?;
             return Ok(0);

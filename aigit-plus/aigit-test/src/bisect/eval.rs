@@ -11,7 +11,7 @@ use crate::readset::{self, ReadFs, Recorded, Touched};
 use crate::records::{Attempt, Invocation};
 use crate::runner::{self, RunEnv, RunOutcome};
 use crate::state::{RunningInfo, StateDb};
-use crate::{Result, glob, platform};
+use crate::{Result, platform};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -124,7 +124,7 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Whether `block_key` lacks a recorded read set (auto-blocks cold start).
-    fn is_cold_block(&mut self, block_key: &str) -> Result<bool> {
+    pub(crate) fn is_cold_block(&mut self, block_key: &str) -> Result<bool> {
         if let Some(&cold) = self.cold_blocks.get(block_key) {
             return Ok(cold);
         }
@@ -185,10 +185,7 @@ impl<'a> EvalCtx<'a> {
             let entries = &self.ls_trees[commit];
             let mut present: HashSet<&str> = HashSet::new();
             for e in entries {
-                if glob::matches_any(&unit.paths, &e.path)
-                    || glob::matches_any(&self.config.globals, &e.path)
-                    || extra_deps.contains(&e.path)
-                {
+                if unit.includes_input(&self.config.globals, &extra_deps, &e.path) {
                     present.insert(e.path.as_str());
                     for field in [&e.mode, &e.oid, &e.path] {
                         push_field(&mut buf, field);
@@ -207,10 +204,9 @@ impl<'a> EvalCtx<'a> {
                 let entries = self.repo.ls_tree(commit)?;
                 self.ls_trees.insert(commit.to_string(), entries);
             }
+            let extra = BTreeSet::new();
             for e in &self.ls_trees[commit] {
-                if glob::matches_any(&unit.paths, &e.path)
-                    || glob::matches_any(&self.config.globals, &e.path)
-                {
+                if unit.includes_input(&self.config.globals, &extra, &e.path) {
                     for field in [&e.mode, &e.oid, &e.path] {
                         push_field(&mut buf, field);
                     }

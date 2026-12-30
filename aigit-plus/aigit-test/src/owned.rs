@@ -1,7 +1,7 @@
 //! One command owns one process group and one temporary directory.
 //! Checkout files, shared build caches and unrelated processes are never swept.
 
-use crate::{Error, Result, platform, schedule};
+use crate::{Error, Result, compare, platform, schedule};
 use aigit_plugin_kit::hash::sha256_hex;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsString;
@@ -18,12 +18,24 @@ pub(crate) enum End {
 }
 
 pub(crate) fn run(
+    cmd: Command,
+    state_dir: Option<&Path>,
+    timeout: Option<Duration>,
+    description: String,
+    commit: Option<&str>,
+    record: impl FnMut(Option<u32>) -> Result<()>,
+) -> Result<End> {
+    run_observed(cmd, state_dir, timeout, description, commit, record, None)
+}
+
+fn run_observed(
     mut cmd: Command,
     state_dir: Option<&Path>,
     timeout: Option<Duration>,
     description: String,
     commit: Option<&str>,
     mut record: impl FnMut(Option<u32>) -> Result<()>,
+    observer: Option<&mut compare::Observation<'_>>,
 ) -> Result<End> {
     let directory = cmd
         .get_current_dir()
@@ -45,6 +57,10 @@ pub(crate) fn run(
     if let Some(signal) = schedule::before_command(&cmd, &description, &interrupts)? {
         return Ok(End::Interrupted(signal));
     }
+    let mut observer = observer;
+    if let Some(observation) = observer.as_mut() {
+        observation.begin(&cmd);
+    }
     let scratch = scratch_dir(state_dir)?;
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());
@@ -53,7 +69,7 @@ pub(crate) fn run(
     let mut child = platform::spawn(&mut cmd)
         .map_err(|e| Error::new("exec", format!("无法启动测试命令：{e}")))?;
     let started = Instant::now();
-    drop(cmd);
+    let observed_cmd = observer.as_ref().map(|_| cmd);
     let result = record(Some(child.id()))
         .and_then(|()| activity.start(&directory, description, commit, child.id()))
         .and_then(|()| wait(&mut child, timeout, &interrupts).map_err(Into::into));
@@ -71,6 +87,11 @@ pub(crate) fn run(
         && status.code().is_some_and(|code| !matches!(code, 126 | 127))
     {
         activity.completed(elapsed);
+    }
+    if let (Some(observation), Some(cmd), Ok(End::Exited(status))) =
+        (observer, observed_cmd, &result)
+    {
+        observation.finish(&cmd, platform::exit_code(*status), elapsed);
     }
     result
 }
@@ -139,7 +160,12 @@ pub(crate) fn recover(state_dir: &Path, pid: u32) -> io::Result<()> {
 
 /// Run an uncommitted working-tree test without publishing a trunk result.
 /// Its stdout/stderr and exit code stay with the caller.
-pub fn exec(dir: &Path, argv: &[OsString], json: bool) -> Result<i32> {
+pub fn exec(
+    dir: &Path,
+    argv: &[OsString],
+    json: bool,
+    options: Option<compare::Options<'_>>,
+) -> Result<i32> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| Error::new("usage", "缺少测试命令"))?;
@@ -152,7 +178,16 @@ pub fn exec(dir: &Path, argv: &[OsString], json: bool) -> Result<i32> {
         cmd.stdout(std::io::stderr());
     }
     let description = schedule::render_args(argv.iter().map(OsString::as_os_str));
-    let code = match run(cmd, None, None, description, None, |_| Ok(()))? {
+    let mut observation = options.map(|options| compare::Observation::new(dir, argv, options));
+    let code = match run_observed(
+        cmd,
+        None,
+        None,
+        description,
+        None,
+        |_| Ok(()),
+        observation.as_mut(),
+    )? {
         End::Exited(status) => platform::exit_code(status),
         End::Interrupted(signal) => 128 + signal,
         End::Timeout => unreachable!("local commands have no deadline"),
@@ -164,9 +199,13 @@ pub fn exec(dir: &Path, argv: &[OsString], json: bool) -> Result<i32> {
         crate::trim::after_build(&root, &target);
     }
     if json {
-        aigit_plugin_kit::out::line(
-            serde_json::json!({"ok": true, "passed": code == 0, "exit_code": code}),
-        );
+        let mut reply = serde_json::json!({"ok": true, "passed": code == 0, "exit_code": code});
+        if let Some(observation) = observation {
+            reply["comparison"] = serde_json::to_value(observation.report)?;
+        }
+        aigit_plugin_kit::out::line(reply);
+    } else if let Some(observation) = observation {
+        observation.report.show();
     }
     Ok(code)
 }

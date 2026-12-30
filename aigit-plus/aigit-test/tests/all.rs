@@ -5,6 +5,7 @@ mod basics;
 mod bisect_and_notify;
 mod block_evidence;
 mod common;
+mod compare;
 mod coverage;
 mod exit_code;
 mod fast;
