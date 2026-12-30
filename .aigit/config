@@ -26,3 +26,5 @@
 	board = true
 	message = true
 	logs = true
+[aigit-multi "factRefresh"]
+	logs = 86400
