@@ -206,6 +206,10 @@ fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
     if let Err(e) = run(&cli.global, cli.action) {
+        if e.is_code("closed") {
+            aigit_plugin_kit::note!("closed", "{e}");
+            cli.global.exit_error("aigit-card", &e, 1);
+        }
         cli.global.fail("aigit-card", &e, 1)
     }
 }

@@ -142,6 +142,11 @@ impl Global {
     /// 出错了：记进日志，要 JSON 的打印 JSON，不然把那句话写到标准错误，以 `code` 退出。
     pub fn fail(&self, name: &str, e: &Error, code: i32) -> ! {
         log::failed(e);
+        self.exit_error(name, e, code)
+    }
+
+    /// 调用方已经按实际严重程度记过，沿用统一的报错格式和退出码。
+    pub fn exit_error(&self, name: &str, e: &Error, code: i32) -> ! {
         if self.json {
             out::line(e.to_json());
         } else {

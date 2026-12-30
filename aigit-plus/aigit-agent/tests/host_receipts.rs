@@ -385,6 +385,12 @@ fn broken_native_stdout_keeps_the_todo_for_the_next_hook() {
         let path = scene.write("a", "f.txt", "one edit\n");
         let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
         repro::broken_stdout(&scene, host, "PostToolUse", &payload);
+        let rows = aigit_plugin_kit::log::read(&scene.repo.join(".git"));
+        assert!(
+            rows.iter().any(|r| r.code.as_deref() == Some("broken_pipe")
+                && r.level == aigit_plugin_kit::log::Level::Info),
+            "{rows:?}"
+        );
         let note = held(&scene, "k").expect("a failed write must not consume the todo");
         assert_eq!(note["sent"], false, "{note}");
         let before = scene.status("a")["status"]["version"]["commit"].clone();

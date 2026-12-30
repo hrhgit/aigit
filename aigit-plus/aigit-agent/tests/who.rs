@@ -17,6 +17,35 @@ fn only_log_dir(scene: &Scene) -> PathBuf {
 }
 
 #[test]
+fn settings_probe_does_not_log_a_path_error_but_a_normal_who_does() {
+    let scene = Scene::new("who-probe", &[]);
+    let settings = aigit_plugin_kit::testing::build_bin(
+        &common::bin_dir().join("aigit-agent"),
+        "aigit-setup",
+        "aigit-settings",
+    );
+    let common_dir = scene.repo.join(".git");
+    let mut cmd = std::process::Command::new(settings);
+    cmd.current_dir(&common_dir).arg("--json");
+    scene.env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let rows = || aigit_plugin_kit::log::read(&common_dir);
+    assert!(
+        !rows().iter().any(|r| r.program == "aigit-who"),
+        "{:?}",
+        rows()
+    );
+    let error = scene.aigit(&common_dir, &["who", "settings"]);
+    assert_eq!(error["error"], "path");
+    assert!(
+        rows()
+            .iter()
+            .any(|r| r.program == "aigit-who" && r.code.as_deref() == Some("path"))
+    );
+}
+
+#[test]
 fn who_lists_hook_sessions_and_version_file_objects() {
     let scene = Scene::new("who-history", &["a"]);
     scene.edit("a", "session-one", "src/lib.rs", "pub fn x() { 1; }\n");

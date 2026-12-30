@@ -1,6 +1,7 @@
 //! Optional Rust client for one v1 exchange. The adapter keeps the native
 //! payload and owns the final write. The base owns session and delivery state.
 
+use crate::adapter::HookError;
 use crate::contract::{
     CONTRACT_VERSION, HookEvent, HookInput, Host, Lineage, Moment, Reply, WakeCapabilities,
     WakeWitness,
@@ -77,7 +78,7 @@ pub fn exchange(
     input: &mut impl BufRead,
     output: &mut impl Write,
     native_out: &mut impl Write,
-) -> Result<i32, String> {
+) -> Result<i32, HookError> {
     let mut facts = host.normalize(event);
     facts.event.host = id.into();
     let lookups = offered(host, &facts);
@@ -153,7 +154,7 @@ pub fn exchange(
         }
         // A newer session or a replacement note can legitimately invalidate this receipt.
     }
-    written.map_err(|e| format!("原生输出写入失败：{e}"))?;
+    written.map_err(HookError::native_output)?;
     if !rendered.stderr.is_empty() {
         eprint!("{}", rendered.stderr);
     }

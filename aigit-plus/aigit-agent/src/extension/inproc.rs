@@ -10,6 +10,7 @@ use crate::contract::{
     CONTRACT_VERSION, HookEvent, Host, HostBinding, HostHookResolvers, Moment, Reply,
 };
 use crate::core;
+use aigit_host_kit::adapter::HookError;
 use aigit_plugin_kit::platform;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ fn should_run_inproc(program: &Path) -> bool {
 /// Execute a bundled host hook directly in-process when `AIGIT_AGENT_BIN` is
 /// unset or resolves to the sibling `aigit-agent` binary. Returns `Ok(None)` to
 /// fall back to the v1 wire pipe against an overriding `AIGIT_AGENT_BIN`.
-pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32>, String> {
+pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32>, HookError> {
     let program = platform::invoked_exe().map_err(|e| e.to_string())?;
     if !should_run_inproc(&program) {
         return Ok(None);
@@ -47,10 +48,9 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
                 return Err("事件的 cwd 必须与调用目录相同".into());
             }
             if !path.is_dir() {
-                return Err(format!(
-                    "启动 aigit-agent 失败：工作目录不存在 {}",
-                    path.display()
-                ));
+                return Err(
+                    format!("启动 aigit-agent 失败：工作目录不存在 {}", path.display()).into(),
+                );
             }
             path.clone()
         }
@@ -87,7 +87,7 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
     let repository = aigit_host_kit::hook_repository(&cwd, &facts.event).unwrap_or(cwd);
     let expected = selected_cached(&repository, id)?;
     if !same_program_path(&expected, &program) {
-        return Err(format!("{id} 的调用程序与登记的绝对路径不一致，请检查安装"));
+        return Err(format!("{id} 的调用程序与登记的绝对路径不一致，请检查安装").into());
     }
     let binding = HostBinding {
         version: CONTRACT_VERSION,
@@ -114,7 +114,7 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
             drop(receipt);
         }
     }
-    written.map_err(|e| format!("原生输出写入失败：{e}"))?;
+    written.map_err(HookError::native_output)?;
     if !rendered.stderr.is_empty() {
         eprint!("{}", rendered.stderr);
     }

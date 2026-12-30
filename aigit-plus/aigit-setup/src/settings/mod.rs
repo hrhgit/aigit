@@ -111,6 +111,7 @@ fn programs(git: &Git, start: &Path) -> Result<BTreeSet<String>> {
 fn ask(program: &Path, start: &Path) -> Option<Vec<Setting>> {
     let mut cmd = Command::new(program);
     cmd.args(["settings", "--json"])
+        .env("AIGIT_SETTINGS_PROBE", "1")
         .current_dir(start)
         .stdin(Stdio::null())
         .stderr(Stdio::null());

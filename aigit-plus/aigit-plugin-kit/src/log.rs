@@ -105,6 +105,7 @@ impl Row {
 }
 
 struct Run {
+    settings_probe: bool,
     program: String,
     started: Instant,
     cmd: Option<String>,
@@ -139,6 +140,8 @@ fn now_ms() -> u64 {
 pub fn begin<S: AsRef<OsStr>>(program: &str, args: &[S]) {
     let (cmd, start) = parse(args);
     let run = Run {
+        settings_probe: std::env::var_os("AIGIT_SETTINGS_PROBE").is_some()
+            && matches!(args, [a, b] if a.as_ref() == "settings" && b.as_ref() == "--json"),
         program: program.to_owned(),
         started: Instant::now(),
         cmd,
@@ -206,7 +209,14 @@ pub fn fallback(dir: PathBuf) {
 
 /// 命令以这个错误结束。
 pub fn failed(error: &Error) {
-    write(Level::Error, Some(&error.code), &error.message, None);
+    refused(Some(&error.code), &error.message);
+}
+
+/// 列设置时会试问没有 settings 子命令的程序。只略过这次探测的拒绝，崩溃和警告照记。
+pub fn refused(code: Option<&str>, text: &str) {
+    if !RUN.get().is_some_and(|run| run.settings_probe) {
+        write(Level::Error, code, text, None);
+    }
 }
 
 /// 记到当前目录所在的仓库。

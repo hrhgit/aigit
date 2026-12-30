@@ -21,14 +21,43 @@ use std::process::{Command, Stdio};
 /// Optional in-process hook executor for bundled Rust adapters.
 /// Returning `Ok(Some(code))` completes the hook without spawning `aigit-agent`;
 /// returning `Ok(None)` falls back to the v1 wire protocol over `AIGIT_AGENT_BIN`.
-pub type HookHandler = fn(&dyn Host, &HookEvent) -> Result<Option<i32>, String>;
+pub type HookHandler = fn(&dyn Host, &HookEvent) -> Result<Option<i32>, HookError>;
+
+#[derive(Debug)]
+pub enum HookError {
+    ClosedPipe(String),
+    Failed(String),
+}
+
+impl From<String> for HookError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for HookError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
+impl HookError {
+    pub fn native_output(error: io::Error) -> Self {
+        let message = format!("原生输出写入失败：{error}");
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            Self::ClosedPipe(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+}
 
 fn hook(
     host: &dyn Host,
     raw_hook: Option<&str>,
     raw: &[u8],
     inproc: Option<HookHandler>,
-) -> Result<i32, String> {
+) -> Result<i32, HookError> {
     let event = match native::parse(host, raw_hook, raw, !replay::active()) {
         Ok(event) => event,
         Err(Output {
@@ -59,6 +88,7 @@ fn hook(
     if crate::hook_repository(root, &event).is_none() {
         return Ok(0);
     }
+    aigit_plugin_kit::log::about(Some(root), None);
     if let Some(handler) = inproc
         && let Some(code) = handler(host, &event)?
     {
@@ -97,7 +127,7 @@ fn hook(
     let status = child.wait().map_err(|e| e.to_string())?;
     let code = result?;
     if !status.success() {
-        return Err(format!("aigit-agent 异常退出：{status}"));
+        return Err(format!("aigit-agent 异常退出：{status}").into());
     }
     Ok(code)
 }
@@ -324,7 +354,15 @@ pub fn run_with_hook(
             io::stdin()
                 .read_to_end(&mut raw)
                 .map_err(|e| e.to_string())?;
-            hook(host, args.get(1).map(String::as_str), &raw, inproc)
+            match hook(host, args.get(1).map(String::as_str), &raw, inproc) {
+                Ok(code) => Ok(code),
+                Err(HookError::Failed(message)) => Err(message),
+                Err(HookError::ClosedPipe(message)) => {
+                    eprintln!("{}: {message}", host.name());
+                    aigit_plugin_kit::note!("broken_pipe", "{}: {message}", host.name());
+                    Ok(1)
+                }
+            }
         }
         Some(op @ ("wake" | "queue" | "steer")) if args.len() == 1 => deliver(host, op),
         _ => Err(format!(

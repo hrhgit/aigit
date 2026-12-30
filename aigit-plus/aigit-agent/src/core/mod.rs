@@ -236,7 +236,7 @@ fn finish(value: &Value, json: bool, render: impl FnOnce(&Value) -> String) -> i
 pub fn log_refused(value: &Value) {
     if value["ok"] != true {
         let text = value["message"].as_str().unwrap_or("操作失败");
-        log::write(log::Level::Error, value["error"].as_str(), text, None);
+        log::refused(value["error"].as_str(), text);
     }
 }
 

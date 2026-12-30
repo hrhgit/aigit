@@ -139,6 +139,19 @@ fn write_edit_finish_and_read() {
     assert_eq!(show["result"], "结果");
     assert_eq!(show["lessons"], json!(["教训"]));
     assert_eq!(show["id"], done["card"]["id"]);
+    let closed = lab.repo.aigit_raw(
+        &lab.a,
+        &["card", "edit", id.as_str().unwrap(), "--goal", "再改"],
+        &[("AIGIT_AGENT", "codex/a")],
+        None,
+    );
+    assert_eq!(closed.json["error"], "closed");
+    let rows = aigit_plugin_kit::log::read(&lab.repo.repo.join(".git"));
+    assert!(
+        rows.iter().any(|r| r.code.as_deref() == Some("closed")
+            && r.level == aigit_plugin_kit::log::Level::Info),
+        "{rows:?}"
+    );
     let unknown = lab.repo.aigit(&lab.b, &["card", "new", "--goal", "未知"]);
     assert!(unknown["card"]["agent"].is_null());
     lab.repo.aigit(&lab.b, &["card", "drop"]);

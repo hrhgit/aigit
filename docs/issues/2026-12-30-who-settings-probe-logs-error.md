@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-30 claude-code-dev ea423241
 ---
@@ -11,3 +11,5 @@ seen: 2026-12-30 claude-code-dev ea423241
 **重现：** aigit settings，再看 aigit logs who。
 
 **影响：** 功能不受影响，日志里多出和真问题无关的错误。
+
+**修复：** 由设置命令标明探测身份。各插件略过探测时的退出错误，平时直接运行仍照常记录，程序崩溃和警告也照常记录。
