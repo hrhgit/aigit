@@ -208,3 +208,23 @@ fn check(repo: &TestRepo, bin: &Path, args: &[&str], input: Option<&[u8]>, max: 
         bin.display()
     );
 }
+
+#[test]
+#[should_panic(expected = "2 Git processes (limit 1)")]
+fn one_extra_git_process_fails_the_budget() {
+    let repo = TestRepo::scratch("git-budget", "one-extra");
+    fs::create_dir(&repo.repo).unwrap();
+    let git = aigit_plugin_kit::platform::git_program();
+    check(&repo, git, &["version"], None, 1);
+    check(
+        &repo,
+        git,
+        &[
+            "-c",
+            "alias.aigit-budget-extra=!git version",
+            "aigit-budget-extra",
+        ],
+        None,
+        1,
+    );
+}
