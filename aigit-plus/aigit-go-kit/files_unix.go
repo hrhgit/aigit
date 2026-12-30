@@ -1,0 +1,33 @@
+//go:build unix
+
+package kit
+
+import (
+	"errors"
+	"os"
+	"syscall"
+)
+
+// lock 拿排他锁。wait 是假时被占着就给出假。
+func lock(file *os.File, wait bool) (bool, error) {
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	for {
+		err := syscall.Flock(int(file.Fd()), how)
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, syscall.EINTR):
+		case errors.Is(err, syscall.EWOULDBLOCK):
+			return false, nil
+		default:
+			return false, err
+		}
+	}
+}
+
+func unlock(file *os.File) error { return syscall.Flock(int(file.Fd()), syscall.LOCK_UN) }
+
+func busy(error) bool { return false }

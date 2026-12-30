@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "logs",
   "entrypoints": ["aigit-logs"],
+  "go": {"aigit-logs": "aigit-plus/aigit-logs"},
   "interfaces": {},
   "capabilities": {"commands": ["logs"], "points": []}
 }

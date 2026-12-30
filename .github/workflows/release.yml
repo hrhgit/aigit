@@ -181,6 +181,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:

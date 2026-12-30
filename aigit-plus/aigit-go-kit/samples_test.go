@@ -1,0 +1,168 @@
+package kit
+
+import (
+	"encoding/json/v2"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+// 和 Rust 版共用库对同一批样例，见 ../aigit-plugin-kit/samples/README.md。
+const samples = "../aigit-plugin-kit/samples"
+
+func readSample(t *testing.T, name string, into any) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(samples, name))
+	if err == nil {
+		err = json.Unmarshal(data, into, json.RejectUnknownMembers(true))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func equal(t *testing.T, got, want any) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("得到 %#v，应当是 %#v", got, want)
+	}
+}
+
+// plain 把值写成 JSON 再读回来，只比较内容。
+func plain(t *testing.T, value any) (out any) {
+	t.Helper()
+	line, err := compact(value)
+	if err == nil {
+		err = json.Unmarshal([]byte(line), &out)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+type cases struct {
+	Version []struct {
+		versionInfo
+		Text string `json:"text"`
+	} `json:"version"`
+	AsksVersion []struct {
+		Args []string `json:"args"`
+		JSON *bool    `json:"json"`
+	} `json:"asks_version"`
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		JSON    any    `json:"json"`
+	} `json:"error"`
+	UTCTime    [][2]any `json:"utc_time"`
+	OID        [][2]any `json:"oid"`
+	Tidy       [][2]any `json:"tidy"`
+	LoggedArgs []struct {
+		Args []string `json:"args"`
+		Cmd  *string  `json:"cmd"`
+		Dir  *string  `json:"dir"`
+	} `json:"logged_args"`
+	Fold []struct {
+		About   string `json:"about"`
+		Repeats []struct {
+			Text   string  `json:"text"`
+			LastMS *uint64 `json:"last_ms"`
+			Count  *uint64 `json:"count"`
+		} `json:"repeats"`
+		Count   int      `json:"count"`
+		Written []string `json:"written"`
+	} `json:"fold"`
+	Machines struct {
+		Rows []Machine `json:"rows"`
+		Find []struct {
+			Query   string `json:"query"`
+			Machine string `json:"machine"`
+			Error   string `json:"error"`
+		} `json:"find"`
+	} `json:"machines"`
+	Settings any `json:"settings"`
+}
+
+func TestFormatsMatchTheSamples(t *testing.T) {
+	var all cases
+	readSample(t, "cases.json", &all)
+	for _, c := range all.Version {
+		equal(t, c.text(), c.Text)
+		var said map[string]any
+		if err := json.Unmarshal([]byte(c.json()), &said); err != nil {
+			t.Fatal(err)
+		}
+		equal(t, said, map[string]any{"ok": true, "name": c.Name, "version": c.Version, "commit": c.Commit, "dirty": c.Dirty})
+	}
+	for _, c := range all.AsksVersion {
+		asked, asJSON := asksVersion(c.Args)
+		equal(t, asked, c.JSON != nil)
+		equal(t, asJSON, Says(c.JSON))
+	}
+	equal(t, plain(t, (&Error{Code: all.Error.Code, Message: all.Error.Message}).json()), all.Error.JSON)
+	for _, c := range all.UTCTime {
+		equal(t, UTCTime(int64(c[0].(float64))), c[1])
+	}
+	for _, c := range all.OID {
+		equal(t, ValidOID(c[0].(string)), c[1])
+	}
+	equal(t, plain(t, map[string]any{"ok": true, "protocol": 1, "settings": []Setting{
+		SharedFact("x", true, "开关"), SharedRefresh("x", "60", "间隔"),
+	}}), all.Settings)
+}
+
+func TestMachinesAreFoundTheSameWay(t *testing.T) {
+	var all cases
+	readSample(t, "cases.json", &all)
+	for _, c := range all.Machines.Find {
+		found, err := FindMachine(all.Machines.Rows, c.Query)
+		if c.Error != "" {
+			equal(t, IsCode(err, c.Error), true)
+		} else if err != nil {
+			t.Errorf("%q：%v", c.Query, err)
+		} else {
+			equal(t, *found.ID, c.Machine)
+		}
+	}
+}
+
+func TestLogsMatchTheSamples(t *testing.T) {
+	var all cases
+	readSample(t, "cases.json", &all)
+	for _, c := range all.Tidy {
+		equal(t, tidy(c[0].(string)), c[1])
+	}
+	for _, c := range all.LoggedArgs {
+		cmd, dir := loggedArgs(c.Args)
+		equal(t, cmd, c.Cmd)
+		want := ""
+		if c.Dir != nil {
+			want = *c.Dir
+		}
+		equal(t, dir, want)
+	}
+	row := func(text string) Row {
+		return Row{TimeMS: 1_000_000, Level: LevelWarn, Program: "aigit-x", Text: text}
+	}
+	for _, c := range all.Fold {
+		var repeats []Row
+		for _, old := range c.Repeats {
+			r := row(old.Text)
+			r.LastMS, r.Count = old.LastMS, old.Count
+			repeats = append(repeats, r)
+		}
+		live, out := fold(repeats, row("新"))
+		written := []string{}
+		for _, r := range out {
+			written = append(written, r.Text)
+		}
+		t.Log(c.About)
+		equal(t, written, c.Written)
+		equal(t, len(live), c.Count)
+	}
+	var want any
+	readSample(t, "log.expected.json", &want)
+	equal(t, plain(t, readLogs(filepath.Join(samples, "log/log"), filepath.Join(samples, "log"))), want)
+}

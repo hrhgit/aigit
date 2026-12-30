@@ -24,6 +24,30 @@ def validate_requires(raw):
     return out
 
 
+def workspace_version(metadata):
+    """Go programs carry the version of the whole repository, that of aigit itself."""
+    workspace = set(metadata["workspace_members"])
+    members = [p for p in metadata["packages"] if p["id"] in workspace]
+    return next((p for p in members if p["name"] == "aigit"), members[0])["version"]
+
+
+def go_programs(manifest, root):
+    """Entrypoints written in Go, mapped to their package directory in the repository."""
+    programs = manifest.get("go", {})
+    if not isinstance(programs, dict):
+        raise ValueError("go 须把入口名映射到仓库内的 Go 包目录")
+    for name, source in programs.items():
+        if name not in manifest["entrypoints"]:
+            raise ValueError(f"go 里的 {name} 不在 entrypoints 里")
+        if (
+            not isinstance(source, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*", source)
+            or not any((root / source).glob("*.go"))
+        ):
+            raise ValueError(f"入口 {name} 的 Go 包目录无效：{source!r}")
+    return programs
+
+
 def plan(
     manifest_path,
     target,
@@ -55,6 +79,7 @@ def plan(
         raise ValueError("daemon 须为布尔值")
 
     metadata = json.load(sys.stdin)
+    workspace_root = Path(metadata["workspace_root"])
     workspace = set(metadata["workspace_members"])
     binaries = {}
     for package in metadata["packages"]:
@@ -65,13 +90,19 @@ def plan(
 
     entrypoints = manifest["entrypoints"]
     if not isinstance(entrypoints, list) or not all(isinstance(name, str) for name in entrypoints):
-        raise ValueError("entrypoints 须列出 Cargo bin 目标名")
+        raise ValueError("entrypoints 须列出程序名")
     if not entrypoints or len(set(entrypoints)) != len(entrypoints):
         raise ValueError("entrypoints 须至少声明一个入口，且不能重复")
 
+    go = go_programs(manifest, workspace_root)
+    manifest.pop("go", None)
     rows = []
     versions = set()
     for name in entrypoints:
+        if name in go:
+            rows.append(("go", go[name], name))
+            versions.add(workspace_version(metadata))
+            continue
         owners = binaries.get(name, [])
         if len(owners) != 1:
             raise ValueError(f"入口 {name} 须对应唯一的 workspace bin 目标")
@@ -94,7 +125,6 @@ def plan(
     assets = manifest.get("assets", {})
     if not isinstance(assets, dict):
         raise ValueError("assets 须把包内目录名映射到仓库内源目录")
-    workspace_root = Path(metadata["workspace_root"])
     for name, source in assets.items():
         if name == "bin" or not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
             raise ValueError(f"资源目录名不合法：{name}")

@@ -1,0 +1,7 @@
+# 两种语言的共用库都要对上的样例
+
+`aigit-plugin-kit`（Rust，`src/samples.rs`）和 `aigit-go-kit`（Go，`samples_test.go`）读同一批文件，
+各自算一遍，结果必须和这里写的一样。改了共同的格式就改这里，只改一边时另一边的测试会失败。
+
+- `cases.json`：输入和预期写在一起。
+- `log/`：一个仓库数据目录里的日志，合起来应当是 `log.expected.json`。

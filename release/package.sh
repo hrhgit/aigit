@@ -238,6 +238,9 @@ fi
 
 INCLUDED_PKGS=()
 INCLUDED_BINS=()
+CARGO_BINS=()
+GO_BINS=()
+GO_DIRS=()
 EXCLUDED_LINES=()
 ASSET_PATHS=()
 ASSET_SOURCES=()
@@ -249,7 +252,8 @@ if [ -n "$PLUGIN" ]; then
     while IFS=$'\t' read -r kind key value; do
         case "$kind" in
             version) VERSION="$key" ;;
-            bin) INCLUDED_PKGS+=("$key"); INCLUDED_BINS+=("$value") ;;
+            bin) INCLUDED_PKGS+=("$key"); CARGO_BINS+=("$value"); INCLUDED_BINS+=("$value") ;;
+            go) GO_DIRS+=("$key"); GO_BINS+=("$value"); INCLUDED_BINS+=("$value") ;;
             asset) ASSET_PATHS+=("$key"); ASSET_SOURCES+=("$value") ;;
             manifest) PACKAGE_MANIFEST="$key" ;;
         esac
@@ -260,11 +264,19 @@ else
     PKG_ROOT="aigit-${VERSION}-${TARGET}"
     OUT_DIR="${OUT_DIR:-${RELEASE_ROOT%/}/$VERSION}"
     # 解析全部 workspace 可执行目标：每行 "<package>\t<bin>\t<series>"。
-    ALL_BINS="$(printf '%s' "$METADATA_JSON" | python3 -c '
+    # Go 程序写在插件清单的 go 里，package 一栏是 "go:<目录>"。
+    ALL_BINS="$(printf '%s' "$METADATA_JSON" | PYTHONPATH="$SCRIPT_DIR" PYTHONDONTWRITEBYTECODE=1 python3 -c '
 import json, sys
+from pathlib import Path
+from plugin_package import go_programs
 m = json.load(sys.stdin)
+root = Path(m["workspace_root"])
 ws = set(m["workspace_members"])
 rows = []
+for manifest in sorted((root / "release/plugins").glob("*.json")):
+    for b, source in go_programs(json.loads(manifest.read_text(encoding="utf-8")), root).items():
+        series = "pro" if source.startswith(("aigit-pro/", "aigit-integrations/")) else "local"
+        rows.append((f"go:{source}", b, series))
 for p in m["packages"]:
     if p["id"] not in ws:
         continue
@@ -273,10 +285,10 @@ for p in m["packages"]:
             path = p["manifest_path"].replace("\\", "/")
             series = "pro" if "/aigit-pro/" in path or "/aigit-integrations/" in path else "local"
             rows.append((p["name"], t["name"], series))
-rows.sort()
+rows.sort(key=lambda row: row[1])
 for pkg, b, series in rows:
     print(f"{pkg}\t{b}\t{series}")
-')"
+')" || die "收集程序清单" "读不出可打包的程序" "检查 release/plugins/*.json"
 
     while IFS=$'\t' read -r pkg bin series; do
         [ -n "$pkg" ] || continue
@@ -292,8 +304,11 @@ for pkg, b, series in rows:
             fi
             continue
         fi
-        INCLUDED_PKGS+=("$pkg")
         INCLUDED_BINS+=("$bin")
+        case "$pkg" in
+            go:*) GO_DIRS+=("${pkg#go:}"); GO_BINS+=("$bin") ;;
+            *) INCLUDED_PKGS+=("$pkg"); CARGO_BINS+=("$bin") ;;
+        esac
     done <<< "$ALL_BINS"
 fi
 
@@ -322,6 +337,14 @@ if [ "$WITH_MULTI" -eq 1 ]; then
 fi
 
 [ "${#INCLUDED_BINS[@]}" -gt 0 ] || die "收集程序清单" "未在 workspace 成员中找到可打包的程序" "检查 Cargo.toml 的 workspace.members"
+
+# Go 程序静态编译，不经 cargo，也不依赖目标机器的 glibc。
+NEED_CARGO=1
+if [ "${#CARGO_BINS[@]}" -eq 0 ]; then
+    NEED_CARGO=0
+    USE_ZIGBUILD=0
+    IS_LINUX_GNU=0
+fi
 
 ARCHIVE_NAME="${PKG_ROOT}.${ARCHIVE_EXT}"
 ARCHIVE_PATH="${OUT_DIR%/}/${ARCHIVE_NAME}"
@@ -365,6 +388,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
     fi
     echo "  包含程序（${#INCLUDED_BINS[@]} 个）：${INCLUDED_BINS[*]}"
+    if [ "${#GO_BINS[@]}" -gt 0 ]; then
+        echo "  其中 Go： ${GO_BINS[*]}（go build，静态编译）"
+    fi
     if [ "${#EXCLUDED_LINES[@]}" -gt 0 ]; then
         echo "  排除程序："
         for line in "${EXCLUDED_LINES[@]}"; do
@@ -383,7 +409,18 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # 检查目标工具链与交叉编译器。
-if command -v rustup >/dev/null 2>&1; then
+if [ "${#GO_BINS[@]}" -gt 0 ]; then
+    command -v go >/dev/null 2>&1 \
+        || die "检查环境" "未找到 go，${GO_BINS[*]} 是用 Go 写的" "请安装 go.mod 里写的 Go 版本或更新的，见 docs/plugins/go.md"
+    case "$TARGET" in
+        x86_64-*) GO_ARCH=amd64 ;;
+        aarch64-*) GO_ARCH=arm64 ;;
+        *) die "检查目标平台" "不知道 $TARGET 对应 Go 的哪种处理器" "在 release/package.sh 里补上" ;;
+    esac
+    GO_OS="$PLATFORM"
+    if [ "$PLATFORM" = macos ]; then GO_OS=darwin; fi
+fi
+if [ "$NEED_CARGO" -eq 1 ] && command -v rustup >/dev/null 2>&1; then
     if ! rustup target list --installed | grep -Fxq "$TARGET"; then
         die "检查目标工具链" \
             "未安装 Rust 目标 $TARGET" \
@@ -391,7 +428,7 @@ if command -v rustup >/dev/null 2>&1; then
     fi
 fi
 
-if [ "$PLATFORM" = macos ] && [ "$(uname -s)" != "Darwin" ]; then
+if [ "$NEED_CARGO" -eq 1 ] && [ "$PLATFORM" = macos ] && [ "$(uname -s)" != "Darwin" ]; then
     # Linux 上交叉编译 macOS 需要专门的 osxcross/SDK，无配置时直接停下说明。
     linker_var="CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_LINKER"
     if [ -z "${!linker_var:-}" ]; then
@@ -401,7 +438,7 @@ if [ "$PLATFORM" = macos ] && [ "$(uname -s)" != "Darwin" ]; then
     fi
 fi
 
-if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && [ "$(uname -s)" != "MINGW"* ] && [ "$(uname -s)" != "MSYS"* ]; then
+if [ "$NEED_CARGO" -eq 1 ] && [ "$TARGET" = "x86_64-pc-windows-gnu" ] && [ "$(uname -s)" != "MINGW"* ] && [ "$(uname -s)" != "MSYS"* ]; then
     command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
         || die "检查交叉工具链" "未找到 x86_64-w64-mingw32-gcc" "请先安装 mingw-w64（Ubuntu：sudo apt install gcc-mingw-w64-x86-64）"
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}"
@@ -445,27 +482,40 @@ if [ "$USE_ZIGBUILD" -eq 1 ]; then
 fi
 BUILD_ARGS=("$CARGO_SUBCMD" --manifest-path "$REPO_ROOT/Cargo.toml" --release --target "$CARGO_BUILD_TARGET")
 SEEN_PKGS=" "
-for pkg in "${INCLUDED_PKGS[@]}"; do
-    case "$SEEN_PKGS" in
-        *" $pkg "*) ;;
-        *)
-            BUILD_ARGS+=(-p "$pkg")
-            SEEN_PKGS="${SEEN_PKGS}${pkg} "
-            ;;
-    esac
-done
-if [ -n "$PLUGIN" ]; then
-    for bin in "${INCLUDED_BINS[@]}"; do
-        BUILD_ARGS+=(--bin "$bin")
+if [ "$NEED_CARGO" -eq 1 ]; then
+    for pkg in "${INCLUDED_PKGS[@]}"; do
+        case "$SEEN_PKGS" in
+            *" $pkg "*) ;;
+            *)
+                BUILD_ARGS+=(-p "$pkg")
+                SEEN_PKGS="${SEEN_PKGS}${pkg} "
+                ;;
+        esac
     done
-fi
+    if [ -n "$PLUGIN" ]; then
+        for bin in "${CARGO_BINS[@]}"; do
+            BUILD_ARGS+=(--bin "$bin")
+        done
+    fi
 
-echo "==> 编译 release（cmd=cargo ${CARGO_SUBCMD}，target=${CARGO_BUILD_TARGET}，程序 ${#INCLUDED_BINS[@]} 个）..."
-AIGIT_BUILD_COMMIT="$COMMIT" AIGIT_BUILD_DIRTY="$DIRTY" cargo "${BUILD_ARGS[@]}" \
-    || die "编译 release" "cargo ${CARGO_SUBCMD} 失败（target=${CARGO_BUILD_TARGET}）" "检查上方编译错误与交叉工具链配置"
+    echo "==> 编译 release（cmd=cargo ${CARGO_SUBCMD}，target=${CARGO_BUILD_TARGET}，程序 ${#CARGO_BINS[@]} 个）..."
+    AIGIT_BUILD_COMMIT="$COMMIT" AIGIT_BUILD_DIRTY="$DIRTY" cargo "${BUILD_ARGS[@]}" \
+        || die "编译 release" "cargo ${CARGO_SUBCMD} 失败（target=${CARGO_BUILD_TARGET}）" "检查上方编译错误与交叉工具链配置"
+fi
 
 TARGET_DIR="$(printf '%s' "$METADATA_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 BIN_OUT_DIR="$TARGET_DIR/$TARGET/release"
+if [ "${#GO_BINS[@]}" -gt 0 ]; then
+    echo "==> 编译 Go 程序（${GO_OS}/${GO_ARCH}，${#GO_BINS[@]} 个）..."
+    GO_KIT="github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+    # 链接选项和 crates/aigit/src/pkg/dev.rs 的 go_build_bins 一致。
+    for i in "${!GO_BINS[@]}"; do
+        (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS="$GO_OS" GOARCH="$GO_ARCH" go build -trimpath \
+            -ldflags "-s -w -X $GO_KIT.Version=$WS_VERSION -X $GO_KIT.Commit=$COMMIT -X $GO_KIT.Dirty=$DIRTY" \
+            -o "$BIN_OUT_DIR/${GO_BINS[i]}${EXT}" "./${GO_DIRS[i]}") \
+            || die "编译 Go 程序" "go build ${GO_DIRS[i]} 失败（${GO_OS}/${GO_ARCH}）" "检查上方编译错误"
+    done
+fi
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aigit-pkg.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
@@ -480,7 +530,7 @@ mkdir -p "$PKG_DIR" "$RAW_BIN_DIR"
 echo "==> 组装目录 $PKG_ROOT..."
 for bin in "${INCLUDED_BINS[@]}"; do
     src="$BIN_OUT_DIR/${bin}${EXT}"
-    [ -f "$src" ] || die "收集产物" "未找到编译产物：$src" "确认 cargo build 已成功输出该可执行文件"
+    [ -f "$src" ] || die "收集产物" "未找到编译产物：$src" "确认编译已成功输出该可执行文件"
     cp "$src" "$RAW_BIN_DIR/${bin}${EXT}"
     if [ "$PLATFORM" != windows ]; then
         chmod 0755 "$RAW_BIN_DIR/${bin}${EXT}"
@@ -518,7 +568,7 @@ if [ "$IS_LINUX_GNU" -eq 1 ]; then
     if [ "$USE_ZIGBUILD" -eq 1 ]; then
         GLIBC_LIMIT="$LINUX_GLIBC_VERSION"
     fi
-    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$RAW_BIN_DIR" "${INCLUDED_BINS[@]}" <<'PY' \
+    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$RAW_BIN_DIR" "${CARGO_BINS[@]}" <<'PY' \
         || die "核对 glibc" "Linux 程序所需 glibc 核对未通过（见上方明细）" "确认通过 cargo zigbuild --target ${TARGET}.${LINUX_GLIBC_VERSION} 构建且未链接宿主新版系统库"
 import os, re, subprocess, sys
 

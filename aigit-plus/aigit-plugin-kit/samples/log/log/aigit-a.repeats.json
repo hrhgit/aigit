@@ -1,0 +1,1 @@
+[{"time_ms":1000,"level":"warn","program":"aigit-a","code":"io","text":"连不上","at":"a:1","cmd":"sync","dir":"/w","agent":"claude/s1","pid":7,"ran_ms":3,"count":5,"last_ms":5000}]

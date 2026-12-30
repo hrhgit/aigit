@@ -27,6 +27,8 @@ pub mod plugin_path;
 pub mod registration;
 
 pub mod run_lock;
+#[cfg(test)]
+mod samples;
 pub mod settings;
 pub mod snapshot;
 pub mod tell;

@@ -167,7 +167,7 @@ pub fn begin<S: AsRef<OsStr>>(program: &str, args: &[S]) {
 }
 
 /// 子命令（最多两个词）和 `-C` 的目录。别的参数可能是用户写的话，不记。
-fn parse<S: AsRef<OsStr>>(args: &[S]) -> (Option<String>, Option<PathBuf>) {
+pub(crate) fn parse<S: AsRef<OsStr>>(args: &[S]) -> (Option<String>, Option<PathBuf>) {
     let (mut words, mut start) = (Vec::new(), None);
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
@@ -270,7 +270,7 @@ pub fn write_in(dir: &Path, level: Level, code: Option<&str>, text: &str, at: Op
 }
 
 /// 去掉开头的程序名（另有一栏），过长的截断。
-fn tidy(text: &str) -> String {
+pub(crate) fn tidy(text: &str) -> String {
     let text = text.trim();
     let text = match text.split_once([':', '：']) {
         Some((head, rest)) if head.starts_with("aigit-") && !head.contains(' ') => rest.trim(),
@@ -327,7 +327,7 @@ fn write_rows(path: &Path, rows: &[Row]) -> std::io::Result<()> {
 }
 
 /// 把新的一条并进正在重复的那些，返回这次要写进日志的行。
-fn fold(repeats: &mut Vec<Row>, row: Row) -> Vec<Row> {
+pub(crate) fn fold(repeats: &mut Vec<Row>, row: Row) -> Vec<Row> {
     let now = row.time_ms;
     let mut out = Vec::new();
     let mut end = |old: Row| {
@@ -367,7 +367,7 @@ pub fn read(common_dir: &Path) -> Vec<Row> {
     }
 }
 
-fn read_from(dir: &Path, center: Option<&Path>) -> Vec<Row> {
+pub(crate) fn read_from(dir: &Path, center: Option<&Path>) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut own = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

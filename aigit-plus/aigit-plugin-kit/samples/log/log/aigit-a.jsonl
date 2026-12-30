@@ -1,0 +1,10 @@
+{"time_ms":1000,"level":"warn","program":"aigit-a","code":"io","text":"连不上","at":"a:1","cmd":"sync","dir":"/w","agent":"claude/s1","pid":7,"ran_ms":3}
+{"time_ms":3000,"level":"info","program":"aigit-a","text":"","pid":7,"以后加的字段":1}
+{"time_ms":3500,"level":"info","program":"aigit-a","text":"<a&b>","code":""}
+半行
+{"level":"info","program":"aigit-a","text":"没有时间"}
+{"time_ms":null,"level":"info","program":"aigit-a","text":"时间是空的"}
+{"time_ms":4000,"level":"fatal","program":"aigit-a","text":"不认识的级别"}
+{"time_ms":4000,"Level":"info","program":"aigit-a","text":"字段大小写不对"}
+{"time_ms":-1,"level":"info","program":"aigit-a","text":"时间是负的"}
+{"time_ms":4000,"level":"info","program":"aigit-a","text":"次数不是数","count":"3"}

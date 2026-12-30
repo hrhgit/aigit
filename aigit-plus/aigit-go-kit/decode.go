@@ -1,0 +1,77 @@
+package kit
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"reflect"
+	"strings"
+)
+
+// Decode 读 JSON。Go 自带的读法把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。
+// 这里不是指针的字段都必须写，缺了或是 null 就报错；可以没有的写成指针，
+// 或者标上 `kit:"optional"`，表示缺了就用零值。不认识的字段照旧忽略。
+func Decode(data []byte, into any) error {
+	if err := json.Unmarshal(data, into); err != nil {
+		return Errorf("json", "%v", err)
+	}
+	var raw any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return Errorf("json", "%v", err)
+	}
+	if at := missing(raw, reflect.TypeOf(into).Elem(), ""); at != "" {
+		return Errorf("json", "缺少字段 %s", strings.TrimPrefix(at, "."))
+	}
+	return nil
+}
+
+// missing 给出第一个没写的必填字段在哪，都有时是空的。
+func missing(raw any, want reflect.Type, at string) string {
+	if want.Kind() == reflect.Pointer {
+		if raw == nil {
+			return ""
+		}
+		return missing(raw, want.Elem(), at)
+	}
+	if raw == nil {
+		if at == "" {
+			return "."
+		}
+		return at
+	}
+	switch want.Kind() {
+	case reflect.Struct:
+		object, ok := raw.(map[string]any)
+		if !ok {
+			return "" // 类型自己定义了读法，如写成字符串的枚举
+		}
+		for field := range want.Fields() {
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			value := object[name]
+			if value == nil && field.Tag.Get("kit") == "optional" {
+				continue
+			}
+			if found := missing(value, field.Type, at+"."+name); found != "" {
+				return found
+			}
+		}
+	case reflect.Map:
+		object, _ := raw.(map[string]any)
+		for key, value := range object {
+			if found := missing(value, want.Elem(), at+"."+key); found != "" {
+				return found
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		items, _ := raw.([]any)
+		for i, value := range items {
+			if found := missing(value, want.Elem(), fmt.Sprintf("%s[%d]", at, i)); found != "" {
+				return found
+			}
+		}
+	default:
+	}
+	return ""
+}

@@ -1,0 +1,81 @@
+{
+  "version": [
+    {"name": "aigit-x", "version": "0.4.0", "commit": "1a2b3c4d", "dirty": false, "text": "aigit-x 0.4.0 (1a2b3c4d)"},
+    {"name": "aigit-x", "version": "0.4.0", "commit": "unknown", "dirty": true, "text": "aigit-x 0.4.0 (unknown, dirty)"}
+  ],
+  "asks_version": [
+    {"args": ["--version"], "json": false},
+    {"args": ["--json", "-V"], "json": true},
+    {"args": ["-C", "/r", "--version", "--json"], "json": true},
+    {"args": ["-C/r", "-V"], "json": false},
+    {"args": [], "json": null},
+    {"args": ["-C"], "json": null},
+    {"args": ["-C", "--version"], "json": null},
+    {"args": ["status", "--version"], "json": null}
+  ],
+  "error": {"code": "io", "message": "写不了 <a&b>", "json": {"ok": false, "error": "io", "message": "写不了 <a&b>", "data": null}},
+  "utc_time": [
+    [0, "1970-01-01 00:00:00 UTC"],
+    [951782399, "2000-02-28 23:59:59 UTC"],
+    [951782400, "2000-02-29 00:00:00 UTC"],
+    [1798612729, "2026-12-30 06:38:49 UTC"]
+  ],
+  "oid": [
+    ["0123456789abcdef0123456789abcdef01234567", true],
+    ["0123456789ABCDEF0123456789abcdef01234567", true],
+    ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true],
+    ["0123456789abcdef0123456789abcdef0123456", false],
+    ["g123456789abcdef0123456789abcdef01234567", false],
+    ["0123456789abcdef0123456789abcdef01234567\n", false],
+    ["", false]
+  ],
+  "tidy": [
+    ["aigit-agent: 出错了：x", "出错了：x"],
+    ["aigit-web：出错了", "出错了"],
+    ["  ssh: connect \n", "ssh: connect"],
+    ["aigit-a b: c", "aigit-a b: c"],
+    ["aigit-", "aigit-"]
+  ],
+  "logged_args": [
+    {"args": ["hook", "Stop"], "cmd": "hook Stop", "dir": null},
+    {"args": ["-C", "/r", "--json", "new", "--goal", "私事"], "cmd": "new", "dir": "/r"},
+    {"args": ["say", "一句 话"], "cmd": "say", "dir": null},
+    {"args": ["一句", "say"], "cmd": null, "dir": null},
+    {"args": ["--json"], "cmd": null, "dir": null}
+  ],
+  "fold": [
+    {"about": "第一次照写", "repeats": [], "count": 1, "written": ["新"]},
+    {"about": "又来一次只加次数", "repeats": [{"text": "新", "last_ms": 999000}], "count": 1, "written": []},
+    {"about": "停够十分钟，补总数再写新的", "repeats": [{"text": "新", "last_ms": 400000, "count": 3}], "count": 1, "written": ["新", "新"]},
+    {"about": "停够了但没重复过，不补", "repeats": [{"text": "旧", "last_ms": 400000}], "count": 1, "written": ["新"]},
+    {"about": "差一毫秒不算停够", "repeats": [{"text": "旧", "last_ms": 400001, "count": 2}], "count": 2, "written": ["新"]}
+  ],
+  "machines": {
+    "rows": [
+      {"name": "wsl", "machine": "abcd1", "forgotten": true},
+      {"name": "wsl", "machine": "abcd2", "self": true},
+      {"name": "mac", "machine": "abce3"},
+      {"name": "mini", "machine": "abce4"},
+      {"name": "没有号", "machine": null}
+    ],
+    "find": [
+      {"query": "wsl", "machine": "abcd2"},
+      {"query": " self ", "machine": "abcd2"},
+      {"query": "abcd", "machine": "abcd2"},
+      {"query": "abce3", "machine": "abce3"},
+      {"query": "abce", "error": "ambiguous_target"},
+      {"query": "abc", "error": "target_not_found"},
+      {"query": "abcd1", "error": "target_not_found"},
+      {"query": "没有号", "error": "target_not_found"},
+      {"query": "", "error": "target_not_found"}
+    ]
+  },
+  "settings": {
+    "ok": true,
+    "protocol": 1,
+    "settings": [
+      {"key": "aigit-multi.fact.x", "scope": "repo", "type": "switch", "default": "true", "min": 0, "on": "v1:both", "off": "off", "group": "共享", "title": "开关"},
+      {"key": "aigit-multi.factRefresh.x", "scope": "repo", "type": "number", "default": "60", "min": 0, "group": "共享", "title": "间隔"}
+    ]
+  }
+}

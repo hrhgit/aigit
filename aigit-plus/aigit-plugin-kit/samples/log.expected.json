@@ -1,0 +1,10 @@
+[
+  {"time_ms": 500, "level": "info", "program": "aigit", "text": "上一份队列", "pid": 0, "ran_ms": 0},
+  {"time_ms": 900, "level": "error", "program": "aigit-a", "text": "上一份里的", "pid": 0, "ran_ms": 0},
+  {"time_ms": 3000, "level": "info", "program": "aigit-a", "text": "", "pid": 7, "ran_ms": 0},
+  {"time_ms": 3500, "level": "info", "program": "aigit-a", "code": "", "text": "<a&b>", "pid": 0, "ran_ms": 0},
+  {"time_ms": 1000, "level": "warn", "program": "aigit-a", "code": "io", "text": "连不上", "at": "a:1", "cmd": "sync", "dir": "/w", "agent": "claude/s1", "pid": 7, "ran_ms": 3, "count": 5, "last_ms": 5000},
+  {"time_ms": 6000, "level": "warn", "program": "aigit-a", "code": "subscriber_failed", "text": "没接住", "pid": 0, "ran_ms": 0},
+  {"time_ms": 6000, "level": "warn", "program": "aigit-c", "code": "subscriber_stderr", "text": "没有自己的日志", "pid": 0, "ran_ms": 0},
+  {"time_ms": 7000, "level": "info", "program": "aigit", "text": "队列", "pid": 0, "ran_ms": 0}
+]

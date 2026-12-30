@@ -21,6 +21,9 @@ struct SourcePluginDef {
     schema: u32,
     id: String,
     entrypoints: Vec<String>,
+    /// 用 Go 写的入口，和它在仓库里的包目录。
+    #[serde(default)]
+    go: BTreeMap<String, String>,
     #[serde(default)]
     requires: BTreeMap<String, String>,
     #[serde(default)]
@@ -110,17 +113,25 @@ pub(super) fn run_dev(
 
     // 收集需要编译的 binary 列表。
     let mut bins: BTreeSet<String> = BTreeSet::new();
+    let mut go_bins: BTreeMap<&str, &str> = BTreeMap::new();
     for id in &to_build {
         if id == "core" {
             bins.insert("aigit".into());
         } else {
             for ep in &defs[id].entrypoints {
-                bins.insert(ep.clone());
+                match defs[id].go.get(ep) {
+                    Some(dir) => {
+                        go_bins.insert(ep, dir);
+                    }
+                    None => {
+                        bins.insert(ep.clone());
+                    }
+                }
             }
         }
     }
 
-    if !dry_run {
+    if !dry_run && !bins.is_empty() {
         cargo_build_bins(&repo_root, &bins, &build)?;
     }
 
@@ -142,6 +153,9 @@ pub(super) fn run_dev(
         .join(TARGET)
         .join("release")
     };
+    if !dry_run {
+        go_build_bins(&repo_root, &go_bins, &release_bin_dir, &build)?;
+    }
     let mut staged_owned: BTreeMap<String, StagedUnit> = BTreeMap::new();
     for id in &to_build {
         let unit = if id == "core" {
@@ -342,6 +356,47 @@ fn cargo_build_bins(repo_root: &Path, bins: &BTreeSet<String>, build: &BuildInfo
         .map_err(|e| Error::new("build", format!("启动 cargo build 失败：{e}")))?;
     if !status.success() {
         return err("build", "cargo build --release 失败");
+    }
+    Ok(())
+}
+
+/// 链接选项和 `release/package.sh` 一致。
+fn go_build_bins(
+    repo_root: &Path,
+    bins: &BTreeMap<&str, &str>,
+    out: &Path,
+    build: &BuildInfo,
+) -> Result<()> {
+    const KIT: &str = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit";
+    let version = build
+        .cargo_version
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    let dirty = u8::from(build.dirty);
+    let flags = format!(
+        "-s -w -X {KIT}.Version={version} -X {KIT}.Commit={} -X {KIT}.Dirty={dirty}",
+        build.commit
+    );
+    for (name, dir) in bins {
+        let exe = out.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let status = Command::new("go")
+            .current_dir(repo_root)
+            .args(["build", "-trimpath", "-ldflags", &flags, "-o"])
+            .arg(exe)
+            .arg(format!("./{dir}"))
+            .env("CGO_ENABLED", "0")
+            .stdin(Stdio::null())
+            .stdout(std::io::stderr())
+            .status()
+            .map_err(|e| {
+                Error::new(
+                    "build",
+                    format!("{name} 是用 Go 写的，启动 go build 失败：{e}"),
+                )
+            })?;
+        if !status.success() {
+            return err("build", format!("go build {dir} 失败"));
+        }
     }
     Ok(())
 }
