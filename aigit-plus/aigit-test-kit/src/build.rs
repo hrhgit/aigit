@@ -17,19 +17,37 @@ use std::time::SystemTime;
 /// 当前测试运行对应的构建产物目录（如 `target/debug` 或 `target/release`），供非 Rust 插件测试定位同目录程序。
 pub fn target_bin_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
+    for ancestor in exe.ancestors().skip(1) {
+        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str())
+            && matches!(name, "deps" | "build")
+            && let Some(profile_dir) = ancestor.parent()
+        {
+            return profile_dir.to_path_buf();
+        }
+    }
     let parent = exe.parent().expect("exe parent");
-    // 排队运行的测试可在 target/debug/build/<包>/out 下启动。
     if let Some(profile) = parent
         .ancestors()
         .find(|p| p.ends_with("debug") || p.ends_with("release"))
     {
         return profile.to_path_buf();
     }
-    if parent.file_name().is_some_and(|n| n == "deps") {
-        parent.parent().expect("target profile dir").to_path_buf()
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|p| {
+            if p.is_absolute() {
+                p
+            } else {
+                workspace_root().join(p)
+            }
+        })
+        .unwrap_or_else(|| workspace_root().join("target"));
+    let profile = if exe.components().any(|c| c.as_os_str() == "release") {
+        "release"
     } else {
-        parent.to_path_buf()
-    }
+        "debug"
+    };
+    target_dir.join(profile)
 }
 
 /// 和 `plugin_bin`（通常是 `aigit_test_kit::cargo_bin!("<插件>")`）在同一个构建目录里的 `aigit`。

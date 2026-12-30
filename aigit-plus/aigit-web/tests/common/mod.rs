@@ -8,10 +8,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub fn web_bin() -> &'static str {
-    aigit_test_kit::cargo_bin!("aigit-web")
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let marker = aigit_test_kit::target_bin_dir().join("aigit-web");
+        aigit_test_kit::build_bin(&marker, "aigit-web", "aigit-web")
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// 和 `aigit-web` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
