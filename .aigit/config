@@ -25,3 +25,4 @@
 [aigit-multi "fact"]
 	board = true
 	message = true
+	logs = true
