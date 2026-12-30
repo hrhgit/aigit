@@ -1,7 +1,8 @@
 //! `release/package.sh` 的 Linux glibc 2.28 打包行为、缺失工具报错、`--native-glibc` 选项与 ELF 核对测试。
 use crate::common::Lab;
-use crate::package::{assert_default_linux_archive, read_archive_release_txt};
+use crate::package::{assert_default_linux_archive, included_line, read_archive_release_txt};
 use crate::{repo_root, write_exec_script};
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,18 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 清单里写明用 Go 写的程序。
+fn go_programs() -> BTreeSet<String> {
+    let dir = fs::read_dir(repo_root().join("release/plugins")).unwrap();
+    dir.flat_map(|entry| {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let go = manifest["go"].as_object().cloned().unwrap_or_default();
+        go.into_iter().map(|(name, _)| name)
+    })
+    .collect()
 }
 
 /// 构造隔离的 PATH 目录，只链接基础系统工具，精确控制 `cargo-zigbuild`、`zig`、`objdump`、`readelf` 等是否存在。
@@ -288,13 +301,28 @@ fn package_script_verifies_elf_glibc_bounds_and_writes_release_txt() {
             && cargo_args.contains("-p aigit-host-dsh"),
         "cargo_args={cargo_args}"
     );
-    assert!(out.contains("aigit: GLIBC_2.28"), "out={out}");
-    assert!(out.contains("aigit-files: GLIBC_2.28"), "out={out}");
-    assert!(out.contains("aigit-card: GLIBC_2.28"), "out={out}");
-    assert!(out.contains("aigit-line: GLIBC_2.28"), "out={out}");
-    assert!(out.contains("aigit-agent-agy: GLIBC_2.28"), "out={out}");
-    assert!(out.contains("aigit-agent-codex: GLIBC_2.28"), "out={out}");
-    assert!(out.contains("aigit-agent-dsh: GLIBC_2.28"), "out={out}");
+    // Rust 程序都要核对。Go 程序是静态编译的，按清单认，不核对。
+    let checked: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(": GLIBC_2.28"))
+        .collect();
+    let go = go_programs();
+    assert!(!go.is_empty());
+    let (_, plan, _) = run_package_sh(
+        &["--dry-run", "--target", target],
+        &[("PATH", bin_ok.to_str().unwrap())],
+    );
+    for name in included_line(&plan).split_whitespace() {
+        assert_eq!(checked.contains(&name), !go.contains(name), "{name}：{out}");
+    }
+    for name in [
+        "aigit",
+        "aigit-agent-agy",
+        "aigit-agent-codex",
+        "aigit-agent-dsh",
+    ] {
+        assert!(checked.contains(&name), "{name}：{out}");
+    }
     let release_txt = assert_default_linux_archive(&out_ok, &archive_name, &pkg_root);
     assert!(
         release_txt.contains("Linux 需要 glibc 2.28 以上"),
