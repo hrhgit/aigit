@@ -69,6 +69,28 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = release/plugin_package.py
 	paths = release/plugins/
 
+# 用 TypeScript（Deno）写的插件。没装 Deno 时按命令未运行处理。
+[aigit-test "block.ts"]
+	cmd = "command -v deno >/dev/null || { echo '缺少 Deno，见 docs/plugins/ts.md' >&2; exit 127; }; \
+		deno check aigit-plus/aigit-web-kit/ts/ aigit-plus/aigit-web/src/ && \
+		deno lint && \
+		deno fmt --check || exit $?; \
+		mkdir -p target/ts && \
+		exec deno test -A --junit-path=target/ts/junit.xml aigit-plus/aigit-web-kit/ts/ aigit-plus/aigit-web/src/"
+	report = target/ts/junit.xml
+	rerun = "pattern=$(printf '%s\\n' {name} | sed -e 's/[][\\.^$*+?(){}|]/\\\\&/g' -e 's/^/^/' -e 's/$/$/') && \
+		mkdir -p target/ts && \
+		exec deno test -A --junit-path=target/ts/junit.xml --filter \"/$pattern/\" {class}"
+	paths = **/*.ts
+	paths = deno.json
+	paths = .deno-version
+	paths = aigit-plus/aigit-web-kit/src/page/
+	paths = aigit-plus/aigit-web/src/page/
+	paths = aigit-plus/aigit-plugin-kit/samples/
+	paths = release/package.sh
+	paths = release/plugin_package.py
+	paths = release/plugins/
+
 [aigit-card]
 	modelAlias = sol codex codex/gpt-6.2-sol high
 

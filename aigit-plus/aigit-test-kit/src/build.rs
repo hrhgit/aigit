@@ -1,6 +1,11 @@
 //! 按构建输入的时间戳判断目标二进制是否已最新，最新时跳过 `cargo build`，
 //! 避免集成测试与并发的 `cargo clippy` 在 `target/.cargo-lock` 上互等（followups #84）。
 
+mod external;
+
+use external::{
+    BinSource, go_build, is_go_bin_fresh, is_ts_bin_fresh, manifest_bin_source, ts_build,
+};
 use crate::workspace_root;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -8,6 +13,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+
+/// 当前测试运行对应的构建产物目录（如 `target/debug` 或 `target/release`），供非 Rust 插件测试定位同目录程序。
+pub fn target_bin_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    let parent = exe.parent().expect("exe parent");
+    if parent.file_name().is_some_and(|n| n == "deps") {
+        parent.parent().expect("target profile dir").to_path_buf()
+    } else {
+        parent.to_path_buf()
+    }
+}
 
 /// 和 `plugin_bin`（通常是 `aigit_test_kit::cargo_bin!("<插件>")`）在同一个构建目录里的 `aigit`。
 /// 每个测试进程第一次用到时检查它是否已比工作区源码新，过期才跑 `cargo build -q -p aigit --bin aigit`，
@@ -37,19 +53,70 @@ pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
     let exe = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
     let force_rebuild =
         std::env::var("AIGIT_TEST_REBUILD").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
-    prepare_bin(&exe, package, force_rebuild, || {
-        cargo_build(dir, package, bin);
-        assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
-    });
+    let ws = workspace_root();
+    match manifest_bin_source(ws, bin) {
+        BinSource::Ts(ts_dir) => {
+            prepare_bin_with(
+                &exe,
+                bin,
+                force_rebuild,
+                || is_ts_bin_fresh(&exe, ws, &ts_dir),
+                || {
+                    ts_build(dir, &exe, bin, &ts_dir);
+                    assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
+                },
+            );
+        }
+        BinSource::Go(go_dir) => {
+            prepare_bin_with(
+                &exe,
+                bin,
+                force_rebuild,
+                || is_go_bin_fresh(&exe, ws, &go_dir),
+                || {
+                    go_build(dir, &exe, bin, &go_dir);
+                    assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
+                },
+            );
+        }
+        BinSource::Cargo => {
+            prepare_bin_with(
+                &exe,
+                package,
+                force_rebuild,
+                || is_bin_fresh(&exe, ws, package),
+                || {
+                    cargo_build(dir, package, bin);
+                    assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
+                },
+            );
+        }
+    }
     exe
 }
 
 fn prepare_bin(exe: &Path, package: &str, force: bool, build: impl FnOnce()) {
+    prepare_bin_with(
+        exe,
+        package,
+        force,
+        || is_bin_fresh(exe, workspace_root(), package),
+        build,
+    );
+}
+
+fn prepare_bin_with(
+    exe: &Path,
+    key: &str,
+    force: bool,
+    is_fresh: impl FnOnce() -> bool,
+    build: impl FnOnce(),
+) {
     if force {
         return build();
     }
-    build_round(exe, package).get_or_init(|| {
-        if is_bin_fresh(exe, workspace_root(), package) {
+    build_round(exe, key).get_or_init(|| {
+        if is_fresh() {
             return;
         }
         build();

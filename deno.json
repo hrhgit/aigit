@@ -1,4 +1,7 @@
 {
+  "imports": {
+    "@aigit/web-kit/": "./aigit-plus/aigit-web-kit/ts/"
+  },
   "compilerOptions": {
     "strict": true,
     "noUncheckedIndexedAccess": true,

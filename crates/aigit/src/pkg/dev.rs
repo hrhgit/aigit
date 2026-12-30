@@ -24,6 +24,9 @@ struct SourcePluginDef {
     /// 用 Go 写的入口，和它在仓库里的包目录。
     #[serde(default)]
     go: BTreeMap<String, String>,
+    /// 用 TypeScript（Deno）写的入口，和它在仓库里的目录。
+    #[serde(default)]
+    ts: BTreeMap<String, String>,
     #[serde(default)]
     requires: BTreeMap<String, String>,
     #[serde(default)]
@@ -114,18 +117,18 @@ pub(super) fn run_dev(
     // 收集需要编译的 binary 列表。
     let mut bins: BTreeSet<String> = BTreeSet::new();
     let mut go_bins: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut ts_bins: BTreeMap<&str, &str> = BTreeMap::new();
     for id in &to_build {
         if id == "core" {
             bins.insert("aigit".into());
         } else {
             for ep in &defs[id].entrypoints {
-                match defs[id].go.get(ep) {
-                    Some(dir) => {
-                        go_bins.insert(ep, dir);
-                    }
-                    None => {
-                        bins.insert(ep.clone());
-                    }
+                if let Some(dir) = defs[id].go.get(ep) {
+                    go_bins.insert(ep, dir);
+                } else if let Some(dir) = defs[id].ts.get(ep) {
+                    ts_bins.insert(ep, dir);
+                } else {
+                    bins.insert(ep.clone());
                 }
             }
         }
@@ -155,6 +158,7 @@ pub(super) fn run_dev(
     };
     if !dry_run {
         go_build_bins(&repo_root, &go_bins, &release_bin_dir, &build)?;
+        ts_build_bins(&repo_root, &ts_bins, &release_bin_dir, &build)?;
     }
     let mut staged_owned: BTreeMap<String, StagedUnit> = BTreeMap::new();
     for id in &to_build {
@@ -367,6 +371,10 @@ fn go_build_bins(
     out: &Path,
     build: &BuildInfo,
 ) -> Result<()> {
+    if bins.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(out)?;
     const KIT: &str = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit";
     let version = build
         .cargo_version
@@ -396,6 +404,85 @@ fn go_build_bins(
             })?;
         if !status.success() {
             return err("build", format!("go build {dir} 失败"));
+        }
+    }
+    Ok(())
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    if raw.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for byte in raw.as_bytes() {
+        match byte {
+            b'%' => encoded.push_str("%25"),
+            b' ' => encoded.push_str("%20"),
+            b'#' => encoded.push_str("%23"),
+            b'?' => encoded.push_str("%3F"),
+            _ => encoded.push(*byte as char),
+        }
+    }
+    encoded
+}
+
+/// 编译选项和 `release/package.sh` 一致。
+fn ts_build_bins(
+    repo_root: &Path,
+    bins: &BTreeMap<&str, &str>,
+    out: &Path,
+    build: &BuildInfo,
+) -> Result<()> {
+    if bins.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(out)?;
+    let version = build
+        .cargo_version
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    let entry_dir = TempDir::new()?;
+    let config = repo_root.join("deno.json");
+    for (name, dir) in bins {
+        let main_path = fs::canonicalize(repo_root.join(dir).join("src").join("main.ts"))
+            .unwrap_or_else(|_| repo_root.join(dir).join("src").join("main.ts"));
+        let entry_path = entry_dir.path().join(format!("{name}.entry.ts"));
+        let meta = serde_json::json!({
+            "name": name,
+            "version": version,
+            "commit": build.commit,
+            "dirty": build.dirty,
+        });
+        let main_url = serde_json::to_string(&path_to_file_url(&main_path))?;
+        let entry_src = format!(
+            "import {{ setBuildInfo }} from \"@aigit/web-kit/kit/version.ts\";\n\
+             import {{ runMain }} from {main_url};\n\
+             setBuildInfo({meta});\n\
+             await runMain();\n"
+        );
+        fs::write(&entry_path, entry_src)?;
+        let exe = out.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let status = Command::new("deno")
+            .current_dir(repo_root)
+            .args(["compile", "--config"])
+            .arg(&config)
+            .args(["--allow-all", "--no-prompt", "--output"])
+            .arg(&exe)
+            .arg(&entry_path)
+            .stdin(Stdio::null())
+            .stdout(std::io::stderr())
+            .status()
+            .map_err(|e| {
+                Error::new(
+                    "build",
+                    format!("{name} 是用 TypeScript 写的，启动 deno compile 失败：{e}"),
+                )
+            })?;
+        if !status.success() {
+            return err("build", format!("deno compile {dir} 失败"));
         }
     }
     Ok(())

@@ -186,6 +186,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Install Deno toolchain
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version-file: .deno-version
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -287,6 +292,16 @@ jobs:
           print("verified:", data)
           '
               fi
+              if [ -f "${smoke_dir}/${pkg_root}/plugins/web/bin/aigit-web" ]; then
+                "${smoke_dir}/${pkg_root}/plugins/web/bin/aigit-web" --version --json | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          assert data["ok"] is True and data["name"] == "aigit-web", data
+          assert data["version"] == os.environ["VERSION"], data
+          assert data["dirty"] is False, data
+          print("verified:", data)
+          '
+              fi
             elif [ "$TARGET" = "x86_64-apple-darwin" ]; then
               info="$(file "${smoke_dir}/${pkg_root}/core/bin/aigit")"
               echo "$info"
@@ -305,6 +320,7 @@ jobs:
               names = set(zf.namelist())
               assert f"{root}/release.json" in names, "missing release.json"
               assert f"{root}/core/bin/aigit.exe" in names, "missing core/bin/aigit.exe"
+              assert f"{root}/plugins/web/bin/aigit-web.exe" in names, "missing plugins/web/bin/aigit-web.exe"
               assert f"{root}/RELEASE.txt" in names, "missing RELEASE.txt"
               if with_multi:
                   assert f"{root}/plugins/multi/bin/aigit-multi.exe" in names, "missing plugins/multi/bin/aigit-multi.exe"

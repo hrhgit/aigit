@@ -241,6 +241,8 @@ INCLUDED_BINS=()
 CARGO_BINS=()
 GO_BINS=()
 GO_DIRS=()
+TS_BINS=()
+TS_DIRS=()
 EXCLUDED_LINES=()
 ASSET_PATHS=()
 ASSET_SOURCES=()
@@ -254,6 +256,7 @@ if [ -n "$PLUGIN" ]; then
             version) VERSION="$key" ;;
             bin) INCLUDED_PKGS+=("$key"); CARGO_BINS+=("$value"); INCLUDED_BINS+=("$value") ;;
             go) GO_DIRS+=("$key"); GO_BINS+=("$value"); INCLUDED_BINS+=("$value") ;;
+            ts) TS_DIRS+=("$key"); TS_BINS+=("$value"); INCLUDED_BINS+=("$value") ;;
             asset) ASSET_PATHS+=("$key"); ASSET_SOURCES+=("$value") ;;
             manifest) PACKAGE_MANIFEST="$key" ;;
         esac
@@ -264,24 +267,31 @@ else
     PKG_ROOT="aigit-${VERSION}-${TARGET}"
     OUT_DIR="${OUT_DIR:-${RELEASE_ROOT%/}/$VERSION}"
     # 解析全部 workspace 可执行目标：每行 "<package>\t<bin>\t<series>"。
-    # Go 程序写在插件清单的 go 里，package 一栏是 "go:<目录>"。
+    # Go / TS 程序写在插件清单的 go / ts 里，package 一栏是 "go:<目录>" / "ts:<目录>"。
     ALL_BINS="$(printf '%s' "$METADATA_JSON" | PYTHONPATH="$SCRIPT_DIR" PYTHONDONTWRITEBYTECODE=1 python3 -c '
 import json, sys
 from pathlib import Path
-from plugin_package import go_programs
+from plugin_package import go_programs, ts_programs
 m = json.load(sys.stdin)
 root = Path(m["workspace_root"])
 ws = set(m["workspace_members"])
 rows = []
+non_cargo = set()
 for manifest in sorted((root / "release/plugins").glob("*.json")):
-    for b, source in go_programs(json.loads(manifest.read_text(encoding="utf-8")), root).items():
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    for b, source in go_programs(raw, root).items():
         series = "pro" if source.startswith(("aigit-pro/", "aigit-integrations/")) else "local"
         rows.append((f"go:{source}", b, series))
+        non_cargo.add(b)
+    for b, source in ts_programs(raw, root).items():
+        series = "pro" if source.startswith(("aigit-pro/", "aigit-integrations/")) else "local"
+        rows.append((f"ts:{source}", b, series))
+        non_cargo.add(b)
 for p in m["packages"]:
     if p["id"] not in ws:
         continue
     for t in p["targets"]:
-        if "bin" in t["kind"]:
+        if "bin" in t["kind"] and t["name"] not in non_cargo:
             path = p["manifest_path"].replace("\\", "/")
             series = "pro" if "/aigit-pro/" in path or "/aigit-integrations/" in path else "local"
             rows.append((p["name"], t["name"], series))
@@ -307,6 +317,7 @@ for pkg, b, series in rows:
         INCLUDED_BINS+=("$bin")
         case "$pkg" in
             go:*) GO_DIRS+=("${pkg#go:}"); GO_BINS+=("$bin") ;;
+            ts:*) TS_DIRS+=("${pkg#ts:}"); TS_BINS+=("$bin") ;;
             *) INCLUDED_PKGS+=("$pkg"); CARGO_BINS+=("$bin") ;;
         esac
     done <<< "$ALL_BINS"
@@ -379,6 +390,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "${#GO_BINS[@]}" -gt 0 ]; then
         echo "  其中 Go： ${GO_BINS[*]}（go build，静态编译）"
     fi
+    if [ "${#TS_BINS[@]}" -gt 0 ]; then
+        echo "  其中 TS： ${TS_BINS[*]}（deno compile，单文件程序）"
+    fi
     if [ "${#EXCLUDED_LINES[@]}" -gt 0 ]; then
         echo "  排除程序："
         for line in "${EXCLUDED_LINES[@]}"; do
@@ -407,6 +421,18 @@ if [ "${#GO_BINS[@]}" -gt 0 ]; then
     esac
     GO_OS="$PLATFORM"
     if [ "$PLATFORM" = macos ]; then GO_OS=darwin; fi
+fi
+if [ "${#TS_BINS[@]}" -gt 0 ]; then
+    command -v deno >/dev/null 2>&1 \
+        || die "检查环境" "未找到 deno，${TS_BINS[*]} 是用 TypeScript 写的" "请安装 .deno-version 里写的 Deno 版本或更新的，见 docs/plugins/ts.md"
+    case "$TARGET" in
+        x86_64-unknown-linux-gnu) DENO_TARGET="x86_64-unknown-linux-gnu" ;;
+        aarch64-unknown-linux-gnu) DENO_TARGET="aarch64-unknown-linux-gnu" ;;
+        x86_64-pc-windows-gnu|x86_64-pc-windows-msvc) DENO_TARGET="x86_64-pc-windows-msvc" ;;
+        aarch64-apple-darwin) DENO_TARGET="aarch64-apple-darwin" ;;
+        x86_64-apple-darwin) DENO_TARGET="x86_64-apple-darwin" ;;
+        *) die "检查目标平台" "不知道 $TARGET 对应 Deno 的哪种目标平台" "在 release/package.sh 里补上" ;;
+    esac
 fi
 if [ "$NEED_CARGO" -eq 1 ] && command -v rustup >/dev/null 2>&1; then
     if ! rustup target list --installed | grep -Fxq "$TARGET"; then
@@ -495,6 +521,7 @@ TARGET_DIR="$(printf '%s' "$METADATA_JSON" | python3 -c 'import json,sys; print(
 BIN_OUT_DIR="$TARGET_DIR/$TARGET/release"
 if [ "${#GO_BINS[@]}" -gt 0 ]; then
     echo "==> 编译 Go 程序（${GO_OS}/${GO_ARCH}，${#GO_BINS[@]} 个）..."
+    mkdir -p "$BIN_OUT_DIR"
     GO_KIT="github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
     # 链接选项和 crates/aigit/src/pkg/dev.rs 的 go_build_bins 一致。
     for i in "${!GO_BINS[@]}"; do
@@ -506,6 +533,32 @@ if [ "${#GO_BINS[@]}" -gt 0 ]; then
 fi
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aigit-pkg.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
+
+if [ "${#TS_BINS[@]}" -gt 0 ]; then
+    echo "==> 编译 TypeScript 程序（${DENO_TARGET}，${#TS_BINS[@]} 个）..."
+    mkdir -p "$BIN_OUT_DIR" "$STAGE_DIR/ts-entry"
+    # 编译选项和 crates/aigit/src/pkg/dev.rs 的 ts_build_bins 一致。
+    for i in "${!TS_BINS[@]}"; do
+        ENTRY_TS="$STAGE_DIR/ts-entry/${TS_BINS[i]}.entry.ts"
+        python3 - "$REPO_ROOT" "${TS_DIRS[i]}" "${TS_BINS[i]}" "$WS_VERSION" "$COMMIT" "$DIRTY" "$ENTRY_TS" <<'PY'
+import json, sys
+from pathlib import Path
+root, ts_dir, name, version, commit, dirty, out_path = sys.argv[1:]
+main_url = (Path(root) / ts_dir / "src" / "main.ts").resolve().as_uri()
+meta = json.dumps({"name": name, "version": version, "commit": commit, "dirty": dirty == "1"}, ensure_ascii=False)
+Path(out_path).write_text(
+    'import { setBuildInfo } from "@aigit/web-kit/kit/version.ts";\n'
+    f'import {{ runMain }} from {json.dumps(main_url)};\n'
+    f'setBuildInfo({meta});\n'
+    'await runMain();\n',
+    encoding="utf-8",
+)
+PY
+        (cd "$REPO_ROOT" && deno compile --config "$REPO_ROOT/deno.json" --allow-all --no-prompt \
+            --target "$DENO_TARGET" --output "$BIN_OUT_DIR/${TS_BINS[i]}${EXT}" "$ENTRY_TS") \
+            || die "编译 TypeScript 程序" "deno compile ${TS_DIRS[i]} 失败（${DENO_TARGET}）" "检查上方编译错误"
+    done
+fi
 
 PKG_DIR="$STAGE_DIR/$PKG_ROOT"
 if [ -n "$PLUGIN" ]; then
@@ -556,7 +609,11 @@ if [ "$IS_LINUX_GNU" -eq 1 ]; then
     if [ "$USE_ZIGBUILD" -eq 1 ]; then
         GLIBC_LIMIT="$LINUX_GLIBC_VERSION"
     fi
-    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$RAW_BIN_DIR" "${CARGO_BINS[@]}" <<'PY' \
+    ELF_BINS=("${CARGO_BINS[@]}")
+    if [ "${#TS_BINS[@]}" -gt 0 ]; then
+        ELF_BINS+=("${TS_BINS[@]}")
+    fi
+    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$RAW_BIN_DIR" "${ELF_BINS[@]}" <<'PY' \
         || die "核对 glibc" "Linux 程序所需 glibc 核对未通过（见上方明细）" "确认通过 cargo zigbuild --target ${TARGET}.${LINUX_GLIBC_VERSION} 构建且未链接宿主新版系统库"
 import os, re, subprocess, sys
 

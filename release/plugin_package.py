@@ -48,6 +48,23 @@ def go_programs(manifest, root):
     return programs
 
 
+def ts_programs(manifest, root):
+    """Entrypoints written in TypeScript (Deno), mapped to their package directory in the repository."""
+    programs = manifest.get("ts", {})
+    if not isinstance(programs, dict):
+        raise ValueError("ts 须把入口名映射到仓库内的 TypeScript 目录")
+    for name, source in programs.items():
+        if name not in manifest["entrypoints"]:
+            raise ValueError(f"ts 里的 {name} 不在 entrypoints 里")
+        if (
+            not isinstance(source, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*", source)
+            or not (root / source / "src" / "main.ts").is_file()
+        ):
+            raise ValueError(f"入口 {name} 的 TypeScript 目录无效：{source!r}")
+    return programs
+
+
 def plan(
     manifest_path,
     target,
@@ -95,13 +112,22 @@ def plan(
         raise ValueError("entrypoints 须至少声明一个入口，且不能重复")
 
     go = go_programs(manifest, workspace_root)
+    ts = ts_programs(manifest, workspace_root)
+    overlap = set(go) & set(ts)
+    if overlap:
+        raise ValueError(f"入口不能同时声明为 go 和 ts：{', '.join(sorted(overlap))}")
     manifest.pop("go", None)
+    manifest.pop("ts", None)
     manifest.pop("frozen", None)
     rows = []
     versions = set()
     for name in entrypoints:
         if name in go:
             rows.append(("go", go[name], name))
+            versions.add(workspace_version(metadata))
+            continue
+        if name in ts:
+            rows.append(("ts", ts[name], name))
             versions.add(workspace_version(metadata))
             continue
         owners = binaries.get(name, [])
