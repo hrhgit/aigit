@@ -12,6 +12,7 @@ aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
                [--file <路径>]… [--alters <会改变的约定>]… [--test-change <已有测试：预期怎么变>]…
                [--after <卡号>]… [--follows <卡号>] [--replaces <旧卡号>]
                [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]]
+aigit card new --append <派工卡号> --goal <下一项目标> [--plan <打算>] [--done-when <怎样算做完>] …
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]… [--left <没做完或没验证的>]…
 aigit card edit [<卡号>] [--also <另一张卡号>]… …  # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
@@ -24,6 +25,8 @@ aigit card install / uninstall / status [--all-machines]
 ```
 
 都有 `--json`。只有 `--goal` 和 `--result` 必填。各项写什么见[每一项写什么](#每一项写什么)，`aigit card new --help` 里也有。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张已结束的卡做，`--replaces` 是接替哪张还没结束的卡。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
+
+给同一个会话排下一件事，用 `aigit card new --append c81f --goal "补上刚才的回归测试"`。可以提前排，也可以做完再加。连续指定同一卡号时，按已看到的顺序接到队尾。新卡有自己的目标、步骤、边界和结果。用 `card show` 看新卡，`append` 是紧挨着的前一张卡，`waiting_for` 列出还在等的卡。可以再写 `--after` 加其他前置任务。
 
 新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
 
@@ -76,7 +79,7 @@ aigit card install / uninstall / status [--all-machines]
 | `paused` 暂停 | 人或其他 agent 决定是否继续 | `stopped` 被叫停、`blocked` 做不下去、`failed` 启动失败或续跑用尽 |
 | `closed` 关闭 | 无需继续 | `done` 做完、`dropped` 放弃、`replaced` 同一会话开新卡替换了旧卡 |
 
-- 做不下去用 `aigit card stop --blocked "缺少接口约定"`。所有暂停的卡和带 `wait` 的定时等待卡都能 `continue`（后者会清掉 `wait` 提前续做）。派出去的先回到 `waiting`，保留已有目录和会话。关闭的卡要接着改，用 `new --follows <卡号>`。
+- 做不下去用 `aigit card stop --blocked "缺少接口约定"`。所有暂停的卡和带 `wait` 的定时等待卡都能 `continue`（后者会清掉 `wait` 提前续做）。派出去的先回到 `waiting`，保留已有目录和会话。已完成的派工卡要原会话做下一件事，用 `new --append <卡号>`。只记录和旧卡的关联，用 `new --follows <卡号>`。
 - `--after` 要求前置卡为 `closed/done`，而且历次换机和当前执行记录中的每份交付都在本机主干上生效。已核实无改动的卡完成后即可放行。缺交付记录、落地尚未同步或前置卡还在做时继续等。只要有一份交付被撤回或停放，后续卡就暂停为 `blocked`，结果写明卡号和原因。同一版本重新落地或停放被放回后，可以 `continue` 重新核对。也可用 `edit --after` 修改前置卡。`waiting_for` 由查询当场列出还在等的前置卡。
 - 自己做的卡写了结果后，程序先核对目录是否还有没记下的文件差异，再看本卡的版本是否已落地。已经记在别的会话名下的独有改动不挡住收场。如果较新的同目录版本代为落地，程序核对本卡的改动在落地里是否保留。丢掉的改动须由本卡后来的落地补齐，程序会核对原版差异确实包含在补交中。目录删前已核对过，或目录已删且仍可从已落地记录确认交付时，可以正常结束。还没记齐或没落地时保持 `active`，下次查询、写卡或定时核对时再检查。派出去的由派工程序收场。
 - 派出去的卡另有 `to`、`model`、`effort`、`on`、`by`、`by_dir`、`published`（发出时间）和 `log`。`start` 是首次开工时间。`order` 存指令时间 `at` 和补充的话 `say`。输出中的 `order.stopped` 由暂停状态计算。定时等待时另带可选字段 `wait`（`reason`、`check_at`、`since`），不升格式号。

@@ -1,6 +1,8 @@
 //! 用假宿主跑真的 aigit、aigit-card、aigit-agent 和 aigit-dispatch。
 #![cfg(unix)]
 
+#[path = "dispatch/append.rs"]
+mod append;
 #[path = "dispatch/batch.rs"]
 mod batch;
 #[path = "dispatch/quota.rs"]

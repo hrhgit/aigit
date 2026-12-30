@@ -256,6 +256,9 @@ fn work(
     quota: &mut quota::Wait,
 ) -> Result<()> {
     let card = &state.card;
+    if let Some(reason) = card["append_error"]["message"].as_str() {
+        return err("launch_blocked", reason);
+    }
     let id = text(card, "id");
     let log = files.log(id);
     let repair_id = repair::id(card);
@@ -292,6 +295,14 @@ fn work(
         } else {
             slot::take(git, cwd, files, &state.claimed, deadline)?
         };
+        if card["append"].is_string() {
+            if state.claimed.get(&slot.dir).is_some() {
+                return err("busy", "原目录正在执行另一张任务卡");
+            }
+            if let Some(reason) = slot::unlanded_until(&slot.dir, deadline)? {
+                return err("launch_blocked", reason);
+            }
+        }
         if card["wait"]["reason"] == "quota" {
             why = Some("上一轮额度用完了，现在接着做".into());
         }

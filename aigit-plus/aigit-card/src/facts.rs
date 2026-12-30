@@ -135,7 +135,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
         .collect::<Vec<_>>();
     let mail = cards.outgoing.snapshot();
     let count = rows.len();
-    let mut snapshot = json!({"format":FORMAT,"relay":mail});
+    let mut snapshot = json!({"format":FORMAT,"relay":mail,"session_append":true});
     snapshot["cards"] = Value::Array(rows);
     let sequence_file = git.data_dir.join("card/published-revision");
     let reserved: u64 = match fs::read(&sequence_file) {
@@ -193,6 +193,7 @@ struct Remote {
 }
 
 struct Snapshot {
+    session_append: bool,
     revision: u64,
     rows: Vec<Card>,
     mail: relay::Mail,
@@ -232,6 +233,7 @@ fn parse(bytes: &[u8], machine: &str) -> Result<Snapshot> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Snapshot {
+        session_append: snapshot["session_append"] == true,
         revision: snapshot["revision"].as_u64().unwrap_or_default(),
         rows,
         mail,
@@ -334,6 +336,9 @@ pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
                     .as_ref()
                     .is_none_or(|present| present.contains(id.as_ref()))
                 {
+                    if snapshot.session_append {
+                        cards.append_workers.insert(id.to_string());
+                    }
                     cards.items.extend(snapshot.rows);
                     cards.mail.insert(id.to_string(), snapshot.mail);
                 } else {

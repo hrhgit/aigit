@@ -242,6 +242,8 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
     });
     let say = card.order.as_ref().and_then(|o| o.say.clone());
     card.generation += 1;
+    // 明确交接已经开工的任务时，由接手机建立自己的会话。
+    card.plan.append = None;
     card.plan.on = Some(on);
     card.dir.clear();
     card.agent = None;

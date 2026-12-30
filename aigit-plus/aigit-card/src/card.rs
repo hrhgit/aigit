@@ -45,6 +45,10 @@ pub struct Plan {
     /// 接着哪张已结束的卡做，写卡号
     #[arg(long)]
     pub follows: Option<String>,
+    /// 追加卡的直接前一张卡。开卡后由原会话认领。
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append: Option<String>,
     /// 派给哪家 agent，写了就自动开工
     #[arg(long)]
     pub to: Option<String>,
@@ -87,7 +91,12 @@ impl Plan {
             self.tests = patch.tests
         }
         if !patch.after.is_empty() {
-            self.after = patch.after
+            self.after = patch.after;
+            if let Some(id) = &self.append
+                && !self.after.contains(id)
+            {
+                self.after.push(id.clone());
+            }
         }
     }
     /// 目标的第一行，列表和提醒里用。
@@ -492,6 +501,7 @@ pub struct Cards {
     pub errors: Vec<String>,
     unreadable: Vec<String>,
     pub mail: std::collections::BTreeMap<String, crate::relay::Mail>,
+    pub append_workers: std::collections::BTreeSet<String>,
     pub outgoing: crate::relay::Outbox,
     pub(crate) root: Option<PathBuf>,
     pub(crate) local_machine: std::cell::OnceCell<Option<String>>,

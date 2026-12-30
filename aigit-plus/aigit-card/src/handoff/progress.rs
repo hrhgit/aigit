@@ -115,6 +115,9 @@ pub fn begin(
     on: &str,
     destination: Option<Destination>,
 ) -> Result<()> {
+    if card.pending_append() {
+        return err("no_session", "追加卡要在原会话开工，无法单独换机");
+    }
     if card.moving.is_some() || awaiting_claim(card) {
         return err("handoff_pending", "这张卡正在交接，接手确认后才能再次换机");
     }

@@ -398,6 +398,13 @@ fn send_result(sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<(
     let again = format!("。要接着做用 `aigit card continue {}`", card.id);
     let follows = format!("。要接着改就发一张带 `--follows {}` 的新卡", card.id);
     let (outcome, next) = match card.state {
+        State::Closed(Close::Done) if card.agent.is_some() || card.plan.on.is_some() => (
+            "做完了",
+            format!(
+                "。给原会话排下一件事用 `aigit card new --append {} --goal <新目标>`",
+                card.id
+            ),
+        ),
         State::Closed(Close::Done) => ("做完了", follows),
         State::Closed(Close::Dropped) => ("被放弃了", follows),
         State::Closed(Close::Replaced) => ("被替换了", follows),

@@ -1,4 +1,5 @@
 mod actions;
+mod append;
 mod assign;
 mod card;
 mod changes;
@@ -47,6 +48,9 @@ enum Action {
     New {
         #[command(flatten)]
         plan: Plan,
+        /// 追加到哪张派工卡后面，等它做完并落地后在原会话里做
+        #[arg(long, conflicts_with_all = ["replaces", "follows", "to", "on", "model", "effort", "speed"])]
+        append: Option<String>,
         /// 接替哪张还没结束的旧卡，写卡号。旧卡随即关闭，并记下新卡号
         #[arg(long)]
         replaces: Option<String>,
@@ -624,8 +628,18 @@ fn write(
     let dir = &*work.to_string_lossy();
     let execution = std::env::var("AIGIT_CARD_EXECUTION").ok();
     let index = match action {
-        Action::New { plan, by, replaces } => {
-            let new = create::New { plan, by, replaces };
+        Action::New {
+            plan,
+            by,
+            replaces,
+            append,
+        } => {
+            let new = create::New {
+                plan,
+                by,
+                replaces,
+                append,
+            };
             return create::write(git, root, cards, new, agent, work);
         }
         action => {
@@ -718,8 +732,10 @@ fn write(
                         sync_dir,
                         ..
                     } => {
-                        if expect.is_some() && cards.items[index].dir.is_empty() {
-                            dispatch::prepare_dir(cards, Path::new(&at), sync_dir)?;
+                        if cards.items[index].pending_append() {
+                            append::claim(cards, index, Path::new(&at))?;
+                        } else if expect.is_some() && cards.items[index].dir.is_empty() {
+                            dispatch::prepare_dir(cards, Path::new(&at), sync_dir, "changed")?;
                         }
                         let card = &mut cards.items[index];
                         if let Err(error) = assign::start(git, card, &at, log, fresh_session) {

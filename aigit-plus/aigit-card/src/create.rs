@@ -20,6 +20,7 @@ pub struct New {
     pub plan: Plan,
     pub by: Option<String>,
     pub replaces: Option<String>,
+    pub append: Option<String>,
 }
 
 /// 网页发卡只有一个输入框，提示了也没处挪，那里不提示。
@@ -43,11 +44,15 @@ pub fn write(
         mut plan,
         by,
         replaces,
+        append,
     } = new;
     if plan.goal.is_none() {
         return err("usage", "需要 --goal");
     }
     crate::references(cards, &mut plan)?;
+    if let Some(id) = append {
+        crate::append::prepare(cards, &id, &mut plan)?;
+    }
     assign::check(git, work, &mut plan)?;
     let dir = &*work.to_string_lossy();
     // 旧卡关不了就不开新卡。

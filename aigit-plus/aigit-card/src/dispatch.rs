@@ -24,9 +24,9 @@ impl Cards {
 
 /// 同批的另一张卡可能已经用过这个目录、暂停并释放目录锁。持卡写锁再核实，
 /// 复用目录的同步和交接写入都须在核实之后。
-pub fn prepare_dir(cards: &Cards, dir: &Path, sync: bool) -> Result<()> {
+pub fn prepare_dir(cards: &Cards, dir: &Path, sync: bool, occupied: &'static str) -> Result<()> {
     if claimed(cards).any(|used| fsutil::same_dir(Path::new(used), dir)) {
-        return err("changed", "目录已被另一张任务卡占用，请重新选择");
+        return err(occupied, "目录已被另一张任务卡占用");
     }
     if sync {
         center::command_json(dir, &["sync", "--json"])?;
@@ -70,5 +70,16 @@ fn dispatch_row(cards: &Cards, card: &Card) -> Value {
         "launch":card.launch_view(),
     });
     row["state"] = json!(card.state)["state"].take();
+    if wanted && card.pending_append() {
+        row["resume_only"] = json!(true);
+        match crate::append::source(cards, card) {
+            Ok(previous) => {
+                row["dir"] = json!(previous.dir);
+                row["agent"] = json!(previous.agent);
+                row["append"] = json!(previous.id);
+            }
+            Err(error) => row["append_error"] = error.to_json(),
+        }
+    }
     row
 }

@@ -141,7 +141,7 @@ pub fn apply(
             if !card.can_resume() {
                 return err("not_stopped", "这张卡没有暂停或定时等待");
             }
-            card.resume_only = false;
+            card.resume_only = card.plan.append.is_some();
             if let Operation::ResumeConfigured { settings, .. } = operation {
                 if caller.is_none() {
                     note = settings.prepare(card)?;
@@ -172,6 +172,12 @@ fn edit(
     }
     crate::references(cards, &mut patch)?;
     let assigns = patch.assigns();
+    if card.plan.append.is_some() && assigns {
+        return err(
+            "usage",
+            "追加卡沿用原会话，调整模型请在暂停后用 card continue",
+        );
+    }
     let after = !patch.after.is_empty();
     let content = patch.goal.is_some()
         || patch.plan.is_some()

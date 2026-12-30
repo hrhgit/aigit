@@ -490,6 +490,23 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     assert_eq!(closed["reason"], "done");
     assert_eq!(closed["result"], "那边做完");
 
+    // 从发卡机按原卡号追加，执行机从本地原卡取回会话。
+    let appended = a.aigit(
+        &a.repo,
+        &["card", "new", "--append", id, "--goal", "再核对"],
+    );
+    assert_eq!(appended["card"]["on"], closed["worker_machine"]);
+    let next = appended["card"]["id"].as_str().unwrap();
+    sync(&a);
+    sync(&b);
+    let state = b.aigit(&b.repo, &["card", "dispatch-state", next]);
+    assert_eq!(state["cards"][next]["agent"], "codex/current", "{state}");
+    let started = b.aigit(&b.repo, &["card", "start", next, "--dir", dir]);
+    assert_eq!(started["card"]["agent"], "codex/current");
+    assert_eq!(started["card"]["resume_only"], true);
+    assert_ne!(started["card"]["execution"], execution);
+    b.aigit(&b.repo, &["card", "drop", next]);
+
     // 还排着就放弃的，那边也不再做。
     let sent = send("beta");
     let id = sent.json["card"]["id"].as_str().unwrap();
