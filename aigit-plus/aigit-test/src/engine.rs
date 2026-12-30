@@ -202,7 +202,7 @@ pub fn test_commit(
     commit_round(repo, db, config, &round, main_commit, gone_cutoff)?;
     let path = repo.state_dir.join("results.json");
     if !ctx.confirmed.is_empty() || path.exists() {
-        let results = aigit_plugin_kit::diagnostics::Results {
+        let results = aigit_diagnostics_kit::Results {
             main: main_commit.into(),
             definition: config.fingerprint.clone(),
             checks: std::mem::take(&mut ctx.confirmed),

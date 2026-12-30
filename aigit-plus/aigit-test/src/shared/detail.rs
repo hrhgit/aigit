@@ -6,7 +6,7 @@ use crate::records::{Attempt, valid_id};
 use crate::round_commit::RoundPlan;
 use crate::state::{StateDb, set_meta_tx};
 use crate::{Result, err, evidence, hash::sha256_hex};
-use aigit_plugin_kit::diagnostics::Check;
+use aigit_diagnostics_kit::Check;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -377,7 +377,7 @@ impl Conclusion {
         config: &Config,
         unit: &TestUnit,
         command: &str,
-        system: &aigit_plugin_kit::diagnostics::build::System,
+        system: &aigit_diagnostics_kit::build::System,
     ) -> Option<Check> {
         if self.definition != evidence::config_def_for(config)
             || self.comparison_config.as_ref() != Some(&config.comparison_config)

@@ -5,7 +5,7 @@ use crate::Result;
 use crate::bisect::EvalCtx;
 use crate::config::{Config, Mode, TestUnit};
 use crate::hash::{push_field, sha256_hex};
-use aigit_plugin_kit::diagnostics::build::{self, BuildEnv};
+use aigit_diagnostics_kit::build::{self, BuildEnv};
 use aigit_plugin_kit::platform::on_path_in;
 use std::ffi::OsStr;
 use std::path::Path;

@@ -6,7 +6,7 @@ pub(crate) use logs::rounds;
 pub use logs::{history, log};
 
 use crate::{Result, runner::RunEnv};
-use aigit_plugin_kit::diagnostics::build::System;
+use aigit_diagnostics_kit::build::System;
 use aigit_plugin_kit::hash::Sha256;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};

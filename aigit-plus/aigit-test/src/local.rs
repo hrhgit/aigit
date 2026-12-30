@@ -34,7 +34,7 @@ struct Unit {
     passed: Option<bool>,
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<aigit_plugin_kit::diagnostics::build::System>,
+    system: Option<aigit_diagnostics_kit::build::System>,
 }
 
 impl From<TestUnit> for Unit {
@@ -146,7 +146,7 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
     let single = report.units.len() == 1;
     for unit in &mut report.units {
         if single && unit.cmd.starts_with("cargo ") && unit.cmd.contains("--message-format") {
-            unit.system = Some(aigit_plugin_kit::diagnostics::build::system(
+            unit.system = Some(aigit_diagnostics_kit::build::system(
                 &report.workdir,
                 &config.env,
                 &unit.cmd,

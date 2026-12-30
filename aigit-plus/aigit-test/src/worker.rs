@@ -90,7 +90,7 @@ pub(crate) fn fast_round<T>(
     drop(lock);
     // Also recover changes made without an event while the checkout was busy.
     if repo.main_commit()?.as_deref() != Some(&main)
-        || aigit_plugin_kit::diagnostics::definition(&repo.common_dir)? != fingerprint
+        || aigit_diagnostics_kit::definition(&repo.common_dir)? != fingerprint
     {
         crate::fast::wake(repo, &Config::load(repo)?, true)?;
     }

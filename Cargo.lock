@@ -37,6 +37,7 @@ dependencies = [
 name = "aigit-agent"
 version = "0.4.0"
 dependencies = [
+ "aigit-diagnostics-kit",
  "aigit-host-agy",
  "aigit-host-claude",
  "aigit-host-codex",
@@ -120,6 +121,15 @@ dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
  "clap",
+ "serde_json",
+]
+
+[[package]]
+name = "aigit-diagnostics-kit"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "serde",
  "serde_json",
 ]
 
@@ -241,6 +251,7 @@ dependencies = [
 name = "aigit-host-kit"
 version = "0.4.0"
 dependencies = [
+ "aigit-diagnostics-kit",
  "aigit-plugin-kit",
  "serde",
  "serde_json",
@@ -316,6 +327,7 @@ dependencies = [
 name = "aigit-multi"
 version = "0.4.0"
 dependencies = [
+ "aigit-diagnostics-kit",
  "aigit-multi-kit",
  "aigit-plugin-kit",
  "aigit-test-kit",
@@ -350,6 +362,7 @@ dependencies = [
 name = "aigit-park"
 version = "0.4.0"
 dependencies = [
+ "aigit-diagnostics-kit",
  "aigit-plugin-kit",
  "aigit-test-kit",
  "clap",
@@ -460,6 +473,7 @@ dependencies = [
 name = "aigit-test"
 version = "0.4.0"
 dependencies = [
+ "aigit-diagnostics-kit",
  "aigit-graph",
  "aigit-plugin-kit",
  "aigit-test-kit",

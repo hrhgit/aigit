@@ -143,8 +143,15 @@ pub fn is_build_input(name: &str) -> bool {
         || name.starts_with("CMAKE")
         || name.starts_with("PKG_CONFIG")
         || [
-            "PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CC", "CXX", "CFLAGS", "CXXFLAGS",
-            "LDFLAGS", "AR",
+            "PATH",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "CC",
+            "CXX",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "AR",
         ]
         .iter()
         .any(|prefix| {
@@ -181,7 +188,7 @@ fn build_inputs(dir: &Path, vars: &[(String, String)], env: &BuildEnv) -> Option
             }
         }
     }
-    Some(crate::hash::sha256_hex(&bytes))
+    Some(aigit_plugin_kit::hash::sha256_hex(&bytes))
 }
 
 #[cfg(test)]

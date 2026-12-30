@@ -29,7 +29,7 @@ pub struct Call<'a> {
     pub before_model: bool,
     /// The host's records just closed the directory's last open task.
     pub freed: bool,
-    pub diagnostics: &'a [aigit_plugin_kit::diagnostics::Diagnostic],
+    pub diagnostics: &'a [aigit_diagnostics_kit::Diagnostic],
     pub failed_cargo_packages: &'a [String],
     pub place: Place,
     pub aigit: Client,

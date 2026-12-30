@@ -8,7 +8,7 @@ use crate::core::{
     record::Step,
     state::DirState,
 };
-use aigit_plugin_kit::diagnostics::build::System;
+use aigit_diagnostics_kit::build::System;
 use serde::Deserialize;
 use std::path::PathBuf;
 

@@ -11,7 +11,7 @@ use crate::git::Repo;
 use crate::item::{Item, Verdict};
 use crate::state::{FailureRow, StateDb};
 use crate::{Result, worker};
-use aigit_plugin_kit::diagnostics::review::{Reply, Request, Retry, TestOrigin};
+use aigit_diagnostics_kit::review::{Reply, Request, Retry, TestOrigin};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 pub(super) fn review(repo: &Repo, config: &Config, request: &Request) -> Result<Reply> {

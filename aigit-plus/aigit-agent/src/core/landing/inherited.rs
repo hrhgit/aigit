@@ -12,7 +12,7 @@ use crate::core::snapshot::Snapshot;
 use crate::core::state::{self, DirState, Locked, ReadResult};
 use crate::core::texts;
 use aigit_plugin_kit::center::Client;
-use aigit_plugin_kit::diagnostics::{
+use aigit_diagnostics_kit::{
     build::system,
     definition,
     review::{Reply, Request},
@@ -140,7 +140,7 @@ impl Failure {
         }
         let fields =
             aigit_plugin_kit::git::config_regexp_in(&call.place.root, r"^aigit-test\.").ok()?;
-        if aigit_plugin_kit::diagnostics::fingerprint(&fields).ok()? != start.definition {
+        if aigit_diagnostics_kit::fingerprint(&fields).ok()? != start.definition {
             return None;
         }
         let command = tool.command.as_deref()?;

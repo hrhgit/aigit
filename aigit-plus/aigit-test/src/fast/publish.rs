@@ -18,7 +18,7 @@ use crate::git::Repo;
 use crate::item::{Item, extract_items};
 use crate::notify;
 use crate::state::{FailureRow, StateDb, earliest_culprit};
-use aigit_plugin_kit::diagnostics::{Check, Results, definition};
+use aigit_diagnostics_kit::{Check, Results, definition};
 use aigit_plugin_kit::fsutil::write_private_atomic;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

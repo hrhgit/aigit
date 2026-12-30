@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aigit-diagnostics-kit = { path = "../aigit-diagnostics-kit" }
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 clap.workspace = true
 serde.workspace = true

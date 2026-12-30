@@ -61,7 +61,7 @@ fn primary(item: &Value) -> Option<Diagnostic> {
     let message_digest = body["message"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .map(|s| crate::hash::sha256_hex(s.as_bytes()))
+        .map(|s| aigit_plugin_kit::hash::sha256_hex(s.as_bytes()))
         .unwrap_or_default();
     Some(Diagnostic {
         code,
@@ -69,7 +69,7 @@ fn primary(item: &Value) -> Option<Diagnostic> {
         path: span["file_name"].as_str()?.to_owned(),
         line: span["line_start"].as_u64()?,
         column: span["column_start"].as_u64()?,
-        source: crate::hash::sha256_hex(
+        source: aigit_plugin_kit::hash::sha256_hex(
             &serde_json::to_vec(&(spans, &body["message"], &body["children"])).ok()?,
         ),
         message_digest,
@@ -190,13 +190,15 @@ pub struct Results {
     pub checks: Vec<Check>,
 }
 
-pub fn definition(cwd: &Path) -> crate::Result<String> {
-    let fields = crate::git::config_regexp_in(cwd, r"^aigit-test\.")?;
+pub fn definition(cwd: &Path) -> aigit_plugin_kit::Result<String> {
+    let fields = aigit_plugin_kit::git::config_regexp_in(cwd, r"^aigit-test\.")?;
     fingerprint(&fields)
 }
 
-pub fn fingerprint(fields: &[(String, String)]) -> crate::Result<String> {
-    Ok(crate::hash::sha256_hex(&serde_json::to_vec(fields)?))
+pub fn fingerprint(fields: &[(String, String)]) -> aigit_plugin_kit::Result<String> {
+    Ok(aigit_plugin_kit::hash::sha256_hex(&serde_json::to_vec(
+        fields,
+    )?))
 }
 
 #[cfg(test)]

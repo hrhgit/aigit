@@ -31,7 +31,7 @@ const DB_FILE: &str = "state.db";
 struct CachedRun {
     cases: Option<Vec<TestCase>>,
     attempt: Option<crate::records::Attempt>,
-    diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
+    diagnostics: Vec<aigit_diagnostics_kit::Diagnostic>,
     #[serde(default)]
     built_targets: Vec<String>,
 }

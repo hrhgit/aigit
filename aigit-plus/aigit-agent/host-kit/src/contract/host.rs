@@ -324,7 +324,7 @@ pub trait Host {
             .as_ref()
             .filter(|t| t.ok == Some(false) && t.command.is_some())
             .and_then(|_| self.compiler_output(event))
-            .map(|text| aigit_plugin_kit::diagnostics::cargo_output(text.as_bytes()))
+            .map(|text| aigit_diagnostics_kit::cargo_output(text.as_bytes()))
             .unwrap_or_default();
         HookInput {
             version: CONTRACT_VERSION,

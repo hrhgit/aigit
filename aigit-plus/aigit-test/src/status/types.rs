@@ -3,7 +3,7 @@
 use crate::item::Item;
 use crate::state::{FailureRow, RunningInfo};
 use aigit_plugin_kit::aigit::RegistrationReport;
-use aigit_plugin_kit::diagnostics::review::Test;
+use aigit_diagnostics_kit::review::Test;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize)]

@@ -9,7 +9,7 @@ use std::io::BufRead;
 pub(crate) struct Diagnostics {
     pub status: String,
     pub errors: Vec<CompilerError>,
-    pub comparable: Option<Vec<aigit_plugin_kit::diagnostics::Diagnostic>>,
+    pub comparable: Option<Vec<aigit_diagnostics_kit::Diagnostic>>,
 }
 
 impl Default for Diagnostics {

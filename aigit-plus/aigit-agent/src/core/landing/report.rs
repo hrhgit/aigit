@@ -1,7 +1,7 @@
 //! Capture JUnit evidence while it still belongs to the finished check.
 
 use crate::core::check_cmd;
-use aigit_plugin_kit::diagnostics::{fingerprint, review::Test};
+use aigit_diagnostics_kit::{fingerprint, review::Test};
 use aigit_plugin_kit::git::config_regexp_in;
 use aigit_plugin_kit::glob;
 use aigit_plugin_kit::junit::{CaseStatus, find_reports, xml::parse_junit_xml};

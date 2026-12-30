@@ -29,7 +29,7 @@ pub struct EvalCtx<'a> {
     pub(crate) fast_environment: Option<String>,
     pub(crate) cargo_env: Option<&'a crate::fast::CargoEnvironment>,
     pub(crate) review_retry: bool,
-    pub(crate) confirmed: Vec<aigit_plugin_kit::diagnostics::Check>,
+    pub(crate) confirmed: Vec<aigit_diagnostics_kit::Check>,
     pub(crate) attempts: Vec<Arc<Attempt>>,
     pub(crate) sequence: u64,
     root_trees: HashMap<String, String>,

@@ -2,7 +2,8 @@
 use super::{cargo_graph, inherited, local};
 use crate::contract::Tool;
 use crate::core::{hook::Call, record::Step, texts};
-use aigit_plugin_kit::{diagnostics::build, git};
+use aigit_diagnostics_kit::build;
+use aigit_plugin_kit::git;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;

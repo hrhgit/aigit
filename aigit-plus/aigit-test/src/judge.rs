@@ -7,7 +7,7 @@ use crate::git::Repo;
 use crate::item::{Verdict, extract_items};
 use crate::runner::RunOutcome;
 use crate::{Result, err};
-use aigit_plugin_kit::diagnostics::review::Test;
+use aigit_diagnostics_kit::review::Test;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

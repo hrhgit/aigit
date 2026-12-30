@@ -3,7 +3,7 @@ use super::{Cluster, Machine, install};
 
 #[test]
 fn compiler_review_prefers_verified_remote_evidence_before_and_after_local_fallback() {
-    use aigit_plugin_kit::diagnostics::{self, build::system, review::Request};
+    use aigit_diagnostics_kit::{self as diagnostics, build::system, review::Request};
     use aigit_plugin_kit::hash::sha256_hex;
     use std::fs;
 
@@ -121,7 +121,7 @@ fn compiler_review_prefers_verified_remote_evidence_before_and_after_local_fallb
 
 #[test]
 fn remote_skips_b_and_the_passing_c_is_reused_to_retry_the_pending_version() {
-    use aigit_plugin_kit::diagnostics::{self, cargo_errors, review::Request};
+    use aigit_diagnostics_kit::{self as diagnostics, cargo_errors, review::Request};
     use aigit_plugin_kit::hash::sha256_hex;
 
     const CHECK: &str = "cargo check --offline --message-format=json";

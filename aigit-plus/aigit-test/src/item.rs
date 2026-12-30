@@ -9,7 +9,7 @@
 use crate::hash::{push_field, sha256_hex};
 use crate::junit::{CaseStatus, TestCase, full_case_name};
 use crate::runner::RunOutcome;
-use aigit_plugin_kit::diagnostics::Diagnostic;
+use aigit_diagnostics_kit::Diagnostic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -214,7 +214,7 @@ pub fn extract_items(outcome: &RunOutcome) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aigit_plugin_kit::diagnostics::cargo_output;
+    use aigit_diagnostics_kit::cargo_output;
     use serde_json::json;
 
     fn base_outcome() -> RunOutcome {

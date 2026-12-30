@@ -13,7 +13,7 @@ use crate::git::{Repo, trailers};
 use crate::item::{Item, Verdict};
 use crate::state::{FailureRow, StateDb};
 use crate::{Result, deliver, notify, records, worker};
-use aigit_plugin_kit::diagnostics::{
+use aigit_diagnostics_kit::{
     Check, Diagnostic,
     review::{Origin, Reply, Request, Retry},
 };
@@ -312,7 +312,7 @@ fn record_and_reconcile_owner(
     main: &str,
 ) -> Result<()> {
     if repo.main_commit()?.as_deref() != Some(main)
-        || aigit_plugin_kit::diagnostics::definition(&repo.common_dir)? != config.fingerprint
+        || aigit_diagnostics_kit::definition(&repo.common_dir)? != config.fingerprint
     {
         return Ok(());
     }

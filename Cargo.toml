@@ -11,6 +11,7 @@ members = [
     "aigit-plus/aigit-agent/adapters/dsh",
     "aigit-plus/aigit-bigfile",
     "aigit-plus/aigit-crosscheck",
+    "aigit-plus/aigit-diagnostics-kit",
     "aigit-plus/aigit-disk",
     "aigit-plus/aigit-dispatch",
     "aigit-plus/aigit-files",

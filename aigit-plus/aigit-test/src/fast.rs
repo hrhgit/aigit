@@ -9,7 +9,7 @@ use crate::records::Attempt;
 use crate::runner::RunOutcome;
 use crate::state::{StateDb, WorkerLock};
 use crate::{Result, worker};
-use aigit_plugin_kit::diagnostics::{Check, Results};
+use aigit_diagnostics_kit::{Check, Results};
 use aigit_plugin_kit::fsutil::write_private_atomic;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ pub struct Observation {
     pub output_tail: String,
     pub check: Check,
     #[serde(default)]
-    pub system: Option<aigit_plugin_kit::diagnostics::build::System>,
+    pub system: Option<aigit_diagnostics_kit::build::System>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) attempt: Option<Attempt>,
 }

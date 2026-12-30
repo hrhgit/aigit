@@ -16,6 +16,7 @@ name = "aigit-who"
 path = "src/who_main.rs"
 
 [dependencies]
+aigit-diagnostics-kit = { path = "../aigit-diagnostics-kit" }
 aigit-host-kit = { path = "host-kit" }
 aigit-plugin-kit = { path = "../aigit-plugin-kit", default-features = false, features = ["git-lib"] }
 getrandom = "0.4"

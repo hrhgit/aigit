@@ -89,7 +89,7 @@ cargo test -p aigit-test --test all fast::
 ```sh
 cargo test -p aigit-agent --test all inherited::
 cargo test -p aigit-multi --test all shared_tests::
-cargo test -p aigit-plugin-kit --lib diagnostics::
+cargo test -p aigit-diagnostics-kit --lib
 ```
 
 - 主干 A → B → C，运行机跳过 B，C 已通过。两个 Agent 共用一份 B 的观测以及同一轮归因复核。计数为 B 一次观测和两次复核，C 一次公共快检，各自的主动检查和隔离补测分别执行。补测失败的继续挡住，补测通过的放开并在回合结束照常落地。

@@ -4,7 +4,7 @@
 use crate::junit::TestCase;
 use crate::records::{Attempt, Invocation};
 use crate::{Error, Result, owned, platform};
-use aigit_plugin_kit::diagnostics::build::{self, BuildEnv, System};
+use aigit_diagnostics_kit::build::{self, BuildEnv, System};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -23,9 +23,9 @@ const TAIL_MAX_CHARS: usize = 4000;
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub(crate) attempt: Option<Arc<Attempt>>,
-    pub(crate) system: Option<Box<aigit_plugin_kit::diagnostics::build::System>>,
+    pub(crate) system: Option<Box<aigit_diagnostics_kit::build::System>>,
     pub passed: bool,
-    pub diagnostics: Vec<aigit_plugin_kit::diagnostics::Diagnostic>,
+    pub diagnostics: Vec<aigit_diagnostics_kit::Diagnostic>,
     /// Targets that finished building (`compiler-artifact`) during this run.
     pub built_targets: Vec<String>,
     pub timed_out: bool,
@@ -189,7 +189,7 @@ pub fn execute_command(
         && matches!(&end, owned::End::Exited(status) if !status.success())
     {
         output.rewind()?;
-        let parsed = aigit_plugin_kit::diagnostics::cargo_output(std::io::BufReader::new(&output));
+        let parsed = aigit_diagnostics_kit::cargo_output(std::io::BufReader::new(&output));
         (parsed.diagnostics.unwrap_or_default(), parsed.built_targets)
     } else {
         (Vec::new(), Vec::new())

@@ -157,8 +157,8 @@ impl Config {
             fast_commands: BTreeMap::new(),
             share_fast: false,
             isolate_fast_cargo: false,
-            fingerprint: aigit_plugin_kit::diagnostics::fingerprint(&fields)?,
-            comparison_config: aigit_plugin_kit::diagnostics::fingerprint(
+            fingerprint: aigit_diagnostics_kit::fingerprint(&fields)?,
+            comparison_config: aigit_diagnostics_kit::fingerprint(
                 &fields
                     .iter()
                     .filter(|(key, _)| {

@@ -430,7 +430,7 @@ fn push_confirmed_compile_checks(
     if outcome.diagnostics.is_empty() {
         return;
     }
-    let mut by_culprit: BTreeMap<String, Vec<aigit_plugin_kit::diagnostics::Diagnostic>> =
+    let mut by_culprit: BTreeMap<String, Vec<aigit_diagnostics_kit::Diagnostic>> =
         BTreeMap::new();
     for diag in &outcome.diagnostics {
         let item = Item::from_diagnostic(diag);
@@ -447,7 +447,7 @@ fn push_confirmed_compile_checks(
     }
     for (commit, diagnostics) in by_culprit {
         if let Some(local_dir) = owners.local_dir(&commit) {
-            ctx.confirmed.push(aigit_plugin_kit::diagnostics::Check {
+            ctx.confirmed.push(aigit_diagnostics_kit::Check {
                 block: unit.key.clone(),
                 command: unit.cmd.clone(),
                 diagnostics,

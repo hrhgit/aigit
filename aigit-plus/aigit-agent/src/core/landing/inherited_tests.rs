@@ -1,5 +1,5 @@
 use super::*;
-use aigit_plugin_kit::diagnostics::{
+use aigit_diagnostics_kit::{
     build::System,
     review::{Origin, Retry},
 };
