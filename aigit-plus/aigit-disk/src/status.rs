@@ -4,7 +4,6 @@ use crate::config::Config;
 use crate::space::{self, FsSnapshot};
 use crate::state::{self, CLEAN_FAILED_THRESHOLD, LastRun, State};
 use crate::{Repo, Result, format_age, format_bytes, now};
-use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -12,12 +11,9 @@ use std::path::PathBuf;
 pub fn collect(repo: &Repo) -> Result<Value> {
     let (cfg, reg) = Config::load_with_registration(repo)?;
     let st = state::read(&repo.state_path())?;
-    let procs_ok = platform::supports_process_table();
 
     let (auto_on, auto_why): (bool, Option<&str>) = if !cfg.auto {
         (false, Some("配置 aigit-disk.auto 已关闭"))
-    } else if !procs_ok {
-        (false, Some("当前系统看不到进程，无法自动清理"))
     } else if !reg.has_present("aigit.onEvent") {
         (false, Some("未登记事件（运行 aigit disk install 启用）"))
     } else {

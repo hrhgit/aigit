@@ -539,8 +539,6 @@ fn read_process(pid: libc::pid_t) -> io::Result<Read<(ProcessInfo, bool)>> {
             exe,
             cwd,
             open_files,
-            exe_unlinked: false,
-            live_open_files: None,
         },
         incomplete,
     )))

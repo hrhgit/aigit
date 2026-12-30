@@ -4,12 +4,12 @@ use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err};
 use aigit_plugin_kit::aigit::{RegistrationReport, check_points_from_pairs};
 use aigit_plugin_kit::git::parse_bool;
 
-/// 默认不按最后写入时间延迟清理；有进程时直接按实际占用判断。
-pub const DEFAULT_IDLE: u64 = 0;
+/// 默认一小时内写过的不清，空间紧也不动。
+pub const DEFAULT_IDLE: u64 = 3600;
 /// 默认两圈之间至少隔多久（10 分钟）。
 pub const DEFAULT_INTERVAL: u64 = 600;
-/// 默认剩余空间的线：2%（200 万分比）。
-pub const DEFAULT_MIN_FREE_BPS: u64 = 200;
+/// 默认剩余空间的线：20 GB，小盘最多取总量的四分之一。
+pub const DEFAULT_MIN_FREE: u64 = 20 * 1024 * 1024 * 1024;
 /// 默认工作目录多久没人碰才能整个删（7 天）。
 pub const DEFAULT_PRUNE_EXPIRE_SECS: u64 = 7 * 86_400;
 
@@ -37,9 +37,10 @@ impl PruneExpire {
     }
 }
 
-/// 剩余空间的线：百分数（万分比，0..=10000）或固定字节数。
+/// 剩余空间的线：没配置时的默认线、百分数（万分比，0..=10000）或固定字节数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MinFree {
+    Default,
     PercentBps(u64),
     Bytes(u64),
 }
@@ -48,6 +49,7 @@ impl MinFree {
     /// 给定文件系统总大小，算出阈值字节数。
     pub fn threshold(self, total: u64) -> u64 {
         match self {
+            Self::Default => DEFAULT_MIN_FREE.min(total / 4),
             Self::PercentBps(bps) => ((u128::from(total) * u128::from(bps)) / 10_000) as u64,
             Self::Bytes(bytes) => bytes,
         }
@@ -69,7 +71,7 @@ impl MinFree {
                 };
                 format!("{pct}（{}）", crate::format_bytes(self.threshold(total)))
             }
-            Self::Bytes(b) => crate::format_bytes(b),
+            Self::Default | Self::Bytes(_) => crate::format_bytes(self.threshold(total)),
         }
     }
 }
@@ -95,7 +97,7 @@ impl Default for Config {
             generated: Vec::new(),
             idle: DEFAULT_IDLE,
             interval: DEFAULT_INTERVAL,
-            min_free: MinFree::PercentBps(DEFAULT_MIN_FREE_BPS),
+            min_free: MinFree::Default,
             max_size: None,
             prune_expire: PruneExpire::default(),
         }
@@ -183,7 +185,7 @@ impl Config {
         };
         let min_free = match min_free_val {
             Some(v) => parse_min_free("aigit-disk.minFree", v)?,
-            None => MinFree::PercentBps(DEFAULT_MIN_FREE_BPS),
+            None => MinFree::Default,
         };
         let max_size = match max_size_val {
             Some(v) => Some(parse_size("aigit-disk.maxSize", v)?),
@@ -341,8 +343,10 @@ mod tests {
     fn defaults_and_valid_overrides() {
         let def = Config::from_pairs(&[]).unwrap();
         assert_eq!(def, Config::default());
-        assert_eq!(def.idle, 0);
-        assert_eq!(def.min_free, MinFree::PercentBps(200));
+        assert_eq!(def.idle, 3600);
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(def.min_free.threshold(1000 * GB), 20 * GB);
+        assert_eq!(def.min_free.threshold(40 * GB), 10 * GB);
 
         let cfg = Config::from_pairs(&pairs(&[
             ("aigit-disk.auto", Some("false")),

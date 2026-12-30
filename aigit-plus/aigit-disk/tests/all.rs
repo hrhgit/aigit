@@ -2,7 +2,6 @@
 
 mod clean_rules;
 mod common;
-mod deleted_references;
 mod edge_and_events;
 mod event_handoff;
 mod file_declarations;

@@ -5,7 +5,7 @@ use crate::common::{Lab, make_tagged_cache, process_snapshot, set_worktree_age};
 use std::fs;
 
 #[test]
-fn partial_snapshot_uses_visible_cache_processes_but_keeps_prune_conservative() {
+fn partial_snapshot_never_blocks_cleaning_but_keeps_prune_conservative() {
     let lab = Lab::new("partial-snapshot");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 700_000, 4096);
@@ -19,7 +19,7 @@ fn partial_snapshot_uses_visible_cache_processes_but_keeps_prune_conservative() 
     let du = lab.disk(&["du", "--json"]);
     assert_eq!(du.json["skipped_procs"], 2, "{}", du.out);
     assert!(du.json["totals"]["cleanable"].as_u64().unwrap() > 0);
-    let clean = lab.disk(&["clean", "--json"]);
+    let clean = lab.disk(&["clean", "--now", "--json"]);
     assert_eq!(clean.code, 0, "{}", clean.out);
     assert_eq!(clean.json["cleaned"].as_array().unwrap().len(), 1);
     assert_eq!(lab.sweep().code, 0);
@@ -43,7 +43,7 @@ fn partial_snapshot_uses_visible_cache_processes_but_keeps_prune_conservative() 
 }
 
 #[test]
-fn denied_or_incomplete_helper_never_allows_immediate_cleanup() {
+fn denied_or_incomplete_helper_never_allows_immediate_prune() {
     let lab = Lab::new("denied-snapshot");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
@@ -66,25 +66,21 @@ echo '{"ok":false,"error":"permission_denied","message":"denied"}'
 exit 1
 "#,
     );
-    for args in [
-        &["clean", "--now", "--json"][..],
-        &["prune", "--expire", "now", "--json"],
-    ] {
-        let out = lab.disk(args);
-        assert_ne!(out.code, 0);
-        assert_eq!(
-            out.json["error"], "permission_denied",
-            "{} {}",
-            out.out, out.err
-        );
-        assert!(cache.join("debug/artifact.bin").is_file());
-    }
+    let args = ["prune", "--expire", "now", "--json"];
+    let out = lab.disk(&args);
+    assert_ne!(out.code, 0);
+    assert_eq!(
+        out.json["error"], "permission_denied",
+        "{} {}",
+        out.out, out.err
+    );
+    assert!(cache.join("debug/artifact.bin").is_file());
     assert_eq!(
         fs::read_to_string(lab.root.join("requests"))
             .unwrap()
             .lines()
             .count(),
-        2
+        1
     );
     lab.write_exec(
         lab.bin_dir.join("aigit-platform"),
@@ -92,40 +88,7 @@ exit 1
 echo '{"ok":true,"process_table":{"procs":[],"skipped":0}}'
 "#,
     );
-    let out = lab.disk(&["clean", "--now", "--json"]);
+    let out = lab.disk(&args);
     assert_eq!(out.json["error"], "unavailable", "{}", out.out);
     assert!(cache.exists());
-}
-
-#[test]
-fn scoped_preview_and_cleanup_use_complete_helper_result_for_selected_cache() {
-    let lab = Lab::new("allowed-snapshot");
-    let wt = lab.connect("worker");
-    let outside = make_tagged_cache(&lab.repo(), "target", 40_000, 4096);
-    let inside = make_tagged_cache(&wt, "target", 20_000, 4096);
-    process_snapshot(&lab, &[], 1);
-    lab.write_exec(
-        lab.bin_dir.join("aigit-platform"),
-        r#"#!/bin/sh
-set -eu
-while [ "$1" != --caller-pid ]; do shift; done
-printf '{"ok":true,"process_table":{"skipped":0,"procs":[{"pid":%s,"ppid":0,"start_time":0,"cwd":null,"exe":null,"open_files":[]}]}}\n' "$2"
-"#,
-    );
-    for dry in [true, false] {
-        let mut args = vec!["clean", "--now", "--json", wt.to_str().unwrap()];
-        if dry {
-            args.push("-n");
-        }
-        let out = lab.disk(&args);
-        assert_eq!(out.code, 0, "{} {}", out.out, out.err);
-        assert_eq!(
-            out.json["cleaned"].as_array().unwrap().len(),
-            1,
-            "{}",
-            out.out
-        );
-        assert_eq!(inside.exists(), dry);
-        assert!(outside.exists());
-    }
 }

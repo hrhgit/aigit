@@ -59,7 +59,7 @@ enum Cmd {
         /// 预演，不实际删除、不拿锁、不写状态
         #[arg(short = 'n', long = "dry-run")]
         dry_run: bool,
-        /// 不等 idle，此刻没人在用的都清
+        /// 不看剩余空间和写入时间，没被 aigit hold 占着的都清
         #[arg(long)]
         now: bool,
         /// 只清指定工作目录里的缓存（别的照量、照报）

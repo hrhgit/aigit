@@ -7,21 +7,12 @@
 
 #[cfg(unix)]
 use crate::common::set_worktree_age;
-use crate::common::{self, DISK, Lab, Out, make_tagged_cache};
-use aigit_plugin_kit::platform::{self, ProcessGroupChild};
+use crate::common::{DISK, Lab, Out, make_tagged_cache};
+use aigit_plugin_kit::platform::{self};
 use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
-use std::fs::{self, File};
+use std::fs::{self};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-struct ChildGuard(ProcessGroupChild);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill_tree();
-    }
-}
 
 fn paused_at<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> T) -> (Out, T) {
     static GATE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -217,10 +208,8 @@ fn symlink_disk_state_dir_fails_closed_without_touching_external_dir() {
         assert_failed_closed(&clean);
         assert_eq!(clean.json["error"], "unsafe_path", "{}", clean.out);
     }
-    if platform::supports_process_table() {
-        let sweep = lab.sweep();
-        assert_ne!(sweep.code, 0, "{} {}", sweep.out, sweep.err);
-    }
+    let sweep = lab.sweep();
+    assert_ne!(sweep.code, 0, "{} {}", sweep.out, sweep.err);
 
     assert_eq!(
         fs::read_to_string(outside.join("trash/precious.bin")).unwrap(),
@@ -347,60 +336,6 @@ fn partial_cleanup_with_changed_cache_records_cleaned_item_and_state_json() {
 }
 
 #[test]
-fn active_process_open_file_protects_cache_after_verify() {
-    if !platform::supports_process_table() {
-        return;
-    }
-    let lab = Lab::new("post-verify-cwd-root");
-    let wt = lab.connect("wt-cwd");
-    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
-    let cache_norm = fsutil::normalize_path(&cache);
-
-    let (out, _sleeper) = paused_at(
-        &lab,
-        &["clean", "--now", "--json"],
-        "after_review_verify",
-        || {
-            let open_file = File::open(cache.join("debug/artifact.bin")).unwrap();
-            let (prog, args) = platform::sleep_command(60);
-            let mut cmd = Command::new(&prog);
-            cmd.args(&args)
-                .current_dir(&wt)
-                .stdin(Stdio::from(open_file))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let guard = ChildGuard(ProcessGroupChild::spawn(&mut cmd).unwrap());
-            let pid = guard.0.id();
-            wait_for_ok("进程表已可见打开缓存文件的进程", || {
-                let table = platform::read_process_table().map_err(|_| "no proc table")?;
-                table
-                    .procs
-                    .iter()
-                    .any(|p| {
-                        p.pid == pid
-                            && p.open_files
-                                .iter()
-                                .any(|file| file.starts_with(&cache_norm))
-                    })
-                    .then_some(())
-                    .ok_or("等待打开缓存文件的进程就绪")
-            });
-            common::process_snapshot(&lab, &[pid], 0);
-            guard
-        },
-    );
-
-    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
-    assert!(
-        out.json["cleaned"].as_array().unwrap().is_empty(),
-        "{}",
-        out.out
-    );
-    assert_eq!(out.json["kept"][0]["reason"], "open", "{}", out.out);
-    assert!(cache.join("debug/artifact.bin").is_file());
-}
-
-#[test]
 fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
     let lab = Lab::new("guard-xfs-clean");
     let shm = Path::new("/dev/shm");
@@ -469,28 +404,24 @@ fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
 }
 
 #[test]
-fn idle_cleanup_is_portable_and_immediate_cleanup_requires_process_table() {
+fn cleanup_is_portable_and_immediate_prune_requires_process_table() {
     let lab = Lab::new("process-table-cleanup");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
 
-    let has_procs = platform::supports_process_table();
-    for mut args in [
-        vec!["clean", "--now", "--json"],
-        vec!["prune", "--expire", "now", "--json"],
-    ] {
-        if has_procs {
-            // Preview supported operations so the ordinary clean below sees the same cache.
-            args.push("-n");
-            let out = lab.disk(&args);
-            assert_eq!(out.code, 0, "{args:?}: {} {}", out.out, out.err);
-            assert_eq!(out.json["ok"], true, "{args:?}: {}", out.out);
-            assert_eq!(out.json["dry_run"], true, "{args:?}: {}", out.out);
-        } else {
-            let out = lab.disk(&args);
-            assert_failed_closed(&out);
-            assert_eq!(out.json["error"], "unsupported", "{args:?}: {}", out.out);
-        }
+    let preview = lab.disk(&["clean", "--now", "-n", "--json"]);
+    assert_eq!(preview.code, 0, "{} {}", preview.out, preview.err);
+    assert_eq!(preview.json["cleaned"].as_array().unwrap().len(), 1);
+    let mut args = vec!["prune", "--expire", "now", "--json"];
+    if platform::supports_process_table() {
+        args.push("-n");
+        let out = lab.disk(&args);
+        assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+        assert_eq!(out.json["dry_run"], true, "{}", out.out);
+    } else {
+        let out = lab.disk(&args);
+        assert_failed_closed(&out);
+        assert_eq!(out.json["error"], "unsupported", "{}", out.out);
     }
     assert!(cache.join("debug/artifact.bin").is_file());
 

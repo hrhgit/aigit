@@ -173,15 +173,7 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
     tracker.register_path(&repo.common_dir);
     let fs_before = tracker.snapshots(&cfg);
 
-    let evaluated = sweep::evaluate_plan(
-        all_measured,
-        &cfg,
-        procs.as_ref(),
-        &held_map,
-        &mut tracker,
-        false,
-        now(),
-    );
+    let evaluated = sweep::evaluate_plan(all_measured, &cfg, &held_map, &mut tracker, now());
     let mut grouped = group_evaluated(evaluated);
 
     let (mut total_tracked, mut total_generated, mut total_ignored, mut total_untracked) =
@@ -279,7 +271,7 @@ pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize
         Some(_) => {}
         None => {
             notes.push(DuNote {
-                text: "当前无法读取进程表，统计时未将缓存计为可清理".into(),
+                text: "当前无法读取进程表，不影响清缓存；prune 会保留工作目录".into(),
                 verbose_only: false,
             });
         }

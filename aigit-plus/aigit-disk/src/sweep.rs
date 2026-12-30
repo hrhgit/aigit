@@ -20,7 +20,7 @@ use crate::space::SpaceTracker;
 use crate::state;
 use crate::{Repo, Result, err, now};
 use aigit_plugin_kit::fsutil::{self, DirMap};
-use aigit_plugin_kit::platform::{self, ProcessTable};
+use aigit_plugin_kit::platform;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -39,10 +39,8 @@ pub struct SweepOptions {
 pub fn evaluate_plan(
     measured: Vec<MeasuredCache>,
     cfg: &Config,
-    procs: Option<&ProcessTable>,
     held_map: &DirMap<bool>,
     tracker: &mut SpaceTracker,
-    allow_no_procs: bool,
     now_secs: i64,
 ) -> Vec<(MeasuredCache, Verdict)> {
     let mut items = measured;
@@ -51,9 +49,6 @@ pub fn evaluate_plan(
             .cmp(&b.written)
             .then_with(|| a.candidate.path.cmp(&b.candidate.path))
     });
-    let ignored_pids = procs
-        .map(|t| inuse::ancestor_pids(t, std::process::id()))
-        .unwrap_or_default();
     let mut total_cache_bytes: u64 = items.iter().map(|m| m.bytes).sum();
     let mut out = Vec::with_capacity(items.len());
     for m in items {
@@ -64,16 +59,7 @@ pub fn evaluate_plan(
             .and_then(|wt| held_map.get(wt).copied())
             .unwrap_or(false);
         let tight = tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-        let verdict = inuse::decide(
-            &m,
-            procs,
-            &ignored_pids,
-            held,
-            tight,
-            allow_no_procs,
-            cfg.idle,
-            now_secs,
-        );
+        let verdict = inuse::decide(&m, held, tight, false, cfg.idle, now_secs);
         if verdict.is_clean() {
             total_cache_bytes = total_cache_bytes.saturating_sub(m.bytes);
             tracker.record_freed(&m.candidate.path, m.bytes);
@@ -178,20 +164,6 @@ fn register_all_filesystems(
 
 /// 执行一圈清理（自动 `sweep`、手动 `clean` 或 `clean -n`）。
 pub fn run(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
-    let process_probe = platform::probe_process_table();
-    let has_procs = process_probe.is_ok();
-    if !has_procs {
-        if !opts.manual {
-            return Ok(SweepOutcome::SkippedNoProcs);
-        }
-        if opts.now_mode && matches!(process_probe, Err(platform::ProcessIssue::Unsupported)) {
-            return err(
-                "unsupported",
-                "这个系统上看不到进程，无法判断此刻有没有人在用，不支持 --now",
-            );
-        }
-    }
-
     if opts.dry_run {
         return execute(repo, opts, prepare(repo, opts)?, None, now());
     }
@@ -421,7 +393,6 @@ fn finish_execute(
         }
         return Ok(SweepOutcome::PartialBusy(SweepReport {
             dry_run: opts.dry_run,
-            no_procs_notice: !platform::supports_process_table(),
             cleaned: acc.cleaned,
             kept: acc.kept,
             failed: acc.failed,
@@ -448,7 +419,6 @@ fn finish_execute(
 
     Ok(SweepOutcome::Done(SweepReport {
         dry_run: opts.dry_run,
-        no_procs_notice: !platform::supports_process_table(),
         cleaned: acc.cleaned,
         kept: acc.kept,
         failed: acc.failed,
@@ -466,7 +436,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     #[test]
-    fn sweep_cleans_idle_center_cache_and_writes_state() {
+    fn tight_sweep_cleans_old_center_cache_and_writes_state() {
         let tr = TestRepo::scratch("aigit-disk", "unified-sweep");
         fs::create_dir_all(&tr.repo).unwrap();
         tr.git(&tr.repo, &["init", "-q"]);
@@ -494,6 +464,7 @@ mod tests {
             let _ = fs::File::open(&p).and_then(|f| f.set_modified(old));
         }
 
+        tr.git(&tr.repo, &["config", "aigit-disk.minFree", "100%"]);
         let repo = Repo::discover(&tr.repo).unwrap();
         let SweepOutcome::Done(report) = run(
             &repo,

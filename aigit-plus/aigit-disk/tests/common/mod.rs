@@ -76,6 +76,8 @@ impl Lab {
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
         lab.init_aigit();
+        // 空间够时什么都不清。各场景验证清什么、留什么，所以默认当成空间紧。
+        lab.config_set("aigit-disk.minFree", "100%");
         lab
     }
 

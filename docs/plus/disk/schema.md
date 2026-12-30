@@ -26,10 +26,10 @@
 - `verdict`：`"clean"` 或 `"keep"`。
 - `reason` 固定词表：
   - `null`：可清（`verdict == "clean"`）；
-  - `"recent"`：显式设置正数 `idle` 后，在宽限期内被写过；
-  - `"shared"`：中心共用缓存，当前空间足够，普通清理保留；
+  - `"recent"`：在 `aigit-disk.idle` 之内写过；
+  - `"space_ok"`：空间够用，先留着；
   - `"held"`：所在工作目录被 `aigit hold` 占着；
-  - `"open"`：有进程打开着里面的文件或程序文件就在里面（`pids` 列出进程号）；
+  - `"open"`：只用于 `prune`，有进程打开着里面的文件或程序文件就在里面（`pids` 列出进程号）；
   - `"link"`：缓存根是软链接，不动；
   - `"mount"`：块内挂着别的文件系统，不动；
   - `"worktree"`：块内包含本仓库的工作目录（等于缓存根或在其下方），不动；
@@ -37,7 +37,7 @@
   - `"changed"`：块在量完后有变化或无法复核；
   - `"private"`：块里有私密文件，`private_example` 给出一个相对工作目录的路径；
   - `"declaration_error"`：该工作目录的文件分类声明无法核对；
-  - `"no_procs"`：当前系统读不出进程表。
+  - `"no_procs"`：只用于 `prune`，当前系统读不全进程表。
 
 ## `aigit disk du --json`
 
@@ -69,8 +69,8 @@
 
 - `dirs[].change` 来自 `aigit dirs --json`（没接进 aigit 是 `null`）；`clean` 是 `git --no-optional-locks status --porcelain` 为空；`in_trunk` 与 `prune` 共用“内容是否全在主干里”判定（含“并入主干”合并提交与主干后来再改的场景）。
 - `dirs[].generated` 单列匹配 `aigit.generated` 或本工作目录绑定清单 `aigit-generated.json` 的被忽略条目（不含已认成缓存的部分）；`dirs[].ignored.top` 给最大的 5 项其它被忽略条目（不含缓存与生成物）。
-- `skipped_procs`：未能完整读取的进程数；进程表不支持、拒绝读取或整体读取失败时为 `null`。
-- `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置，或进程表部分缺项时报告数量（后者在普通文本输出中默认不出声，加 `--verbose` 或 `--json` 时照实给；整表无法读取时会说明清理判断会保留目标）。
+- `skipped_procs`：未能完整读取的进程数，只影响 `prune`；进程表不支持、拒绝读取或整体读取失败时为 `null`。
+- `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置，或进程表部分缺项时报告数量（后者在普通文本输出中默认不出声，加 `--verbose` 或 `--json` 时照实给；整表无法读取时会说明 `prune` 会保留工作目录）。
 
 ## `aigit disk clean [-n] [--now] [<工作目录>…] --json`
 
@@ -95,7 +95,7 @@
 {"ok": true, "busy": true}
 ```
 
-常见错误码：`config`（配置非法）、`no_dir`（指定的工作目录不在本仓库里）、`unsupported`（问不出进程的系统运行 `clean --now`）。
+常见错误码：`config`（配置非法）、`no_dir`（指定的工作目录不在本仓库里）。
 
 ## `aigit disk prune [-n] [--expire <时间>] [<目录>…] --json`
 

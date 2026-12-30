@@ -17,7 +17,7 @@
 13 块里 9 块在工作目录里（43.7 GB），2 块在中心的数据目录里（28.8 GB，`aigit-test` 的构建目录），这 11 块、72.5 GB 是这个插件看得到的；另外 2 块在工作目录外面（8.8 GB：一个指到别处的构建目录，一个不属于任何工作目录的临时项目）。
 
 - **目录多本身不占地方。** 52 个目录里带构建输出的只有 9 个；其余 43 个被清过，每个十几 MB（最大 81 MB），加起来 0.8 GB。清掉没人用的缓存以后，占用跟“同时在用的目录数 × 单个目录的大小”走，不跟建过多少目录走。
-- **初测时写入宽限挡住了不少缓存。** 按当时默认 3 小时 `idle` 规则，平时能清 2 块、12.6 GB；空间紧时能清 10 块、约 55 GB；剩下一块 17.8 GB 有进程的程序文件在里面。平时留着的 60 GB 是 3 小时内还被写过的。当前默认 `idle=0`，不会因写入时间等待。
+- **初测时写入宽限挡住了不少缓存。** 按当时默认 3 小时 `idle` 规则，平时能清 2 块、12.6 GB；空间紧时能清 10 块、约 55 GB；剩下一块 17.8 GB 有进程的程序文件在里面。平时留着的 60 GB 是 3 小时内还被写过的。
 - **只看“目录里有没有进程”会看错。** 数据目录里有一块 11 GB 的缓存 55 小时没人写，可它所在的目录里一直有一个 30 小时前启动、没退的测试进程（它用的是另一块缓存）。清理脚本只找五层，没找到它；找到了，照“目录里有进程就留着”也会一直留着。照脚本的规则，量的那一刻只清得掉 1.6 GB。
 - **哪些工具自己打标记。** cargo 的 `target/`、pytest、ruff、mypy 的缓存目录带 `CACHEDIR.TAG`；`node_modules`、`python -m venv` 建的 `.venv`、`__pycache__` 不带。
 - **这台机器合不了。** ext4 不能让两个文件共用数据块（`cp --reflink=always` 报不支持），NTFS 也不能。
@@ -60,12 +60,12 @@
 1. 被忽略、带标记、没人用的目录被清掉；同一个工作目录里的 `.env`、没带标记的被忽略目录、没人管的文件原样留着（`tests/clean_rules.rs`）。
 2. 带标记但没被 git 忽略的目录不动；标记文件开头不是那行签名的不算（`tests/clean_rules.rs`）。
 3. `aigit-disk.cache` 配了 `node_modules`：各层的 `node_modules` 都清；没配时不动，`du` 里列在“其它被忽略的”（`tests/clean_rules.rs`）。
-4. `hold`、打开缓存文件和执行路径挡住清理；只停在工作目录里的终端不挡缓存清理；在工作目录里运行 `aigit disk clean` 时命令自己不算占用（`tests/inuse_and_space.rs`）。进程表不完整时普通缓存清理使用可见进程，`clean --now` 和 `prune` 继续要求完整表（`tests/process_access.rs`）。
-5. 空间紧时：刚写过、此刻没人用的被清，最久没写的先清，回到线以内就停；此刻在用的不动，没得清时出 `low_space`，空间回来后撤掉；连着 3 圈删不掉出 `clean_failed`，修好后撤掉（`tests/inuse_and_space.rs`）。
+4. 空间够时一块都不清，`--now` 照清（`tests/clean_rules.rs`）；`hold` 和刚写过的挡住清理（`tests/inuse_and_space.rs`）；进程表读不全不影响清缓存，`prune` 仍要求完整表（`tests/process_access.rs`）。
+5. 空间紧时最久没写的先清，回到线以内就停，刚写过的不动（`tests/clean_rules.rs`、`tests/inuse_and_space.rs`）；没得清时出 `low_space`，空间回来后撤掉；连着 3 圈删不掉出 `clean_failed`，修好后撤掉（`tests/inuse_and_space.rs`）。
 6. 清到一半被杀：下一圈先清空 `trash/`；工作目录里没有多出改了名的目录，`aigit status` 里没有多出改动（`tests/edge_and_events.rs`）。
 7. 缓存和数据目录不在同一个文件系统：原地删；缓存是软链接不动并报 `link`；里面挂着别的文件系统的判定由单元测试覆盖（`tests/edge_and_events.rs`、`src/measure.rs`、`src/inuse.rs`）。
 8. `clean -n` 什么都不改，每一块都说清为什么清、为什么不清（`tests/clean_rules.rs`）。
-9. 普通事件来得密：`interval` 之内只跑一圈、不起 `ls-files`；空间紧且上一圈清出过东西时不等；`closed` 和 `landed` 绕过间隔立即检查；失败后仍按 `interval` 冷却；手动清理遇锁返回忙（`tests/edge_and_events.rs`）；事件在清理中、放锁前或放锁后到达都能触发完整后续一圈（`tests/event_handoff.rs`）。
+9. 空间够时来事件不起 `ls-files`；空间紧时 `interval` 之内只跑一圈，上一圈清出过东西时不等，`closed` 和 `landed` 立即检查；失败后仍按 `interval` 冷却；手动清理遇锁返回忙（`tests/edge_and_events.rs`、`src/events.rs`）；事件在清理中、放锁前或放锁后到达都能触发完整后续一圈（`tests/event_handoff.rs`）。
 10. 没装时 `status --json` 给 `installed: false`；`status` 不扫目录、不建锁、不写文件（`tests/install_status.rs`）。
 11. 自动整圈失败（工作目录 index 写坏等）：记入 `round_failure`，失败后 `interval` 内 `on-event` 不重起，连着 3 圈出不带 `dir` 的 `clean_failed` 且 `aigit status` 可见，修好跑成后清除；`state.json` 损坏时 `status` 报 `state` 错误、自动一圈重写恢复（`tests/edge_and_events.rs`）。
 12. 缓存目录里包含本仓库工作目录（如 `aigit-disk.cache = tmp` 且 `tmp/try` 是工作目录，或中心缓存含工作目录）：`du`、`clean -n`、`clean --now` 均保留并标 `worktree`，未提交文件原样留着，同规则配中但无工作目录的旧目录照常清掉（`tests/clean_rules.rs`）。

@@ -1,16 +1,13 @@
 //! Events delivered on either side of the cleanup lock release.
 
 use crate::common::{DISK, Lab, make_tagged_cache};
-use aigit_plugin_kit::{platform, testing::wait_for_ok};
+use aigit_plugin_kit::testing::wait_for_ok;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
 #[test]
 fn refresh_recovers_a_sweep_killed_after_consuming_the_event() {
-    if !platform::supports_process_table() {
-        return;
-    }
     let lab = Lab::new("resume");
     lab.install();
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
@@ -49,9 +46,6 @@ fn resume(gate: &Path) {
 
 #[test]
 fn last_event_starts_a_full_round_after_delivery() {
-    if !platform::supports_process_table() {
-        return;
-    }
     #[derive(PartialEq)]
     enum WorkerTurn {
         Locked,

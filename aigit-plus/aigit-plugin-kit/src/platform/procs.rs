@@ -2,7 +2,7 @@
 //!
 //! 轻量探测只用于状态与事件。决定文件是否在用时，应以当次快照为准。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 进程表中的单条进程信息。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -17,22 +17,6 @@ pub struct ProcessInfo {
     pub cwd: Option<PathBuf>,
     /// 打开的文件及映射进来的文件路径（已去重）。
     pub open_files: Vec<PathBuf>,
-    /// Linux 可执行文件已经没有任何目录链接。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exe_unlinked: bool,
-    /// Linux 打开或映射路径存在失效引用或真实删除后缀时，给出仍可能占用的路径。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_open_files: Option<Vec<PathBuf>>,
-}
-
-impl ProcessInfo {
-    pub fn files_in_use(&self) -> impl Iterator<Item = &Path> {
-        self.exe
-            .iter()
-            .filter(|_| !self.exe_unlinked)
-            .chain(self.live_open_files.as_ref().unwrap_or(&self.open_files))
-            .map(PathBuf::as_path)
-    }
 }
 
 /// 当前账号进程的一次快照。
@@ -194,10 +178,10 @@ mod imp {
         ProcessInfo, ProcessTable, is_wsl_version, maps_line_path, parse_proc_btime,
         parse_proc_stat, strip_deleted_suffix,
     };
-    use std::collections::HashMap;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::io::{self, ErrorKind};
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
@@ -258,72 +242,11 @@ mod imp {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum Reference {
-        Live,
-        Unlinked,
-        Literal(PathBuf),
-    }
-
-    // 普通链接只读路径。只有内核可能追加删除后缀时才问链接数。
-    fn link_reference(path: &Path, target: PathBuf) -> (PathBuf, Reference) {
-        if !target.as_os_str().as_bytes().ends_with(b" (deleted)") {
-            return (target, Reference::Live);
-        }
-        let status = if fs::metadata(path).is_ok_and(|meta| meta.nlink() == 0) {
-            Reference::Unlinked
-        } else {
-            // 有硬链接的引用仍占用原缓存。无法核实时也保留原判断。
-            Reference::Live
-        };
-        (strip_deleted_suffix(target), status)
-    }
-
-    pub(super) fn maps_reference(line: &str) -> Option<(PathBuf, Reference)> {
+    /// 映射行里的文件路径，去掉内核给已删除文件加的后缀。
+    pub(super) fn maps_file(line: &str) -> Option<PathBuf> {
         let path = maps_line_path(line)?;
-        if !path.starts_with('/') {
-            return None;
-        }
-        let Some(stripped) = path.strip_suffix(" (deleted)") else {
-            return Some((PathBuf::from(path), Reference::Live));
-        };
-        let mut fields = line.split_whitespace();
-        let (major, minor) = fields.nth(3)?.split_once(':')?;
-        let major = u64::from_str_radix(major, 16).ok()?;
-        let minor = u64::from_str_radix(minor, 16).ok()?;
-        let inode = fields.next()?.parse::<u64>().ok()?;
-        let matches = |path: &str| match fs::metadata(path) {
-            Ok(meta) => {
-                meta.ino() == inode
-                    && u64::from(libc::major(meta.dev())) == major
-                    && u64::from(libc::minor(meta.dev())) == minor
-            }
-            Err(e) => !is_gone(&e),
-        };
-        let status = if matches(stripped) {
-            Reference::Live
-        } else if matches(path) {
-            Reference::Literal(PathBuf::from(path))
-        } else {
-            Reference::Unlinked
-        };
-        Some((PathBuf::from(stripped), status))
-    }
-
-    fn add_reference(
-        paths: &mut HashMap<PathBuf, bool>,
-        legacy: PathBuf,
-        status: Reference,
-        literals: &mut Vec<PathBuf>,
-    ) {
-        let live = status == Reference::Live;
-        paths
-            .entry(legacy)
-            .and_modify(|valid| *valid |= live)
-            .or_insert(live);
-        if let Reference::Literal(path) = status {
-            literals.push(path);
-        }
+        path.starts_with('/')
+            .then(|| strip_deleted_suffix(PathBuf::from(path)))
     }
 
     fn read_process(pid: u32, btime: u64, hz: u64) -> ReadOutcome<Option<ProcessInfo>> {
@@ -342,13 +265,8 @@ mod imp {
         }
         let start_time = i64::try_from(btime.saturating_add(start_ticks / hz)).unwrap_or(i64::MAX);
 
-        let exe_link = base.join("exe");
-        let (exe, exe_status) = match read_link_path(&exe_link) {
-            ReadOutcome::Ok(Some(target)) => {
-                let (legacy, live) = link_reference(&exe_link, target);
-                (Some(legacy), live)
-            }
-            ReadOutcome::Ok(None) => (None, Reference::Live),
+        let exe = match read_link_path(&base.join("exe")) {
+            ReadOutcome::Ok(target) => target.map(strip_deleted_suffix),
             ReadOutcome::Denied => return ReadOutcome::Denied,
             ReadOutcome::Gone => return ReadOutcome::Gone,
         };
@@ -359,8 +277,7 @@ mod imp {
         };
 
         let cwd = cwd.map(strip_deleted_suffix);
-        let mut open_set = HashMap::new();
-        let mut extra = Vec::new();
+        let mut open_files = BTreeSet::new();
         let fd_entries = match fs::read_dir(base.join("fd")) {
             Ok(rd) => rd,
             Err(e) if is_denied(&e) => return ReadOutcome::Denied,
@@ -376,8 +293,7 @@ mod imp {
             let fd = entry.path();
             match fs::read_link(&fd) {
                 Ok(target) if target.is_absolute() => {
-                    let (legacy, live) = link_reference(&fd, target);
-                    add_reference(&mut open_set, legacy, live, &mut extra);
+                    open_files.insert(strip_deleted_suffix(target));
                 }
                 Ok(_) => {}
                 Err(e) if is_gone(&e) => {}
@@ -386,38 +302,19 @@ mod imp {
         }
 
         match fs::read_to_string(base.join("maps")) {
-            Ok(maps) => {
-                for (legacy, live) in maps.lines().filter_map(maps_reference) {
-                    add_reference(&mut open_set, legacy, live, &mut extra);
-                }
-            }
+            Ok(maps) => open_files.extend(maps.lines().filter_map(maps_file)),
             Err(e) if is_denied(&e) => return ReadOutcome::Denied,
             Err(e) if is_gone(&e) => return ReadOutcome::Gone,
             Err(_) => return ReadOutcome::Denied,
         }
 
-        let live_open_files = (!extra.is_empty() || open_set.values().any(|v| !v)).then(|| {
-            extra.extend(
-                open_set
-                    .iter()
-                    .filter(|(_, live)| **live)
-                    .map(|(path, _)| path.clone()),
-            );
-            extra.sort();
-            extra.dedup();
-            extra
-        });
-        let mut open_files: Vec<PathBuf> = open_set.into_keys().collect();
-        open_files.sort();
         ReadOutcome::Ok(Some(ProcessInfo {
             pid,
             ppid,
             start_time,
             exe,
             cwd,
-            open_files,
-            exe_unlinked: exe_status == Reference::Unlinked,
-            live_open_files,
+            open_files: open_files.into_iter().collect(),
         }))
     }
 
@@ -514,21 +411,11 @@ mod tests {
 7f01-7f02 rw-p 00000000 00:00 0
 ";
         assert_eq!(
-            maps.lines()
-                .filter_map(imp::maps_reference)
-                .collect::<Vec<_>>(),
+            maps.lines().filter_map(imp::maps_file).collect::<Vec<_>>(),
             vec![
-                (PathBuf::from("/usr/bin/my app"), imp::Reference::Live),
-                (
-                    PathBuf::from("/tmp/cache/libfoo.so"),
-                    imp::Reference::Unlinked
-                ),
+                PathBuf::from("/usr/bin/my app"),
+                PathBuf::from("/tmp/cache/libfoo.so"),
             ]
         );
     }
 }
-
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-#[path = "procs_linux_tests.rs"]
-mod linux_tests;

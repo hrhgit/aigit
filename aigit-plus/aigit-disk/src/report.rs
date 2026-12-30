@@ -66,8 +66,6 @@ pub enum SweepOutcome {
     Busy,
     /// 前面已有缓存清理/失败后中途遇并发变化：已处理项已写入 `state.json` 并在报告中给出。
     PartialBusy(SweepReport),
-    /// 自动模式下当前平台问不出进程表，不跑。
-    SkippedNoProcs,
     /// 正常跑完一圈（或预演完成）。
     Done(SweepReport),
 }
@@ -75,7 +73,6 @@ pub enum SweepOutcome {
 #[derive(Debug, Clone)]
 pub struct SweepReport {
     pub dry_run: bool,
-    pub no_procs_notice: bool,
     pub cleaned: Vec<CleanedItem>,
     pub kept: Vec<CacheReport>,
     pub failed: Vec<FailedItem>,
@@ -93,11 +90,6 @@ impl SweepOutcome {
                 "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
                 "freed": r.freed, "tight": r.tight, "exhausted": r.exhausted,
             }),
-            Self::SkippedNoProcs => json!({
-                "ok": true, "dry_run": false,
-                "cleaned": [], "kept": [], "failed": [],
-                "freed": 0, "tight": false, "exhausted": false,
-            }),
             Self::Done(r) => json!({
                 "ok": true, "dry_run": r.dry_run,
                 "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
@@ -113,7 +105,6 @@ impl SweepOutcome {
                 "{}\naigit-disk：清理中途发现目录变化，已处理项已记账，其余缓存留待下次处理",
                 render_report(r)
             ),
-            Self::SkippedNoProcs => "aigit-disk：当前系统看不到进程，已跳过自动清理".into(),
             Self::Done(r) => render_report(r),
         }
     }
@@ -122,9 +113,6 @@ impl SweepOutcome {
 pub fn render_report(r: &SweepReport) -> String {
     let mut lines = Vec::new();
     let now_secs = now();
-    if r.no_procs_notice {
-        lines.push("这个系统上看不到进程，只看了写入时间和占位".into());
-    }
     let prefix = if r.dry_run { "将清理" } else { "已清理" };
     if r.cleaned.is_empty() && r.kept.is_empty() && r.failed.is_empty() {
         lines.push("没有找到缓存目录。".into());
@@ -168,6 +156,8 @@ pub fn render_report(r: &SweepReport) -> String {
     }
     if r.exhausted {
         lines.push("提示：空间仍然紧张，已无可自动清理的缓存。".into());
+    } else if r.kept.iter().any(|k| k.reason == Some(inuse::REASON_SPACE)) {
+        lines.push("提示：空间够用时不清。现在就要清，加 --now。".into());
     }
     lines.join("\n")
 }

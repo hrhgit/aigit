@@ -1,7 +1,6 @@
 //! File declarations protect entire cache blocks and isolate declaration errors.
 
 use crate::common::{self, Lab, make_tagged_cache};
-use aigit_plugin_kit::platform;
 use serde_json::json;
 use std::fs;
 
@@ -35,11 +34,9 @@ fn declared_nested_cache_is_cleaned_but_private_file_keeps_entire_block() {
     assert!(repo.join("other_ignored/nested/keep").exists());
     assert!(cache.join("debug/artifact.bin").exists());
 
-    if platform::supports_process_table() {
-        let now = lab.disk(&["clean", "--now", "--json"]);
-        assert_eq!(now.json["kept"][0]["reason"], "private", "{}", now.out);
-        assert!(cache.join("debug/local.key").exists());
-    }
+    let now = lab.disk(&["clean", "--now", "--json"]);
+    assert_eq!(now.json["kept"][0]["reason"], "private", "{}", now.out);
+    assert!(cache.join("debug/local.key").exists());
 }
 
 #[test]

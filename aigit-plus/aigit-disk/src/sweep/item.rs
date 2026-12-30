@@ -9,12 +9,11 @@ use crate::report::{CacheReport, CleanedItem, FailedItem};
 use crate::space::SpaceTracker;
 use crate::{Repo, Result, now};
 use aigit_plugin_kit::fsutil;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[allow(clippy::too_many_arguments)]
+/// 先用不花钱的条件判断，要清时才去问 `aigit hold`。
 fn evaluate_single(
-    repo: &Repo,
     cfg: &Config,
     opts: &SweepOptions,
     m: &MeasuredCache,
@@ -22,52 +21,14 @@ fn evaluate_single(
     tracker: &mut SpaceTracker,
     checks: &mut LiveChecks,
     force_fresh: bool,
-    request_permission: bool,
 ) -> Result<Verdict> {
-    if let Some(reason) = inuse::protection_reason(&m.candidate) {
-        return Ok(Verdict::keep(reason));
+    let tight = tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
+    let verdict = |held| inuse::decide(m, held, tight, opts.now_mode, cfg.idle, now());
+    let first = verdict(false);
+    match m.candidate.scope.worktree() {
+        Some(wt) if first.is_clean() => Ok(verdict(checks.held_for(wt, force_fresh)?)),
+        _ => Ok(first),
     }
-    let allow_no_procs = opts.manual && !opts.now_mode;
-    let held = match m.candidate.scope.worktree() {
-        Some(wt) => checks.held_for(wt, force_fresh)?,
-        None => false,
-    };
-    let tight_or_now =
-        opts.now_mode || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-    if m.candidate.is_symlink || m.has_mount || m.candidate.has_worktree || held {
-        return Ok(inuse::decide(
-            m,
-            None,
-            &HashSet::new(),
-            held,
-            tight_or_now,
-            allow_no_procs,
-            cfg.idle,
-            now(),
-        ));
-    }
-    let now_secs = now();
-    if !tight_or_now && let Some(reason) = inuse::normal_retention(m, cfg.idle, now_secs) {
-        return Ok(Verdict::keep(reason));
-    }
-    if opts.now_mode && !force_fresh && !opts.dry_run {
-        // A real `--now` clean performs its process check immediately before
-        // removal. Deferring the query avoids asking for access when planning
-        // later rejects the candidate and avoids two prompts for one item.
-        return Ok(Verdict::Clean);
-    }
-    let (procs, ignored) =
-        checks.ensure_procs(repo, force_fresh, opts.now_mode && request_permission)?;
-    Ok(inuse::decide(
-        m,
-        procs,
-        ignored,
-        held,
-        tight_or_now,
-        allow_no_procs,
-        cfg.idle,
-        now_secs,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89,17 +50,7 @@ pub(super) fn process_one(
             .scope
             .worktree()
             .is_some_and(|wt| filter_dirs.iter().any(|f| fsutil::same_dir(wt, f)));
-    let verdict = evaluate_single(
-        repo,
-        cfg,
-        opts,
-        m,
-        acc.total_cache_bytes,
-        tracker,
-        checks,
-        false,
-        in_scope,
-    )?;
+    let verdict = evaluate_single(cfg, opts, m, acc.total_cache_bytes, tracker, checks, false)?;
     if !in_scope || !verdict.is_clean() {
         acc.kept.push(CacheReport::from_measured(m, &verdict));
         return Ok(());
@@ -120,7 +71,6 @@ pub(super) fn process_one(
     let disk = disk.expect("non-dry-run sweep holds disk workspace");
     if acc.refreshed_sizes.is_none()
         && !opts.now_mode
-        && inuse::normal_retention(m, cfg.idle, now()).is_some()
         && cfg
             .max_size
             .is_some_and(|limit| acc.total_cache_bytes > limit)
@@ -160,17 +110,8 @@ pub(super) fn process_one(
         return keep(acc, m, inuse::REASON_CHANGED);
     }
     checks.invalidate();
-    let fresh_verdict = evaluate_single(
-        repo,
-        cfg,
-        opts,
-        m,
-        acc.total_cache_bytes,
-        tracker,
-        checks,
-        true,
-        true,
-    )?;
+    let fresh_verdict =
+        evaluate_single(cfg, opts, m, acc.total_cache_bytes, tracker, checks, true)?;
     if !fresh_verdict.is_clean() {
         acc.kept.push(CacheReport::from_measured(m, &fresh_verdict));
         return Ok(());

@@ -304,10 +304,7 @@ impl Sample {
             return false;
         };
         let c = &self.measured.candidate;
-        let tag_ok = match &c.scope {
-            CacheScope::Center { .. } => find::center_tag(&c.path).as_ref() == Some(&c.why),
-            CacheScope::Worktree(_) => !c.why.requires_tag() || find::has_cachedir_tag(&c.path),
-        };
+        let tag_ok = !c.why.requires_tag() || find::has_cachedir_tag(&c.path);
         capture_path_chain(&c.path, root).as_ref() == Some(expected)
             && self.worktree_guard_ok(repo)
             && tag_ok

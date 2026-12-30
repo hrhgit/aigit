@@ -1,17 +1,13 @@
-//! 清理循环内的短期缓存（进程表、占位结果与复核状态）。
+//! 清理循环内的短期缓存（占位结果与复核状态）。
 
 use super::snapshot;
+use crate::Result;
 use crate::inuse;
-use crate::{Repo, Result};
 use aigit_plugin_kit::fsutil::DirMap;
-use aigit_plugin_kit::platform::ProcessTable;
-use std::collections::HashSet;
 use std::path::Path;
 
 pub(super) struct LiveChecks {
     seq: u64,
-    procs: Option<(Option<ProcessTable>, u64)>,
-    ignored: HashSet<u32>,
     held: DirMap<(bool, u64)>,
     pub review: snapshot::Review,
 }
@@ -20,8 +16,6 @@ impl LiveChecks {
     pub(super) fn new() -> Self {
         Self {
             seq: 0,
-            procs: None,
-            ignored: HashSet::new(),
             held: DirMap::new(),
             review: snapshot::Review::default(),
         }
@@ -32,48 +26,7 @@ impl LiveChecks {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.procs = None;
-        self.ignored.clear();
         self.held = DirMap::new();
-    }
-
-    pub(super) fn ensure_procs(
-        &mut self,
-        repo: &Repo,
-        need_fresh: bool,
-        request_permission: bool,
-    ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)> {
-        self.ensure_procs_with(need_fresh, request_permission, || {
-            crate::process::read_for_cleanup(repo, request_permission)
-        })
-    }
-
-    fn ensure_procs_with<F>(
-        &mut self,
-        need_fresh: bool,
-        request_permission: bool,
-        fetch: F,
-    ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)>
-    where
-        F: FnOnce() -> Result<Option<ProcessTable>>,
-    {
-        // 范围外的预演可能只读到了部分记录，不能代替后续目标的完整检查。
-        let reusable = self.procs.as_ref().is_some_and(|(table, seq)| {
-            (!need_fresh || *seq == self.seq)
-                && (!request_permission || table.as_ref().is_some_and(|t| t.skipped == 0))
-        });
-        if !reusable {
-            let table = fetch()?;
-            self.ignored = table
-                .as_ref()
-                .map(|t| inuse::ancestor_pids(t, std::process::id()))
-                .unwrap_or_default();
-            self.procs = Some((table, self.seq));
-        }
-        Ok((
-            self.procs.as_ref().and_then(|(t, _)| t.as_ref()),
-            &self.ignored,
-        ))
     }
 
     pub(super) fn held_for(&mut self, wt: &Path, need_fresh: bool) -> Result<bool> {
@@ -98,51 +51,34 @@ impl LiveChecks {
 #[cfg(test)]
 mod tests {
     use super::LiveChecks;
-    use aigit_plugin_kit::platform::ProcessTable;
     use std::path::Path;
 
-    fn empty_procs() -> Option<ProcessTable> {
-        Some(ProcessTable {
-            procs: Vec::new(),
-            skipped: 0,
-        })
-    }
-
     #[test]
-    fn live_checks_skips_redundant_fetch_within_same_item() {
+    fn hold_is_asked_once_per_item_and_again_after_invalidate() {
         let mut checks = LiveChecks::new();
-        let (mut proc_calls, mut held_calls) = (0usize, 0usize);
+        let mut calls = 0usize;
         let (wt1, wt2) = (Path::new("/tmp/wt-live-1"), Path::new("/tmp/wt-live-2"));
-        let check = |c: &mut LiveChecks, wt: &Path, fresh: bool, pc: &mut usize, hc: &mut usize| {
-            c.ensure_procs_with(fresh, false, || {
-                *pc += 1;
-                Ok(empty_procs())
-            })
-            .unwrap();
-            assert!(
-                !c.held_for_with(wt, fresh, |_| {
-                    *hc += 1;
-                    Ok(false)
-                })
-                .unwrap()
-            );
+        let mut check = |c: &mut LiveChecks, wt: &Path, fresh: bool| {
+            let held = c.held_for_with(wt, fresh, |_| {
+                calls += 1;
+                Ok(false)
+            });
+            assert!(!held.unwrap());
+            calls
         };
 
         checks.begin_item();
-        check(&mut checks, wt1, false, &mut proc_calls, &mut held_calls);
-        check(&mut checks, wt1, true, &mut proc_calls, &mut held_calls);
-        assert_eq!((proc_calls, held_calls), (1, 1));
+        check(&mut checks, wt1, false);
+        assert_eq!(check(&mut checks, wt1, true), 1);
 
         checks.invalidate();
         checks.begin_item();
-        check(&mut checks, wt1, false, &mut proc_calls, &mut held_calls);
-        check(&mut checks, wt1, true, &mut proc_calls, &mut held_calls);
-        assert_eq!((proc_calls, held_calls), (2, 2));
+        check(&mut checks, wt1, false);
+        assert_eq!(check(&mut checks, wt1, true), 2);
 
         checks.begin_item();
-        check(&mut checks, wt2, false, &mut proc_calls, &mut held_calls);
-        assert_eq!((proc_calls, held_calls), (2, 3));
-        check(&mut checks, wt2, true, &mut proc_calls, &mut held_calls);
-        assert_eq!((proc_calls, held_calls), (3, 3));
+        assert_eq!(check(&mut checks, wt1, false), 2);
+        assert_eq!(check(&mut checks, wt2, false), 3);
+        assert_eq!(check(&mut checks, wt1, true), 4);
     }
 }

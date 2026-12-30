@@ -1,21 +1,10 @@
 //! 缓存使用信号、空间紧排序与停线、`low_space` / `clean_failed` 警报（方案第 4、5 条）。
 
-use crate::common::{self, Lab, make_tagged_cache, set_tree_age};
-use aigit_plugin_kit::platform::{self, ProcessGroupChild};
+use crate::common::{Lab, make_tagged_cache, set_tree_age};
 use std::fs;
-use std::fs::File;
-use std::process::{Command, Stdio};
-
-struct ChildGuard(ProcessGroupChild);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill_tree();
-    }
-}
 
 #[test]
-fn hold_open_files_and_self_command_use_precise_cache_signals() {
+fn recent_writes_and_hold_keep_a_cache() {
     let lab = Lab::new("inuse");
     let wt = lab.connect("wt-use");
     lab.config_set("aigit-disk.idle", "10800");
@@ -28,70 +17,19 @@ fn hold_open_files_and_self_command_use_precise_cache_signals() {
     assert_eq!(r1.json["kept"][0]["reason"], "recent");
     lab.config_unset("aigit-disk.idle");
 
-    // 把缓存变旧，供占位与打开文件判断测试使用。
+    // 把缓存变旧，供占位判断使用。
     set_tree_age(&cache, 20_000);
 
     // 2. hold 占着 -> held 挡住（连 --now 也挡住）。
     let h = lab.aigit(&wt, &["hold", "build-job", "--for", "600"]);
     assert_eq!(h["held"], true);
-    let r2 = if platform::supports_process_table() {
-        lab.disk(&["clean", "--now", "-n", "--json"])
-    } else {
-        lab.disk(&["clean", "-n", "--json"])
-    };
+    let r2 = lab.disk(&["clean", "--now", "-n", "--json"]);
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
     assert!(r2.json["cleaned"].as_array().unwrap().is_empty());
     assert_eq!(r2.json["kept"][0]["reason"], "held");
     lab.aigit(&wt, &["hold", "--release", "build-job"]);
 
-    if platform::supports_process_table() {
-        // 3. 有进程开着缓存里的文件 -> open 挡住并列出 pid。
-        let open_file = File::open(cache.join("debug/artifact.bin")).unwrap();
-        let (prog, args) = platform::sleep_command(60);
-        let mut holder_cmd = Command::new(&prog);
-        holder_cmd
-            .args(&args)
-            .stdin(Stdio::from(open_file))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let holder = ChildGuard(ProcessGroupChild::spawn(&mut holder_cmd).unwrap());
-        let holder_pid = holder.0.id();
-        common::process_snapshot(&lab, &[holder_pid], 0);
-        let r3 = lab.disk(&["clean", "--now", "-n", "--json"]);
-        assert_eq!(r3.code, 0, "{} {}", r3.out, r3.err);
-        assert!(r3.json["cleaned"].as_array().unwrap().is_empty());
-        assert_eq!(r3.json["kept"][0]["reason"], "open");
-        assert!(
-            r3.json["kept"][0]["pids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p.as_u64() == Some(u64::from(holder_pid))),
-            "expected holder pid {holder_pid} in {:?}",
-            r3.json["kept"][0]["pids"]
-        );
-        drop(holder);
-
-        // 4. 进程只停在工作目录里、没有打开缓存文件 -> 不挡缓存清理。
-        let (prog2, args2) = platform::sleep_command(60);
-        let mut cwd_cmd = Command::new(&prog2);
-        cwd_cmd
-            .args(&args2)
-            .current_dir(&wt)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let cwd_proc = ChildGuard(ProcessGroupChild::spawn(&mut cwd_cmd).unwrap());
-        let cwd_pid = cwd_proc.0.id();
-        common::process_snapshot(&lab, &[cwd_pid], 0);
-        let r4 = lab.disk(&["clean", "--now", "-n", "--json"]);
-        assert_eq!(r4.code, 0, "{} {}", r4.out, r4.err);
-        assert_eq!(r4.json["cleaned"].as_array().unwrap().len(), 1);
-        drop(cwd_proc);
-        common::process_snapshot(&lab, &[], 0);
-    }
-
-    // 5. 在工作目录里运行 `aigit disk clean`，这条命令自己（及父进程）不算在用，照常清掉。
+    // 3. 放开后照常清掉，在工作目录里运行这条命令也一样。
     let self_clean = lab.disk_in(&wt, &["clean", "--json"]);
     assert_eq!(self_clean.code, 0, "{} {}", self_clean.out, self_clean.err);
     assert_eq!(self_clean.json["cleaned"].as_array().unwrap().len(), 1);
@@ -101,13 +39,14 @@ fn hold_open_files_and_self_command_use_precise_cache_signals() {
 #[test]
 fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
     let lab = Lab::new("maxsize");
-    // 即使没有进程表，仍用 idle 规则支持的旧缓存验证容量处理。
-    lab.config_set("aigit-disk.idle", "200");
+    // 剩余空间够，只看缓存合计这条线。
+    lab.config_set("aigit-disk.minFree", "0%");
+    lab.config_set("aigit-disk.idle", "20");
     let wt1 = lab.connect("wt1");
     let wt2 = lab.connect("wt2");
     let wt3 = lab.connect("wt3");
 
-    // 三块都在 idle 内（刚写过）、没人在用，按新旧拉开：wt1 最旧，wt2 居中，wt3 最新。
+    // 三块都超过 idle、没人在用，按新旧拉开：wt1 最旧，wt2 居中，wt3 最新。
     let c1 = make_tagged_cache(&wt1, "target", 300, 65_536);
     let c2 = make_tagged_cache(&wt2, "target", 150, 65_536);
     let c3 = make_tagged_cache(&wt3, "target", 30, 65_536);
@@ -127,7 +66,7 @@ fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
     assert_eq!(dry["kept"].as_array().unwrap().len(), 2);
     assert_eq!(dry["tight"], false);
 
-    // 真跑 clean：只清 wt1，wt2 和 wt3 保留且原因是 recent。
+    // 真跑 clean：只清 wt1，回到线以内就停，wt2 和 wt3 留着。
     let res = lab.disk(&["clean", "--json"]).json;
     assert_eq!(res["cleaned"].as_array().unwrap().len(), 1, "{res}");
     assert_eq!(res["cleaned"][0]["path"], c1_path);
@@ -137,22 +76,14 @@ fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
     assert!(c2.exists());
     assert!(c3.exists());
     for k in res["kept"].as_array().unwrap() {
-        assert_eq!(k["reason"], "recent");
+        assert_eq!(k["reason"], "space_ok");
     }
 
-    // --now 会把剩下两块 recent 缓存也清掉，但无进程表的平台会明确拒绝。
-    if platform::supports_process_table() {
-        let now_res = lab.disk(&["clean", "--now", "--json"]).json;
-        assert_eq!(now_res["cleaned"].as_array().unwrap().len(), 2, "{now_res}");
-        assert!(!c2.exists());
-        assert!(!c3.exists());
-    } else {
-        let now_res = lab.disk(&["clean", "--now", "--json"]);
-        assert_ne!(now_res.code, 0, "{}", now_res.out);
-        assert_eq!(now_res.json["error"], "unsupported", "{}", now_res.out);
-        assert!(c2.exists());
-        assert!(c3.exists());
-    }
+    // --now 不看这条线，把剩下两块也清掉。
+    let now_res = lab.disk(&["clean", "--now", "--json"]).json;
+    assert_eq!(now_res["cleaned"].as_array().unwrap().len(), 2, "{now_res}");
+    assert!(!c2.exists());
+    assert!(!c3.exists());
 }
 
 #[test]

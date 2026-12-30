@@ -31,7 +31,7 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 派活的一方可以拿它找“内容全在主干里、没人在用”的目录接着用，不新建：构建输出认路径，换一个目录不能用，同一个目录接着用就一直有效，省盘，也省一次冷构建。插件只给事实；派给谁不归它管（派活在 aigit 外面）。
 
-中心里的共用缓存平时保留，空间紧或执行 `clean --now` 时才回收。插件用 `CACHEDIR.TAG` 的第二行 `# aigit-disk: shared` 标记这类缓存，详见[清理规则](rules.md#清什么)。
+**缓存平时都留着，空间紧了才清，从最久没写过的开始，够用就停。** 跨目录复用编译结果是另一件事，由 `aigit-test` 那边做，这里只负责腾空间。
 
 工作目录可用 [文件分类声明](../files.md) 登记额外的缓存目录和私密文件。块内有声明为私密的文件时整块保留；带缓存标记的目录里没声明的手写文件仍会随之删除，直接跑 `cargo clean` 也会删除构建目录里的手写文件。
 
@@ -40,8 +40,8 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 | 命令 | 做什么 |
 |---|---|
 | `aigit disk install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.disk`（经 `aigit plugin add disk --on-event --events version --events landed --events closed --events dir_connected --status`），别的不改 |
-| `aigit disk du [-v\|--verbose] [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看”（进程表部分缺项时，默认文本不出声，`-v`/`--verbose` 与 `--json` 会给出数量；整表无法读取时会说明） |
-| `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样。`-n`（`--dry-run`）不拿锁、不清空 `trash/`、不动手、不写状态，按“假如清掉了”往下算线；`--now` 不等 `idle`，此刻没人在用的都清；给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
+| `aigit disk du [-v\|--verbose] [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看” |
+| `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样，空间够时什么都不清。`-n`（`--dry-run`）不拿锁、不清空 `trash/`、不动手、不写状态，按“假如清掉了”往下算线；`--now` 不看剩余空间和写入时间，没被 `aigit hold` 占着的都清；给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
 | `aigit disk prune [-n] [--expire <时间>] [-v\|--verbose] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
 | `aigit disk status [--json]` | 严格只读：不扫目录、不建目录、不建锁、不写文件，读上一圈记下的数并现算警报与剩余空间 |
 
@@ -56,9 +56,9 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 |---|---|---|
 | `aigit-disk.auto` | `true` | 有事件时自动清；`false` 时只在手动运行 `clean` 时清 |
 | `aigit-disk.cache` | 没有 | 另外当成缓存的被忽略目录，可以写多条，写法和 `.gitignore` 的一行一样（比如 `node_modules`） |
-| `aigit-disk.idle` | `0`（秒） | 写入时间宽限；默认不等写入变旧，按进程实际占用判断。进程表不可用时，普通 `clean` 要求显式设为正数 |
-| `aigit-disk.interval` | `600`（秒） | 整数秒，普通事件两圈之间至少隔多久；`closed` 和 `landed` 不等，失败后仍按此间隔重试 |
-| `aigit-disk.minFree` | `2%` | 剩余空间的线，支持百分数（如 `2%`）或大小（`k`/`m`/`g`，1024 进制，如 `20g`） |
+| `aigit-disk.idle` | `3600`（秒） | 多久之内写过的不清，空间紧也不动；`0` 表示不看写入时间 |
+| `aigit-disk.interval` | `600`（秒） | 整数秒，空间紧时普通事件两圈之间至少隔多久；`closed` 和 `landed` 不等，失败后仍按此间隔重试 |
+| `aigit-disk.minFree` | `20g`，最多取磁盘总量的四分之一 | 剩余空间低于这条线才清。支持百分数（如 `10%`）或大小（`k`/`m`/`g`，1024 进制，如 `20g`），写了就按写的算 |
 | `aigit-disk.maxSize` | 不设 | 缓存合计的线，大小写法同上 |
 | `aigit-disk.pruneExpire` | `7d` | 目录多久没人碰才能整个删，支持 `now` 或 `s`/`m`/`h`/`d`/`w` 时长 |
 | `aigit.generated` | 没有 | 插件公共约定（见 `../../plugins/conventions.md`）：用户或其它工具声明的被忽略、可重生成路径，可写多条；`du` 合并本目录绑定清单 `aigit-generated.json` 单列成“生成物”，`prune` 删整个目录时按清单和证据根核实后才跟着删（见 `rules.md` 的“生成物的依据”），平时 `clean` 不动 |
@@ -81,6 +81,6 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 1. 名字：插件 `aigit-disk`，命令 `aigit disk`。定了。
 2. 默认清什么：只认自己带标记的和配置里写的；代价是 Node 项目要配一行才清 `node_modules`，`python -m venv` 的 `.venv` 也要配。另一个选法是照 git，被忽略的都算能丢，没有选。
-3. 自动清默认开：不等缓存变旧，剩余空间线为 2%，普通事件每 10 分钟最多扫描一圈；收到 `closed` 或 `landed` 后立即检查，通过门槛但遇到忙锁时留下待扫标记。
+3. 自动清默认开。2026-12-30 负责人定：按时间来，空间紧时把旧的清掉，不再查进程。此前按进程占用判断，有些系统读不到进程就完全不清，读得到时编译一结束又马上清掉还要用的缓存。
 4. 进不进默认安装（`aigit setup` 一起装上）：留着。第一版不动 `aigit-setup`，要用就自己运行 `aigit disk install`；用过一阵再定。
 5. 排进了 `../../plan.md` 的“五步之外在做的”。

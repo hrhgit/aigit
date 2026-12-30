@@ -47,13 +47,8 @@ fn install_uninstall_idempotent_and_subscribes_events() {
 
     let st = lab.disk(&["status", "--json"]).json;
     assert_eq!(st["installed"], true);
-    if platform::supports_process_table() {
-        assert_eq!(st["auto"]["on"], true);
-        assert!(st["auto"]["why"].is_null());
-    } else {
-        assert_eq!(st["auto"]["on"], false);
-        assert!(st["auto"]["why"].as_str().unwrap().contains("进程"));
-    }
+    assert_eq!(st["auto"]["on"], true);
+    assert!(st["auto"]["why"].is_null());
 
     // 卸载后全部撤干净。
     let off = lab.disk(&["uninstall", "--json"]);

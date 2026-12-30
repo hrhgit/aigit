@@ -1,7 +1,7 @@
 //! 真实进程在扫描和试锁之间相遇，或在移入回收站后中断。
 
 use crate::common::{self, DISK, Lab, Out, make_tagged_cache};
-use aigit_plugin_kit::{fsutil, platform, testing::wait_for_ok};
+use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
 use std::fs;
 
 fn paused_with<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> T) -> (Out, T) {
@@ -100,16 +100,12 @@ fn changed_sweep_plan_returns_busy_without_failure_record() {
 }
 
 #[test]
-fn shrink_in_another_worktree_does_not_override_idle() {
-    if !platform::supports_process_table() {
-        return;
-    }
+fn shrink_in_another_worktree_back_under_the_limit_keeps_the_rest() {
     let lab = Lab::new("sweep-size");
-    lab.config_set("aigit-disk.idle", "10800");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
     let wt = lab.connect("worker");
-    let recent = make_tagged_cache(&wt, "target", 300, 8192);
+    let small = make_tagged_cache(&wt, "target", 20_000, 8192);
     let large = make_tagged_cache(&lab.repo(), "target", 60, 256 * 1024);
     let args = ["clean", wt.to_str().unwrap(), "--json"];
     let old = paused(&lab, &args, || {
@@ -117,7 +113,7 @@ fn shrink_in_another_worktree_does_not_override_idle() {
     });
     assert_eq!(old.json["tight"], false, "{}", old.out);
     assert!(old.json["cleaned"].as_array().unwrap().is_empty());
-    assert!(recent.exists());
+    assert!(small.exists());
     let retry = lab.disk(&args);
     assert_eq!(retry.json["tight"], false);
     assert_eq!(retry.json["cleaned"], serde_json::json!([]));
@@ -189,7 +185,6 @@ fn hold_acquired_after_measurement_protects_worktree() {
 #[test]
 fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     let lab = Lab::new("sweep-retry");
-    lab.config_set("aigit-disk.minFree", "0%");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let trash = lab.data_dir().join("disk/trash");
     let killed = lab.exec(
@@ -206,7 +201,7 @@ fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
     assert!(!cache.exists());
     assert!(!lab.data_dir().join("disk/state.json").exists());
-    make_tagged_cache(&lab.repo(), "target", 0, 8192);
+    make_tagged_cache(&lab.repo(), "target", 20_000, 8192);
     let retry = lab.disk(&["clean", "--json"]);
     assert_eq!(retry.code, 0, "{} {}", retry.out, retry.err);
     assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
@@ -246,34 +241,27 @@ fn lock_contention_returns_busy_without_state_or_deletion() {
 
 #[test]
 fn shared_cache_survives_when_another_cache_shrinks_before_removal() {
-    if !platform::supports_process_table() {
-        return;
-    }
     let lab = Lab::new("shared-cache-stale-limit");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
-    let shared = common::make_shared_cache(&lab.data_dir(), "test/cache/old", 300, 8192);
+    let shared = common::make_shared_cache(&lab.data_dir(), "test/cache/old", 20_000, 8192);
     let large = make_tagged_cache(&lab.repo(), "target", 60, 256 * 1024);
     let out = paused_with(&lab, &["clean", "--json"], "before_size_verify", || {
         fs::write(large.join("debug/artifact.bin"), b"x").unwrap();
     })
     .0;
-    assert_kept(&out, "shared");
+    assert_kept(&out, "space_ok");
     assert_eq!(out.json["tight"], false, "{}", out.out);
     assert!(shared.exists());
 }
 
 #[test]
-fn shrink_at_locked_size_barrier_preserves_idle() {
+fn shrink_at_locked_size_barrier_keeps_the_rest() {
     let lab = Lab::new("sweep-size-barrier");
-    if !platform::supports_process_table() {
-        return;
-    }
-    lab.config_set("aigit-disk.idle", "10800");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "128k");
     let wt = lab.connect("worker");
-    let recent = make_tagged_cache(&wt, "target", 300, 8192);
+    let small = make_tagged_cache(&wt, "target", 20_000, 8192);
     let large = make_tagged_cache(&lab.repo(), "target", 60, 256 * 1024);
     let args = ["clean", wt.to_str().unwrap(), "--json"];
     let out = paused_with(&lab, &args, "before_size_verify", || {
@@ -282,7 +270,7 @@ fn shrink_at_locked_size_barrier_preserves_idle() {
     .0;
     assert_eq!(out.json["tight"], false, "{}", out.out);
     assert!(out.json["cleaned"].as_array().unwrap().is_empty());
-    assert!(recent.exists());
+    assert!(small.exists());
 }
 
 #[test]
@@ -299,19 +287,15 @@ fn worktree_locked_after_scan_is_kept() {
 
 #[test]
 fn prelocked_worktree_does_not_block_other_caches_under_budget_pressure() {
-    if !platform::supports_process_table() {
-        return;
-    }
     let lab = Lab::new("prelocked");
-    lab.config_set("aigit-disk.idle", "10800");
     lab.config_set("aigit-disk.minFree", "0%");
     lab.config_set("aigit-disk.maxSize", "1k");
     let worker = lab.connect("locked");
-    let locked = make_tagged_cache(&worker, "target", 300, 4096);
+    let locked = make_tagged_cache(&worker, "target", 30_000, 4096);
     lab.git(&lab.repo(), &["worktree", "lock", worker.to_str().unwrap()]);
     let other = lab.connect("other");
     for path in [&lab.repo(), &other] {
-        make_tagged_cache(path, "target", 0, 4096);
+        make_tagged_cache(path, "target", 20_000, 4096);
     }
     let out = lab.disk(&["clean", "--json"]);
     assert_kept(&out, "locked");
@@ -326,12 +310,9 @@ fn prelocked_worktree_does_not_block_other_caches_under_budget_pressure() {
 
 #[test]
 fn one_changed_cache_does_not_interrupt_or_multiply_other_reviews() {
-    if !platform::supports_process_table() {
-        return;
-    }
     for count in [4, 8] {
         let lab = Lab::new("review-count");
-        lab.config_set("aigit-disk.idle", "10800");
+        lab.config_set("aigit-disk.idle", "0");
         lab.config_set("aigit-disk.minFree", "0%");
         lab.config_set("aigit-disk.maxSize", "1k");
         let owner = lab.data_dir().join("builds");

@@ -18,7 +18,6 @@ pub const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheWhy {
     Tag,
-    SharedTag,
     Declared,
     Config(String),
 }
@@ -26,7 +25,7 @@ pub enum CacheWhy {
 impl CacheWhy {
     pub fn kind_str(&self) -> &'static str {
         match self {
-            Self::Tag | Self::SharedTag => "tag",
+            Self::Tag => "tag",
             Self::Declared => "declared",
             Self::Config(_) => "config",
         }
@@ -34,13 +33,13 @@ impl CacheWhy {
 
     pub fn pattern(&self) -> Option<&str> {
         match self {
-            Self::Tag | Self::SharedTag | Self::Declared => None,
+            Self::Tag | Self::Declared => None,
             Self::Config(p) => Some(p.as_str()),
         }
     }
 
     pub fn requires_tag(&self) -> bool {
-        matches!(self, Self::Tag | Self::SharedTag)
+        matches!(self, Self::Tag)
     }
 }
 
@@ -127,43 +126,15 @@ pub struct DiscoverResult {
 
 /// 目录顶上是否有合法的 `CACHEDIR.TAG`（开头精确匹配规范签名）。
 pub fn has_cachedir_tag(dir: &Path) -> bool {
-    open_tag(dir).is_some()
-}
-
-fn open_tag(dir: &Path) -> Option<File> {
     let tag = dir.join("CACHEDIR.TAG");
-    if !fs::symlink_metadata(&tag).ok()?.file_type().is_file() {
-        return None;
+    if !fs::symlink_metadata(&tag).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
     }
-    let mut f = File::open(&tag).ok()?;
+    let Ok(mut f) = File::open(&tag) else {
+        return false;
+    };
     let mut buf = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
-    f.read_exact(&mut buf).ok()?;
-    (buf == CACHEDIR_TAG_SIGNATURE).then_some(f)
-}
-
-/// 只检查签名后的第二行，允许 LF、CRLF 和第二行结束时直接到达文件末尾。
-pub(crate) fn center_tag(dir: &Path) -> Option<CacheWhy> {
-    let file = open_tag(dir)?;
-    let mut suffix = Vec::new();
-    // 最多读两个换行符及中间的标记，足够排除带额外字符的行。
-    file.take((SHARED.len() + 4) as u64)
-        .read_to_end(&mut suffix)
-        .ok()?;
-    Some(if shared_marker(&suffix) {
-        CacheWhy::SharedTag
-    } else {
-        CacheWhy::Tag
-    })
-}
-
-const SHARED: &[u8] = b"# aigit-disk: shared";
-
-fn shared_marker(suffix: &[u8]) -> bool {
-    let rest = suffix
-        .strip_prefix(b"\n")
-        .or_else(|| suffix.strip_prefix(b"\r\n"));
-    rest.and_then(|line| line.strip_prefix(SHARED))
-        .is_some_and(|tail| tail.is_empty() || tail.starts_with(b"\n") || tail.starts_with(b"\r\n"))
+    f.read_exact(&mut buf).is_ok() && buf == CACHEDIR_TAG_SIGNATURE
 }
 
 pub fn filter_leaf_entries(records: Vec<String>) -> Vec<String> {
@@ -507,10 +478,10 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
             if !meta.file_type().is_dir() {
                 continue;
             }
-            if let Some(why) = center_tag(&dir) {
+            if has_cachedir_tag(&dir) {
                 out.push(CacheCandidate {
                     path: dir,
-                    why,
+                    why: CacheWhy::Tag,
                     scope: CacheScope::Center {
                         owner: owner.clone(),
                         owner_dir: owner_dir.clone(),

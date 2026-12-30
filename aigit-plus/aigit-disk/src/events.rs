@@ -8,11 +8,15 @@ use serde_json::Value;
 use std::path::Path;
 
 /// 纯门槛判断：决定此刻要不要拉起脱开的 `sweep`。
+///
+/// 空间够就不跑。`measure` 表示光看剩余空间不够（设了缓存合计上限，或接入了新目录），
+/// 每隔 `interval` 仍要量一遍。
 pub fn should_trigger(
     cfg: &Config,
     state: Option<&State>,
     now_secs: i64,
     tight_now: bool,
+    measure: bool,
     completion_event: bool,
 ) -> bool {
     let Some(st) = state else {
@@ -24,33 +28,28 @@ pub fn should_trigger(
         (None, Some(rf)) => rf.time,
         (None, None) => return true,
     };
-    let elapsed = now_secs.saturating_sub(last_time);
     let interval = i64::try_from(cfg.interval).unwrap_or(i64::MAX);
-    if elapsed >= interval {
-        return true;
-    }
-    let Some(last) = &st.last else {
-        return false;
-    };
-    if st
+    let waited = now_secs.saturating_sub(last_time) >= interval;
+    let failed_last = st
         .round_failure
         .as_ref()
-        .is_some_and(|rf| rf.time >= last.time)
-    {
-        return false;
+        .is_some_and(|rf| st.last.as_ref().is_none_or(|last| rf.time >= last.time));
+    if failed_last {
+        return waited;
     }
-    if completion_event {
-        return true;
+    if !tight_now {
+        return measure && waited;
     }
-    tight_now && last.cleaned > 0
+    waited || completion_event || st.last.as_ref().is_some_and(|last| last.cleaned > 0)
 }
 
-fn has_completion_event(input: &[u8]) -> bool {
+fn has_event(input: &[u8], kinds: &[&str]) -> bool {
     std::str::from_utf8(input).ok().is_some_and(|text| {
         text.lines().any(|line| {
             serde_json::from_str::<Value>(line)
                 .ok()
-                .is_some_and(|event| matches!(event["kind"].as_str(), Some("closed" | "landed")))
+                .and_then(|event| event["kind"].as_str().map(|kind| kinds.contains(&kind)))
+                .unwrap_or(false)
         })
     })
 }
@@ -72,7 +71,7 @@ fn is_state_tight_now(cfg: &Config, st: &State) -> bool {
 /// 处理 `aigit-disk on-event`：不扫目录、不调 aigit；门槛通过则脱开起 `aigit-disk sweep`。
 pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
     let cfg = Config::load(repo)?;
-    if !cfg.auto || !platform::supports_process_table() {
+    if !cfg.auto {
         return Ok(());
     }
 
@@ -87,7 +86,8 @@ pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
             state.as_ref(),
             now(),
             tight_now,
-            has_completion_event(input),
+            cfg.max_size.is_some() || has_event(input, &["dir_connected"]),
+            has_event(input, &["closed", "landed"]),
         )
     {
         return Ok(());
@@ -126,84 +126,76 @@ mod tests {
     }
 
     #[test]
-    fn gate_rules_cover_initial_interval_tight_and_exhausted() {
+    fn gate_runs_only_when_tight_or_measuring_is_needed() {
         let cfg = Config::default(); // interval = 600
-
+        let run = |st: Option<&State>, now, tight, measure, done| {
+            should_trigger(&cfg, st, now, tight, measure, done)
+        };
         // 没有状态文件 -> 跑。
-        assert!(should_trigger(&cfg, None, 1000, false, false));
+        assert!(run(None, 1000, false, false, false));
 
-        // interval 之内且不紧 -> 不跑。
-        let st_ok = state_with(1000, 1, false);
-        assert!(!should_trigger(&cfg, Some(&st_ok), 1599, false, false));
+        // 空间够：多久、落没落地都不跑；要量合计或有新目录时隔 interval 量一遍。
+        let cleaned = state_with(1000, 1, false);
+        assert!(!run(Some(&cleaned), 9999, false, false, true));
+        assert!(!run(Some(&cleaned), 1599, false, true, true));
+        assert!(run(Some(&cleaned), 1600, false, true, false));
 
-        // interval 之内、空间紧、上一圈清出过东西 -> 跑。
-        assert!(should_trigger(&cfg, Some(&st_ok), 1100, true, false));
-
-        // interval 之内、空间紧、上一圈一块也没清出 -> 不跑，等 interval。
-        let st_none = state_with(1000, 0, true);
-        assert!(!should_trigger(&cfg, Some(&st_none), 1100, true, false));
-
-        // 超过 interval -> 跑（哪怕上一圈没清出）。
-        assert!(should_trigger(&cfg, Some(&st_none), 1600, true, false));
-        assert!(should_trigger(&cfg, Some(&st_ok), 1600, false, false));
-        assert!(should_trigger(&cfg, Some(&st_none), 1100, false, true));
+        // 空间紧：上一圈清出过东西或刚落地就跑，否则等 interval。
+        let nothing = state_with(1000, 0, true);
+        assert!(run(Some(&cleaned), 1100, true, false, false));
+        assert!(!run(Some(&nothing), 1100, true, false, false));
+        assert!(run(Some(&nothing), 1100, true, false, true));
+        assert!(run(Some(&nothing), 1600, true, false, false));
     }
 
     #[test]
     fn gate_waits_interval_after_round_failure() {
         let cfg = Config::default(); // interval = 600
-
-        // 1. 只有失败记录、没有 last：interval 内不跑（即便 tight），满 interval 后跑。
-        let only_fail = State {
-            version: STATE_VERSION,
-            last: None,
-            caches: CacheSummary::default(),
-            filesystems: vec![],
-            failures: Default::default(),
-            round_failure: Some(RoundFailure {
+        let failure = |time| {
+            Some(RoundFailure {
                 count: 1,
                 error: "git failed".into(),
-                since: 1000,
-                time: 1000,
-            }),
+                since: time,
+                time,
+            })
         };
-        assert!(!should_trigger(&cfg, Some(&only_fail), 1599, false, false));
-        assert!(!should_trigger(&cfg, Some(&only_fail), 1599, true, false));
-        assert!(!should_trigger(&cfg, Some(&only_fail), 1599, false, true));
-        assert!(should_trigger(&cfg, Some(&only_fail), 1600, false, false));
-
-        // 2. 既有 last（清出过东西）又有更晚的失败记录：按失败时间算 interval，且紧时也不提前跑。
+        let mut only_fail = state_with(0, 0, false);
+        only_fail.last = None;
+        only_fail.round_failure = failure(1000);
+        // 同一秒内先成功后失败也按失败算。
+        let mut same_second = state_with(1000, 2, false);
+        same_second.round_failure = failure(1000);
+        for st in [&only_fail, &same_second] {
+            assert!(!should_trigger(&cfg, Some(st), 1599, true, true, true));
+            assert!(should_trigger(&cfg, Some(st), 1600, false, false, false));
+        }
         let mut after_ok = state_with(1000, 2, false);
-        after_ok.round_failure = Some(RoundFailure {
-            count: 1,
-            error: "hold failed".into(),
-            since: 1200,
-            time: 1200,
-        });
-        assert!(!should_trigger(&cfg, Some(&after_ok), 1700, false, false));
-        assert!(!should_trigger(&cfg, Some(&after_ok), 1700, true, false));
-        assert!(!should_trigger(&cfg, Some(&after_ok), 1700, false, true));
-        assert!(should_trigger(&cfg, Some(&after_ok), 1800, false, false));
-
-        // 3. 同一秒内先成功后失败（round_failure.time == last.time）：仍按失败算，紧时照常等 interval。
-        let mut same_sec = state_with(1000, 2, false);
-        same_sec.round_failure = Some(RoundFailure {
-            count: 1,
-            error: "same sec fail".into(),
-            since: 1000,
-            time: 1000,
-        });
-        assert!(!should_trigger(&cfg, Some(&same_sec), 1100, true, false));
-        assert!(!should_trigger(&cfg, Some(&same_sec), 1100, false, true));
-        assert!(should_trigger(&cfg, Some(&same_sec), 1600, false, false));
+        after_ok.round_failure = failure(1200);
+        assert!(!should_trigger(
+            &cfg,
+            Some(&after_ok),
+            1700,
+            true,
+            true,
+            true
+        ));
+        assert!(should_trigger(
+            &cfg,
+            Some(&after_ok),
+            1800,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]
-    fn completion_events_bypass_the_scan_interval() {
-        for kind in ["closed", "landed"] {
-            let input = format!("{{\"kind\":\"{kind}\"}}\n");
-            assert!(has_completion_event(input.as_bytes()), "{kind}");
-        }
-        assert!(!has_completion_event(br#"{"kind":"version"}"#));
+    fn event_kinds_are_read_from_json_lines() {
+        let done = ["closed", "landed"];
+        assert!(has_event(
+            b"{\"kind\":\"version\"}\n{\"kind\":\"landed\"}\n",
+            &done
+        ));
+        assert!(!has_event(br#"{"kind":"version"}"#, &done));
     }
 }
