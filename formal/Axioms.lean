@@ -413,3 +413,17 @@ import AigitFormal
 #print axioms Multi.resetRemote_other_owner_rollback_no_reenqueue
 #print axioms Multi.forcePushRemote_sideBranch_breaks_converge
 #print axioms Multi.resetRemote_clean_recovers
+-- Building from a copied directory (docs/plan-native/warm-copy.md)
+#print axioms WarmCopy.build_eq_clean
+#print axioms WarmCopy.same_verdict
+#print axioms WarmCopy.build_faithful
+#print axioms WarmCopy.old_path_false_pass
+#print axioms WarmCopy.unrecorded_path_false_pass
+#print axioms WarmCopy.checked_path_fails
+#print axioms WarmCopy.rebuilds_least
+#print axioms WarmCopy.copy_le_own
+#print axioms WarmCopy.copy_can_cost_more
+#print axioms WarmCopy.pick_le
+#print axioms WarmCopy.move_all_le
+#print axioms WarmCopy.per_unit_le_pick
+#print axioms WarmCopy.per_unit_can_be_less
