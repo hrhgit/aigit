@@ -9,7 +9,7 @@ use crate::common::Lab;
 use crate::common::barrier::{
     check_lock_busy, dir_lock_busy, dir_seq, finish, release, start, state, wait_at,
 };
-use aigit_plugin_kit::testing::wait_for;
+use aigit_test_kit::wait_for;
 use serde_json::json;
 use std::fs;
 use std::path::Path;

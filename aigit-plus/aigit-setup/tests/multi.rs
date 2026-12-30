@@ -4,7 +4,7 @@
 use crate::common::Env;
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::wait_locks_free;
+use aigit_test_kit::wait_locks_free;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

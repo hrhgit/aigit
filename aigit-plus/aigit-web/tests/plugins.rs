@@ -266,7 +266,7 @@ fn watch_events_kick_queue_run_uses_plugin_path() {
         .unwrap_or_else(|| panic!("缺 entry id：{}", enq.out));
 
     let ask = json!({"protocol": 2, "op": "queue", "entry": entry_id}).to_string();
-    let final_entry = aigit_plugin_kit::testing::wait_for_ok(
+    let final_entry = aigit_test_kit::wait_for_ok(
         "watch 醒来踢起的 queue run 经 aigit.pluginPath 完成落地",
         || {
             let res = lab.exec(

@@ -1,8 +1,6 @@
 //! 直接运行消息插件，核对接收、本地保存及下一次转发三处看到的数据。
-use aigit_plugin_kit::{
-    platform::git_program,
-    testing::{RunOut, TestRepo},
-};
+use aigit_plugin_kit::platform::git_program;
+use aigit_test_kit::{RunOut, TestRepo};
 use serde_json::{Value, json};
 use std::fs;
 

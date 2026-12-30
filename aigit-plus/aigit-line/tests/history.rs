@@ -1,4 +1,4 @@
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 
 #[test]
 fn a_landing_is_on_each_directory_line_and_appears_once_on_the_parent() {

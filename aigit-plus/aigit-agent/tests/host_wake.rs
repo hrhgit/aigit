@@ -284,7 +284,7 @@ fn run_claude_with_socket(scene: &Scene, hook: &str, payload: &Value, sock_path:
 #[test]
 fn claude_wake_direct_pid_lookup_and_unbounded_scan_past_128_files() {
     let scene = Scene::new("host-wake-claude-direct", &["a"]);
-    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sockets = tempfile::tempdir_in(aigit_test_kit::socket_temp_root()).unwrap();
     let sock = sockets.path().join("direct.sock");
     let sock_fallback = sockets.path().join("fallback.sock");
     let sink_direct = UnixLineSink::start(&sock);

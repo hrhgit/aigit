@@ -1,5 +1,5 @@
 use aigit_plugin_kit::now;
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -141,7 +141,7 @@ fn sync(repo: &TestRepo) {
 }
 
 fn two_machines() -> (TestRepo, TestRepo, TestRepo) {
-    use aigit_plugin_kit::testing::build_bin;
+    use aigit_test_kit::build_bin;
     let seed = repo("seed");
     let remote = seed.root.join("remote.git");
     let path = remote.to_str().unwrap();

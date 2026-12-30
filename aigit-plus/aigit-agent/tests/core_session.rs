@@ -478,7 +478,7 @@ fn session_start_delivers_explicit_session_due_next_turn_todo_once_only_to_that_
 #[cfg(unix)]
 #[test]
 fn all_machine_sessions_prefer_live_local_history_without_refreshing() {
-    use aigit_plugin_kit::testing::{TestRepo, build_bin};
+    use aigit_test_kit::{TestRepo, build_bin};
     use serde_json::json;
     use std::path::Path;
     const PROGRAM: &str = env!("CARGO_BIN_EXE_aigit-agent");

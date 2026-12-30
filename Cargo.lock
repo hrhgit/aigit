@@ -18,6 +18,7 @@ dependencies = [
  "aigit-core",
  "aigit-plugin-kit",
  "aigit-store",
+ "aigit-test-kit",
  "clap",
  "flate2",
  "proptest",
@@ -42,6 +43,7 @@ dependencies = [
  "aigit-host-dsh",
  "aigit-host-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "getrandom",
  "gix",
  "proptest",
@@ -55,6 +57,7 @@ name = "aigit-bigfile"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -76,6 +79,7 @@ name = "aigit-card"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "getrandom",
  "serde",
@@ -101,6 +105,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "proptest",
  "regex",
@@ -113,6 +118,7 @@ name = "aigit-daemon"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde_json",
 ]
@@ -122,6 +128,7 @@ name = "aigit-disk"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -132,6 +139,7 @@ name = "aigit-dispatch"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -142,6 +150,7 @@ name = "aigit-files"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -162,6 +171,7 @@ name = "aigit-graph"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -178,6 +188,7 @@ dependencies = [
  "aigit-agent",
  "aigit-host-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "rusqlite",
  "serde",
  "serde_json",
@@ -203,6 +214,7 @@ dependencies = [
  "aigit-agent",
  "aigit-host-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "rusqlite",
  "serde",
  "serde_json",
@@ -239,6 +251,7 @@ name = "aigit-issue"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -249,6 +262,7 @@ name = "aigit-line"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -260,6 +274,7 @@ name = "aigit-logs"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "getrandom",
  "serde",
@@ -279,6 +294,7 @@ name = "aigit-mergedriver"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "proptest",
  "serde_json",
@@ -290,6 +306,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-max-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -301,6 +318,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-multi-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -333,6 +351,7 @@ name = "aigit-park"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -352,6 +371,7 @@ dependencies = [
 name = "aigit-plugin-kit"
 version = "0.4.0"
 dependencies = [
+ "aigit-test-kit",
  "clap",
  "gix",
  "libc",
@@ -367,6 +387,7 @@ name = "aigit-readfs"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "fuser",
  "libc",
@@ -381,6 +402,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -404,6 +426,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-host-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "rusqlite",
  "serde",
@@ -439,10 +462,21 @@ version = "0.4.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "libc",
  "rusqlite",
  "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "aigit-test-kit"
+version = "0.4.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "libc",
  "serde_json",
  "tempfile",
 ]
@@ -453,6 +487,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-multi-kit",
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "clap",
  "serde",
  "serde_json",
@@ -463,6 +498,7 @@ name = "aigit-web"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-test-kit",
  "aigit-web-kit",
  "clap",
  "getrandom",

@@ -1,5 +1,5 @@
 use super::{AGENT, adapter, launch::initialized, recorded, script};
-use aigit_plugin_kit::testing::build_bin;
+use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 

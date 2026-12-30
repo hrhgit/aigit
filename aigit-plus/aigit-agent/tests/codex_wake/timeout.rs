@@ -5,7 +5,8 @@ use super::{
     transcript_under,
 };
 use crate::common::{base, write_exec};
-use aigit_plugin_kit::{platform, testing::wait_until};
+use aigit_plugin_kit::platform;
+use aigit_test_kit::wait_until;
 use serde_json::json;
 use std::{fs, time::Duration};
 

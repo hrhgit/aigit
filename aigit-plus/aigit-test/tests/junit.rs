@@ -19,7 +19,7 @@ fn norm_str(s: &str) -> String {
 }
 
 fn install_real_agent(lab: &Lab) {
-    aigit_plugin_kit::testing::link_bin(&lab.root.join("bin"), agent_bin(), "aigit-agent");
+    aigit_test_kit::link_bin(&lab.root.join("bin"), agent_bin(), "aigit-agent");
 }
 
 /// Shell script that copies `a/report.xml` to `reports/junit.xml` (if non-empty)

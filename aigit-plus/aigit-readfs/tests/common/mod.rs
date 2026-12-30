@@ -5,7 +5,7 @@ mod proc;
 #[cfg(target_os = "linux")]
 mod watchdog;
 
-pub use aigit_plugin_kit::testing::{
+pub use aigit_test_kit::{
     TestRepo, WAIT_LIMIT, expensive, run_output_timeout, wait_center_idle, wait_child_output,
     wait_for, wait_for_ok, wait_until,
 };
@@ -87,7 +87,7 @@ pub fn fuse_or_skip(test: &str) -> bool {
 }
 
 pub fn readfs() -> Command {
-    aigit_plugin_kit::testing::test_command(env!("CARGO_BIN_EXE_aigit-readfs"))
+    aigit_test_kit::test_command(env!("CARGO_BIN_EXE_aigit-readfs"))
 }
 
 /// `aigit-readfs run --dir <dir> --out <out> -- <args>`，返回退出码和 JSON。
@@ -164,14 +164,14 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
     let home = lab.path("home");
     let _ = std::fs::create_dir_all(&home);
     let readfs_bin = Path::new(env!("CARGO_BIN_EXE_aigit-readfs"));
-    let aigit = aigit_plugin_kit::testing::aigit_bin(readfs_bin);
+    let aigit = aigit_test_kit::aigit_bin(readfs_bin);
     let mut own_dirs = vec![readfs_bin.parent().unwrap().to_path_buf()];
     if let Some(aigit_dir) = aigit.parent()
         && !own_dirs.iter().any(|d| d == aigit_dir)
     {
         own_dirs.push(aigit_dir.to_path_buf());
     }
-    let path = aigit_plugin_kit::testing::test_path(own_dirs);
+    let path = aigit_test_kit::test_path(own_dirs);
     let has_home = cmd.get_envs().any(|(k, _)| k == "HOME");
     let has_xdg = cmd.get_envs().any(|(k, _)| k == "XDG_CONFIG_HOME");
     aigit_plugin_kit::aigit::clear_detached_env(cmd);
@@ -207,7 +207,7 @@ pub fn parse_json(out: &Output) -> Value {
 }
 
 fn aigit_with_env(lab: &Scratch, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
-    let bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let bin = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir).arg("--json").args(args);
     for (k, v) in envs {

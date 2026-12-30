@@ -330,7 +330,7 @@ fn cow_follow_refuses_offline_swap_when_unmounted() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = env(&lab, &mut follow_cmd).spawn().unwrap();
-    aigit_plugin_kit::testing::write_stdin(
+    aigit_test_kit::write_stdin(
         child.stdin.take().unwrap(),
         format!("{payload}\n").as_bytes(),
     );

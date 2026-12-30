@@ -432,7 +432,7 @@ fn finish_execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aigit_plugin_kit::testing::TestRepo;
+    use aigit_test_kit::TestRepo;
     use std::fs;
     use std::time::{Duration, SystemTime};
 

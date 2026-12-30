@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn repeated_small_subscription_packs_stay_loose_and_are_verified() {
-        let lab = aigit_plugin_kit::testing::TestRepo::scratch("multi", "packed-batch");
+        let lab = aigit_test_kit::TestRepo::scratch("multi", "packed-batch");
         let sender = lab.root.join("sender");
         let receiver = lab.root.join("receiver");
         for path in [&sender, &receiver] {

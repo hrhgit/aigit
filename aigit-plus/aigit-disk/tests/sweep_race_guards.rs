@@ -8,8 +8,9 @@
 #[cfg(unix)]
 use crate::common::set_worktree_age;
 use crate::common::{DISK, Lab, Out, make_tagged_cache};
+use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform::{self};
-use aigit_plugin_kit::{fsutil, testing::wait_for_ok};
+use aigit_test_kit::wait_for_ok;
 use std::fs::{self};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

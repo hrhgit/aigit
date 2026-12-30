@@ -1,7 +1,7 @@
 //! 用真的 `aigit` 和 `aigit-crosscheck` 在临时仓库里跑场景。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, TestRepo};
+pub use aigit_test_kit::{MAIN_REF as MAIN, TestRepo};
 use serde_json::Value;
 use std::fs;
 use std::ops::Deref;
@@ -12,7 +12,7 @@ pub const CROSSCHECK: &str = env!("CARGO_BIN_EXE_aigit-crosscheck");
 
 /// 和 `aigit-crosscheck` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(CROSSCHECK)
+    aigit_test_kit::aigit_bin(CROSSCHECK)
 }
 
 pub struct Lab {
@@ -144,17 +144,13 @@ impl Lab {
                         state == "landed"
                     })
         });
-        aigit_plugin_kit::testing::wait_center_idle(
-            &self.data_dir(),
-            &[],
-            aigit_plugin_kit::testing::WAIT_LIMIT,
-        );
+        aigit_test_kit::wait_center_idle(&self.data_dir(), &[], aigit_test_kit::WAIT_LIMIT);
         fs::remove_file(&wip).unwrap();
         self.main_commit()
     }
 
     pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
-        aigit_plugin_kit::testing::wait_for(what, done);
+        aigit_test_kit::wait_for(what, done);
     }
 
     pub fn wait_until_ok<T, E: std::fmt::Display>(
@@ -162,7 +158,7 @@ impl Lab {
         what: &str,
         check: impl FnMut() -> Result<T, E>,
     ) -> T {
-        aigit_plugin_kit::testing::wait_for_ok(what, check)
+        aigit_test_kit::wait_for_ok(what, check)
     }
 
     /// 假的 `aigit-agent`：把每次的工作目录、参数和标准输入记一行到 `<root>/agent.log`。
@@ -250,7 +246,7 @@ pub mod barrier {
     use super::{CROSSCHECK, Lab};
     use aigit_crosscheck::locks::dir_lock_key;
     use aigit_plugin_kit::fsutil::probe_lock_busy;
-    use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
+    use aigit_test_kit::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
     use serde_json::Value;
     use std::fs;
     use std::path::Path;

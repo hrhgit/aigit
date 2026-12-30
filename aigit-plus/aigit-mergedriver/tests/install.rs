@@ -360,13 +360,13 @@ fn status_without_data_dir_is_readonly() {
 #[test]
 fn help_matches_install_config() {
     let lab = Lab::new("help-reg", "f.txt", "one\n");
-    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
+    let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
         common::DRIVER,
         Some(aigit_mergedriver::PLUGIN_NAME),
         &["merge.", "aigit."],
     );
-    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+    aigit_test_kit::assert_doc_matches_install_config(
         "docs/plus/mergedriver.md",
         &["aigit mergedriver install"],
         &added,

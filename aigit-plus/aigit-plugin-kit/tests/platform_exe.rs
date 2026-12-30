@@ -109,7 +109,7 @@ fn invoked_exe_preserves_symlink_path_and_sibling_aigit_lookup() {
     let v1_bin = root.join("0.1.0").join("bin");
     fs::create_dir_all(&v1_bin).unwrap();
     let self_copy = v1_bin.join("test-plugin");
-    aigit_plugin_kit::testing::copy_bin(std::env::current_exe().unwrap(), &self_copy);
+    aigit_test_kit::copy_bin(std::env::current_exe().unwrap(), &self_copy);
     set_executable(&self_copy).unwrap();
 
     let fake_aigit = v1_bin.join("aigit");

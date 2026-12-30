@@ -10,3 +10,6 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tree-sitter = "0.25"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }

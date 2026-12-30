@@ -95,7 +95,7 @@ fn snapshot_poll_refreshes_only_the_changed_plugin_before_the_full_refresh() {
     assert_eq!(count(&crosscheck_calls), 0);
     assert_eq!(count(&legacy_calls), 1);
 
-    aigit_plugin_kit::testing::wait_until(
+    aigit_test_kit::wait_until(
         "无快照插件仍按配置刷新",
         Duration::from_secs(7),
         || count(&legacy_calls) == 2,

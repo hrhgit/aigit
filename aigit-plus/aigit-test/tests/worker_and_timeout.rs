@@ -53,7 +53,7 @@ fn on_event_returns_immediately_and_runs_worker_in_background() {
 #[test]
 fn paused_worker_probe_does_not_consume_the_last_wakeup() {
     use aigit_plugin_kit::fsutil::lock_exclusive;
-    use aigit_plugin_kit::testing::{wait_child_output, write_stdin};
+    use aigit_test_kit::{wait_child_output, write_stdin};
     use std::process::Stdio;
 
     for cmd in ["on-event", "_worker", "status"] {

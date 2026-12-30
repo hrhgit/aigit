@@ -14,3 +14,6 @@ tempfile = "3"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }

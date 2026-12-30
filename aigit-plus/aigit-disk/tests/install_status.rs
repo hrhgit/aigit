@@ -140,13 +140,9 @@ fn help_hides_sweep_and_matches_install_config() {
         help.out
     );
 
-    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
-        &repo,
-        DISK,
-        Some("disk"),
-        &["aigit."],
-    );
-    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+    let added =
+        aigit_test_kit::assert_help_matches_install_config(&repo, DISK, Some("disk"), &["aigit."]);
+    aigit_test_kit::assert_doc_matches_install_config(
         "docs/plus/disk/README.md",
         &["aigit disk install"],
         &added,

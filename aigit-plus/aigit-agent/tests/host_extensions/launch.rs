@@ -1,5 +1,5 @@
 use super::{AGENT, adapter, recorded, repository, script};
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::json;
 use std::fs;
 

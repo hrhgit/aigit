@@ -21,7 +21,7 @@ struct ReviewScene {
 impl ReviewScene {
     fn new(label: &str) -> Self {
         let scene = Scene::new(label, &["a", "b", "c"]);
-        aigit_plugin_kit::testing::build_bin(
+        aigit_test_kit::build_bin(
             Path::new(env!("CARGO_BIN_EXE_aigit-agent")),
             "aigit-test",
             "aigit-test",
@@ -70,7 +70,7 @@ impl ReviewScene {
 
     fn env(&self, cmd: &mut Command) {
         self.scene.env(cmd);
-        let path = aigit_plugin_kit::testing::test_path([self.scene.home.clone(), bin_dir()]);
+        let path = aigit_test_kit::test_path([self.scene.home.clone(), bin_dir()]);
         cmd.env("PATH", path);
     }
 

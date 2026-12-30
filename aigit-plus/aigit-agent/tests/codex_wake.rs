@@ -427,7 +427,7 @@ fn nonzero_codex_exit_records_stderr_reason_and_keeps_word() {
 fn app_server_socket_adds_remote_unix_flag() {
     let scene = Scene::new("codex-wake-remote", &["a"]);
     let fake = FakeCodex::in_scene(&scene);
-    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sockets = tempfile::tempdir_in(aigit_test_kit::socket_temp_root()).unwrap();
     let codex_home = sockets.path();
     let session = "thr-daemon-1";
     let _lock = hold_writer_lock(codex_home, session);

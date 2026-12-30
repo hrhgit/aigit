@@ -3,7 +3,7 @@
 
 use crate::common::step;
 use crate::common::upgrade::{UpgradeEnv, bin_name};
-use aigit_plugin_kit::testing::write_exec;
+use aigit_test_kit::write_exec;
 use std::fs;
 use std::path::Path;
 

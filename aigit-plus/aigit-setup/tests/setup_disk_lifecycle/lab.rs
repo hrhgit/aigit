@@ -3,7 +3,7 @@
 //! `aigit-agent`、`aigit-disk` 与 `examples/demo-host/aigit-agent-demo`，并预置隔离家目录设置以核对零丢失。
 
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{
+use aigit_test_kit::{
     RunOut, TestRepo, build_bin, link_bin, link_python3, wait_for_ok, write_exec,
 };
 use serde_json::Value;
@@ -59,7 +59,7 @@ pub fn require_demo_tools(test_name: &str) -> bool {
     };
     if let Some(reason) = missing {
         assert!(
-            !aigit_plugin_kit::testing::expensive(),
+            !aigit_test_kit::expensive(),
             "{test_name}: 全量级测试不允许缺工具跳过：{reason}"
         );
         eprintln!("SKIPPED {test_name}: {reason}");

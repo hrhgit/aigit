@@ -5,7 +5,7 @@ use crate::common::set_worktree_age;
 use crate::common::setup_lab::{find_dir, run_setup, setup_lab};
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{RunOut, TestRepo, wait_for_ok};
+use aigit_test_kit::{RunOut, TestRepo, wait_for_ok};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

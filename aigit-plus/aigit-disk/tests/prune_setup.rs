@@ -8,14 +8,14 @@
 #[cfg(unix)]
 use crate::common;
 use crate::common::setup_lab::{find_dir, prune, run_setup, setup_lab, setup_project};
-use aigit_plugin_kit::testing::wait_for_ok;
+use aigit_test_kit::wait_for_ok;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
 const PLUGIN_ONLY: &str = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true}}\n";
 
-fn manifest_of(repo: &aigit_plugin_kit::testing::TestRepo, wt: &Path) -> std::path::PathBuf {
+fn manifest_of(repo: &aigit_test_kit::TestRepo, wt: &Path) -> std::path::PathBuf {
     let git_dir = repo.git(wt, &["rev-parse", "--absolute-git-dir"]);
     Path::new(&git_dir).join("aigit-generated.json")
 }

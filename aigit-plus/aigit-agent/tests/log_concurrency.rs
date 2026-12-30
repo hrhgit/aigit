@@ -42,7 +42,7 @@ fn concurrent_hook_processes_append_complete_json_lines_to_log() {
                     "tool_input": {"file_path": cwd.join("f.txt"), "pad": "y".repeat(2048)},
                     "tool_response": {"success": true},
                 });
-                let mut child = aigit_plugin_kit::testing::test_command(bin)
+                let mut child = aigit_test_kit::test_command(bin)
                     .args(["hook", "PostToolUse"])
                     .env("AIGIT_AGENT_LOG", &*log_path)
                     .env("AIGIT_AGENT_REPLY", r#"{"kind":"nothing"}"#)

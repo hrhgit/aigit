@@ -31,7 +31,7 @@ pub mod run_lock;
 pub mod settings;
 pub mod snapshot;
 pub mod tell;
-pub mod testing;
+pub mod test_env;
 pub mod util;
 pub mod version;
 pub mod versioned_json;

@@ -157,7 +157,7 @@ cat '{}'
     let mut sse = Sse::open(addr, None);
     let goal = |v: &Value| v["sessions"][0]["cards"][0]["goal"].clone();
     let within = Duration::from_secs(10);
-    aigit_plugin_kit::testing::wait_until("网页用上一次的 revision 查询", within, || {
+    aigit_test_kit::wait_until("网页用上一次的 revision 查询", within, || {
         called.exists()
     });
     assert_eq!(goal(&get_json(addr, "/api/work")), "原任务");
@@ -218,10 +218,10 @@ esac
     let _stream = Sse::open(addr, None);
     let path = format!("/api/turn?agent=codex&session=s1&start={now}");
     let text = || get_json(addr, &path)["turn"]["text"].clone();
-    aigit_plugin_kit::testing::wait_for("网页按请求记录的版本查询", || called.exists());
+    aigit_test_kit::wait_for("网页按请求记录的版本查询", || called.exists());
     assert_eq!(text(), response("first")["turns"][0]["text"]);
     fs::write(&file, response("second").to_string()).unwrap();
-    aigit_plugin_kit::testing::wait_for("重新读到新全文", || {
+    aigit_test_kit::wait_for("重新读到新全文", || {
         text() == response("second")["turns"][0]["text"]
     });
 }
@@ -251,7 +251,7 @@ fn the_front_page_is_the_work_record_and_the_old_one_moves() {
 
 #[test]
 fn same_cards_on_web_and_bare_site() {
-    use aigit_plugin_kit::testing::{build_bin, copy_bin};
+    use aigit_test_kit::{build_bin, copy_bin};
     let lab = Lab::new("work-cards");
     let remote = lab.root.join("remote.git");
     let path = remote.to_str().unwrap();

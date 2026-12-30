@@ -20,7 +20,7 @@ fn run_multi_on(r: &TestRepo, args: &[&str], no_runner: bool) -> Out {
 
 fn init_machine_on_branch(tag: &str, branch: &str, remote: &std::path::Path) -> TestRepo {
     let r = TestRepo::new(tag, branch, MULTI);
-    let versions = aigit_plugin_kit::testing::build_bin(
+    let versions = aigit_test_kit::build_bin(
         std::path::Path::new(MULTI),
         "aigit-versions",
         "aigit-versions",
@@ -75,7 +75,7 @@ fn install_blocks_on_peer_branch_mismatch_even_when_both_branches_exist_and_leav
 
     // 机器 2 在 main 上建仓并已初始化中心，尝试 --dry-run 和正式 install：均须在步骤 3 停下报 branch_mismatch。
     let m2 = init_machine_on_branch("b31-m2", "main", &remote);
-    let cfg_before = aigit_plugin_kit::testing::local_config_keys(&m2);
+    let cfg_before = aigit_test_kit::local_config_keys(&m2);
     let refs_before = m2.git(&m2.repo, &["for-each-ref"]);
 
     let dry = run_multi_on(&m2, &["install", "origin", "--dry-run", "--json"], true);
@@ -86,10 +86,7 @@ fn install_blocks_on_peer_branch_mismatch_even_when_both_branches_exist_and_leav
     assert_peer_branch_mismatch_blocked(&fail, true);
 
     // 核对：机器 2 未写任何配置、未留本地多机引用、未建 multi/ 目录；远端未被改动。
-    assert_eq!(
-        aigit_plugin_kit::testing::local_config_keys(&m2),
-        cfg_before
-    );
+    assert_eq!(aigit_test_kit::local_config_keys(&m2), cfg_before);
     assert_eq!(m2.git(&m2.repo, &["for-each-ref"]), refs_before);
     assert!(!m2.data_dir().join("multi").exists());
     assert_eq!(base.remote_refs(), remote_before);

@@ -7,7 +7,7 @@
 
 mod common;
 
-use aigit_plugin_kit::testing::{expensive, wait_for_ok};
+use aigit_test_kit::{expensive, wait_for_ok};
 use common::{Env, copy_tree};
 use serde_json::Value;
 use std::fs;

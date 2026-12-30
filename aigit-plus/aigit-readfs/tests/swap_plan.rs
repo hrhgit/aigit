@@ -505,7 +505,7 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
     // 2. S20 + M11：`cow connect` 直接经 `aigit connect <目录>` 登记、不快进也不开改动；
     // 关闭自动跟主干后即使登记前主干前进，仍干净建好并保持选定基线，随后 `aigit sync` 照常追平。
     git(&lab, &repo, &["config", "aigit.follow", "false"]);
-    let real_aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let real_aigit = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let wrapper = lab.path("s20-wrap.sh");
     std::fs::write(
         &wrapper,

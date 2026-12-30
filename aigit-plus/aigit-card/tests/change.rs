@@ -1,6 +1,6 @@
 mod common;
 
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use common::{machines, sync};
 use serde_json::{Value, json};
 use std::{fs, time::Instant};

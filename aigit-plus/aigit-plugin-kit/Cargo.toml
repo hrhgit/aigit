@@ -30,3 +30,6 @@ path = "tests/all.rs"
 [[test]]
 name = "platform"
 path = "tests/platform.rs"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }

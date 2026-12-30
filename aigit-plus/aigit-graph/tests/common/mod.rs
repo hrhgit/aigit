@@ -2,7 +2,7 @@
 #![allow(dead_code, unused_imports)]
 
 use aigit_graph::Repo;
-pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, TestRepo, expensive};
+pub use aigit_test_kit::{MAIN_REF as MAIN, TestRepo, expensive};
 use serde_json::Value;
 use std::fs;
 use std::ops::Deref;
@@ -13,7 +13,7 @@ pub const GRAPH_BIN: &str = env!("CARGO_BIN_EXE_aigit-graph");
 
 /// 和 `aigit-graph` 在同一输出目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(GRAPH_BIN)
+    aigit_test_kit::aigit_bin(GRAPH_BIN)
 }
 
 pub struct Lab {

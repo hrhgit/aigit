@@ -2,7 +2,7 @@
 //! 启动带 stdin 与屏障环境变量的子进程，以及读取公共 `info/exclude` 与锁路径。
 
 use crate::common::{Env, MERGING_CLAUDE};
-use aigit_plugin_kit::testing::link_python3;
+use aigit_test_kit::link_python3;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;

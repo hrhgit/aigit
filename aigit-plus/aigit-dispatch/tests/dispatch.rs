@@ -8,7 +8,7 @@ mod quota;
 #[path = "dispatch/switch.rs"]
 mod switch;
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, wait_for, wait_for_ok};
+use aigit_test_kit::{RunOut, TestRepo, build_bin, wait_for, wait_for_ok};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 

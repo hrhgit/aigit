@@ -111,7 +111,7 @@ fn local_socket_sends_and_times_out_without_detached_thread() {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
-    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sockets = tempfile::tempdir_in(aigit_test_kit::socket_temp_root()).unwrap();
     let root = sockets.path();
     let sock_path = root.join("wake.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();

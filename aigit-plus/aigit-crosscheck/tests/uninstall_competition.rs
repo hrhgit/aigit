@@ -11,7 +11,7 @@ use crate::common::barrier::{
 };
 use aigit_crosscheck::locks::dir_lock_key;
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::testing::wait_for;
+use aigit_test_kit::wait_for;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

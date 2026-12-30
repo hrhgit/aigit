@@ -5,7 +5,7 @@ use crate::common;
 use crate::common::{Lab, collect_git_trace, make_tagged_cache};
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::wait_for_ok;
+use aigit_test_kit::wait_for_ok;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};

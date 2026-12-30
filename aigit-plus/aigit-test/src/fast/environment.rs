@@ -164,7 +164,7 @@ fn effective(config: &Config, cargo: bool) -> BuildEnv {
     for (name, value) in &config.env {
         child.env(name, value);
     }
-    aigit_plugin_kit::testing::isolate_test_env(&mut child);
+    aigit_plugin_kit::test_env::isolate_test_env(&mut child);
     // runner, owned and schedule replace or clear these for every fast command.
     for name in [
         "TMPDIR",

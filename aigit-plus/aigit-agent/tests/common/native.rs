@@ -27,36 +27,28 @@ pub fn native_hosts() -> impl Iterator<Item = Box<dyn Host>> {
 pub fn agy_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(Path::new(AGENT), "aigit-host-agy", "aigit-agent-agy")
+        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-agy", "aigit-agent-agy")
     })
 }
 
 pub fn claude_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(
-            Path::new(AGENT),
-            "aigit-host-claude",
-            "aigit-agent-claude",
-        )
+        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-claude", "aigit-agent-claude")
     })
 }
 
 pub fn dsh_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(Path::new(AGENT), "aigit-host-dsh", "aigit-agent-dsh")
+        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-dsh", "aigit-agent-dsh")
     })
 }
 
 pub fn codex_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(
-            Path::new(AGENT),
-            "aigit-host-codex",
-            "aigit-agent-codex",
-        )
+        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-codex", "aigit-agent-codex")
     })
 }
 
@@ -154,7 +146,7 @@ pub fn replay_hook(
     payload: &Value,
     reply: &Reply,
 ) -> Output {
-    let mut child = aigit_plugin_kit::testing::test_command(program)
+    let mut child = aigit_test_kit::test_command(program)
         .arg("hook")
         .args(event)
         .env("AIGIT_AGENT_LOG", log_path)

@@ -4,7 +4,7 @@ use crate::common;
 use crate::wire;
 
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{isolate_test_env, wait_until};
+use aigit_test_kit::{isolate_test_env, wait_until};
 use common::{Scene, wait_for};
 use serde_json::{Value, json};
 use std::env::consts::EXE_SUFFIX;
@@ -416,7 +416,7 @@ fn main() {
         .join("host bin")
         .join(format!("aigit-agent-{id}{EXE_SUFFIX}"));
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    aigit_plugin_kit::testing::copy_bin(&base, &bin);
+    aigit_test_kit::copy_bin(&base, &bin);
     bin
 }
 

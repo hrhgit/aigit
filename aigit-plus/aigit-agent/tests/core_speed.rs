@@ -182,7 +182,7 @@ fn bundled_hook_runs_in_process_and_honors_explicit_base_override() {
     let isolated = scene.root.join("solo-bin");
     fs::create_dir_all(&isolated).unwrap();
     let solo_claude = isolated.join("aigit-agent-claude");
-    aigit_plugin_kit::testing::copy_bin(crate::common::claude_bin(), &solo_claude);
+    aigit_test_kit::copy_bin(crate::common::claude_bin(), &solo_claude);
     // Register the standalone copy in a directory containing NO `aigit-agent`
     // sibling binary: hooks still succeed completely in-process (0 child base).
     scene.config(

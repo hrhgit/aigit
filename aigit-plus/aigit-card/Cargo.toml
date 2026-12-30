@@ -9,3 +9,6 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom = "0.4"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }

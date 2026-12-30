@@ -61,7 +61,7 @@ fn link_plugins(machine: &Machine) {
         ("aigit-board", "aigit-board"),
         ("aigit-message", "aigit-message"),
     ] {
-        let binary = aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
+        let binary = aigit_test_kit::build_bin(Path::new(MULTI), package, bin);
         machine.inner.link_bin(binary, bin);
     }
 }
@@ -426,7 +426,7 @@ fn saved_thread(machine: &mut Machine, id: &str) {
         ("aigit-agent", "aigit-agent"),
         ("aigit-host-codex", "aigit-agent-codex"),
     ] {
-        let binary = aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
+        let binary = aigit_test_kit::build_bin(Path::new(MULTI), package, bin);
         machine.inner.link_bin(binary, bin);
     }
     let home = machine.inner.root.join("saved-threads");
@@ -448,7 +448,7 @@ fn install_queue_recorder(receiver: &Machine) {
         .bin_dir
         .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     let mut compiler = std::process::Command::new("rustc");
-    aigit_plugin_kit::testing::isolate_test_env(&mut compiler);
+    aigit_test_kit::isolate_test_env(&mut compiler);
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/max/queue.rs");
     assert!(
         compiler

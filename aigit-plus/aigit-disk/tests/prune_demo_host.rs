@@ -12,7 +12,7 @@
 mod lab;
 
 use crate::common::setup_lab::{copy_tree, find_dir, prune, run_setup};
-use aigit_plugin_kit::testing::wait_for_ok;
+use aigit_test_kit::wait_for_ok;
 use lab::{AGY_DIR, AGY_HOOKS, DEMO_CFG, DemoLab, assert_kept, host_asset, unproven_entries};
 use serde_json::json;
 use std::fs;

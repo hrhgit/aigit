@@ -284,7 +284,7 @@ fn f05_remote_rejects_version_refs_does_not_push_manifest_or_clear_alarm() {
     let a_id = a.machine_id();
 
     let hook = cluster.remote.join("hooks").join("update");
-    aigit_plugin_kit::testing::write_exec(
+    aigit_test_kit::write_exec(
         &hook,
         "#!/bin/sh\ncase \"$1\" in\n  refs/aigit/v/*) echo \"no version refs\" >&2; exit 1 ;;\nesac\nexit 0\n",
     );

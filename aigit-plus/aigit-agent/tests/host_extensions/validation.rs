@@ -268,7 +268,7 @@ fn setup_and_connect_serialize_the_same_hosts_writes() {
     script(&demo, 2, "", &reply(&req, "demo", true, false));
     std::thread::scope(|s| {
         let first = s.spawn(|| setup(&repo, req.clone()));
-        aigit_plugin_kit::testing::wait_until("first install", Duration::from_secs(4), || {
+        aigit_test_kit::wait_until("first install", Duration::from_secs(4), || {
             demo.with_extension("1.ready").exists()
         });
         let busy = aigit_plugin_kit::fsutil::probe_lock_busy(&lock).unwrap();
@@ -346,7 +346,7 @@ fn timeout_covers_a_blocked_writer_and_kills_the_process_tree() {
             .unwrap()
             .parse()
             .unwrap();
-        aigit_plugin_kit::testing::wait_until("host exits", Duration::from_secs(2), || {
+        aigit_test_kit::wait_until("host exits", Duration::from_secs(2), || {
             !platform::is_process_alive(pid)
         });
     }

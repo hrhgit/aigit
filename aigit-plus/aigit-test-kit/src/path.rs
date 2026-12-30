@@ -1,6 +1,6 @@
 //! 每次继承当前 PATH。每个测试线程只对发生变化的目录重新枚举程序名。
 
-use crate::platform::{FileStamp, file_stamp};
+use aigit_plugin_kit::platform::{FileStamp, file_stamp};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};

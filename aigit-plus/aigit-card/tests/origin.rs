@@ -1,5 +1,5 @@
 //! 按落地提交说明它在做哪张卡。
-use aigit_plugin_kit::testing::{TestRepo, copy_bin};
+use aigit_test_kit::{TestRepo, copy_bin};
 use serde_json::{Value, json};
 use std::path::Path;
 

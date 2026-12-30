@@ -191,7 +191,7 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
 
     // 在乙给 c2 排一个 pending 落地条目。
     let hook = b.data_dir().join("hooks").join("pre-land");
-    aigit_plugin_kit::testing::write_exec(
+    aigit_test_kit::write_exec(
         &hook,
         "#!/bin/sh\nprintf '{\"decision\":\"pending\",\"message\":\"hold for test\"}\\n'\nexit 0\n",
     );

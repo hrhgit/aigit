@@ -1,7 +1,7 @@
 //! 在临时仓库里用真的 `aigit` 和 `aigit-mergedriver` 跑场景。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{RunOut as Out, TestRepo, expensive};
+pub use aigit_test_kit::{RunOut as Out, TestRepo, expensive};
 use serde_json::Value;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ pub const DRIVER: &str = env!("CARGO_BIN_EXE_aigit-mergedriver");
 
 /// 和 `aigit-mergedriver` 同一个构建目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(DRIVER)
+    aigit_test_kit::aigit_bin(DRIVER)
 }
 
 pub struct Lab {

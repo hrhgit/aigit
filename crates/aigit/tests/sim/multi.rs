@@ -1,7 +1,7 @@
 //! 在两个独立中心上重放多机模型的整段让路轨迹，直接复用内核模拟的六条检查。
 use crate::common::Lab;
 use crate::invariants::*;
-use aigit_plugin_kit::testing::build_bin;
+use aigit_test_kit::build_bin;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

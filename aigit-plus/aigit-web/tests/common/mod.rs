@@ -1,7 +1,7 @@
 //! 用真的 `aigit` 和 `aigit-web` 在临时仓库里跑场景，用一个小的 SSE 客户端看推送。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{TestRepo, wait_center_idle};
+pub use aigit_test_kit::{TestRepo, wait_center_idle};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +14,7 @@ pub const WEB: &str = env!("CARGO_BIN_EXE_aigit-web");
 
 /// 和 `aigit-web` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(WEB)
+    aigit_test_kit::aigit_bin(WEB)
 }
 
 pub struct Lab {
@@ -91,7 +91,7 @@ impl Lab {
     /// 起服务并等初始数据，供检查具体内容的用例使用。
     pub fn start(&self) -> SocketAddr {
         let addr = self.start_http();
-        aigit_plugin_kit::testing::wait_for("初始网页数据", || {
+        aigit_test_kit::wait_for("初始网页数据", || {
             get_json(addr, "/api/work")["loading"] != true
         });
         addr
@@ -119,7 +119,7 @@ impl Lab {
 
     /// 装一个真的工作区插件（按源码变化编译一次后放进本测试的 bin）。
     pub fn real_plugin(&self, package: &str, bin: &str) {
-        let built = aigit_plugin_kit::testing::build_bin(Path::new(WEB), package, bin);
+        let built = aigit_test_kit::build_bin(Path::new(WEB), package, bin);
         self.link_bin(&built, bin);
     }
 

@@ -7,7 +7,7 @@ mod workspace;
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, short_id};
 use crate::{Result, owned, platform};
-use aigit_plugin_kit::{fsutil, testing};
+use aigit_plugin_kit::{fsutil, test_env};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -157,7 +157,7 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
             .envs(config.env.iter().map(|(k, v)| (k, v)))
             .env("AIGIT_TEST_JOBS", config.jobs.to_string())
             .env("AIGIT_TEST_BLOCK", &unit.block);
-        testing::isolate_test_env(&mut cmd);
+        test_env::isolate_test_env(&mut cmd);
         if json {
             cmd.stdout(std::io::stderr());
         }

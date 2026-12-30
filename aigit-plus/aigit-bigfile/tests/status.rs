@@ -76,7 +76,7 @@ fn batched_settings_keep_last_value_and_list_resets() {
 #[test]
 fn next_main_only_recounts_changes_and_matches_a_fresh_scan() {
     use crate::common::{BIGFILE, aigit_bin};
-    use aigit_plugin_kit::testing::test_path;
+    use aigit_test_kit::test_path;
     let lab = Lab::new("incremental-main");
     lab.config("aigit-bigfile.warnLines", "2");
     lab.config("aigit-bigfile.docWarnLines", "10");

@@ -5,7 +5,7 @@ use super::harness::{
     setup_dual_host_env, spawn_with_stdin,
 };
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output};
+use aigit_test_kit::{WAIT_LIMIT, wait_child_output};
 use std::fs;
 
 #[test]

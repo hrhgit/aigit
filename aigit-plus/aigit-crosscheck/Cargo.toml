@@ -20,6 +20,7 @@ aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 aigit-graph = { path = "../aigit-graph" }
 
 [dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }
 proptest = "1"
 
 [[test]]

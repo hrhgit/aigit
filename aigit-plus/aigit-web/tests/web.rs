@@ -419,7 +419,7 @@ fn zero_clients_skips_polling_and_refreshes_on_demand() {
     passing["last_passed"] = json!("m1");
     passing["failures"] = json!([]);
     std::fs::write(&status_file, passing.to_string()).unwrap();
-    aigit_plugin_kit::testing::wait_until("查总览后后台更新测试状态", SOON, || {
+    aigit_test_kit::wait_until("查总览后后台更新测试状态", SOON, || {
         get_json(addr, "/api/state")["main"]["tests"]["state"] == "pass"
     });
     let after_demand = calls();
@@ -428,16 +428,14 @@ fn zero_clients_skips_polling_and_refreshes_on_demand() {
     // 打开 SSE 客户端：恢复周期轮询；断开后立刻 clients==0 并停止轮询。
     let sse = Sse::open(addr, None);
     let before_sse = calls();
-    aigit_plugin_kit::testing::wait_until("有 SSE 客户端时恢复周期轮询", SOON, || {
+    aigit_test_kit::wait_until("有 SSE 客户端时恢复周期轮询", SOON, || {
         calls() > before_sse
     });
     drop(sse);
     // 等服务器检测到连接断开并清理客户端。
-    aigit_plugin_kit::testing::wait_until(
-        "服务器清理已断开的 SSE 客户端",
-        SOON,
-        || get_json(addr, "/api/health")["clients"] == 0,
-    );
+    aigit_test_kit::wait_until("服务器清理已断开的 SSE 客户端", SOON, || {
+        get_json(addr, "/api/health")["clients"] == 0
+    });
     let after_close = calls();
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(calls(), after_close, "所有客户端断开后应再次暂停周期轮询");
@@ -458,7 +456,7 @@ fn slow_plugin_leaves_http_and_live_stream_readable_from_start_and_during_refres
         ),
     );
     let addr = lab.start_http();
-    aigit_plugin_kit::testing::wait_until("等慢插件收到请求", SOON, || entered.exists());
+    aigit_test_kit::wait_until("等慢插件收到请求", SOON, || entered.exists());
     assert_eq!(get(addr, "/").0, 200);
     assert_eq!(get_json(addr, "/api/work")["loading"], true);
     let mut stream = Sse::open(addr, None);
@@ -484,7 +482,7 @@ fn slow_plugin_leaves_http_and_live_stream_readable_from_start_and_during_refres
 
     std::fs::remove_file(&entered).unwrap();
     std::fs::remove_file(&release).unwrap();
-    aigit_plugin_kit::testing::wait_until("等慢插件下一次刷新", SOON, || entered.exists());
+    aigit_test_kit::wait_until("等慢插件下一次刷新", SOON, || entered.exists());
     assert_eq!(get_json(addr, "/api/state"), state.data);
     assert_ne!(get_json(addr, "/api/work")["loading"], true);
     let mut another = Sse::open(addr, None);
@@ -521,7 +519,7 @@ fn started_from_removable_worktree_survives_worktree_removal() {
     lab.write(&b, "f.txt", "alive\n");
     lab.publish(&b);
     let mut state = Value::Null;
-    aigit_plugin_kit::testing::wait_until("启动目录移除后仍能刷新", SOON, || {
+    aigit_test_kit::wait_until("启动目录移除后仍能刷新", SOON, || {
         state = get_json(addr, "/api/state");
         dir_of(&dirs(&state), &b)["files"] == json!(["f.txt"])
     });

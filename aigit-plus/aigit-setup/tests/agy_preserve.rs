@@ -2,7 +2,7 @@
 //! 手改和包内同名符号链接，不误删、不改变文件归属链。
 
 use crate::common::{self, Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path};
-use aigit_plugin_kit::testing::{build_bin, link_bin};
+use aigit_test_kit::{build_bin, link_bin};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

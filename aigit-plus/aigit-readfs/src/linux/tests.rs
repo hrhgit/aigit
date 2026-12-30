@@ -130,7 +130,7 @@ fn unified_security_rejects_0500_and_world_writable_parent() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sockets = tempfile::tempdir_in(aigit_test_kit::socket_temp_root()).unwrap();
     let root = sockets.path();
 
     // 1. 0500 目录：create_private_dir 与 verify_socket_safe 均拒绝。

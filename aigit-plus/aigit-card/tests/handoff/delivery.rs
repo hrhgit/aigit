@@ -1,8 +1,6 @@
 use super::{REF, Trio, claim, show, sync};
-use aigit_plugin_kit::{
-    now,
-    testing::{TestRepo, wait_for},
-};
+use aigit_plugin_kit::now;
+use aigit_test_kit::{TestRepo, wait_for};
 use serde_json::{Value, json};
 
 fn machine(repo: &TestRepo) -> String {

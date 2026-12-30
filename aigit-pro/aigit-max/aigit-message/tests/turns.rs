@@ -1,5 +1,5 @@
 //! 网页取各机请求时可以省掉本机原文，仍需本机上报的会话信息。
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::json;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_aigit-message");

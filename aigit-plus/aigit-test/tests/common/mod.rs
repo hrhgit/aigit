@@ -2,7 +2,7 @@
 //! in isolated temporary git repositories.
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{
+pub use aigit_test_kit::{
     MAIN_REF as MAIN, RunOut, TestRepo, WAIT_LIMIT, expensive, test_path, wait_center_idle,
 };
 use serde_json::Value;
@@ -18,14 +18,14 @@ pub const AIGIT_TEST: &str = env!("CARGO_BIN_EXE_aigit-test");
 /// Locate the real `aigit` binary in the same target directory as `aigit-test`,
 /// rebuilding it once per test process when sources change.
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(AIGIT_TEST)
+    aigit_test_kit::aigit_bin(AIGIT_TEST)
 }
 
 /// The `aigit-readfs` binary next to `aigit-test`, rebuilt once per test process.
 pub fn readfs_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(Path::new(AIGIT_TEST), "aigit-readfs", "aigit-readfs")
+        aigit_test_kit::build_bin(Path::new(AIGIT_TEST), "aigit-readfs", "aigit-readfs")
     })
 }
 
@@ -33,7 +33,7 @@ pub fn readfs_bin() -> &'static Path {
 pub fn agent_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_plugin_kit::testing::build_bin(Path::new(AIGIT_TEST), "aigit-agent", "aigit-agent")
+        aigit_test_kit::build_bin(Path::new(AIGIT_TEST), "aigit-agent", "aigit-agent")
     })
 }
 
@@ -105,11 +105,8 @@ impl Lab {
 
     pub fn register_host(&self, host: &str) -> PathBuf {
         let bin = format!("aigit-agent-{host}");
-        let program = aigit_plugin_kit::testing::build_bin(
-            Path::new(AIGIT_TEST),
-            &format!("aigit-host-{host}"),
-            &bin,
-        );
+        let program =
+            aigit_test_kit::build_bin(Path::new(AIGIT_TEST), &format!("aigit-host-{host}"), &bin);
         self.link_bin(aigit_bin(), "aigit");
         let adapter = self.link_bin(program, &bin);
         self.git(
@@ -214,7 +211,7 @@ impl Lab {
         }
         let mut child = c.spawn().unwrap();
         if let Some(text) = stdin {
-            aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), text.as_bytes());
+            aigit_test_kit::write_stdin(child.stdin.take().unwrap(), text.as_bytes());
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -280,7 +277,7 @@ impl Lab {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = c.spawn().unwrap();
-        aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), stdin.as_bytes());
+        aigit_test_kit::write_stdin(child.stdin.take().unwrap(), stdin.as_bytes());
         let out = child.wait_with_output().unwrap();
         let elapsed = start.elapsed();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -430,7 +427,7 @@ printf '{{"ok":true}}\n'
     }
 
     pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
-        aigit_plugin_kit::testing::wait_for(what, done);
+        aigit_test_kit::wait_for(what, done);
     }
 
     pub fn wait_until_ok<T, E: std::fmt::Display>(
@@ -438,7 +435,7 @@ printf '{{"ok":true}}\n'
         what: &str,
         check: impl FnMut() -> Result<T, E>,
     ) -> T {
-        aigit_plugin_kit::testing::wait_for_ok(what, check)
+        aigit_test_kit::wait_for_ok(what, check)
     }
 
     /// Wait until background worker has tested `target` commit and finished running.

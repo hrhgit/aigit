@@ -21,7 +21,7 @@ fn install(scene: &Scene) -> Host<'_> {
     for version in ["v1", "v2"] {
         let bin = program(scene, version);
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        aigit_plugin_kit::testing::copy_bin(&seed, bin);
+        aigit_test_kit::copy_bin(&seed, bin);
     }
     switch(scene, "v1");
     Host::with_program(scene, "a", "alpha", program(scene, "current"))

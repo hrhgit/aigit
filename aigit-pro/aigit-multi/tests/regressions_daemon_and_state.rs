@@ -131,7 +131,7 @@ fn f14_daemon_all_rejected_does_not_busy_spin() {
     a.write(&wa, "m.txt", "ahead\n");
     a.land(&wa);
     let hook = cluster.remote.join("hooks").join("pre-receive");
-    aigit_plugin_kit::testing::write_exec(&hook, "#!/bin/sh\necho \"reject all\" >&2\nexit 1\n");
+    aigit_test_kit::write_exec(&hook, "#!/bin/sh\necho \"reject all\" >&2\nexit 1\n");
 
     let trace_dir = cluster.root.join("trace-f14");
     fs::create_dir_all(&trace_dir).unwrap();

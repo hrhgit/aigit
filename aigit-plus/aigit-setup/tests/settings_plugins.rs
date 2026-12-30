@@ -3,7 +3,7 @@
 use crate::common::{Env, SETUP_BIN};
 use crate::multi::{MultiGuard, init_bare_remote};
 use crate::settings::{SETTINGS_BIN, arrives, installed, local, row, set, settings, values};
-use aigit_plugin_kit::testing::build_bin;
+use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};

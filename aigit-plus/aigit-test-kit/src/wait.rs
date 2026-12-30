@@ -271,7 +271,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "aigit-kit-idle-{}-{}",
             std::process::id(),
-            crate::now()
+            aigit_plugin_kit::now()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -296,7 +296,7 @@ mod tests {
         let common = std::env::temp_dir().join(format!(
             "aigit-kit-worklocks-{}-{}",
             std::process::id(),
-            crate::now()
+            aigit_plugin_kit::now()
         ));
         let data = common.join("aigit");
         std::fs::create_dir_all(&data).unwrap();
@@ -342,7 +342,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "aigit-kit-evlock-{}-{}",
             std::process::id(),
-            crate::now()
+            aigit_plugin_kit::now()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let locks_dir = dir.join("event-locks");
@@ -376,7 +376,7 @@ mod tests {
         }
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([
-            "testing::wait::tests::run_output_timeout_kills_hanging_child_and_names_what_hung",
+            "wait::tests::run_output_timeout_kills_hanging_child_and_names_what_hung",
             "--exact",
         ])
         .env(SLEEP_CHILD, "1");

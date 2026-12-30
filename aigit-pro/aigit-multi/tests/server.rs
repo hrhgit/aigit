@@ -1,6 +1,6 @@
 //! 用真实 Git 接收钩子检查快进、拒收后往前修、SSH 登记身份和卸载。
 use crate::common::{Cluster, MULTI, Machine, has_alarm};
-use aigit_plugin_kit::testing::{RunOut, build_bin};
+use aigit_test_kit::{RunOut, build_bin};
 use std::fs;
 use std::path::Path;
 
@@ -144,7 +144,7 @@ fn a_server_only_ssh_install_can_stream_notifications() {
     let server_path = c
         .root
         .join(format!("aigit-server{}", std::env::consts::EXE_SUFFIX));
-    aigit_plugin_kit::testing::copy_bin(server(), &server_path);
+    aigit_test_kit::copy_bin(server(), &server_path);
     let out = m.inner.exec(
         &server_path,
         m.repo(),

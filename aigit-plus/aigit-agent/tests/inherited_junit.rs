@@ -17,7 +17,7 @@ struct JunitScene(Scene);
 impl JunitScene {
     fn new(label: &str, block: bool, rerun: bool) -> Self {
         let scene = Scene::new(label, &["a", "b", "c"]);
-        aigit_plugin_kit::testing::build_bin(
+        aigit_test_kit::build_bin(
             Path::new(env!("CARGO_BIN_EXE_aigit-agent")),
             "aigit-test",
             "aigit-test",

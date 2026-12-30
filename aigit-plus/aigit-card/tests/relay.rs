@@ -1,7 +1,7 @@
 //! 三机统一中继回归：只由当前执行机改状态、过期换机拒绝、运行中换机续办与失败恢复、换机保字段、快照清理与乱序收敛。
 mod common;
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo};
+use aigit_test_kit::{RunOut, TestRepo};
 #[cfg(unix)]
 use common::BIN;
 use common::{machines, sync};

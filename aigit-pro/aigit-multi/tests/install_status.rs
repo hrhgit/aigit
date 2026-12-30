@@ -10,7 +10,7 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     let cluster = Cluster::new_with_remote_main("inst-dry", &["a"], false);
     let a = &cluster.machines[0];
 
-    let cfg_before = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+    let cfg_before = aigit_test_kit::local_config_keys(&a.inner);
     let dry = a.multi(&["install", "origin", "--dry-run", "--json"]);
     assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
     assert_eq!(dry.json["ok"], true);
@@ -20,10 +20,7 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     assert_eq!(dry.json["notices"].as_array().unwrap().len(), 2);
     assert!(cluster.remote_refs().is_empty(), "dry-run must not push");
     assert!(!a.data_dir().join("multi").exists());
-    assert_eq!(
-        aigit_plugin_kit::testing::local_config_keys(&a.inner),
-        cfg_before
-    );
+    assert_eq!(aigit_test_kit::local_config_keys(&a.inner), cfg_before);
     assert_eq!(a.status_json()["installed"], false);
 
     for (flag, versions, drafts) in [
@@ -42,10 +39,7 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
         );
         assert_eq!(actions.matches("aigit-multi.versions = ").count(), 1);
     }
-    assert_eq!(
-        aigit_plugin_kit::testing::local_config_keys(&a.inner),
-        cfg_before
-    );
+    assert_eq!(aigit_test_kit::local_config_keys(&a.inner), cfg_before);
 
     // 首次真正安装。
     let inst = a.multi(&["install", "origin", "--json"]);
@@ -475,7 +469,7 @@ fn help_registration_points_and_doc_match_install_uninstall() {
 
     let off = a.multi(&["uninstall", "--json"]);
     assert_eq!(off.code, 0, "{} {}", off.out, off.err);
-    let after_uninst = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+    let after_uninst = aigit_test_kit::local_config_keys(&a.inner);
     let leftover: Vec<&String> = all_added
         .iter()
         .filter(|k| after_uninst.contains(*k))
@@ -484,10 +478,10 @@ fn help_registration_points_and_doc_match_install_uninstall() {
 }
 
 fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, BTreeSet<String>) {
-    let before = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+    let before = aigit_test_kit::local_config_keys(&a.inner);
     let inst = a.multi(&["install", "origin", "--json"]);
     assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
-    let after = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+    let after = aigit_test_kit::local_config_keys(&a.inner);
 
     let all_added: BTreeSet<String> = after.difference(&before).cloned().collect();
     let hook_added: BTreeSet<String> = all_added
@@ -558,9 +552,9 @@ fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
         &install_help.out,
         &uninstall_help.out,
     ] {
-        let got = aigit_plugin_kit::testing::extract_config_keys(text, &["aigit."]);
+        let got = aigit_test_kit::extract_config_keys(text, &["aigit."]);
         assert_eq!(&got, hook_added, "mismatch in help:\n{text}");
-        let got_multi = aigit_plugin_kit::testing::extract_config_keys(text, &["aigit-multi."]);
+        let got_multi = aigit_test_kit::extract_config_keys(text, &["aigit-multi."]);
         assert!(got_multi.contains("aigit-multi.remote"), "help:\n{text}");
     }
 }
@@ -570,14 +564,14 @@ fn assert_usage_doc_matches(hook_added: &BTreeSet<String>) {
         "aigit multi install <远端> [--dry-run] [--moved] [--main-only]",
         "aigit multi uninstall [--json]",
     ];
-    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+    aigit_test_kit::assert_doc_matches_install_config(
         "docs/multi/usage.md",
         &cmds,
         hook_added,
         &["aigit."],
     );
     let remote_only: BTreeSet<String> = ["aigit-multi.remote".to_string()].into_iter().collect();
-    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+    aigit_test_kit::assert_doc_matches_install_config(
         "docs/multi/usage.md",
         &cmds,
         &remote_only,

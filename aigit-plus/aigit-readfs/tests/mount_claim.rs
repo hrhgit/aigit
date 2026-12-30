@@ -384,7 +384,7 @@ fn socket_fallback_cleanup_and_s18_private_dir_security() {
         lab.write("lower/a.txt", "a\n");
         lab.write("l2/a.txt", "b\n");
         // 路径放不下套接字时程序会另选目录，这里要测的是放得下的情形，所以不用 lab 里的长路径。
-        let short = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+        let short = tempfile::tempdir_in(aigit_test_kit::socket_temp_root()).unwrap();
         let short_root = short.path().canonicalize().unwrap();
         let (lower, layer, mp) = (lab.path("lower"), lab.path("layer"), short_root.join("mp"));
         let custom_tmp = short_root.join("tmp");

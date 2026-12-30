@@ -18,7 +18,7 @@ fn compiler_review_prefers_verified_remote_evidence_before_and_after_local_fallb
 
     // All three repositories use the same tooling on this machine. Override
     // their private bin paths so the commands see the same build inputs.
-    let path = aigit_plugin_kit::testing::test_path([ci.inner.bin_dir.clone()]);
+    let path = aigit_test_kit::test_path([ci.inner.bin_dir.clone()]);
     let path = path.to_str().unwrap();
     let run = |m: &Machine, args: &[&str], input: Option<&[u8]>, flags: &str| {
         m.inner.aigit_plain(
@@ -133,7 +133,7 @@ fn remote_skips_b_and_the_passing_c_is_reused_to_retry_the_pending_version() {
         machine.config("aigit-test.fastCmd", CHECK);
         machine.config("aigit.follow", "false");
     }
-    let path = aigit_plugin_kit::testing::test_path([ci.inner.bin_dir.clone()]);
+    let path = aigit_test_kit::test_path([ci.inner.bin_dir.clone()]);
     let env = [("AIGIT_NO_RUNNER", "1"), ("PATH", path.to_str().unwrap())];
     let w = ci.connect("author");
     ci.write(

@@ -6,8 +6,8 @@
 #[cfg(unix)]
 use crate::common::{Env, manifest_path};
 use aigit_plugin_kit::owned as kit_owned;
-use aigit_plugin_kit::testing::wait_for_ok;
 use aigit_setup::owned as setup_owned;
+use aigit_test_kit::wait_for_ok;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};

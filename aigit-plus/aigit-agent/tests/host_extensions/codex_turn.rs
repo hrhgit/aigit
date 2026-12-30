@@ -1,6 +1,6 @@
 use super::initialized;
 use crate::common;
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -91,7 +91,7 @@ printf '{"ok":true}
     repo
 }
 
-fn run(repo: &TestRepo, resume: bool, speed: Option<&str>) -> aigit_plugin_kit::testing::RunOut {
+fn run(repo: &TestRepo, resume: bool, speed: Option<&str>) -> aigit_test_kit::RunOut {
     let mut args = vec![
         "agent",
         "start",

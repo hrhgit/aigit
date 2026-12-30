@@ -183,17 +183,17 @@ fn local_capabilities_select_the_recipient_and_one_bad_reply_does_not_hide_the_o
 #[test]
 fn remote_models_follow_the_publishing_machine_and_keep_efforts_per_model() {
     let mut cluster = Cluster::new("remote-catalog", &["laptop", "build"]);
-    let agent = aigit_plugin_kit::testing::build_bin(
+    let agent = aigit_test_kit::build_bin(
         std::path::Path::new(crate::common::MULTI),
         "aigit-agent",
         "aigit-agent",
     );
-    let adapter = aigit_plugin_kit::testing::build_bin(
+    let adapter = aigit_test_kit::build_bin(
         std::path::Path::new(crate::common::MULTI),
         "aigit-host-codex",
         "aigit-agent-codex",
     );
-    let card = aigit_plugin_kit::testing::build_bin(
+    let card = aigit_test_kit::build_bin(
         std::path::Path::new(crate::common::MULTI),
         "aigit-card",
         "aigit-card",

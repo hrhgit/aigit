@@ -23,6 +23,7 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+aigit-test-kit = { path = "../../aigit-plus/aigit-test-kit" }
 aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }
 aigit-store = { path = "../aigit-store" }
 proptest = "1"

@@ -14,3 +14,6 @@ serde_json.workspace = true
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }

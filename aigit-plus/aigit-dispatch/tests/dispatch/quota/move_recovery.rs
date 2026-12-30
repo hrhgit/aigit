@@ -1,6 +1,6 @@
 use super::{Lab, Value, fs, now, setup, wait_for};
 use crate::BIN;
-use aigit_plugin_kit::testing::{TestRepo, build_bin};
+use aigit_test_kit::{TestRepo, build_bin};
 use std::path::Path;
 
 fn move_target(source: &TestRepo) -> TestRepo {

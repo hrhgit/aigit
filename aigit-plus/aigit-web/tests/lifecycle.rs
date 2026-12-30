@@ -118,7 +118,7 @@ fn refresh_restarts_a_killed_server_but_respects_stop() {
     assert_eq!(lab.web(&["status"])["running"], false);
     let pid = lab.web(&["start"])["pid"].as_u64().unwrap() as u32;
     assert!(aigit_plugin_kit::platform::kill_pid(pid));
-    aigit_plugin_kit::testing::wait_for("server lock released", || {
+    aigit_test_kit::wait_for("server lock released", || {
         !lock_held(&lab.data_dir().join("web/server.lock"))
     });
     lab.web(&["_tick"]);
@@ -324,7 +324,7 @@ fn deleted_worktree_refreshes_stale_show_cache_and_emits_dir_gone_decision() {
     // 等超过 refresh=1s 后查 /api/state（触发一次按需刷新）。
     std::thread::sleep(Duration::from_millis(1200));
     let mut after = Value::Null;
-    aigit_plugin_kit::testing::wait_for("后台更新发现目录已删", || {
+    aigit_test_kit::wait_for("后台更新发现目录已删", || {
         after = get_json(addr, "/api/state");
         after["decisions"]
             .as_array()
@@ -438,13 +438,13 @@ fn status_without_data_dir_is_readonly() {
 #[test]
 fn help_matches_install_config() {
     let lab = Lab::new("help-reg");
-    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
+    let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
         common::WEB,
         Some("web"),
         &["aigit."],
     );
-    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+    aigit_test_kit::assert_doc_matches_install_config(
         "docs/plus/web.md",
         &["aigit web install", "aigit web uninstall"],
         &added,

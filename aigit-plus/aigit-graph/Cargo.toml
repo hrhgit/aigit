@@ -34,3 +34,6 @@ path = "tests/hermetic.rs"
 [[test]]
 name = "perf_large_repo"
 path = "tests/perf_large_repo.rs"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }

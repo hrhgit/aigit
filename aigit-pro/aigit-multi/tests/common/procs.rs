@@ -211,7 +211,7 @@ pub fn stop_cluster_daemons(machines: &[Machine], roots: &[PathBuf], multi_locks
     }
 
     let data_dirs: Vec<_> = machines.iter().map(Machine::data_dir).collect();
-    aigit_plugin_kit::testing::wait_centers_idle(&data_dirs, multi_locks, GRACEFUL_STOP_LIMIT);
+    aigit_test_kit::wait_centers_idle(&data_dirs, multi_locks, GRACEFUL_STOP_LIMIT);
 
     // 锁释放后给刚退出的进程极短窗口完成内核态收尾，再核对是否还有残留进程。
     let settle_until = Instant::now() + Duration::from_millis(500);

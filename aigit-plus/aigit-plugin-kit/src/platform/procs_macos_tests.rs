@@ -101,7 +101,7 @@ fn finished_group_with_unreaped_leader_is_not_a_permission_failure() {
     let pgid = child.id();
     assert!(!group_finished(pgid).unwrap());
     child.kill().unwrap();
-    crate::testing::wait_for("group leader has exited but has not been reaped", || {
+    aigit_test_kit::wait_for("group leader has exited but has not been reaped", || {
         matches!(process_info(pgid as i32), Ok(Read::Gone))
     });
     let finished = group_finished(pgid);

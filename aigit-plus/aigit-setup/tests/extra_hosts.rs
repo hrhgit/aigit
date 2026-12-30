@@ -77,8 +77,7 @@ exit 1
 fn env_with_fake_base(name: &str) -> Env {
     let env = Env::new(name);
     let real_dir = env.repo.root.join("real");
-    let real =
-        aigit_plugin_kit::testing::link_bin(&real_dir, env.real_bin("aigit-agent"), "aigit-agent");
+    let real = aigit_test_kit::link_bin(&real_dir, env.real_bin("aigit-agent"), "aigit-agent");
     let script = FAKE_BASE
         .replace("@REAL@", &real.display().to_string())
         .replace("@ROOT@", &env.repo.root.display().to_string());

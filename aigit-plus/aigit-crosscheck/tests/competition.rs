@@ -4,7 +4,7 @@
 use crate::common::{CROSSCHECK, Lab};
 use aigit_crosscheck::locks::dir_lock_key;
 use aigit_plugin_kit::fsutil::probe_lock_busy;
-use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
+use aigit_test_kit::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

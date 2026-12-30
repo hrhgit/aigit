@@ -1,7 +1,7 @@
 //! 跨机换机交接：基于已记版本与草稿同步，核对真实文件和 git 对象。
 mod common;
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo};
+use aigit_test_kit::{RunOut, TestRepo};
 use common::{machines, sync};
 use serde_json::{Value, json};
 use std::{fs, path::Path};

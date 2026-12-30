@@ -19,7 +19,7 @@ fn only_log_dir(scene: &Scene) -> PathBuf {
 #[test]
 fn settings_probe_does_not_log_a_path_error_but_a_normal_who_does() {
     let scene = Scene::new("who-probe", &[]);
-    let settings = aigit_plugin_kit::testing::build_bin(
+    let settings = aigit_test_kit::build_bin(
         &common::bin_dir().join("aigit-agent"),
         "aigit-setup",
         "aigit-settings",

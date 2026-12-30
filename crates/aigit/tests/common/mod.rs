@@ -4,7 +4,7 @@ pub mod event_storage;
 mod follow;
 mod native_storage;
 mod wait;
-pub use aigit_plugin_kit::testing::test_path;
+pub use aigit_test_kit::test_path;
 pub use native_storage::{
     NativeKeyPart, native_batch_put_json, native_clear_durable_events, native_db,
     native_delete_change, native_delete_key, native_delete_rows, native_delete_tag,

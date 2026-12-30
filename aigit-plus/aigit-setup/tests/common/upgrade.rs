@@ -1,7 +1,7 @@
 //! 跨目录升级与自定义覆写集成测试共用夹具（纯本地临时仓库、临时家目录与隔离 gitconfig）。
 
 use super::SETUP_BIN;
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, wait_for_ok, write_exec};
+use aigit_test_kit::{RunOut, TestRepo, build_bin, wait_for_ok, write_exec};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;
@@ -83,7 +83,7 @@ impl UpgradeEnv {
     pub fn exec_with_path(&self, bin: &Path, path_dir: &Path, dir: &Path, args: &[&str]) -> RunOut {
         let path_env = self.path_with(path_dir);
         let mut cmd = Command::new(bin);
-        aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
+        aigit_test_kit::isolate_test_env(&mut cmd);
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", &self.repo.root)
@@ -233,7 +233,7 @@ fn copy_install(dir: &Path, aigit: &Path, setup: &Path, agent: &Path) {
         ("aigit-setup", setup),
         ("aigit-agent", agent),
     ] {
-        aigit_plugin_kit::testing::copy_bin(src, dir.join(bin_name(name)));
+        aigit_test_kit::copy_bin(src, dir.join(bin_name(name)));
     }
 }
 

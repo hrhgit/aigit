@@ -140,7 +140,7 @@ fn scenario6_queued_yield_rollback_does_not_duplicate_and_shows_in_status() {
 
     // 在乙装一个返回 pending 的 pre-land hook，让让路退回停在队列里。
     let hook = b.data_dir().join("hooks").join("pre-land");
-    aigit_plugin_kit::testing::write_exec(
+    aigit_test_kit::write_exec(
         &hook,
         "#!/bin/sh\nprintf '{\"decision\":\"pending\",\"message\":\"hold rollback for test\"}\\n'\nexit 0\n",
     );

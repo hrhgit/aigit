@@ -1,5 +1,5 @@
 //! Compile one fake adapter per isolated scene and script its replies.
-use aigit_plugin_kit::testing::isolate_test_env;
+use aigit_test_kit::isolate_test_env;
 use serde_json::Value;
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
@@ -26,7 +26,7 @@ pub fn adapter(root: &Path, id: &str) -> PathBuf {
         .join("host bin")
         .join(format!("aigit-agent-{id}{EXE_SUFFIX}"));
     fs::create_dir_all(program.parent().unwrap()).unwrap();
-    aigit_plugin_kit::testing::copy_bin(binary, &program);
+    aigit_test_kit::copy_bin(binary, &program);
     program
 }
 

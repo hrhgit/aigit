@@ -1,7 +1,8 @@
 //! Filesystem and lock races in the agent's per-directory cleanup.
 
 use aigit_agent::core::state::{self, DirState, prune_missing};
-use aigit_plugin_kit::{fsutil, testing::TestRepo};
+use aigit_plugin_kit::fsutil;
+use aigit_test_kit::TestRepo;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

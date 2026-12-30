@@ -1,7 +1,7 @@
 use crate::common::{self, Cluster, Machine};
 use aigit_plugin_kit::fsutil::probe_lock_busy;
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{
+use aigit_test_kit::{
     WAIT_LIMIT, run_lock_owner, spawn_run_lock_owner, wait_for, wait_until, wait_until_ok,
 };
 use serde_json::Value;

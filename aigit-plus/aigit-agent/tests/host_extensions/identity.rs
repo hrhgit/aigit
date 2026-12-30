@@ -2,7 +2,7 @@
 
 use super::{register, repository};
 use crate::common::adapters;
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
 use std::path::Path;
 

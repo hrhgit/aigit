@@ -1,5 +1,5 @@
 use super::{Lab, fs, json, now};
-use aigit_plugin_kit::testing::RunOut;
+use aigit_test_kit::RunOut;
 
 fn write(lab: &Lab, session: &str) -> RunOut {
     let input = json!({

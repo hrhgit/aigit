@@ -38,10 +38,10 @@ impl BarrierChild {
 
     fn wait_ok(mut self) -> std::process::Output {
         let child = self.child.take().unwrap();
-        let out = aigit_plugin_kit::testing::wait_child_output(
+        let out = aigit_test_kit::wait_child_output(
             "aigit-bigfile on-event",
             child,
-            aigit_plugin_kit::testing::WAIT_LIMIT,
+            aigit_test_kit::WAIT_LIMIT,
         );
         assert!(
             out.status.success(),
@@ -112,7 +112,7 @@ fn spawn_on_event(
     bins.push(lab.bin_dir.clone());
     let mut cmd = lab.command(BIGFILE, &lab.repo().join(".git"));
     cmd.arg("on-event")
-        .env("PATH", aigit_plugin_kit::testing::test_path(bins))
+        .env("PATH", aigit_test_kit::test_path(bins))
         .env("AIGIT_EXE", aigit_bin())
         .env("AIGIT_DIR", lab.data_dir())
         .stdin(Stdio::piped())
@@ -122,7 +122,7 @@ fn spawn_on_event(
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().unwrap();
-    aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), input.as_bytes());
+    aigit_test_kit::write_stdin(child.stdin.take().unwrap(), input.as_bytes());
     child
 }
 
@@ -194,7 +194,7 @@ fn version_precompute_does_not_block_closed_and_stale_event_is_skipped() {
         release: release.clone(),
     };
 
-    aigit_plugin_kit::testing::wait_for("A 进入 git diff-tree 屏障", || enter.exists());
+    aigit_test_kit::wait_for("A 进入 git diff-tree 屏障", || enter.exists());
     assert!(guard_a.is_running(), "A 应仍停在 git diff-tree 预计算处");
 
     // A 停在 diff-tree 时，B 必须不等待 state.lock 直接处理并落盘更大的 closed 事件。
@@ -267,10 +267,10 @@ fn duplicate_base_version_in_one_batch_diffs_once() {
         }),
     ];
     let child = spawn_on_event(&lab, &batch, std::slice::from_ref(&wrap_dir), &[]);
-    let out = aigit_plugin_kit::testing::wait_child_output(
+    let out = aigit_test_kit::wait_child_output(
         "aigit-bigfile on-event dedup",
         child,
-        aigit_plugin_kit::testing::WAIT_LIMIT,
+        aigit_test_kit::WAIT_LIMIT,
     );
     assert!(
         out.status.success(),

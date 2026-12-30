@@ -7,7 +7,7 @@ use super::harness::{
 };
 use crate::common::Env;
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_until};
+use aigit_test_kit::{WAIT_LIMIT, wait_child_output, wait_until};
 use std::fs;
 use std::time::Duration;
 

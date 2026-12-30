@@ -1,7 +1,7 @@
 //! 带截止时间的子进程、首行读取与死挂载等待辅助（规则 2、规则 4）。
 
 use super::{Scratch, git, mounted};
-use aigit_plugin_kit::testing::{WAIT_LIMIT, run_output_timeout, wait_for_ok};
+use aigit_test_kit::{WAIT_LIMIT, run_output_timeout, wait_for_ok};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};

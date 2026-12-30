@@ -5,7 +5,7 @@ mod checkpoint;
 mod machine;
 mod procs;
 
-pub use aigit_plugin_kit::testing::{
+pub use aigit_test_kit::{
     RunOut as Out, TestRepo, WAIT_LIMIT, expensive, wait_for, wait_for_ok, wait_until,
     wait_until_ok,
 };
@@ -26,12 +26,12 @@ pub const MULTI: &str = env!("CARGO_BIN_EXE_aigit-multi");
 static CLUSTER_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(MULTI)
+    aigit_test_kit::aigit_bin(MULTI)
 }
 
 /// 每个测试进程对配套程序只查一次源码。显式要求重编时仍交给 build_bin 判断。
 pub fn plugin_bin(cache: &OnceLock<PathBuf>, package: &str, bin: &str) -> PathBuf {
-    let build = || aigit_plugin_kit::testing::build_bin(Path::new(MULTI), package, bin);
+    let build = || aigit_test_kit::build_bin(Path::new(MULTI), package, bin);
     if std::env::var_os("AIGIT_TEST_REBUILD").is_some() {
         build()
     } else {
@@ -194,7 +194,7 @@ impl Cluster {
     /// 在裸远端上安装拒收 `refs/aigit/*` 的 `pre-receive` 钩子。
     pub fn install_reject_aigit_refs_hook(&self) {
         let hook = self.remote.join("hooks").join("pre-receive");
-        aigit_plugin_kit::testing::write_exec(
+        aigit_test_kit::write_exec(
             &hook,
             "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    refs/aigit/*) echo \"custom refs refused: $ref\" >&2; exit 1 ;;\n  esac\ndone\n",
         );

@@ -68,7 +68,7 @@ fn during_status<T>(scene: &Scene, fail: bool, while_paused: impl FnOnce() -> T)
         .is_some();
     let result = available.then(while_paused);
     stream.write_all(if fail { b"F" } else { b"G" }).unwrap();
-    let out = aigit_plugin_kit::testing::wait_child_output("SessionEnd", child, WAIT_LIMIT);
+    let out = aigit_test_kit::wait_child_output("SessionEnd", child, WAIT_LIMIT);
     let result = result.expect("SessionEnd held the directory lock across status");
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);

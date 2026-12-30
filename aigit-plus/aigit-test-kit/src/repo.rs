@@ -1,7 +1,7 @@
 //! 插件集成测试共用的隔离临时仓库与命令执行器（`TestRepo` / `RunOut`）。
 
-use crate::run_lock::RunLock;
-use crate::testing::{aigit_bin, link_bin, test_path, wait_center_idle, write_exec, write_stdin};
+use crate::{aigit_bin, link_bin, test_path, wait_center_idle, write_exec, write_stdin};
+use aigit_plugin_kit::run_lock::RunLock;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// 中心主干引用名。
-pub const MAIN_REF: &str = crate::git::MAIN_REF;
+pub const MAIN_REF: &str = aigit_plugin_kit::git::MAIN_REF;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -41,7 +41,7 @@ pub struct TestRepo {
 // Use the same root as Git even when the system temporary directory is an alias.
 fn test_root(prefix: &str, name: &str) -> PathBuf {
     let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    crate::git::normalize_repo_path(std::env::temp_dir())
+    aigit_plugin_kit::git::normalize_repo_path(std::env::temp_dir())
         .join(format!("{prefix}-{}-{n}-{name}", std::process::id()))
 }
 
@@ -207,7 +207,13 @@ impl TestRepo {
 
     /// 运行 `git <args>`，返回完整 [`RunOut`]。
     pub fn git_try(&self, dir: &Path, args: &[&str]) -> RunOut {
-        self.exec(crate::platform::git_program(), dir, args, &[], None)
+        self.exec(
+            aigit_plugin_kit::platform::git_program(),
+            dir,
+            args,
+            &[],
+            None,
+        )
     }
 
     /// 运行 `git <args>`，断言退出码为 0，返回去掉末尾空白的标准输出。
@@ -344,8 +350,8 @@ impl Drop for TestRepo {
 #[cfg(test)]
 mod tests {
     use super::TestRepo;
-    use crate::aigit::HOOK_ENV_VARS;
-    use crate::git::LOCATION_VARS;
+    use aigit_plugin_kit::aigit::HOOK_ENV_VARS;
+    use aigit_plugin_kit::git::LOCATION_VARS;
 
     #[test]
     fn isolated_environment_leaves_repository_creation_to_git() {

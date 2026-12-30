@@ -5,7 +5,7 @@ use super::harness::{
     setup_dual_host_env, spawn_with_stdin,
 };
 use crate::common::{Env, MERGING_CLAUDE};
-use aigit_plugin_kit::testing::{WAIT_LIMIT, wait_child_output, wait_until};
+use aigit_test_kit::{WAIT_LIMIT, wait_child_output, wait_until};
 use std::fs;
 use std::time::Duration;
 

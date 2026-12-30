@@ -1,5 +1,5 @@
 //! 用真的 `aigit` 和 `aigit-issue` 在临时仓库里跑。
-use aigit_plugin_kit::testing::{RunOut, TestRepo, wait_center_idle};
+use aigit_test_kit::{RunOut, TestRepo, wait_center_idle};
 use serde_json::{Value, json};
 use std::fs;
 use std::ops::Deref;
@@ -215,7 +215,7 @@ fn a_repeated_alarm_is_offered_once_then_recorded() {
     };
     land("two\n");
     let said = || fs::read_to_string(&told).unwrap_or_default();
-    aigit_plugin_kit::testing::wait_for("候选交给 agent", || said().contains(&id));
+    aigit_test_kit::wait_for("候选交给 agent", || said().contains(&id));
     assert!(
         said().contains("--to-responsible") && said().contains("--todo"),
         "{}",

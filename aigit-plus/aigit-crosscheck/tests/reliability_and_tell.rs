@@ -25,7 +25,7 @@ fn run_crosscheck_raw(lab: &Lab, args: &[&str]) -> std::process::Output {
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| keep(d)),
     );
     let mut c = Command::new(CROSSCHECK);
-    aigit_plugin_kit::testing::isolate_test_env(&mut c);
+    aigit_test_kit::isolate_test_env(&mut c);
     c.current_dir(lab.repo())
         .args(args)
         .env("HOME", &lab.root)
@@ -252,9 +252,9 @@ fn uninstall_holds_lock_across_unregister_so_in_flight_on_event_does_not_retell(
         .unwrap();
 
     drop(held_lock);
-    let limit = aigit_plugin_kit::testing::WAIT_LIMIT;
-    let un_out = aigit_plugin_kit::testing::wait_child_output("uninstall", un_child, limit);
-    let ev_out = aigit_plugin_kit::testing::wait_child_output("on-event", ev_child, limit);
+    let limit = aigit_test_kit::WAIT_LIMIT;
+    let un_out = aigit_test_kit::wait_child_output("uninstall", un_child, limit);
+    let ev_out = aigit_test_kit::wait_child_output("on-event", ev_child, limit);
     assert!(
         un_out.status.success(),
         "uninstall: {} {}",

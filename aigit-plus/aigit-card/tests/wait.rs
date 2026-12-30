@@ -1,10 +1,8 @@
 //! 任务卡定时等待：到点前不开工、到点后通知派工、停止与提前继续、迟到 retry 被拒、跨机可见与换机清理。
 mod common;
 
-use aigit_plugin_kit::{
-    now,
-    testing::{RunOut, TestRepo, wait_for},
-};
+use aigit_plugin_kit::now;
+use aigit_test_kit::{RunOut, TestRepo, wait_for};
 use common::{BIN, machines, sync};
 use serde_json::{Value, json};
 use std::{

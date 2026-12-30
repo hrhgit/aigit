@@ -4,7 +4,7 @@
 use super::DISK;
 use super::set_worktree_age;
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_python3, write_exec};
+use aigit_test_kit::{RunOut, TestRepo, build_bin, link_python3, write_exec};
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs;

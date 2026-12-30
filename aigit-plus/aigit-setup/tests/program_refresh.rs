@@ -350,7 +350,7 @@ fn failed_refresh_keeps_old_binding_visible_during_install_and_can_retry() {
     setup_v1_with_wt1(&env);
     let new_agent = env.v2_bin.join(bin_name("aigit-agent"));
     let observed = env.repo.root.join("during-install");
-    aigit_plugin_kit::testing::write_exec(
+    aigit_test_kit::write_exec(
         &new_agent,
         &format!(
             r#"#!/bin/sh
@@ -374,7 +374,7 @@ exec "{}" "$@"
         fs::read_to_string(observed).unwrap().trim(),
         env.config_local("aigit.agent.registered").unwrap()
     );
-    aigit_plugin_kit::testing::copy_bin(&env.agent_bin, &new_agent);
+    aigit_test_kit::copy_bin(&env.agent_bin, &new_agent);
     let retry = env.run_setup_bin(&new_setup, &env.v1_bin, &args);
     assert_eq!(retry.code, 0, "{}", retry.out);
     assert_registered_to(&env, &env.v2_bin);

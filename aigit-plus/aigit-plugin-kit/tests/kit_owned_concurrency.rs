@@ -5,7 +5,7 @@
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::git::{command, output};
 use aigit_plugin_kit::owned::{self, Manifest, OwnedFile};
-use aigit_plugin_kit::testing::wait_for_ok;
+use aigit_test_kit::wait_for_ok;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};

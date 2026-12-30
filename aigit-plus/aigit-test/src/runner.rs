@@ -122,7 +122,7 @@ pub fn execute_command(
         cmd.env_remove("AIGIT_TEST_CLEAN");
     }
 
-    aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
+    aigit_plugin_kit::test_env::isolate_test_env(&mut cmd);
 
     let started = Instant::now();
     let cpu_before = platform::children_cpu();

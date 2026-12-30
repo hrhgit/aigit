@@ -19,6 +19,7 @@ aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit", features = ["gi
 aigit-multi-kit = { path = "../aigit-multi-kit" }
 
 [dev-dependencies]
+aigit-test-kit = { path = "../../aigit-plus/aigit-test-kit" }
 tungstenite = "0.30"
 
 [[test]]

@@ -300,7 +300,7 @@ fn dropping_agent_via_filter_then_remove_leaves_clean_worktree_prunable() {
     // know about the agent and complete the job before saving the new list.
     let saved = lab.adapter.with_extension("saved");
     fs::rename(&lab.adapter, &saved).unwrap();
-    aigit_plugin_kit::testing::write_exec(&lab.adapter, "#!/bin/sh\nexit 1\n");
+    aigit_test_kit::write_exec(&lab.adapter, "#!/bin/sh\nexit 1\n");
     let failed = lab.setup(&["--only", "bigfile"]);
     assert_ne!(failed.code, 0, "{failed:?}");
     assert_eq!(lab.local_config_all("aigit-setup.plugins"), before);

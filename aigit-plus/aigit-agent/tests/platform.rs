@@ -6,7 +6,7 @@ use std::time::Duration;
 
 #[test]
 fn home_dir_respects_env_and_local_socket_rejects_missing_or_regular_files() {
-    let sockets = tempfile::tempdir_in(aigit_plugin_kit::testing::socket_temp_root()).unwrap();
+    let sockets = tempfile::tempdir_in(aigit_test_kit::socket_temp_root()).unwrap();
     let sock = sockets.path().join("ctrl.sock");
     assert!(!platform::local_socket_connectable(
         &sock,

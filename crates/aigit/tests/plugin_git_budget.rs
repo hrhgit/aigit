@@ -1,5 +1,5 @@
 //! Guards the number of Git processes used by frequent plugin entry points.
-use aigit_plugin_kit::testing::{TestRepo, is_bin_fresh};
+use aigit_test_kit::{TestRepo, is_bin_fresh};
 use serde_json::{Value, json};
 use std::{
     fs,

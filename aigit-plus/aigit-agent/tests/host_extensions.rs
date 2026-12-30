@@ -3,7 +3,7 @@
 use crate::common;
 
 use aigit_agent::extension::{invoke, selected};
-use aigit_plugin_kit::testing::{RunOut, TestRepo};
+use aigit_test_kit::{RunOut, TestRepo};
 use serde_json::{Value, json};
 #[path = "host_extensions/direct.rs"]
 mod direct;

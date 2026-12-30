@@ -1,9 +1,7 @@
 mod common;
 
-use aigit_plugin_kit::{
-    now,
-    testing::{RunOut, TestRepo},
-};
+use aigit_plugin_kit::now;
+use aigit_test_kit::{RunOut, TestRepo};
 use common::{BIN, install, machines, sync};
 use serde_json::{Value, json};
 use std::fs;

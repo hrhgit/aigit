@@ -17,6 +17,7 @@ serde_json.workspace = true
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 
 [dev-dependencies]
+aigit-test-kit = { path = "../aigit-test-kit" }
 proptest = "1"
 
 [[test]]

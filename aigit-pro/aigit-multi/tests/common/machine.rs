@@ -1,7 +1,7 @@
 //! 测试里的一台机器（隔离的 `TestRepo`，已链接 `aigit-multi`，提供同步/批量发版/查锁等共用帮手）。
 
 use crate::common::Out;
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;

@@ -3,7 +3,7 @@
 
 use crate::common::upgrade::UpgradeEnv;
 use crate::common::{Env, is_ignored, manifest_path, step};
-use aigit_plugin_kit::testing::write_exec;
+use aigit_test_kit::write_exec;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -282,9 +282,9 @@ fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_ro
     let env = UpgradeEnv::new("claude-market");
     let current = env.repo.root.join("current's bin");
     let bin = current.join("bin");
-    let exe = aigit_plugin_kit::testing::build_bin(&env.setup_bin, "aigit-host-claude", ADAPTER);
+    let exe = aigit_test_kit::build_bin(&env.setup_bin, "aigit-host-claude", ADAPTER);
     for dir in [&env.v1_bin, &env.v2_bin] {
-        aigit_plugin_kit::testing::link_bin(dir, &exe, ADAPTER);
+        aigit_test_kit::link_bin(dir, &exe, ADAPTER);
         write_exec(dir.join("claude"), CLAUDE);
     }
     symlink(env.v1_bin.parent().unwrap(), &current).unwrap();

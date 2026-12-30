@@ -1,6 +1,6 @@
 use super::{assert_ok, run};
 use crate::common::{Cluster, MULTI};
-use aigit_plugin_kit::testing::build_bin;
+use aigit_test_kit::build_bin;
 use serde_json::Value;
 use std::{fs, path::Path};
 

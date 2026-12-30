@@ -7,7 +7,7 @@ mod native;
 pub mod replay;
 mod subagent;
 pub mod wake;
-pub use aigit_plugin_kit::testing::{
+pub use aigit_test_kit::{
     WAIT_LIMIT, expensive, test_path, wait_center_idle, wait_for_ok, write_exec,
 };
 pub use helpers::*;
@@ -31,7 +31,7 @@ pub fn bin_dir() -> PathBuf {
 /// `aigit` is another package's program: let cargo rebuild it if its sources changed,
 /// at most once per test process.
 fn ensure_aigit() {
-    aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-agent"));
+    aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-agent"));
 }
 
 pub struct Scene {
@@ -102,7 +102,7 @@ impl Scene {
 
     /// The scene's environment for any program a test starts in it.
     pub fn env(&self, cmd: &mut Command) {
-        aigit_plugin_kit::testing::test_cwd(cmd, &self.root);
+        aigit_test_kit::test_cwd(cmd, &self.root);
         aigit_plugin_kit::aigit::clear_detached_env(cmd);
         cmd.env("PATH", test_path([bin_dir()]))
             .env("HOME", &self.home)
@@ -500,7 +500,7 @@ pub fn write_stdin(child: &mut std::process::Child, bytes: &[u8], may_close_earl
 
 /// Poll until `ok`, up to [`WAIT_LIMIT`] (120 seconds).
 pub fn wait_for(what: &str, ok: impl FnMut() -> bool) {
-    aigit_plugin_kit::testing::wait_for(what, ok);
+    aigit_test_kit::wait_for(what, ok);
 }
 
 /// Proptest configuration scaled by test tier: uses `default_cases` normally,

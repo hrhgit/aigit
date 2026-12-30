@@ -6,7 +6,7 @@
 mod common;
 
 use aigit_graph::{Graph, Repo};
-use aigit_plugin_kit::testing::{WAIT_LIMIT, run_output_timeout, test_path};
+use aigit_test_kit::{WAIT_LIMIT, run_output_timeout, test_path};
 use common::Lab;
 use std::process::Command;
 

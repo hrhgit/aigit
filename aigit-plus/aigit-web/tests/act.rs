@@ -366,7 +366,7 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
         "{out}"
     );
     let mut state = Value::Null;
-    aigit_plugin_kit::testing::wait_for("落地警报刷新到网页", || {
+    aigit_test_kit::wait_for("落地警报刷新到网页", || {
         state = get_json(addr, "/api/state");
         state["alarms"]
             .as_array()
@@ -432,7 +432,7 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
     );
 
     let mut state = Value::Null;
-    aigit_plugin_kit::testing::wait_for("补好插件路径后刷新到网页", || {
+    aigit_test_kit::wait_for("补好插件路径后刷新到网页", || {
         state = get_json(addr, "/api/state");
         state["plugins"]
             .as_array()
@@ -496,7 +496,7 @@ fn runner_kicked_by_ordinary_aigit_command_finds_plugin_via_plugin_path() {
     assert!(kicked["changes"].is_array(), "{kicked}");
 
     let ask = json!({"protocol": 2, "op": "queue", "entry": entry_id}).to_string();
-    let final_entry = aigit_plugin_kit::testing::wait_for_ok(
+    let final_entry = aigit_test_kit::wait_for_ok(
         "普通 aigit 命令踢起的处理程序通过 aigit.pluginPath 完成落地",
         || {
             let res = lab.exec(
@@ -579,7 +579,7 @@ esac
     lab.aigit(&lab.repo(), &["plugin", "add", "card", "--status"]);
     let addr = lab.start();
     let token = page_token(addr);
-    aigit_plugin_kit::testing::wait_for("远端卡", || {
+    aigit_test_kit::wait_for("远端卡", || {
         get_json(addr, "/api/state")["cards"][0]["on"] == "box2"
     });
     let models = get_json(addr, "/api/models?all=1");

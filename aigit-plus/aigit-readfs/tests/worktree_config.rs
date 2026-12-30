@@ -413,7 +413,7 @@ fn connect_commit_validation_and_large_sync_output_no_deadlock() {
     git(&lab, &repo, &["config", "--unset", "aigit.follow"]);
 
     // C9 #3 端到端：`aigit connect --json` 输出 >128 KiB JSON 时不死锁并顺利建目录。
-    let real_aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let real_aigit = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let big_wrapper = lab.path("big-connect.sh");
     std::fs::write(
         &big_wrapper,

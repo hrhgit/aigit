@@ -5,7 +5,7 @@
 //! 3. `--global` 预演、安装、移除都给出影响范围提示，计划只读，且绝不凭空捏造路径。
 
 use crate::common::{Env, SETUP_BIN, step};
-use aigit_plugin_kit::testing::{build_bin, link_bin, write_exec};
+use aigit_test_kit::{build_bin, link_bin, write_exec};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 //! Events delivered on either side of the cleanup lock release.
 
 use crate::common::{DISK, Lab, make_tagged_cache};
-use aigit_plugin_kit::testing::wait_for_ok;
+use aigit_test_kit::wait_for_ok;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

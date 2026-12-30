@@ -1,7 +1,7 @@
 //! 主干上的 `.aigit/config`：各机自动采用、盖过本机，以及 `aigit settings` 的看和改。
 
 use crate::common::{Env, SETUP_BIN, step, wait_setup_events};
-use aigit_plugin_kit::testing::{RunOut, build_bin};
+use aigit_test_kit::{RunOut, build_bin};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

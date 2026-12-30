@@ -1,7 +1,5 @@
-use aigit_plugin_kit::{
-    now,
-    testing::{TestRepo, build_bin, copy_bin, wait_for},
-};
+use aigit_plugin_kit::now;
+use aigit_test_kit::{TestRepo, build_bin, copy_bin, wait_for};
 use serde_json::{Value, json};
 use std::{
     fs,

@@ -288,11 +288,9 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
 
     // 第二次：直接重挂自动清残留。
     let (_guard2, _) = spawn_and_kill();
-    aigit_plugin_kit::testing::wait_until(
-        "dead fuse returns error",
-        Duration::from_secs(5),
-        || std::fs::read_dir(&mp_canon).is_err(),
-    );
+    aigit_test_kit::wait_until("dead fuse returns error", Duration::from_secs(5), || {
+        std::fs::read_dir(&mp_canon).is_err()
+    });
     let remount = Mount::cow_at(lab.path("lower"), &layer, &mp_canon).unwrap();
     assert_eq!(remount.mountpoint(), mp_canon);
     assert_eq!(

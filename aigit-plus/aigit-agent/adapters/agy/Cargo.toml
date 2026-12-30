@@ -16,4 +16,5 @@ serde_json.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+aigit-test-kit = { path = "../../../aigit-test-kit" }
 tempfile = "3"

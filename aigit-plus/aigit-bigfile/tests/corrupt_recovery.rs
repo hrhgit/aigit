@@ -214,13 +214,13 @@ fn corrupt_state_interrupted_during_replay_clear_redoes_safely() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
-    aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), b"");
+    aigit_test_kit::write_stdin(child.stdin.take().unwrap(), b"");
     let guard = KillGuard {
         child: Some(child),
         release,
     };
 
-    aigit_plugin_kit::testing::wait_for("重放进入 --clear 屏障", || enter.exists());
+    aigit_test_kit::wait_for("重放进入 --clear 屏障", || enter.exists());
     assert_eq!(
         fs::read_to_string(&probe).unwrap().trim(),
         "absent",
@@ -319,11 +319,11 @@ exit 1
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
-    aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), b"");
-    let out = aigit_plugin_kit::testing::wait_child_output(
+    aigit_test_kit::write_stdin(child.stdin.take().unwrap(), b"");
+    let out = aigit_test_kit::wait_child_output(
         "aigit-bigfile replay fail",
         child,
-        aigit_plugin_kit::testing::WAIT_LIMIT,
+        aigit_test_kit::WAIT_LIMIT,
     );
     assert!(
         !out.status.success(),

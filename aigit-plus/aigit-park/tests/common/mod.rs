@@ -1,4 +1,4 @@
-use aigit_plugin_kit::testing::{RunOut, TestRepo, WAIT_LIMIT, build_bin, wait_until};
+use aigit_test_kit::{RunOut, TestRepo, WAIT_LIMIT, build_bin, wait_until};
 use serde_json::{Value, json};
 use std::fs;
 use std::ops::Deref;

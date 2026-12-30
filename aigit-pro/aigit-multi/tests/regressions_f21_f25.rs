@@ -205,7 +205,7 @@ fn f24_forget_partial_delete_and_rerun_sweeps_remaining_refs() {
     }
     script.push_str("esac\nexit 0\n");
     let hook = cluster.remote.join("hooks").join("update");
-    aigit_plugin_kit::testing::write_exec(&hook, &script);
+    aigit_test_kit::write_exec(&hook, &script);
 
     let fg1 = a.multi(&["forget", "beta", "--json"]);
     assert_eq!(fg1.code, 0, "{} {}", fg1.out, fg1.err);
@@ -319,10 +319,7 @@ fn f25_locale_zh_cn_readonly_bare_and_main_hook_reject() {
 
     // 3. --main-only 下远端 pre-receive 钩子拒收 main：报 remote_error，不吞成 ok: true。
     let hook = cluster.remote.join("hooks").join("pre-receive");
-    aigit_plugin_kit::testing::write_exec(
-        &hook,
-        "#!/bin/sh\necho \"branch protected\" >&2\nexit 1\n",
-    );
+    aigit_test_kit::write_exec(&hook, "#!/bin/sh\necho \"branch protected\" >&2\nexit 1\n");
     let rej = a.run_once();
     assert_ne!(rej.code, 0);
     assert_eq!(rej.json["error"], "remote_error");

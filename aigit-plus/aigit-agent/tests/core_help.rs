@@ -170,19 +170,19 @@ fn leading_json_and_human_error_contract() {
 #[test]
 fn help_matches_install_config() {
     const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
-    let repo = aigit_plugin_kit::testing::TestRepo::new("aigit-agent-it", "help-reg", AGENT);
+    let repo = aigit_test_kit::TestRepo::new("aigit-agent-it", "help-reg", AGENT);
     repo.link_bin(AGENT, "aigit-agent");
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     repo.init_aigit();
-    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
+    let added = aigit_test_kit::assert_help_matches_install_config(
         &repo,
         AGENT,
         Some(aigit_agent::core::NAME),
         &["aigit."],
     );
-    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+    aigit_test_kit::assert_doc_matches_install_config(
         "docs/plus/agent/hooks.md",
         &["aigit agent install"],
         &added,

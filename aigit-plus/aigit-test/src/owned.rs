@@ -147,7 +147,7 @@ pub fn exec(dir: &Path, argv: &[OsString], json: bool) -> Result<i32> {
     cmd.args(args);
     let mut cmd = platform::prepare(cmd)?;
     cmd.current_dir(dir);
-    aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
+    aigit_plugin_kit::test_env::isolate_test_env(&mut cmd);
     if json {
         cmd.stdout(std::io::stderr());
     }

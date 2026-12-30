@@ -1,6 +1,6 @@
 use crate::common::{BAD, FIXED, Lab, OLD, PARK, plugin};
 use aigit_plugin_kit::fsutil::lock_exclusive;
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
 use std::path::Path;
 

@@ -84,7 +84,7 @@
 
 六次各三条测试均通过。Cargo 逐项报告了复用情况，抽查复用组第一份的两库源码和编译结果与原件一致。库文件中还留有原路径，本次覆盖的操作在原目录移走后可用。随后只在一份里改 `aigit-store` 的打开逻辑，Cargo 重编了存储库、内核和主程序测试，保留 `aigit-plugin-kit`。运行时看到了新逻辑的标记。原样再跑，编译阶段用 0.12 秒，三条测试再次执行并通过。
 
-另用 `cargo build -p aigit --bin aigit` 编出普通主程序。这次 Cargo 复用存储库，重新编译内核。将主程序单独克隆到另一目录，移走来源目录。在两个目录各跑一次磁盘插件的 `install_status::install_uninstall_idempotent_and_subscribes_events`，均通过。临时断言核对了测试选用本目录的程序，文件内容和修改时间与刚编好的主程序一致。[测试程序的查找规则](../../aigit-plus/aigit-plugin-kit/src/testing/build.rs)
+另用 `cargo build -p aigit --bin aigit` 编出普通主程序。这次 Cargo 复用存储库，重新编译内核。将主程序单独克隆到另一目录，移走来源目录。在两个目录各跑一次磁盘插件的 `install_status::install_uninstall_idempotent_and_subscribes_events`，均通过。临时断言核对了测试选用本目录的程序，文件内容和修改时间与刚编好的主程序一致。[测试程序的查找规则](../../aigit-plus/aigit-test-kit/src/build.rs)
 
 这次手动选择可复用项，保留导出时的源码时间。导出目录没有 Git 版本信息。真实工作目录的检出时间、提交号、编译路径和不同测试选项都会影响复用，自动选择及全仓收益待验证。
 

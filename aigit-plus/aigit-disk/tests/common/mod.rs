@@ -1,7 +1,7 @@
 //! `aigit-disk` 集成测试共用辅助：临时仓库、缓存构造、时间回拨、`GIT_TRACE2` 统计。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{RunOut as Out, TestRepo, expensive};
+pub use aigit_test_kit::{RunOut as Out, TestRepo, expensive};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::ops::Deref;
@@ -43,7 +43,7 @@ pub fn process_snapshot(repo: &TestRepo, pids: &[u32], skipped: usize) {
 }
 
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(DISK)
+    aigit_test_kit::aigit_bin(DISK)
 }
 
 pub struct Lab {
@@ -122,7 +122,7 @@ impl Lab {
     /// 用 `aigit plugin run` 把欠着 `aigit-disk` 的事件送完。
     pub fn deliver(&self) {
         let env = [("AIGIT_NO_RUNNER", "1")];
-        aigit_plugin_kit::testing::wait_for_ok("disk 事件送完", || {
+        aigit_test_kit::wait_for_ok("disk 事件送完", || {
             let _ = self
                 .inner
                 .aigit_raw(&self.repo(), &["plugin", "run"], &env, None);

@@ -1,4 +1,4 @@
-use aigit_plugin_kit::testing::{TestRepo, build_bin};
+use aigit_test_kit::{TestRepo, build_bin};
 use std::{fs, path::Path};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");

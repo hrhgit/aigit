@@ -4,7 +4,7 @@
 use crate::common::set_worktree_age;
 use crate::common::setup_lab::{find_dir, setup_lab, setup_project};
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{RunOut, TestRepo};
+use aigit_test_kit::{RunOut, TestRepo};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

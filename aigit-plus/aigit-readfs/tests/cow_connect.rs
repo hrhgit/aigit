@@ -151,7 +151,7 @@ fn cow_connect_works_via_aigit_readfs_subcommand_and_validates_names() {
         assert!(!lab.path("bad-dir").exists());
     }
 
-    let aigit_bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let aigit_bin = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let w = lab.path("via-aigit");
     let mut cmd = Command::new(aigit_bin);
     cmd.current_dir(&repo)

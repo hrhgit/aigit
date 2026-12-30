@@ -1,5 +1,6 @@
 use super::Lab;
-use aigit_plugin_kit::{now, testing::wait_for};
+use aigit_plugin_kit::now;
+use aigit_test_kit::wait_for;
 use serde_json::json;
 
 #[test]

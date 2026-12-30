@@ -273,7 +273,7 @@ fn remove_locked_file(path: &Path, guard: &FileLock) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aigit_plugin_kit::testing::TestRepo;
+    use aigit_test_kit::TestRepo;
 
     #[test]
     fn stale_candidates_cannot_remove_replaced_or_unreadable_state() {

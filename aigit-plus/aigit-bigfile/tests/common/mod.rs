@@ -2,7 +2,7 @@
 //! 把每次 `aigit agent …` 的参数记进 `agent.log`，回答 `{"ok":true}`。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{RunOut as Out, TestRepo, expensive};
+pub use aigit_test_kit::{RunOut as Out, TestRepo, expensive};
 use serde_json::Value;
 use std::fs;
 use std::ops::Deref;
@@ -14,7 +14,7 @@ pub const BIGFILE: &str = env!("CARGO_BIN_EXE_aigit-bigfile");
 
 /// 和 `aigit-bigfile` 同一个构建目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_plugin_kit::testing::aigit_bin(BIGFILE)
+    aigit_test_kit::aigit_bin(BIGFILE)
 }
 
 pub struct Lab {
@@ -80,7 +80,7 @@ impl Lab {
     /// 避免和后台 `queue run` 抢锁返回 `running: true` 而条目尚未落地。
     pub fn run_queue_until_landed(&self, entry_id: i64) {
         let env = [("AIGIT_NO_RUNNER", "1")];
-        aigit_plugin_kit::testing::wait_for_ok(&format!("queue entry {entry_id} landed"), || {
+        aigit_test_kit::wait_for_ok(&format!("queue entry {entry_id} landed"), || {
             let _ = self.aigit_env(&self.repo(), &["--json", "queue", "run"], &env);
             let ls = self.aigit_env(&self.repo(), &["--json", "queue", "ls", "--all"], &env);
             let found = ls["entries"]
@@ -101,11 +101,7 @@ impl Lab {
                 None => Err(ls),
             }
         });
-        aigit_plugin_kit::testing::wait_center_idle(
-            &self.data_dir(),
-            &[],
-            aigit_plugin_kit::testing::WAIT_LIMIT,
-        );
+        aigit_test_kit::wait_center_idle(&self.data_dir(), &[], aigit_test_kit::WAIT_LIMIT);
     }
 
     /// `aigit bigfile <args>`，在仓库顶层。
@@ -144,7 +140,7 @@ impl Lab {
     /// 把欠着 `aigit-bigfile` 的事件都送完（不顺手拉起后台队列 runner）。
     pub fn deliver(&self) {
         let env = [("AIGIT_NO_RUNNER", "1")];
-        aigit_plugin_kit::testing::wait_for_ok("事件送完", || {
+        aigit_test_kit::wait_for_ok("事件送完", || {
             self.aigit_env(&self.repo(), &["--json", "plugin", "run"], &env);
             let ls = self.aigit_env(&self.repo(), &["--json", "plugin", "ls"], &env);
             let row = ls["plugins"]
@@ -170,7 +166,7 @@ impl Lab {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = c.spawn().unwrap();
-        aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), input.as_bytes());
+        aigit_test_kit::write_stdin(child.stdin.take().unwrap(), input.as_bytes());
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),

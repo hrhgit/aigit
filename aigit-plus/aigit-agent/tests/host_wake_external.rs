@@ -75,7 +75,7 @@ fn timeout_keeps_todo_kills_process_blocks_relaunch_and_delivers_on_next_hook() 
         .trim()
         .parse()
         .unwrap();
-    aigit_plugin_kit::testing::wait_until("stalled adapter killed", Duration::from_secs(2), || {
+    aigit_test_kit::wait_until("stalled adapter killed", Duration::from_secs(2), || {
         !platform::is_process_alive(pid)
     });
 

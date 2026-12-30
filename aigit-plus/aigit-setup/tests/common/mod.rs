@@ -5,7 +5,7 @@
 
 pub mod upgrade;
 
-use aigit_plugin_kit::testing::{RunOut, TestRepo, build_bin, link_bin, wait_for_ok, write_exec};
+use aigit_test_kit::{RunOut, TestRepo, build_bin, link_bin, wait_for_ok, write_exec};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 //! Claude Code for Windows on a WSL share: the hook moves into the
 //! distribution with Linux paths. A stand-in `wsl.exe` runs the rest here.
 use crate::common::{Scene, hook_command, write_stdin};
-use aigit_plugin_kit::testing::write_exec;
+use aigit_test_kit::write_exec;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

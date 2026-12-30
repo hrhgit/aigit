@@ -2,7 +2,7 @@
 //! 因此各分支串行回到原路径，每次从同一份只读内容重建全部可写文件。
 
 use super::{Cluster, Machine, WAIT_LIMIT, residual_cluster_processes};
-use aigit_plugin_kit::testing::wait_centers_idle;
+use aigit_test_kit::wait_centers_idle;
 use std::fs::{self, File, Metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};

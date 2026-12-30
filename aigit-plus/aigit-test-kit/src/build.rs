@@ -10,12 +10,12 @@ use std::time::SystemTime;
 
 /// 和 `plugin_bin`（通常是 `env!("CARGO_BIN_EXE_<插件>")`）在同一个构建目录里的 `aigit`。
 /// 每个测试进程第一次用到时检查它是否已比工作区源码新，过期才跑 `cargo build -q -p aigit --bin aigit`，
-/// 同时通过 [`crate::aigit::set_default_exe`] 登记为本测试进程内调 `aigit` 的默认路径。
+/// 同时通过 [`aigit_plugin_kit::aigit::set_default_exe`] 登记为本测试进程内调 `aigit` 的默认路径。
 pub fn aigit_bin(plugin_bin: impl AsRef<Path>) -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let exe = build_bin(plugin_bin.as_ref(), "aigit", "aigit");
-        crate::aigit::set_default_exe(&exe);
+        aigit_plugin_kit::aigit::set_default_exe(&exe);
         exe
     })
 }
@@ -120,7 +120,7 @@ fn newest_input_mtime(workspace_root: &Path, package: &str) -> Option<SystemTime
     }
     // build.rs embeds the revision and dirty flag even for a checkout that
     // touches only unrelated files. Follow the same Git inputs as Cargo.
-    if let Ok(dirs) = crate::git::discover_dirs(workspace_root, false) {
+    if let Ok(dirs) = aigit_plugin_kit::git::discover_dirs(workspace_root, false) {
         let head = dirs.git_dir.join("HEAD");
         newest = newest.max(mtime(&head)?);
         let contents = fs::read_to_string(head).ok()?;
@@ -364,7 +364,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "aigit-kit-fresh-{}-{}",
             std::process::id(),
-            crate::now()
+            aigit_plugin_kit::now()
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("crates/app/src")).unwrap();
@@ -477,7 +477,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "aigit-kit-fresh-nocargo-{}-{}",
             std::process::id(),
-            crate::now()
+            aigit_plugin_kit::now()
         ));
         let _ = fs::remove_dir_all(&root);
         let fake_plugin = root.join("bin").join("aigit-fake");
@@ -490,7 +490,7 @@ mod tests {
 
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
-                "testing::build::tests::build_bin_skips_cargo_when_binary_is_already_fresh",
+                "build::tests::build_bin_skips_cargo_when_binary_is_already_fresh",
                 "--exact",
                 "--nocapture",
             ])

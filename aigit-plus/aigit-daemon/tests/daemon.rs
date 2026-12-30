@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-use aigit_plugin_kit::testing::{TestRepo, wait_for};
+use aigit_test_kit::{TestRepo, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;

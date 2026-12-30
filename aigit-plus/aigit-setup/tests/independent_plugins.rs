@@ -1,7 +1,7 @@
 //! Independent package discovery through `aigit setup`.
 
 use crate::common::{Env, SETUP_BIN};
-use aigit_plugin_kit::testing::build_bin;
+use aigit_test_kit::build_bin;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +24,8 @@ fn install_plugin(
     let stable = root.join(&relative);
     fs::create_dir_all(version_dir.join("bin")).unwrap();
     fs::create_dir_all(stable.parent().unwrap()).unwrap();
-    aigit_plugin_kit::testing::copy_bin(bin, version_dir.join(&relative));
-    aigit_plugin_kit::testing::copy_bin(bin, &stable);
+    aigit_test_kit::copy_bin(bin, version_dir.join(&relative));
+    aigit_test_kit::copy_bin(bin, &stable);
     fs::write(
         &manifest_path,
         json!({
@@ -224,7 +224,7 @@ fn command_only_package_can_be_enabled_and_removed_without_plugin_setup_commands
 #[cfg(unix)]
 #[test]
 fn checks_independent_release_against_its_manifest_and_rejects_an_unsupported_interface() {
-    use aigit_plugin_kit::testing::write_exec;
+    use aigit_test_kit::write_exec;
 
     let mut env = Env::empty("independent-version");
     env.commit_init();

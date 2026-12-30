@@ -5,7 +5,7 @@
 //! 覆盖纯自定义项、用户宿主路径、旧版遗留与半装、无宿主、`--only` 跳过 `agent`、`--global`、`dir_connected`、卸载与 `--check`。
 
 use crate::common::{self, Env, manifest_path};
-use aigit_plugin_kit::testing::wait_for_ok;
+use aigit_test_kit::wait_for_ok;
 use serde_json::{Value, json};
 use std::fs;
 

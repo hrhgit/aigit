@@ -464,11 +464,7 @@ fn repeated_mount_unmount_and_concurrent_prune() {
             (&w3, &mut w3_pid, &mut w3_guard)
         };
         aigit(&lab, &target.path, &["hold", "remount", "--for", "30"]);
-        aigit_plugin_kit::testing::wait_center_idle(
-            &repo.join(".git/aigit"),
-            &[],
-            Duration::from_secs(10),
-        );
+        aigit_test_kit::wait_center_idle(&repo.join(".git/aigit"), &[], Duration::from_secs(10));
         stop_target_round(&lab, target, *pid, guard_slot, round);
 
         let (guard, new_pid) = spawn_remount_by_path(&lab, &repo, &target.path);

@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use aigit_plugin_kit::platform;
-use aigit_plugin_kit::testing::{build_bin, wait_center_idle, write_exec};
+use aigit_test_kit::{build_bin, wait_center_idle, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};

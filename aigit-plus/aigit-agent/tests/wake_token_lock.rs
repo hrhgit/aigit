@@ -1,4 +1,4 @@
-use aigit_plugin_kit::testing::{TestRepo, WAIT_LIMIT, run_output_timeout, wait_child_output};
+use aigit_test_kit::{TestRepo, WAIT_LIMIT, run_output_timeout, wait_child_output};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::path::Path;

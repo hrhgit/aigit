@@ -1,7 +1,7 @@
 //! 在测试子进程中启动常驻服务，供父测试强杀启动者并验证自退出。
 
 use super::{TestRepo, wait_for_ok};
-use crate::run_lock::RunLock;
+use aigit_plugin_kit::run_lock::RunLock;
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
@@ -44,7 +44,8 @@ pub fn run_lock_owner(aigit_bin: impl FnOnce() -> &'static Path, args: &[&str]) 
     lock.pass_to(&mut command);
     let output = command.arg("--json").args(args).output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    crate::fsutil::write_atomic(&root.join(READY), &output.stdout, false, false).unwrap();
+    aigit_plugin_kit::fsutil::write_atomic(&root.join(READY), &output.stdout, false, false)
+        .unwrap();
     // 父测试保留写端以便强杀我们。父测试提前结束时，EOF 也能放锁。
     assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
 }

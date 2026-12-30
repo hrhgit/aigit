@@ -1,0 +1,12 @@
+[package]
+name = "aigit-test-kit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-plugin-kit = { path = "../aigit-plugin-kit", default-features = false }
+serde_json.workspace = true
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

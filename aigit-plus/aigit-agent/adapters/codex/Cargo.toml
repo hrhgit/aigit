@@ -18,4 +18,5 @@ rusqlite.workspace = true
 tungstenite = "0.30"
 
 [dev-dependencies]
+aigit-test-kit = { path = "../../../aigit-test-kit" }
 tempfile = "3"

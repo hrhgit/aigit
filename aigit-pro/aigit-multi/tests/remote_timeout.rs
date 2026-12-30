@@ -74,7 +74,7 @@ impl FakeSsh {
             hung_marker = hung_marker.display(),
             push_count = push_count.display(),
         );
-        aigit_plugin_kit::testing::write_exec(&script, &body);
+        aigit_test_kit::write_exec(&script, &body);
         Self {
             script,
             hang_all,

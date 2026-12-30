@@ -352,7 +352,7 @@ fn status_without_data_dir_is_readonly() {
 
 #[test]
 fn help_matches_setup_register_config() {
-    use aigit_plugin_kit::testing::extract_config_keys;
+    use aigit_test_kit::extract_config_keys;
     use std::collections::BTreeSet;
 
     let env = Env::new("help-reg");

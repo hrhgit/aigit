@@ -2,7 +2,8 @@
 #![cfg(unix)]
 
 use crate::common::{AIGIT_TEST, Lab, aigit_bin};
-use aigit_plugin_kit::{now, testing::build_bin};
+use aigit_plugin_kit::now;
+use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::OnceLock};
 

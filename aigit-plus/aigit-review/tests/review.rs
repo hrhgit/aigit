@@ -1,5 +1,5 @@
 //! Exercise the actual external command in isolated Git repositories.
-use aigit_plugin_kit::testing::TestRepo;
+use aigit_test_kit::TestRepo;
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_aigit-review");

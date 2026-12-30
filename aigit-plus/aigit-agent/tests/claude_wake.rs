@@ -4,7 +4,7 @@
 
 use crate::common;
 
-use aigit_plugin_kit::testing::socket_temp_root;
+use aigit_test_kit::socket_temp_root;
 use common::Scene;
 use common::wake::tell_cmd;
 use serde_json::{Value, json};

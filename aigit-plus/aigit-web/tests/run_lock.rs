@@ -2,7 +2,7 @@ use crate::common;
 use crate::common::Lab;
 use aigit_plugin_kit::fsutil::probe_lock_busy;
 use aigit_plugin_kit::platform::is_process_alive;
-use aigit_plugin_kit::testing::{run_lock_owner, spawn_run_lock_owner, wait_until};
+use aigit_test_kit::{run_lock_owner, spawn_run_lock_owner, wait_until};
 use std::time::Duration;
 
 #[test]
