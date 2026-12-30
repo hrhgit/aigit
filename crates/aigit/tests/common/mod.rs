@@ -23,7 +23,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-pub const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
+pub fn aigit_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit")
+}
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
 /// Main: a ref of the center's own, not a branch.
 pub const MAIN: &str = "refs/aigit/main";
@@ -177,7 +179,7 @@ impl Lab {
         envs: &[(&str, &str)],
         stdin: Option<&str>,
     ) -> std::process::Child {
-        let mut c = self.command(AIGIT, dir);
+        let mut c = self.command(aigit_bin(), dir);
         c.arg("--json")
             .args(args)
             .stdout(Stdio::piped())
@@ -238,7 +240,7 @@ impl Lab {
 
     /// Run `aigit <args>` in `dir` the way a person does: everything it says.
     pub fn text(&self, dir: &Path, args: &[&str]) -> String {
-        let mut c = self.command(AIGIT, dir);
+        let mut c = self.command(aigit_bin(), dir);
         let out = c.args(args).stdin(Stdio::null()).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         said + &String::from_utf8_lossy(&out.stderr)

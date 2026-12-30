@@ -1,4 +1,4 @@
-use crate::common::{BIN, find, list, repo};
+use crate::common::{files_bin, find, list, repo};
 use aigit_plugin_kit::fileclass::{CACHE, PRIVATE};
 use serde_json::json;
 use std::fs;
@@ -126,7 +126,7 @@ fn inaccessible_worktree_is_reported_alongside_healthy_ones() {
     let original = fs::metadata(&blocked).unwrap().permissions();
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
     let inaccessible = fs::read_dir(&blocked).is_err();
-    let out = r.exec(BIN, dir, &["status", "--json"], &[], None);
+    let out = r.exec(files_bin(), dir, &["status", "--json"], &[], None);
     fs::set_permissions(&blocked, original).unwrap();
     if inaccessible {
         assert_eq!(out.code, 0, "{} {}", out.out, out.err);
@@ -221,7 +221,7 @@ fn listing_and_status_leave_repository_and_temporary_directory_unchanged() {
     ];
     let before = snapshot(dir);
     for args in [&["--json"][..], &["status", "--json"][..]] {
-        let out = r.exec(BIN, dir, args, &env, None);
+        let out = r.exec(files_bin(), dir, args, &env, None);
         assert_eq!(out.code, 0, "{} {}", out.out, out.err);
         assert_eq!(out.json["ok"], true);
         assert!(fs::read_dir(&tmp).unwrap().next().is_none());

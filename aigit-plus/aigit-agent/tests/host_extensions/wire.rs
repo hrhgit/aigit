@@ -59,7 +59,7 @@ impl<'a> Host<'a> {
     }
 
     pub fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         self.scene.env(&mut cmd);
         cmd.current_dir(self.scene.dir(self.dir))
             .args(["host", "hook", self.id])

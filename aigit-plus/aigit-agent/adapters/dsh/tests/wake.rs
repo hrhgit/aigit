@@ -4,7 +4,9 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::thread;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-agent-dsh");
+fn agent_dsh_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent-dsh")
+}
 
 fn wake_request(address: &str) -> Value {
     json!({
@@ -18,7 +20,7 @@ fn wake_request(address: &str) -> Value {
 }
 
 fn run_wake(request: Value) -> Value {
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(agent_dsh_bin())
         .arg("wake")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

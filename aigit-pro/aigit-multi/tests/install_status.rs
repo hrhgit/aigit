@@ -1,6 +1,6 @@
 //! `install` / `uninstall`（场景 18、22 的一半）、只读 `status`、非法配置报错与 `--help` 一致性。
 
-use crate::common::{self, Cluster, MULTI, TestRepo, WAIT_LIMIT, collect_git_trace};
+use crate::common::{self, Cluster, TestRepo, WAIT_LIMIT, collect_git_trace, multi_bin};
 use std::collections::BTreeSet;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -119,7 +119,7 @@ fn install_warns_before_first_push_and_keeps_json_stdout_clean() {
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let mut command = a.inner.command(MULTI, a.repo());
+    let mut command = a.inner.command(multi_bin(), a.repo());
     command
         .args(["install", "origin", "--json"])
         .env("AIGIT_NO_RUNNER", "1")
@@ -272,7 +272,7 @@ fn install_handles_stale_program_multivalue_global_versions_and_github_interval(
     );
     let aigit_exe = a.inner.aigit.to_string_lossy().into_owned();
     let fixed = a.inner.exec(
-        MULTI,
+        multi_bin(),
         a.repo(),
         &["install", "origin", "--json"],
         &[("AIGIT_EXE", aigit_exe.as_str()), ("AIGIT_NO_RUNNER", "1")],
@@ -373,7 +373,7 @@ fn install_main_only_and_then_enable_versions() {
 
 #[test]
 fn status_is_readonly_fast_and_never_touches_remote() {
-    let repo = TestRepo::new("aigit-multi-ro", "uninit", MULTI);
+    let repo = TestRepo::new("aigit-multi-ro", "uninit", multi_bin());
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
@@ -382,7 +382,7 @@ fn status_is_readonly_fast_and_never_touches_remote() {
     // 未初始化中心、未安装：经 main 请求识别 not_initialized，不建 .git/aigit。
     let aigit_exe = repo.aigit.to_string_lossy().into_owned();
     let pre = repo.exec(
-        MULTI,
+        multi_bin(),
         &repo.repo,
         &["status", "--json"],
         &[("AIGIT_EXE", aigit_exe.as_str())],
@@ -520,7 +520,7 @@ fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, B
 }
 
 fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
-    let top_help = a.inner.exec(MULTI, a.repo(), &["--help"], &[], None);
+    let top_help = a.inner.exec(multi_bin(), a.repo(), &["--help"], &[], None);
     assert_eq!(top_help.code, 0);
     assert!(top_help.out.contains("wait "));
 
@@ -536,10 +536,10 @@ fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
         .expect("uninstall line in --help");
     let install_help = a
         .inner
-        .exec(MULTI, a.repo(), &["install", "--help"], &[], None);
+        .exec(multi_bin(), a.repo(), &["install", "--help"], &[], None);
     let uninstall_help = a
         .inner
-        .exec(MULTI, a.repo(), &["uninstall", "--help"], &[], None);
+        .exec(multi_bin(), a.repo(), &["uninstall", "--help"], &[], None);
     assert_eq!(install_help.code, 0);
     for option in ["--also", "--notify", "--main-only"] {
         assert!(install_help.out.contains(option), "{}", install_help.out);
@@ -577,7 +577,7 @@ fn assert_usage_doc_matches(hook_added: &BTreeSet<String>) {
         &remote_only,
         &["aigit-multi."],
     );
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = aigit_test_kit::manifest_dir()
         .parent()
         .and_then(std::path::Path::parent)
         .unwrap();

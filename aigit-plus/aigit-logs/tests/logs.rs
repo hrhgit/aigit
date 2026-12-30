@@ -3,12 +3,14 @@ use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
 use std::fs;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-logs");
+fn logs_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-logs")
+}
 
 fn repo(name: &str) -> TestRepo {
-    let mut repo = TestRepo::new("aigit-logs", name, BIN);
+    let mut repo = TestRepo::new("aigit-logs", name, logs_bin());
     repo.aigit = repo.link_bin(&repo.aigit, "aigit");
-    repo.link_bin(BIN, "aigit-logs");
+    repo.link_bin(logs_bin(), "aigit-logs");
     repo.set_env("AIGIT_NO_RUNNER", "1");
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "initial"]);
     repo
@@ -148,12 +150,12 @@ fn two_machines() -> (TestRepo, TestRepo, TestRepo) {
     seed.git(&seed.repo, &["init", "--bare", "-q", "-b", "main", path]);
     seed.git(&seed.repo, &["push", "-q", path, "main"]);
     let machine = |name: &str| {
-        let mut repo = TestRepo::from_seed("logs", name, BIN, &remote);
+        let mut repo = TestRepo::from_seed("logs", name, logs_bin(), &remote);
         repo.aigit = repo.link_bin(&repo.aigit, "aigit");
         repo.set_env("AIGIT_NO_RUNNER", "1");
-        repo.link_bin(BIN, "aigit-logs");
+        repo.link_bin(logs_bin(), "aigit-logs");
         for program in ["aigit-multi", "aigit-versions"] {
-            let path = build_bin(std::path::Path::new(BIN), program, program);
+            let path = build_bin(std::path::Path::new(logs_bin()), program, program);
             repo.link_bin(path, program);
         }
         repo.config("aigit.machineName", name);

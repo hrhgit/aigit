@@ -1,4 +1,4 @@
-use crate::common::{BIN, find, list, repo};
+use crate::common::{files_bin, find, list, repo};
 use aigit_plugin_kit::fileclass::{CACHE, PRIVATE};
 use aigit_plugin_kit::owned::{self, OwnedFile};
 use serde_json::{Value, json};
@@ -145,7 +145,7 @@ fn git_ignore_sources_do_not_leak_into_declarations() {
     }
     // The plugin's git commands must ignore inherited repository and index pointers.
     let out = r.exec(
-        BIN,
+        files_bin(),
         dir,
         &["--json"],
         &[

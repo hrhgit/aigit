@@ -2,6 +2,7 @@
 status: open
 area: aigit-card
 seen: 2026-12-30 ruihuas-MacBook-Air.local 2c526458
+seen: 2026-12-30 ruihuas-MacBook-Air.local ef71b79eb8dfa481c672731eed57a827607c85e3
 ---
 
 # 跨机任务卡重新开工后，执行机叫停被当成旧操作
@@ -12,6 +13,6 @@ seen: 2026-12-30 ruihuas-MacBook-Air.local 2c526458
 
 **影响：** 执行机无法用这次操作记下阻塞原因。
 
-**原因（2026-12-30 证实）：** 是测试环境造成的，程序的拒绝是对的。派工会话都带着 `AIGIT_CARD_EXECUTION`，在这样的会话里跑测试，夹具里的 `aigit card stop` 继承了外层那张卡的标记，被当成别的执行轮次。Linux 上不带这个变量时本用例通过，同一个测试程序带上任意值就报出一样的错误。
+**原因（2026-12-30 证实）：** 是测试环境造成的，程序的拒绝是对的。派工会话都带着 `AIGIT_CARD_EXECUTION`，在这样的会话里跑测试，夹具里的 `aigit card stop` 继承了外层那张卡的标记，被当成别的执行轮次。Linux 上不带这个变量时本用例通过，同一个测试程序带上任意值就报出一样的错误。 Mac 上原样导出 `ef71b79eb` 和改用运行时路径的副本都能复现，副本仅去掉 `AIGIT_CARD_EXECUTION` 后原用例通过。
 
 **修法：** `aigit-test-kit` 起夹具命令时清掉继承来的 `AIGIT_CARD_*`，要用的用例自己再设。

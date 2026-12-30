@@ -1,7 +1,7 @@
 //! #22（崩溃/损坏恢复/卸载清 todo、I/O 错误不洗白）、#23（实时配置问题/稳定 since/held/by_within/config 报错）
 //! 与 #29（按文件与 todo 分键、话术不泄露内部术语）集成测试。
 
-use crate::common::{self, CROSSCHECK, Lab, next_second};
+use crate::common::{self, Lab, crosscheck_bin, next_second};
 use aigit_plugin_kit::aigit::MERGE_MAIN;
 use serde_json::Value;
 use std::fs;
@@ -24,7 +24,7 @@ fn run_crosscheck_raw(lab: &Lab, args: &[&str]) -> std::process::Output {
     path.extend(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| keep(d)),
     );
-    let mut c = Command::new(CROSSCHECK);
+    let mut c = Command::new(crosscheck_bin());
     aigit_test_kit::isolate_test_env(&mut c);
     c.current_dir(lab.repo())
         .args(args)
@@ -227,7 +227,7 @@ fn uninstall_holds_lock_across_unregister_so_in_flight_on_event_does_not_retell(
     held_lock.lock().unwrap();
 
     let aigit_exe = common::aigit_bin();
-    let mut un_cmd = lab.command(common::CROSSCHECK, &lab.repo());
+    let mut un_cmd = lab.command(common::crosscheck_bin(), &lab.repo());
     let un_child = un_cmd
         .env("AIGIT_EXE", aigit_exe)
         .args(["uninstall", "--json"])
@@ -235,7 +235,7 @@ fn uninstall_holds_lock_across_unregister_so_in_flight_on_event_does_not_retell(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut ev_cmd = lab.command(common::CROSSCHECK, &lab.repo());
+    let mut ev_cmd = lab.command(common::crosscheck_bin(), &lab.repo());
     let mut ev_child = ev_cmd
         .env("AIGIT_EXE", aigit_exe)
         .arg("on-event")
@@ -283,7 +283,7 @@ fn uninstall_holds_lock_across_unregister_so_in_flight_on_event_does_not_retell(
     let before = lab.agent_log();
     let aigit_str = aigit_exe.to_str().unwrap();
     let late = lab.exec(
-        common::CROSSCHECK,
+        common::crosscheck_bin(),
         &lab.repo(),
         &["on-event"],
         &[("AIGIT_EXE", aigit_str)],

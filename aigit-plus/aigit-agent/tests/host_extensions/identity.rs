@@ -27,7 +27,7 @@ fn lab() -> TestRepo {
     let repo = repository();
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
-    repo.link_bin(super::AGENT, "aigit-agent");
+    repo.link_bin(super::agent_bin(), "aigit-agent");
     for (id, program) in adapters() {
         register(&repo, id, program);
     }

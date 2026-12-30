@@ -5,7 +5,7 @@
 //!    统一后自动消警；
 //! 3. `aigit multi status` 的近期让路提示超过 24 小时窗口后不再常驻。
 
-use crate::common::{Cluster, MULTI, Out, TestRepo, has_alarm};
+use crate::common::{Cluster, Out, TestRepo, has_alarm, multi_bin};
 use serde_json::json;
 use std::fs;
 
@@ -15,13 +15,13 @@ fn run_multi_on(r: &TestRepo, args: &[&str], no_runner: bool) -> Out {
     if no_runner {
         envs.push(("AIGIT_NO_RUNNER", "1"));
     }
-    r.exec(MULTI, &r.repo, args, &envs, None)
+    r.exec(multi_bin(), &r.repo, args, &envs, None)
 }
 
 fn init_machine_on_branch(tag: &str, branch: &str, remote: &std::path::Path) -> TestRepo {
-    let r = TestRepo::new(tag, branch, MULTI);
+    let r = TestRepo::new(tag, branch, multi_bin());
     let versions = aigit_test_kit::build_bin(
-        std::path::Path::new(MULTI),
+        std::path::Path::new(multi_bin()),
         "aigit-versions",
         "aigit-versions",
     );

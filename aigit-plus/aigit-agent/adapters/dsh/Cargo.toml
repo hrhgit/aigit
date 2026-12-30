@@ -16,3 +16,6 @@ serde_json.workspace = true
 serde_norway = "0.9"
 zstd = { version = "0.13", default-features = false }
 tempfile = "3"
+
+[dev-dependencies]
+aigit-test-kit = { path = "../../../aigit-test-kit" }

@@ -35,7 +35,7 @@ fn variant(id: &str) -> String {
 
 fn main() -> std::io::Result<()> {
     // 目录增删也要触发重建。order 决定 hosts --json 的顺序，与文件系统遍历顺序无关。
-    let adapters = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../adapters");
+    let adapters = PathBuf::from("../adapters");
     println!("cargo:rerun-if-changed={}", adapters.display());
     let mut hosts = BTreeMap::new();
     for entry in fs::read_dir(&adapters)? {

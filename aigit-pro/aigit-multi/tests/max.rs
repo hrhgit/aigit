@@ -1,6 +1,6 @@
 //! 共享黑板和点对点消息分别经各自的多机事实插件传递。
 
-use crate::common::{Cluster, MULTI, Machine, Out};
+use crate::common::{Cluster, Machine, Out, multi_bin};
 use serde_json::Value;
 use std::net::TcpListener;
 use std::path::Path;
@@ -61,7 +61,7 @@ fn link_plugins(machine: &Machine) {
         ("aigit-board", "aigit-board"),
         ("aigit-message", "aigit-message"),
     ] {
-        let binary = aigit_test_kit::build_bin(Path::new(MULTI), package, bin);
+        let binary = aigit_test_kit::build_bin(Path::new(multi_bin()), package, bin);
         machine.inner.link_bin(binary, bin);
     }
 }
@@ -426,7 +426,7 @@ fn saved_thread(machine: &mut Machine, id: &str) {
         ("aigit-agent", "aigit-agent"),
         ("aigit-host-codex", "aigit-agent-codex"),
     ] {
-        let binary = aigit_test_kit::build_bin(Path::new(MULTI), package, bin);
+        let binary = aigit_test_kit::build_bin(Path::new(multi_bin()), package, bin);
         machine.inner.link_bin(binary, bin);
     }
     let home = machine.inner.root.join("saved-threads");
@@ -449,7 +449,7 @@ fn install_queue_recorder(receiver: &Machine) {
         .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     let mut compiler = std::process::Command::new("rustc");
     aigit_test_kit::isolate_test_env(&mut compiler);
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/max/queue.rs");
+    let source = aigit_test_kit::manifest_dir().join("tests/max/queue.rs");
     assert!(
         compiler
             .arg(source)

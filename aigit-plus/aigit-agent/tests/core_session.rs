@@ -481,19 +481,25 @@ fn all_machine_sessions_prefer_live_local_history_without_refreshing() {
     use aigit_test_kit::{TestRepo, build_bin};
     use serde_json::json;
     use std::path::Path;
-    const PROGRAM: &str = env!("CARGO_BIN_EXE_aigit-agent");
-    let mut repo = TestRepo::new("agent", "machine-sessions", PROGRAM);
+    fn agent_bin() -> &'static str {
+        aigit_test_kit::cargo_bin!("aigit-agent")
+    }
+    let mut repo = TestRepo::new("agent", "machine-sessions", agent_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "initial"]);
     repo.init_aigit();
-    repo.link_bin(PROGRAM, "aigit-agent");
-    let adapter = build_bin(Path::new(PROGRAM), "aigit-host-codex", "aigit-agent-codex");
+    repo.link_bin(agent_bin(), "aigit-agent");
+    let adapter = build_bin(
+        Path::new(agent_bin()),
+        "aigit-host-codex",
+        "aigit-agent-codex",
+    );
     repo.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
     repo.config("aigit.machineName", "desk");
     let home = repo.root.join("codex");
     repo.set_env("CODEX_HOME", home.to_str().unwrap());
     let record = json!({"type":"session_meta","payload":{"cwd":repo.repo,"id":"new-local"}});
     repo.write(&home, "sessions/thread.jsonl", &record.to_string());
-    let run = |args: &[&str]| repo.exec(PROGRAM, &repo.repo, args, &[], None).json;
+    let run = |args: &[&str]| repo.exec(agent_bin(), &repo.repo, args, &[], None).json;
     let plain = run(&["sessions", "--json"]);
     assert_eq!(plain["recent_batch"], true);
     assert_eq!(plain["sessions"][0]["session"], "new-local", "{plain}");

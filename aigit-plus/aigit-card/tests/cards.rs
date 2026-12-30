@@ -12,7 +12,9 @@ mod fields;
 mod on_write;
 
 const SESSION: &str = "019c0000-0000-7000-8000-000000000001";
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
+fn card_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-card")
+}
 struct Lab {
     repo: TestRepo,
     a: PathBuf,
@@ -21,9 +23,9 @@ struct Lab {
 
 impl Lab {
     fn new() -> Self {
-        let mut repo = TestRepo::new("aigit-card", "cards", BIN);
+        let mut repo = TestRepo::new("aigit-card", "cards", card_bin());
         copy_bin(
-            BIN,
+            card_bin(),
             repo.bin_dir
                 .join(format!("aigit-card{}", std::env::consts::EXE_SUFFIX)),
         );
@@ -43,7 +45,7 @@ impl Lab {
             ("aigit-agent", "aigit-agent"),
             ("aigit-host-codex", "aigit-agent-codex"),
         ] {
-            let bin = build_bin(Path::new(BIN), package, name);
+            let bin = build_bin(Path::new(card_bin()), package, name);
             copy_bin(&bin, self.repo.bin_dir.join(bin.file_name().unwrap()));
             if name == "aigit-agent-codex" {
                 self.repo.config(

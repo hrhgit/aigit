@@ -87,7 +87,7 @@ fn rewrite(c: &Center) -> Value {
     c.git(&["update-ref", MAIN, &c.base]);
     let [_, changes] = c.observed();
     let mut item = changes[1]["changes"][0].clone();
-    if c.bin == std::path::Path::new(env!("CARGO_BIN_EXE_aigit")) {
+    if c.bin == std::path::Path::new(aigit_test_kit::cargo_bin!("aigit")) {
         let events = c.request(json!({"op":"events","since":cursor}));
         let lost: Vec<_> = events[1]["events"]
             .as_array()
@@ -102,7 +102,7 @@ fn rewrite(c: &Center) -> Value {
         assert_eq!(lost, live);
     }
     if change["close_reason"] == "landed" && !live.is_empty() {
-        if c.bin == std::path::Path::new(env!("CARGO_BIN_EXE_aigit")) {
+        if c.bin == std::path::Path::new(aigit_test_kit::cargo_bin!("aigit")) {
             assert_eq!(item["state"], "open");
         }
         item["state"] = json!("open");
@@ -119,7 +119,7 @@ fn random_single_center_matches_old_requests_events_and_changes() {
     let (groups, extra) = if long { (24, 20) } else { (4, 8) };
     for seed in 0..groups {
         let mut a = Center::new(old.clone());
-        let mut b = Center::new(env!("CARGO_BIN_EXE_aigit").into());
+        let mut b = Center::new(aigit_test_kit::cargo_bin!("aigit").into());
         let mut rng = seed + 1u64;
         let mut draw = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);

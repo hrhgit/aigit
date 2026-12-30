@@ -2,11 +2,13 @@
 use aigit_test_kit::TestRepo;
 use serde_json::Value;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-review");
+fn review_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-review")
+}
 
 fn repo(name: &str) -> TestRepo {
-    let lab = TestRepo::new("aigit-review", name, BIN);
-    lab.link_bin(BIN, "aigit-review");
+    let lab = TestRepo::new("aigit-review", name, review_bin());
+    lab.link_bin(review_bin(), "aigit-review");
     lab
 }
 

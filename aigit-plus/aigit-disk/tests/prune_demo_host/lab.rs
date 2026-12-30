@@ -20,7 +20,7 @@ pub struct DemoLab {
 }
 
 pub fn host_asset(parts: &[&str]) -> PathBuf {
-    let mut path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let mut path = aigit_test_kit::manifest_dir()
         .parent()
         .expect("aigit-plus")
         .join("aigit-agent");

@@ -13,7 +13,7 @@ impl Lab {
     /// 不带 `--json`，看给人看的列表。
     fn listed(&self, id: &str) -> String {
         let out = self.repo.exec(
-            BIN,
+            card_bin(),
             &self.a,
             &["ls", "--all"],
             &[("AIGIT_AGENT", "codex/a")],

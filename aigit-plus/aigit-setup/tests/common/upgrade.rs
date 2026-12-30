@@ -1,6 +1,6 @@
 //! 跨目录升级与自定义覆写集成测试共用夹具（纯本地临时仓库、临时家目录与隔离 gitconfig）。
 
-use super::SETUP_BIN;
+use super::setup_bin;
 use aigit_test_kit::{RunOut, TestRepo, build_bin, wait_for_ok, write_exec};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -52,8 +52,8 @@ pub struct UpgradeEnv {
 
 impl UpgradeEnv {
     pub fn new(name: &str) -> Self {
-        let repo = TestRepo::new("aigit-setup-refresh", name, SETUP_BIN);
-        let setup_bin = PathBuf::from(SETUP_BIN);
+        let repo = TestRepo::new("aigit-setup-refresh", name, setup_bin());
+        let setup_bin = PathBuf::from(setup_bin());
         let agent_bin = build_bin(&setup_bin, "aigit-agent", "aigit-agent");
         let v1_bin = repo.root.join("install-v1").join("bin");
         let v2_bin = repo.root.join("install-v2").join("bin");

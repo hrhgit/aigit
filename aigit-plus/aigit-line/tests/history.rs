@@ -2,7 +2,7 @@ use aigit_test_kit::TestRepo;
 
 #[test]
 fn a_landing_is_on_each_directory_line_and_appears_once_on_the_parent() {
-    let bin = env!("CARGO_BIN_EXE_aigit-line");
+    let bin = aigit_test_kit::cargo_bin!("aigit-line");
     let mut lab = TestRepo::new("aigit-line", "history", bin);
     lab.link_bin(bin, "aigit-line");
     lab.set_env("AIGIT_NO_RUNNER", "1");

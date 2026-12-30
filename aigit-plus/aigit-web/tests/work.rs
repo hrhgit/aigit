@@ -266,7 +266,7 @@ fn same_cards_on_web_and_bare_site() {
         "aigit-site",
         "aigit-agent",
     ] {
-        let bin = build_bin(Path::new(crate::common::WEB), name, name);
+        let bin = build_bin(Path::new(crate::common::web_bin()), name, name);
         copy_bin(&bin, lab.bin_dir.join(bin.file_name().unwrap()));
     }
     copy_bin(&lab.aigit, lab.bin_dir.join(lab.aigit.file_name().unwrap()));
@@ -280,7 +280,7 @@ fn same_cards_on_web_and_bare_site() {
     }
     let dir = lab.connect("work");
     let bin = build_bin(
-        Path::new(crate::common::WEB),
+        Path::new(crate::common::web_bin()),
         "aigit-host-codex",
         "aigit-agent-codex",
     );

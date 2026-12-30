@@ -9,11 +9,13 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-pub const GRAPH_BIN: &str = env!("CARGO_BIN_EXE_aigit-graph");
+pub fn graph_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-graph")
+}
 
 /// 和 `aigit-graph` 在同一输出目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(GRAPH_BIN)
+    aigit_test_kit::aigit_bin(graph_bin())
 }
 
 pub struct Lab {
@@ -72,8 +74,8 @@ impl Lab {
 
     /// 创建一个只跑了 `git init`、尚未提交的空临时仓库（供自定义测试或大规模压测用）。
     pub fn bare_repo(name: &str) -> Self {
-        let inner = TestRepo::new("aigit-graph-it", name, GRAPH_BIN);
-        inner.link_bin(GRAPH_BIN, "aigit-graph");
+        let inner = TestRepo::new("aigit-graph-it", name, graph_bin());
+        inner.link_bin(graph_bin(), "aigit-graph");
         Self { inner }
     }
 

@@ -11,7 +11,9 @@ use std::time::{Duration, SystemTime};
 
 pub mod setup_lab;
 
-pub const DISK: &str = env!("CARGO_BIN_EXE_aigit-disk");
+pub fn disk_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-disk")
+}
 pub const TAG_LINE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
 pub const SHARED_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# aigit-disk: shared\n";
 
@@ -43,7 +45,7 @@ pub fn process_snapshot(repo: &TestRepo, pids: &[u32], skipped: usize) {
 }
 
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(DISK)
+    aigit_test_kit::aigit_bin(disk_bin())
 }
 
 pub struct Lab {
@@ -61,9 +63,9 @@ impl Deref for Lab {
 impl Lab {
     /// 创建一个已 `aigit init` 的临时仓库，PATH 上有 `aigit-disk`（尚未 `install`）。
     pub fn new(name: &str) -> Self {
-        let mut inner = TestRepo::new("aigit-disk-it", name, DISK);
+        let mut inner = TestRepo::new("aigit-disk-it", name, disk_bin());
         configure_processes(&mut inner);
-        inner.link_bin(DISK, "aigit-disk");
+        inner.link_bin(disk_bin(), "aigit-disk");
         inner.add_extra_lock(inner.data_dir().join("disk").join("lock"));
         let lab = Self { inner };
         let repo = lab.repo();
@@ -151,7 +153,7 @@ impl Lab {
         ];
         all_envs.extend_from_slice(envs);
         self.inner.exec(
-            DISK,
+            disk_bin(),
             &self.repo().join(".git"),
             &["on-event"],
             &all_envs,
@@ -164,7 +166,7 @@ impl Lab {
         let aigit_exe = self.inner.aigit.to_string_lossy().into_owned();
         let data_dir = self.data_dir().to_string_lossy().into_owned();
         self.inner.exec(
-            DISK,
+            disk_bin(),
             &self.repo().join(".git"),
             &["sweep"],
             &[

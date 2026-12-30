@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::path::Path;
 
 fn setup(name: &str) -> TestRepo {
-    let bin = env!("CARGO_BIN_EXE_aigit-line");
+    let bin = aigit_test_kit::cargo_bin!("aigit-line");
     let mut lab = TestRepo::new("aigit-line", name, bin);
     lab.link_bin(bin, "aigit-line");
     lab.set_env("AIGIT_NO_RUNNER", "1");

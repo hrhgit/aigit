@@ -1,7 +1,7 @@
 //! End-to-end regression tests for K-11 (lost trunk facts once caused a pass_locked
 //! infinite loop on revert).
 use super::land_line;
-use crate::common::{AIGIT, Lab, MAIN};
+use crate::common::{Lab, MAIN, aigit_bin};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 fn request_with_timeout(lab: &Lab, body: Value, limit: Duration) -> (Option<i32>, String) {
     let mut payload = body;
     payload["protocol"] = json!(2);
-    let mut cmd = Command::new(AIGIT);
+    let mut cmd = Command::new(aigit_bin());
     cmd.current_dir(lab.repo())
         .args(["request"])
         .env("HOME", &lab.root)
@@ -117,7 +117,7 @@ fn r23_revert_guard_does_not_false_trigger_on_concurrent_external_rewrite() {
         let pause_env = format!("runner_landed={}", pause_dir.display());
 
         let mut payload = json!({"protocol": 2, "op": "enqueue", "revert": l1});
-        let mut child = Command::new(AIGIT)
+        let mut child = Command::new(aigit_bin())
             .current_dir(lab.repo())
             .args(["request"])
             .env("HOME", &lab.root)

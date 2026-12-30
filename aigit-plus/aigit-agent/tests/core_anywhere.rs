@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 fn into_closed_pipe(scene: &Scene, args: &[&str]) -> std::process::Output {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.args(args)
         .current_dir(scene.dir("a"))
         .stdin(Stdio::null())

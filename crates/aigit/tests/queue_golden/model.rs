@@ -3,11 +3,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::fs;
 
-const GOLDEN_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../formal/queue-v3-golden.jsonl"
-);
-
 #[derive(Debug, Deserialize)]
 pub struct Scenario {
     pub seed: u64,
@@ -107,15 +102,15 @@ pub struct Build {
 }
 
 pub fn load_scenarios() -> Vec<Scenario> {
-    let text =
-        fs::read_to_string(GOLDEN_PATH).unwrap_or_else(|e| panic!("read {GOLDEN_PATH}: {e}"));
+    let path = aigit_test_kit::workspace_root().join("formal/queue-v3-golden.jsonl");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let out: Vec<Scenario> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
         .enumerate()
         .map(|(i, l)| serde_json::from_str(l).unwrap_or_else(|e| panic!("line {}: {e}", i + 1)))
         .collect();
-    assert!(!out.is_empty(), "{GOLDEN_PATH} is empty");
+    assert!(!out.is_empty(), "{} is empty", path.display());
     for sc in &out {
         if let Some(file) = &sc.file {
             assert_eq!(file, "f", "{}: unknown file fixture", sc.name);

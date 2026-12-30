@@ -78,7 +78,7 @@ fn plugin_git_process_budgets() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
         return;
     }
-    let cli = Path::new(env!("CARGO_BIN_EXE_aigit"));
+    let cli = Path::new(aigit_test_kit::cargo_bin!("aigit"));
     let repo = TestRepo::new("git-budget", "plugins", cli);
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "seed"]);
     repo.init_aigit();
@@ -146,7 +146,7 @@ fn plugin_git_process_budgets() {
 }
 
 fn build_stale_plugins(cli: &Path, packages: &[(&str, &str)], bin_path: &impl Fn(&str) -> PathBuf) {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workspace = aigit_test_kit::manifest_dir().join("../..");
     let programs: Vec<_> = packages
         .iter()
         .copied()

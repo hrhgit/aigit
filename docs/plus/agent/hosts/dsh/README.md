@@ -85,8 +85,8 @@ Profile 名仅允许最多 64 个 ASCII 字母、数字、`-` 和 `_`。`DSH_HOM
 改写 DSH 配置。setup 回执列出受影响的 profile manifest。桌面应用管理的 `desktop` profile 不应通过
 外部 `dsh plugin` CLI 操作。
 
-Bundle 默认从安装包里 `aigit-agent-dsh` 同级的 `hosts/dsh/` 找；源码运行会回退到仓库内的 bundle。
-需要指定其他已构建 bundle 时可设置 `AIGIT_AGENT_DSH_PACKAGE` 为绝对目录。
+DSH 适配器优先读取 `AIGIT_AGENT_DSH_PACKAGE` 指定的绝对目录。安装版默认读取安装根目录的 `hosts/dsh/`。
+开发版按正在运行的 `target/<profile>` 或 `target/<triple>/<profile>` 回到工作区，读取 `aigit-plus/aigit-agent/hosts/dsh/`。构建目录在工作区外时，请显式指定资源目录。
 
 ## 4. 叫醒与开发验证
 

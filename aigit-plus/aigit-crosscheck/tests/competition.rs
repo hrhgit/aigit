@@ -1,7 +1,7 @@
 //! 真实进程在 Git 和 agent 调用处会合，直接试拿 check.lock 验证临界区。
 #![cfg(unix)]
 
-use crate::common::{CROSSCHECK, Lab};
+use crate::common::{Lab, crosscheck_bin};
 use aigit_crosscheck::locks::dir_lock_key;
 use aigit_plugin_kit::fsutil::probe_lock_busy;
 use aigit_test_kit::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
@@ -78,7 +78,7 @@ fn start(lab: &Lab, op: &str, id: &str, block: &str) -> Child {
 }
 
 fn start_with_env(lab: &Lab, op: &str, id: &str, block: &str, env: &[(&str, &str)]) -> Child {
-    let mut command = lab.command(CROSSCHECK, &lab.repo());
+    let mut command = lab.command(crosscheck_bin(), &lab.repo());
     command
         .env("AIGIT_EXE", &lab.aigit)
         .env("AIGIT_NO_RUNNER", "1")

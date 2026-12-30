@@ -18,7 +18,7 @@ impl JunitScene {
     fn new(label: &str, block: bool, rerun: bool) -> Self {
         let scene = Scene::new(label, &["a", "b", "c"]);
         aigit_test_kit::build_bin(
-            Path::new(env!("CARGO_BIN_EXE_aigit-agent")),
+            Path::new(aigit_test_kit::cargo_bin!("aigit-agent")),
             "aigit-test",
             "aigit-test",
         );
@@ -144,7 +144,7 @@ exit "$failed"
     }
 
     fn review(&self) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         self.0.env(&mut cmd);
         let out = cmd
             .current_dir(&self.0.repo)

@@ -239,8 +239,7 @@ fn the_example_plugin_leaves_a_note_where_changes_collide() {
         return;
     }
     let lab = quiet_lab("example");
-    let example =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins/examples/aigit-tell");
+    let example = aigit_test_kit::workspace_root().join("docs/plugins/examples/aigit-tell");
     let bin = lab.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::copy(example, bin.join("aigit-tell")).unwrap();
@@ -252,7 +251,7 @@ fn the_example_plugin_leaves_a_note_where_changes_collide() {
     lab.ok(&a, &["publish", "--title", "the first"]);
     let version = lab.ok(&b, &["publish"])["status"]["version"]["commit"].clone();
     hand_over(&lab);
-    let note = "AIGIT-CONFLICT.txt";
+    let note = "aigit_bin()-CONFLICT.txt";
     let (of_a, of_b) = (lab.read(&a, note), lab.read(&b, note));
     assert!(
         of_a.contains("f.txt") && of_a.contains(&lab.change(&b)[..8]),

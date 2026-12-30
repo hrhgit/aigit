@@ -1,4 +1,4 @@
-use super::{BIN, Lab, fs, json};
+use super::{Lab, dispatch_bin, fs, json};
 
 #[test]
 fn aggregate_status_reuses_card_answer_and_keeps_remote_rows_out_of_local_status() {
@@ -36,7 +36,7 @@ fn aggregate_status_reuses_card_answer_and_keeps_remote_rows_out_of_local_status
     );
     assert_ne!(invalid.code, 0);
     let summary = repo.exec(
-        BIN,
+        dispatch_bin(),
         &repo.repo,
         &["status", "--json"],
         &[("AIGIT_IN_PLUGIN_STATUS", "1")],

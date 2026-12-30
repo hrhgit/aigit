@@ -4,7 +4,7 @@
 //! 2. 不支持请求范围时按已有约定明确拒绝，绝不隐式切换 `global`；
 //! 3. `--global` 预演、安装、移除都给出影响范围提示，计划只读，且绝不凭空捏造路径。
 
-use crate::common::{Env, SETUP_BIN, step};
+use crate::common::{Env, setup_bin, step};
 use aigit_test_kit::{build_bin, link_bin, write_exec};
 use serde_json::Value;
 use std::fs;
@@ -102,7 +102,7 @@ struct AdapterFiles {
 
 fn env_with_real_agent(name: &str) -> Env {
     let env = Env::empty(name);
-    let agent = build_bin(Path::new(SETUP_BIN), "aigit-agent", "aigit-agent");
+    let agent = build_bin(Path::new(setup_bin()), "aigit-agent", "aigit-agent");
     link_bin(&env.repo.bin_dir, &agent, "aigit-agent");
     env.commit_init();
     env

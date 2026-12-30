@@ -10,11 +10,13 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const WEB: &str = env!("CARGO_BIN_EXE_aigit-web");
+pub fn web_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-web")
+}
 
 /// 和 `aigit-web` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(WEB)
+    aigit_test_kit::aigit_bin(web_bin())
 }
 
 pub struct Lab {
@@ -32,8 +34,8 @@ impl Deref for Lab {
 impl Lab {
     /// 新仓库，`f.txt`、`g.txt` 各一行；服务听随便一个空着的端口，每秒重看一次。
     pub fn new(name: &str) -> Self {
-        let inner = TestRepo::new("aigit-web-it", name, WEB);
-        inner.link_bin(WEB, "aigit-web");
+        let inner = TestRepo::new("aigit-web-it", name, web_bin());
+        inner.link_bin(web_bin(), "aigit-web");
         let lab = Self { inner };
         let repo = lab.repo();
         lab.write(&repo, "f.txt", "one\n");
@@ -119,7 +121,7 @@ impl Lab {
 
     /// 装一个真的工作区插件（按源码变化编译一次后放进本测试的 bin）。
     pub fn real_plugin(&self, package: &str, bin: &str) {
-        let built = aigit_test_kit::build_bin(Path::new(WEB), package, bin);
+        let built = aigit_test_kit::build_bin(Path::new(web_bin()), package, bin);
         self.link_bin(&built, bin);
     }
 

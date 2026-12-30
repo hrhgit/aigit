@@ -1,6 +1,6 @@
 //! Settling queue entries from what reaches main (复审二轮 R-03/R-04/R-11).
 use super::{ask, commit_tree, landing_msg, tree_of};
-use crate::common::{AIGIT, Lab, helper_version};
+use crate::common::{Lab, aigit_bin, helper_version};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -198,7 +198,7 @@ fn entry_without_candidate_is_settled_by_an_external_landing() {
     let gate = lab.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
     let mut enqueue = lab
-        .command(AIGIT, &repo)
+        .command(aigit_bin(), &repo)
         .args(["--json", "request"])
         .env("AIGIT_NO_RUNNER", "1")
         .env(

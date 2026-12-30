@@ -135,9 +135,8 @@ mod whole_file_guard;
 fn all_integration_test_files_are_registered() {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::path::Path;
 
-    let tests_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let tests_dir = aigit_test_kit::manifest_dir().join("tests");
     let all_src = fs::read_to_string(tests_dir.join("all.rs")).expect("read tests/all.rs");
 
     let on_disk: BTreeSet<String> = fs::read_dir(&tests_dir)

@@ -10,7 +10,7 @@ mod package;
 #[cfg(unix)]
 mod plugins;
 
-use common::{AIGIT, Lab};
+use common::{Lab, aigit_bin};
 use serde_json::Value;
 #[cfg(unix)]
 use serde_json::json;
@@ -24,7 +24,7 @@ use std::process::Command;
 
 #[cfg(unix)]
 pub(crate) fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    aigit_test_kit::manifest_dir()
         .parent()
         .unwrap()
         .parent()
@@ -70,7 +70,7 @@ fn aigit_version_text_and_json_match_spec() {
     let lab = Lab::empty("version-spec");
     // 在非 git 目录里也要正常工作。
     let run = |args: &[&str]| {
-        let out = Command::new(AIGIT)
+        let out = Command::new(aigit_bin())
             .current_dir(&lab.root)
             .args(args)
             .output()
@@ -105,7 +105,7 @@ fn aigit_version_text_and_json_match_spec() {
     // BrokenPipe on stdout exits quietly with 141, matching git and aigit-plugin-kit.
     let (rx, tx) = std::io::pipe().unwrap();
     drop(rx);
-    let out = Command::new(AIGIT)
+    let out = Command::new(aigit_bin())
         .current_dir(&lab.root)
         .args(["--version", "--json"])
         .stdout(std::process::Stdio::from(tx))
@@ -196,7 +196,7 @@ pub(crate) fn make_fake_archive_with_bins(
     // 1. core/（使用当前编出的真 `aigit` 以完整测试 `install.sh -> aigit plugins apply` 链路）
     let core_dir = root.join("core");
     fs::create_dir_all(core_dir.join("bin")).unwrap();
-    fs::copy(AIGIT, core_dir.join("bin/aigit")).unwrap();
+    fs::copy(aigit_bin(), core_dir.join("bin/aigit")).unwrap();
     fs::create_dir_all(core_dir.join("skills/aigit")).unwrap();
     fs::write(
         core_dir.join("skills/aigit/SKILL.md"),

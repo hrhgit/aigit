@@ -13,19 +13,21 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-pub const AIGIT_TEST: &str = env!("CARGO_BIN_EXE_aigit-test");
+pub fn test_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-test")
+}
 
 /// Locate the real `aigit` binary in the same target directory as `aigit-test`,
 /// rebuilding it once per test process when sources change.
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(AIGIT_TEST)
+    aigit_test_kit::aigit_bin(test_bin())
 }
 
 /// The `aigit-readfs` binary next to `aigit-test`, rebuilt once per test process.
 pub fn readfs_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_test_kit::build_bin(Path::new(AIGIT_TEST), "aigit-readfs", "aigit-readfs")
+        aigit_test_kit::build_bin(Path::new(test_bin()), "aigit-readfs", "aigit-readfs")
     })
 }
 
@@ -33,7 +35,7 @@ pub fn readfs_bin() -> &'static Path {
 pub fn agent_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_test_kit::build_bin(Path::new(AIGIT_TEST), "aigit-agent", "aigit-agent")
+        aigit_test_kit::build_bin(Path::new(test_bin()), "aigit-agent", "aigit-agent")
     })
 }
 
@@ -53,10 +55,10 @@ impl Deref for Lab {
 impl Lab {
     /// Create a fresh repository initialized with `aigit init` and `aigit-test` on PATH.
     pub fn new(name: &str) -> Self {
-        let mut inner = TestRepo::new("aigit-test-it", name, AIGIT_TEST);
+        let mut inner = TestRepo::new("aigit-test-it", name, test_bin());
         inner.append_gitconfig("[aigit]\n\thookTimeout = 120\n");
         // Put ONLY `aigit-test` into `<root>/bin` so `aigit-agent` is absent unless installed explicitly.
-        inner.link_bin(AIGIT_TEST, "aigit-test");
+        inner.link_bin(test_bin(), "aigit-test");
         let worker_lock = inner.data_dir().join("test").join("worker.lock");
         inner.add_extra_lock(worker_lock);
 
@@ -106,7 +108,7 @@ impl Lab {
     pub fn register_host(&self, host: &str) -> PathBuf {
         let bin = format!("aigit-agent-{host}");
         let program =
-            aigit_test_kit::build_bin(Path::new(AIGIT_TEST), &format!("aigit-host-{host}"), &bin);
+            aigit_test_kit::build_bin(Path::new(test_bin()), &format!("aigit-host-{host}"), &bin);
         self.link_bin(aigit_bin(), "aigit");
         let adapter = self.link_bin(program, &bin);
         self.git(
@@ -269,7 +271,7 @@ impl Lab {
     /// Invoke `aigit-test on-event` directly with JSONL `stdin` and measure return time.
     pub fn call_on_event(&self, stdin: &str) -> (RunOut, Duration) {
         let start = Instant::now();
-        let mut c = self.base_cmd(Path::new(AIGIT_TEST), &self.repo().join(".git"));
+        let mut c = self.base_cmd(Path::new(test_bin()), &self.repo().join(".git"));
         c.arg("on-event")
             .env("AIGIT_EXE", aigit_bin())
             .env("AIGIT_DIR", self.data())

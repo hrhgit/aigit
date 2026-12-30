@@ -325,14 +325,14 @@ fn content_reuse_skips_rerun_and_preserves_build_cache_dir() {
 
 #[test]
 fn status_without_data_dir_is_readonly() {
-    let repo = common::TestRepo::new("aigit-test-it", "status-ro", common::AIGIT_TEST);
+    let repo = common::TestRepo::new("aigit-test-it", "status-ro", common::test_bin());
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     assert!(!repo.data_dir().exists());
 
     let r = repo.exec(
-        common::AIGIT_TEST,
+        common::test_bin(),
         &repo.repo,
         &["status", "--json"],
         &[],
@@ -352,7 +352,7 @@ fn help_matches_install_config() {
     let lab = Lab::new("help-reg");
     let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
-        common::AIGIT_TEST,
+        common::test_bin(),
         Some("test"),
         &["aigit."],
     );

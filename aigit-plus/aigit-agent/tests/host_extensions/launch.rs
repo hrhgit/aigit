@@ -1,4 +1,4 @@
-use super::{AGENT, adapter, recorded, repository, script};
+use super::{adapter, agent_bin, recorded, repository, script};
 use aigit_test_kit::TestRepo;
 use serde_json::json;
 use std::fs;
@@ -7,7 +7,7 @@ pub(super) fn initialized() -> TestRepo {
     let repo = repository();
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
-    repo.link_bin(AGENT, "aigit-agent");
+    repo.link_bin(agent_bin(), "aigit-agent");
     repo
 }
 

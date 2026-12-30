@@ -381,7 +381,7 @@ fn connect_protects_live_layer_and_rolls_back_on_failure_or_sigterm() {
     assert!(!polluted);
 
     // S19b：`aigit connect` 注入失败时回滚清干净自定义 `--layer`。
-    let real_aigit = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let real_aigit = aigit_test_kit::aigit_bin(aigit_test_kit::cargo_bin!("aigit-readfs"));
     let fake_fail = lab.path("fake-fail.sh");
     std::fs::write(
         &fake_fail,

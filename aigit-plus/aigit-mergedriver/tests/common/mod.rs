@@ -6,11 +6,13 @@ use serde_json::Value;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-pub const DRIVER: &str = env!("CARGO_BIN_EXE_aigit-mergedriver");
+pub fn mergedriver_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-mergedriver")
+}
 
 /// 和 `aigit-mergedriver` 同一个构建目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(DRIVER)
+    aigit_test_kit::aigit_bin(mergedriver_bin())
 }
 
 pub struct Lab {
@@ -29,8 +31,8 @@ impl Lab {
     /// 一个 `aigit init` 过的仓库，PATH 上有 `aigit-mergedriver`，还没装上。
     /// 主干上有 `file`，内容是 `content`。
     pub fn new(name: &str, file: &str, content: &str) -> Self {
-        let inner = TestRepo::new("aigit-mergedriver-it", name, DRIVER);
-        inner.link_bin(DRIVER, "aigit-mergedriver");
+        let inner = TestRepo::new("aigit-mergedriver-it", name, mergedriver_bin());
+        inner.link_bin(mergedriver_bin(), "aigit-mergedriver");
         let lab = Self { inner };
         let repo = lab.repo();
         lab.write(&repo, file, content);

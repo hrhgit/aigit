@@ -4,7 +4,9 @@ use aigit_test_kit::{RunOut, TestRepo};
 use serde_json::{Value, json};
 use std::fs;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_aigit-message");
+fn message_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-message")
+}
 const MESSAGE_REF: &str = "refs/aigit/facts/message";
 
 #[cfg(unix)]
@@ -40,7 +42,7 @@ fn receive(repo: &TestRepo, states: &[(&str, Value)]) -> RunOut {
     }
     let request = json!({"protocol":1,"op":"receive","machine":"b","sources":sources});
     repo.exec(
-        PROGRAM,
+        message_bin(),
         &repo.repo,
         &["multi-facts", "--json"],
         &[],
@@ -58,7 +60,7 @@ fn saved(repo: &TestRepo) -> Vec<u8> {
 #[test]
 #[cfg(unix)]
 fn a_dispatched_session_gets_one_follow_up_even_after_repeated_sync() {
-    let repo = TestRepo::new("aigit-message", "follow-up", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "follow-up", message_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     repo.config("aigit-card.ready.dispatch", "v1");
@@ -86,7 +88,7 @@ echo '{"ok":true,"card":"a1b2c3d4"}'
 #[test]
 #[cfg(unix)]
 fn new_session_address_dispatches_once_and_never_replays_old_machine_mail() {
-    let repo = TestRepo::new("aigit-message", "new-session", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "new-session", message_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     repo.config("aigit-card.ready.dispatch", "v1");
@@ -119,7 +121,7 @@ echo '{"ok":true,"card":"a1b2c3d4"}'
 
 #[test]
 fn mixed_optional_reports_and_minimal_mail_survive_repeated_receive_and_republish() {
-    let repo = TestRepo::new("aigit-message", "mixed", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "mixed", message_bin());
     let mut extended = mail("c");
     extended["messages"]["a:1"] = mail("a")["messages"]["a:1"].clone();
     extended["messages"]["a:1"]["trace"] = json!({"route":["a","c"]});
@@ -148,7 +150,7 @@ fn mixed_optional_reports_and_minimal_mail_survive_repeated_receive_and_republis
 
 #[test]
 fn unchanged_sources_reuse_the_merge_and_repair_a_missing_or_wrong_publication() {
-    let repo = TestRepo::new("aigit-message", "reuse", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "reuse", message_bin());
     let states = [("a", mail("a")), ("c", mail("c"))];
     assert_eq!(receive(&repo, &states).code, 0);
     let original = saved(&repo);
@@ -197,7 +199,7 @@ fn unchanged_sources_reuse_the_merge_and_repair_a_missing_or_wrong_publication()
 
 #[test]
 fn incompatible_base_rejects_batch_without_replacing_local_or_published_state() {
-    let repo = TestRepo::new("aigit-message", "base", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "base", message_bin());
     let initial = receive(&repo, &[("a", mail("a"))]);
     assert_eq!(initial.code, 0, "{initial:?}");
     let original = saved(&repo);
@@ -223,7 +225,7 @@ fn turn(start: u64, session: &str) -> Value {
 }
 
 fn turn_view(repo: &TestRepo) -> Vec<Value> {
-    let output = repo.exec(PROGRAM, &repo.repo, &["turns", "--json"], &[], None);
+    let output = repo.exec(message_bin(), &repo.repo, &["turns", "--json"], &[], None);
     assert_eq!(output.code, 0, "{output:?}");
     assert_eq!(output.json["ok"], true);
     output.json["machines"].as_array().unwrap().clone()
@@ -231,7 +233,7 @@ fn turn_view(repo: &TestRepo) -> Vec<Value> {
 
 #[test]
 fn turn_view_reads_merged_machines_and_distinguishes_missing_from_empty() {
-    let repo = TestRepo::new("aigit-message", "remote-turns", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "remote-turns", message_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     let local_view = turn_view(&repo);
@@ -262,7 +264,7 @@ fn turn_view_reads_merged_machines_and_distinguishes_missing_from_empty() {
     assert_eq!(machine("empty")["turns_at"], 19);
     assert!(machine("legacy")["turns"].is_null() && machine("legacy")["turns_at"].is_null());
     assert_eq!(saved(&repo), original);
-    let text = repo.exec(PROGRAM, &repo.repo, &["turns"], &[], None);
+    let text = repo.exec(message_bin(), &repo.repo, &["turns"], &[], None);
     assert_eq!(text.code, 0, "{text:?}");
     assert_eq!(text.out.lines().count(), machines.len());
 }
@@ -272,7 +274,7 @@ fn turn_view_reads_merged_machines_and_distinguishes_missing_from_empty() {
 fn turn_refresh_caps_and_projects_records_and_preserves_report_on_failure() {
     use aigit_plugin_kit::now;
 
-    let mut repo = TestRepo::new("aigit-message", "refresh-turns", PROGRAM);
+    let mut repo = TestRepo::new("aigit-message", "refresh-turns", message_bin());
     let script = repo.root.join("fake-aigit");
     let start = now() as u64 - 600;
     let mut records: Vec<_> = (0..501).rev().map(|i| turn(start + i, "s")).collect();
@@ -309,7 +311,7 @@ esac
     let refresh = || {
         let request = json!({"protocol":1,"op":"refresh","machine":"b"});
         let response = repo.exec(
-            PROGRAM,
+            message_bin(),
             &repo.repo,
             &["multi-facts", "--json"],
             &[],

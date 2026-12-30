@@ -1,4 +1,4 @@
-use super::{AGENT, adapter, recorded, repository, script};
+use super::{adapter, agent_bin, recorded, repository, script};
 use serde_json::json;
 
 #[test]
@@ -12,7 +12,7 @@ fn steer_supports_registered_hosts_and_requires_the_acknowledged_turn() {
         script(&demo, index + 1, "", &receipt);
     }
     let cli = repo.exec(
-        AGENT,
+        agent_bin(),
         &repo.repo,
         &["steer", "demo", "s", "--text", "--help", "--json"],
         &[],
@@ -28,7 +28,7 @@ fn steer_supports_registered_hosts_and_requires_the_acknowledged_turn() {
     let send = |turn: &str| {
         let input = json!({"version":1,"id":"demo","session":"s","turn":turn,"text":"调整"});
         repo.exec(
-            AGENT,
+            agent_bin(),
             &repo.repo,
             &["host", "steer"],
             &[],

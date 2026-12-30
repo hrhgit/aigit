@@ -173,7 +173,7 @@ fn command_ignores_git_replace_objects_and_clears_location_vars() {
 
 #[test]
 fn env_cleanup_lists_match_documented_single_source() {
-    let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins/environment.md");
+    let doc = aigit_test_kit::workspace_root().join("docs/plugins/environment.md");
     let text = std::fs::read_to_string(&doc)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", doc.display()));
     let extract = |prefix: &str| -> Vec<String> {
@@ -539,8 +539,7 @@ fn trailers_matches_kernel_rules() {
 fn git_busy_markers_match_cli_worktree_list_and_detect_all_seven() {
     use super::{GIT_BUSY_MARKERS, git_busy};
 
-    let cli_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/aigit/src/workdir/worktree.rs");
+    let cli_path = aigit_test_kit::workspace_root().join("crates/aigit/src/workdir/worktree.rs");
     let src = std::fs::read_to_string(&cli_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", cli_path.display()));
     let start = src

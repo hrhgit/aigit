@@ -4,11 +4,13 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-daemon");
+fn daemon_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-daemon")
+}
 
 fn lab(name: &str) -> TestRepo {
-    let repo = TestRepo::new("daemon", name, BIN);
-    repo.link_bin(BIN, "aigit-daemon");
+    let repo = TestRepo::new("daemon", name, daemon_bin());
+    repo.link_bin(daemon_bin(), "aigit-daemon");
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     repo
@@ -138,7 +140,7 @@ fn one_process_keeps_every_repository_going() {
     global(&["aigit-daemon.interval", "1"]);
 
     let exe = a.root.join("aigit-daemon");
-    fs::copy(BIN, &exe).unwrap();
+    fs::copy(daemon_bin(), &exe).unwrap();
     let mut command = a.command(&exe, &a.repo);
     command.arg("run").envs(user(&home));
     command.env("AIGIT_EXE", &a.aigit);
@@ -159,7 +161,7 @@ fn one_process_keeps_every_repository_going() {
     // 换版：慢的那个还没答完时先等它，之后同一个进程号换成新程序接着跑。
     b.git(&b.repo, &["config", "--unset", "aigit.daemon.stuck"]);
     let started = status_started(&home);
-    let mut bytes = fs::read(BIN).unwrap();
+    let mut bytes = fs::read(daemon_bin()).unwrap();
     bytes.push(0);
     let new = a.root.join("new");
     fs::write(&new, bytes).unwrap();

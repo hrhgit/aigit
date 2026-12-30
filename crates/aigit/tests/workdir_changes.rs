@@ -6,7 +6,6 @@
 use crate::common::{self, Lab, MAIN, landed, strings};
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
 
 // 目录里自己用 git 提交过：提交留着，没提交的还是没提交。
 #[test]
@@ -487,7 +486,7 @@ fn unknown_commands_run_outside_programs() {
 // 和系统有关的代码只在 platform.rs 一处，换系统只改那里。
 #[test]
 fn platform_code_lives_in_one_file() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let crates = aigit_test_kit::manifest_dir()
         .parent()
         .unwrap()
         .to_path_buf();

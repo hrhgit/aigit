@@ -6,9 +6,13 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 fn setup_repo(label: &str) -> TestRepo {
-    let repo = TestRepo::new("wake-token-lock", label, env!("CARGO_BIN_EXE_aigit-agent"));
+    let repo = TestRepo::new(
+        "wake-token-lock",
+        label,
+        aigit_test_kit::cargo_bin!("aigit-agent"),
+    );
     repo.link_bin(&repo.aigit, "aigit");
-    repo.link_bin(env!("CARGO_BIN_EXE_aigit-agent"), "aigit-agent");
+    repo.link_bin(aigit_test_kit::cargo_bin!("aigit-agent"), "aigit-agent");
     fs::write(repo.repo.join("f.txt"), "hello\n").unwrap();
     repo.git(&repo.repo, &["add", "."]);
     repo.git(&repo.repo, &["commit", "-qm", "init"]);

@@ -446,7 +446,7 @@ fn changing_mirror_branch_invalidates_the_scanned_target() {
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
     let pause = format!("spread_before_open={}", gate.display());
-    let mut cmd = lab.command(common::AIGIT, &repo);
+    let mut cmd = lab.command(common::aigit_bin(), &repo);
     let child = cmd
         .args(["--json", "queue", "run"])
         .env("AIGIT_TEST_PAUSE", pause)

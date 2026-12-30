@@ -1,7 +1,7 @@
 //! Exercise the repair protocol with real test, dispatch and card programs.
 #![cfg(unix)]
 
-use crate::common::{AIGIT_TEST, Lab, aigit_bin};
+use crate::common::{Lab, aigit_bin, test_bin};
 use aigit_plugin_kit::now;
 use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ fn program(package: &'static str) -> &'static Path {
     } else {
         &DISPATCH
     };
-    bin.get_or_init(|| build_bin(Path::new(AIGIT_TEST), package, package))
+    bin.get_or_init(|| build_bin(Path::new(test_bin()), package, package))
 }
 
 struct RepairLab(Lab);
@@ -209,9 +209,9 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
     let lab = RepairLab::new("repair-scoped-turns");
     let author = lab.0.connect("author");
     // Real hook, summary and scoped turns. Only the final host delivery is recorded.
-    let agent = build_bin(Path::new(AIGIT_TEST), "aigit-agent", "aigit-agent");
+    let agent = build_bin(Path::new(test_bin()), "aigit-agent", "aigit-agent");
     let adapter = build_bin(
-        Path::new(AIGIT_TEST),
+        Path::new(test_bin()),
         "aigit-host-claude",
         "aigit-agent-claude",
     );

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    aigit_test_kit::manifest_dir()
         .join("../..")
         .canonicalize()
         .expect("resolve workspace root")

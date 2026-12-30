@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 
 fn load_fixture(name: &str, dir: &Path) -> Vec<(u64, String, String, Value)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = aigit_test_kit::manifest_dir()
         .join("tests/fixtures")
         .join(name);
     let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));

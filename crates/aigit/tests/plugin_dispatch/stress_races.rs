@@ -1,7 +1,7 @@
 //! High-value concurrency, crash/restart recovery, reinstall stale-batch, and
 //! multi-hop nested lock-inheritance scenarios (`docs/plan-local/dispatch.md`).
 use super::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
-use crate::common::{AIGIT, Lab, landed};
+use crate::common::{Lab, aigit_bin, landed};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -103,7 +103,7 @@ fn nested_publish_alpha_script(lab: &Lab, w2: &Path) -> String {
         entered = lab.root.join("alpha-entered").display(),
         pub_go = lab.root.join("alpha-pub-go").display(),
         w2 = w2.display(),
-        aigit = AIGIT,
+        aigit = aigit_bin(),
         pub_json = lab.root.join("alpha-pub.json").display(),
         published = lab.root.join("alpha-published").display(),
         go = lab.root.join("alpha-go").display(),
@@ -124,7 +124,7 @@ fn pre_land_probe_alpha_script(lab: &Lab, repo: &Path, w2: &Path) -> String {
         out = lab.root.join("alpha").display(),
         once = lab.root.join("alpha-once").display(),
         locks = lab.root.join("alpha-locks.txt").display(),
-        aigit = AIGIT,
+        aigit = aigit_bin(),
         repo = repo.display(),
         wait = lab.root.join("alpha-wait.json").display(),
         w2 = w2.display(),
@@ -481,10 +481,11 @@ fn pre_land_nested_plugin_run_inherits_runner_lock_without_leaking_sibling_locks
     let nested_run = lab.root.join("preland-plugin-run.json");
     lab.hook(&format!(
         "cat > /dev/null\n\
-         '{AIGIT}' -C '{}' --json plugin run > '{}' 2>&1 || exit 7\n\
+         '{aigit}' -C '{}' --json plugin run > '{}' 2>&1 || exit 7\n\
          exit 0",
         repo.display(),
         nested_run.display(),
+        aigit = aigit_bin(),
     ));
 
     let started = Instant::now();

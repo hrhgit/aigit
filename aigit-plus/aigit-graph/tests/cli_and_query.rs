@@ -320,7 +320,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let out = lab
-        .cmd(std::path::Path::new(common::GRAPH_BIN), &lab.repo())
+        .cmd(std::path::Path::new(common::graph_bin()), &lab.repo())
         .arg("--all")
         .stdout(writer)
         .stderr(std::process::Stdio::piped())

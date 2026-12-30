@@ -11,7 +11,7 @@ pub fn adapter(root: &Path, id: &str) -> PathBuf {
     if !binary.exists() {
         let mut cmd = Command::new("rustc");
         isolate_test_env(&mut cmd);
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host_extensions/adapter.rs");
+        let source = aigit_test_kit::manifest_dir().join("tests/host_extensions/adapter.rs");
         let status = cmd
             .current_dir(root)
             .arg("--edition=2024")

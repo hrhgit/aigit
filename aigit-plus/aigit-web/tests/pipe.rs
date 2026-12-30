@@ -10,7 +10,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     for args in [&["status"][..], &["status", "--json"]] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let out = Command::new(common::WEB)
+        let out = Command::new(common::web_bin())
             .current_dir(lab.repo())
             .env("HOME", &lab.root)
             .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))

@@ -1,7 +1,7 @@
 //! `aigit setup` + `aigit disk` 联动测试使用隔离的 `HOME`/`PATH`、真实的安装程序、`aigit-agent` 和 Claude、Codex 适配器、
 //! 假的 `claude`、`agy` 和可发现但项目操作不得调用的 `codex`，宿主插件包放在 `<root>/hosts/`。
 
-use super::DISK;
+use super::disk_bin;
 use super::set_worktree_age;
 use aigit_plugin_kit::platform;
 use aigit_test_kit::{RunOut, TestRepo, build_bin, link_python3, write_exec};
@@ -63,13 +63,13 @@ fn cached_bins() -> &'static [(&'static str, PathBuf)] {
             ("aigit-host-codex", "aigit-agent-codex"),
         ]
         .into_iter()
-        .map(|(package, bin)| (bin, build_bin(Path::new(DISK), package, bin)))
+        .map(|(package, bin)| (bin, build_bin(Path::new(disk_bin()), package, bin)))
         .collect()
     })
 }
 
 fn source_hosts_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    aigit_test_kit::manifest_dir()
         .parent()
         .expect("aigit-plus")
         .join("aigit-agent")
@@ -115,10 +115,10 @@ fn isolated_path(own: &Path) -> OsString {
 /// 建一个已 `aigit init`、带 `.gitignore`（`.env`、`target/`）、PATH 上有真实
 /// `aigit`/`aigit-disk`/`aigit-setup`/`aigit-agent` 与假 `claude`/`codex`/`agy` 的临时仓库。
 pub fn setup_lab(name: &str) -> TestRepo {
-    let mut repo = TestRepo::new("aigit-disk-setup-it", name, DISK);
+    let mut repo = TestRepo::new("aigit-disk-setup-it", name, disk_bin());
     super::configure_processes(&mut repo);
     repo.link_bin(&repo.aigit, "aigit");
-    repo.link_bin(DISK, "aigit-disk");
+    repo.link_bin(disk_bin(), "aigit-disk");
     for (name, path) in cached_bins() {
         repo.link_bin(path, name);
     }

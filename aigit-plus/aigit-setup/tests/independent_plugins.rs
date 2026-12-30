@@ -1,6 +1,6 @@
 //! Independent package discovery through `aigit setup`.
 
-use crate::common::{Env, SETUP_BIN};
+use crate::common::{Env, setup_bin};
 use aigit_test_kit::build_bin;
 use serde_json::json;
 use std::fs;
@@ -71,7 +71,7 @@ fn assert_path(value: &serde_json::Value, expected: &Path) {
 fn setup_discovers_independent_disk_and_removes_only_registration() {
     let mut env = Env::empty("independent-disk");
     env.commit_init();
-    let disk = build_bin(Path::new(SETUP_BIN), "aigit-disk", "aigit-disk");
+    let disk = build_bin(Path::new(setup_bin()), "aigit-disk", "aigit-disk");
     install_plugin(
         &mut env,
         "disk",
@@ -208,7 +208,7 @@ fn default_plugins_switch_to_independent_packages_and_honor_program_overrides() 
 fn command_only_package_can_be_enabled_and_removed_without_plugin_setup_commands() {
     let mut env = Env::empty("independent-command");
     env.commit_init();
-    let bin = build_bin(Path::new(SETUP_BIN), "aigit-platform", "aigit-platform");
+    let bin = build_bin(Path::new(setup_bin()), "aigit-platform", "aigit-platform");
     let (stable, manifest) =
         install_plugin(&mut env, "platform", &bin, env!("CARGO_PKG_VERSION"), &[]);
     check_ok(&env, &["--only", "platform"]);
@@ -240,7 +240,7 @@ fn checks_independent_release_against_its_manifest_and_rejects_an_unsupported_in
 
     let mut env = Env::empty("independent-version");
     env.commit_init();
-    let real = build_bin(Path::new(SETUP_BIN), "aigit-disk", "aigit-disk");
+    let real = build_bin(Path::new(setup_bin()), "aigit-disk", "aigit-disk");
     let script = env.repo.root.join("versioned-disk");
     let binary = real.to_str().unwrap().replace('\'', "'\\''");
     write_exec(

@@ -10,7 +10,7 @@ struct Host {
 
 impl Host {
     fn new(name: &str) -> Self {
-        let mut repo = TestRepo::new("aigit-message", name, PROGRAM);
+        let mut repo = TestRepo::new("aigit-message", name, message_bin());
         let script = repo.root.join("fake-aigit");
         repo.write_exec(
             &script,
@@ -106,7 +106,7 @@ esac
     fn refresh(&self, machine: &str) -> Value {
         let request = json!({"protocol":1,"op":"refresh","machine":machine});
         let out = self.repo.exec(
-            PROGRAM,
+            message_bin(),
             &self.repo.repo,
             &["multi-facts", "--json"],
             &[],

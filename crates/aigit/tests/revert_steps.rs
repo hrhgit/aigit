@@ -132,7 +132,7 @@ fn v18_v19_v20_missing_work_json_virtual_detached_and_queue_close() {
         &fc,
         &format!(
             "#!/bin/sh\necho '{{\"protocol\":2,\"op\":\"changes\",\"open\":true}}' | '{}' request > '{}'\nexit 1\n",
-            common::AIGIT,
+            common::aigit_bin(),
             seen_open.display()
         ),
     );

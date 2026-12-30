@@ -13,7 +13,9 @@ use tempfile::TempDir;
 #[path = "setup/global.rs"]
 mod global;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-agent-agy");
+fn agent_agy_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent-agy")
+}
 const PROJECT_REL: &str = ".agents/plugins/aigit-agent";
 const EVENTS: [&str; 5] = [
     "SessionStart",
@@ -82,7 +84,7 @@ impl Sandbox {
         let bin = root.path().join("user's bin");
         fs::create_dir(&bin).unwrap();
         let program = bin.join("aigit-agent-agy");
-        symlink(BIN, &program).unwrap();
+        symlink(agent_agy_bin(), &program).unwrap();
         let fake = bin.join("agy");
         fs::write(&fake, FAKE_AGY).unwrap();
         platform::set_executable(&fake).unwrap();
@@ -218,7 +220,7 @@ impl Sandbox {
 }
 
 fn copy_hosts_agy(dst: &Path) {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../hosts/agy");
+    let src = aigit_test_kit::manifest_dir().join("../../hosts/agy");
     fs::create_dir_all(dst.join("assets")).unwrap();
     for rel in ["plugin.json", "hooks.json", "README.md", "assets/logo.svg"] {
         fs::copy(src.join(rel), dst.join(rel)).unwrap();
@@ -396,7 +398,7 @@ fn project_upgrade_and_multi_worktree_preserve_extras_and_backup_tampered() {
 
     // Upgrade program path: repo updates owned files & keeps extra; wt2 backs up tampered README.
     let v2 = lab.bin.join("aigit-agent-agy-v2");
-    symlink(BIN, &v2).unwrap();
+    symlink(agent_agy_bin(), &v2).unwrap();
     let mut up_req = lab.request("install", "project", &[&lab.repo, &wt2]);
     up_req["program"] = json!(v2);
     let up = lab.send_with(&v2, &up_req, true);
@@ -482,7 +484,7 @@ fn global_self_upgrades_on_program_change_and_project_ignores_readme_diff() {
         true
     );
     let v2 = lab.bin.join("aigit-agent-agy-v2");
-    symlink(BIN, &v2).unwrap();
+    symlink(agent_agy_bin(), &v2).unwrap();
     let mut chk_v2 = lab.request("check", "global", &[dir]);
     chk_v2["program"] = json!(v2);
     let chk = lab.send_with(&v2, &chk_v2, true);

@@ -103,7 +103,7 @@ impl DshSandbox {
 }
 
 fn package_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/dsh")
+    aigit_test_kit::manifest_dir().join("hosts/dsh")
 }
 
 const BRIDGE_DRIVE_JS: &str = r#"

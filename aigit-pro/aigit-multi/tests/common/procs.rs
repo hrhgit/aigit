@@ -1,6 +1,6 @@
 //! 测试子进程守卫（`Drop` 强杀整棵进程树）与常驻进程收尾/残留检查。
 
-use crate::common::{MULTI, Machine};
+use crate::common::{Machine, multi_bin};
 use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use std::fs::{self, File};
@@ -112,7 +112,7 @@ impl Drop for ManagedChild {
 
 /// 启动受管的常驻 `aigit-multi run`（`Drop` 时自动强杀整棵进程树）。
 pub fn spawn_daemon(m: &Machine, extra: &[(&str, &str)]) -> ManagedChild {
-    let mut cmd = m.inner.command(MULTI, m.repo());
+    let mut cmd = m.inner.command(multi_bin(), m.repo());
     cmd.args(["run"])
         .env("AIGIT_EXE", &m.inner.aigit)
         .stdout(Stdio::piped())
@@ -125,7 +125,7 @@ pub fn spawn_daemon(m: &Machine, extra: &[(&str, &str)]) -> ManagedChild {
 
 /// 启动受管的常驻 `aigit-multi run`，并把标准错误接到给定日志文件。
 pub fn spawn_daemon_with_log(m: &Machine, log_file: File, extra: &[(&str, &str)]) -> ManagedChild {
-    let mut cmd = m.inner.command(MULTI, m.repo());
+    let mut cmd = m.inner.command(multi_bin(), m.repo());
     cmd.args(["run"])
         .env("AIGIT_EXE", &m.inner.aigit)
         .stdout(Stdio::piped())
@@ -143,7 +143,7 @@ pub fn spawn_paused(
     pause_spec: &str,
     extra: &[(&str, &str)],
 ) -> ManagedChild {
-    let mut cmd = m.inner.command(MULTI, m.repo());
+    let mut cmd = m.inner.command(multi_bin(), m.repo());
     cmd.args(args)
         .env("AIGIT_EXE", &m.inner.aigit)
         .env("AIGIT_NO_RUNNER", "1")

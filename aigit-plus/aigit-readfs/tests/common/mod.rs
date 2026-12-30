@@ -87,7 +87,7 @@ pub fn fuse_or_skip(test: &str) -> bool {
 }
 
 pub fn readfs() -> Command {
-    aigit_test_kit::test_command(env!("CARGO_BIN_EXE_aigit-readfs"))
+    aigit_test_kit::test_command(aigit_test_kit::cargo_bin!("aigit-readfs"))
 }
 
 /// `aigit-readfs run --dir <dir> --out <out> -- <args>`，返回退出码和 JSON。
@@ -163,7 +163,7 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
     }
     let home = lab.path("home");
     let _ = std::fs::create_dir_all(&home);
-    let readfs_bin = Path::new(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let readfs_bin = Path::new(aigit_test_kit::cargo_bin!("aigit-readfs"));
     let aigit = aigit_test_kit::aigit_bin(readfs_bin);
     let mut own_dirs = vec![readfs_bin.parent().unwrap().to_path_buf()];
     if let Some(aigit_dir) = aigit.parent()
@@ -207,7 +207,7 @@ pub fn parse_json(out: &Output) -> Value {
 }
 
 fn aigit_with_env(lab: &Scratch, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
-    let bin = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let bin = aigit_test_kit::aigit_bin(aigit_test_kit::cargo_bin!("aigit-readfs"));
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir).arg("--json").args(args);
     for (k, v) in envs {

@@ -1,6 +1,6 @@
 //! 集成测试：显式恢复路径（`--remove --purge` 清除不支持格式中心、`--repair` 补认领与清理失效本地 `.program`）。
 
-use crate::common::{Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path, step};
+use crate::common::{Env, MERGING_CLAUDE, is_ignored, manifest_path, setup_bin, step};
 use std::fs;
 #[cfg(unix)]
 use std::io::{Seek, SeekFrom, Write};
@@ -275,7 +275,7 @@ fn repair_clears_broken_local_standard_program_but_still_refuses_custom_wrapper(
             dead_setup.to_str().unwrap(),
         ],
     );
-    let direct = Command::new(SETUP_BIN)
+    let direct = Command::new(setup_bin())
         .current_dir(repo)
         .env("PATH", &env.path_env)
         .env("AIGIT_EXE", &env.repo.aigit)

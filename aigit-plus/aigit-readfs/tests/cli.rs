@@ -6,7 +6,7 @@ use common::{Scratch, fuse_or_skip, readfs, run_in, set};
 
 #[test]
 fn only_an_explicit_repository_receives_the_error() {
-    let repo = common::TestRepo::new("readfs", "log", env!("CARGO_BIN_EXE_aigit-readfs"));
+    let repo = common::TestRepo::new("readfs", "log", aigit_test_kit::cargo_bin!("aigit-readfs"));
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     let fail = |mut cmd: std::process::Command| {
@@ -21,7 +21,7 @@ fn only_an_explicit_repository_receives_the_error() {
     fail(test);
     let dir = repo.data_dir().join("log");
     assert!(!dir.exists());
-    fail(repo.command(env!("CARGO_BIN_EXE_aigit-readfs"), &repo.repo));
+    fail(repo.command(aigit_test_kit::cargo_bin!("aigit-readfs"), &repo.repo));
     let rows = aigit_plugin_kit::log::read(&repo.repo.join(".git"));
     assert!(
         rows.iter()

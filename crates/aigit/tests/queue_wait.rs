@@ -103,7 +103,7 @@ fn queue_wait_inside_pre_land_hook_returns_nested_immediately() {
     // Real pre-land hook calling `aigit queue wait` returns `nested` instead of deadlocking.
     lab.git(&repo, &["config", "aigit.hookTimeout", "20"]);
     let said = lab.root.join("hook-wait.out");
-    let aigit = common::AIGIT;
+    let aigit = common::aigit_bin();
     lab.hook(&format!(
         "cat >/dev/null\n'{aigit}' -C '{}' --json queue wait 1 --timeout 15 > '{}' 2>&1\nexit 0",
         repo.display(),

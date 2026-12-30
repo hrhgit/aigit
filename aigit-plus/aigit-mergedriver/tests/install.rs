@@ -185,7 +185,7 @@ fn cli_minus_c_ignores_exported_git_dir() {
     let lab_b = Lab::new("env-b", "f.txt", BASE);
     lab_a.install();
 
-    let out = std::process::Command::new(common::DRIVER)
+    let out = std::process::Command::new(common::mergedriver_bin())
         .current_dir(lab_a.repo())
         .env("HOME", &lab_b.root)
         .env("GIT_CONFIG_GLOBAL", lab_b.root.join("gitconfig"))
@@ -212,7 +212,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     for args in [&["status"][..], &["status", "--json"]] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let out = std::process::Command::new(common::DRIVER)
+        let out = std::process::Command::new(common::mergedriver_bin())
             .current_dir(lab.repo())
             .env("HOME", &lab.root)
             .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
@@ -341,13 +341,23 @@ fn install_no_default_for_gitattributes_reports_installed_and_surfaces_alarms() 
 
 #[test]
 fn status_without_data_dir_is_readonly() {
-    let repo = common::TestRepo::new("aigit-mergedriver-it", "status-ro", common::DRIVER);
+    let repo = common::TestRepo::new(
+        "aigit-mergedriver-it",
+        "status-ro",
+        common::mergedriver_bin(),
+    );
     repo.write(&repo.repo, "f.txt", "one\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     assert!(!repo.data_dir().exists());
 
-    let r = repo.exec(common::DRIVER, &repo.repo, &["status", "--json"], &[], None);
+    let r = repo.exec(
+        common::mergedriver_bin(),
+        &repo.repo,
+        &["status", "--json"],
+        &[],
+        None,
+    );
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(r.json["ok"], true, "{}", r.out);
     assert_eq!(r.json["installed"], false, "{}", r.out);
@@ -362,7 +372,7 @@ fn help_matches_install_config() {
     let lab = Lab::new("help-reg", "f.txt", "one\n");
     let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
-        common::DRIVER,
+        common::mergedriver_bin(),
         Some(aigit_mergedriver::PLUGIN_NAME),
         &["merge.", "aigit."],
     );

@@ -1,4 +1,4 @@
-use super::{AGENT, adapter, launch::initialized, recorded, script};
+use super::{adapter, agent_bin, launch::initialized, recorded, script};
 use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -101,7 +101,11 @@ fn only_uses_the_declared_capability() {
 #[test]
 fn bundled_host_preserves_the_single_session_output() {
     let mut repo = initialized();
-    let adapter = build_bin(Path::new(AGENT), "aigit-host-codex", "aigit-agent-codex");
+    let adapter = build_bin(
+        Path::new(agent_bin()),
+        "aigit-host-codex",
+        "aigit-agent-codex",
+    );
     repo.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
     let home = repo.root.join("codex");
     repo.set_env("CODEX_HOME", home.to_str().unwrap());

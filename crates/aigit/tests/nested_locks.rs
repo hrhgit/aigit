@@ -27,7 +27,7 @@ fn pre_land_hook_matrix_status_publish_succeed_and_queue_wait_returns_nested() {
     let st_out = lab.root.join("pre-status.json");
     let pub_out = lab.root.join("pre-publish.json");
     let wait_out = lab.root.join("pre-wait.json");
-    let aigit = common::AIGIT;
+    let aigit = common::aigit_bin();
 
     lab.hook(&format!(
         "cat > /dev/null\n\
@@ -88,7 +88,7 @@ fn follow_command_matrix_self_dir_returns_nested_and_queue_wait_succeeds() {
     let other_out = lab.root.join("follow-other-status.json");
     let wait_out = lab.root.join("follow-wait.json");
     let script = lab.root.join("follow-probe.sh");
-    let aigit = common::AIGIT;
+    let aigit = common::aigit_bin();
 
     // Configure followCommand on w2 that probes status/publish on w2 (locked!),
     // status on w1 (different lock -> succeeds!), and queue wait 1 (queue.lock released -> succeeds!).
@@ -202,7 +202,7 @@ fn on_event_exports_subscriber_lock_and_allows_status_publish_and_plugin_run() {
     let env_out = lab.root.join("on-event-locks.txt");
     let st_out = lab.root.join("on-event-status.json");
     let run_out = lab.root.join("on-event-plugin-run.json");
-    let aigit = common::AIGIT;
+    let aigit = common::aigit_bin();
 
     let body = format!(
         "cat > /dev/null\n\
@@ -261,7 +261,7 @@ fn on_event_nested_plugin_run_serves_idle_peer_without_exporting_peer_lock() {
     let lab = Lab::new("nested-on-event-peer");
     let repo = lab.repo();
     let w = lab.connect("w");
-    let aigit = common::AIGIT;
+    let aigit = common::aigit_bin();
 
     let peer_out = lab.root.join("peer-events.log");
     let entered = lab.root.join("w-entered");

@@ -255,7 +255,7 @@ fn idle_fingerprint_includes_repo_site_on_directory_move() {
 
     let aigit_exe = a.inner.aigit.to_string_lossy().into_owned();
     let res = a.inner.exec(
-        common::MULTI,
+        common::multi_bin(),
         &moved,
         &["run", "--once", "--json"],
         &[("AIGIT_EXE", aigit_exe.as_str())],

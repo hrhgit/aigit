@@ -1,12 +1,14 @@
 //! 主干上的 `.aigit/config`：各机自动采用、盖过本机，以及 `aigit settings` 的看和改。
 
-use crate::common::{Env, SETUP_BIN, step, wait_setup_events};
+use crate::common::{Env, setup_bin, step, wait_setup_events};
 use aigit_test_kit::{RunOut, build_bin};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-pub const SETTINGS_BIN: &str = env!("CARGO_BIN_EXE_aigit-settings");
+pub fn settings_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-settings")
+}
 const FILE: &str = ".aigit/config";
 /// 默认要装、[`installed`] 没有链接程序的。
 pub const NOT_LINKED: [&str; 9] = [
@@ -26,9 +28,9 @@ pub const NOT_LINKED: [&str; 9] = [
 pub fn installed(name: &str, config: Option<&str>, local: &[(&str, &str)]) -> Env {
     let env = Env::empty(name);
     let repo = &env.repo;
-    repo.link_bin(SETTINGS_BIN, "aigit-settings");
+    repo.link_bin(settings_bin(), "aigit-settings");
     for plugin in ["aigit-test", "aigit-bigfile", "aigit-crosscheck"] {
-        repo.link_bin(build_bin(Path::new(SETUP_BIN), plugin, plugin), plugin);
+        repo.link_bin(build_bin(Path::new(setup_bin()), plugin, plugin), plugin);
     }
     if let Some(config) = config {
         repo.write(&repo.repo, FILE, config);
@@ -120,7 +122,7 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
     let repo = &env.repo;
     let dir = &repo.repo;
     repo.link_bin(
-        build_bin(Path::new(SETUP_BIN), "aigit-test", "aigit-test"),
+        build_bin(Path::new(setup_bin()), "aigit-test", "aigit-test"),
         "aigit-test",
     );
     // 这里只有 aigit-test 的程序，别的插件关着。
@@ -225,7 +227,7 @@ fn the_repository_overrides_this_machine() {
     fs::write(&config, text).unwrap();
     // 已装的仓库可能还会送来版本事件。即使本机有变化也留到定时核对。
     let unrelated = env.repo.exec(
-        SETUP_BIN,
+        setup_bin(),
         dir,
         &["on-event"],
         &[],
@@ -352,7 +354,7 @@ fn repository_settings_are_changed_on_main_only() {
 fn a_wrong_check_can_be_turned_off_from_settings() {
     let env = Env::empty("settings-check");
     let (repo, dir) = (&env.repo, &env.repo.repo);
-    repo.link_bin(SETTINGS_BIN, "aigit-settings");
+    repo.link_bin(settings_bin(), "aigit-settings");
     repo.write(dir, ".aigit/checks/wrong.sh", "#!/bin/sh\nexit 1\n");
     repo.write(dir, FILE, "[aigit]\n\tpreLand = wrong\n");
     repo.git(dir, &["add", ".aigit"]);

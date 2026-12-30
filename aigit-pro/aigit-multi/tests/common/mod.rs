@@ -21,17 +21,19 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const MULTI: &str = env!("CARGO_BIN_EXE_aigit-multi");
+pub fn multi_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-multi")
+}
 
 static CLUSTER_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(MULTI)
+    aigit_test_kit::aigit_bin(multi_bin())
 }
 
 /// 每个测试进程对配套程序只查一次源码。显式要求重编时仍交给 build_bin 判断。
 pub fn plugin_bin(cache: &OnceLock<PathBuf>, package: &str, bin: &str) -> PathBuf {
-    let build = || aigit_test_kit::build_bin(Path::new(MULTI), package, bin);
+    let build = || aigit_test_kit::build_bin(Path::new(multi_bin()), package, bin);
     if std::env::var_os("AIGIT_TEST_REBUILD").is_some() {
         build()
     } else {
@@ -100,8 +102,9 @@ impl Cluster {
     }
 
     fn make_machine(seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
-        let mut inner = TestRepo::from_seed("aigit-multi-m", &format!("{tag}-{name}"), MULTI, seed);
-        inner.link_bin(MULTI, "aigit-multi");
+        let mut inner =
+            TestRepo::from_seed("aigit-multi-m", &format!("{tag}-{name}"), multi_bin(), seed);
+        inner.link_bin(multi_bin(), "aigit-multi");
         static VERSIONS: OnceLock<PathBuf> = OnceLock::new();
         let versions = plugin_bin(&VERSIONS, "aigit-versions", "aigit-versions");
         inner.link_bin(versions, "aigit-versions");

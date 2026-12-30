@@ -140,7 +140,7 @@ fn errors_are_json() {
 
 #[test]
 fn status_without_data_dir_is_readonly() {
-    let repo = common::TestRepo::new("aigit-bigfile-it", "status-ro", common::BIGFILE);
+    let repo = common::TestRepo::new("aigit-bigfile-it", "status-ro", common::bigfile_bin());
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
@@ -150,7 +150,7 @@ fn status_without_data_dir_is_readonly() {
     );
 
     let r = repo.exec(
-        common::BIGFILE,
+        common::bigfile_bin(),
         &repo.repo,
         &["status", "--json"],
         &[],
@@ -167,7 +167,7 @@ fn status_without_data_dir_is_readonly() {
     // 即使 .git/aigit/ 已存在（但 bigfile/ 不存在），只读 status 也不得在下面新建任何东西。
     std::fs::create_dir_all(repo.data_dir()).unwrap();
     let r2 = repo.exec(
-        common::BIGFILE,
+        common::bigfile_bin(),
         &repo.repo,
         &["status", "--json"],
         &[],
@@ -184,15 +184,15 @@ fn status_without_data_dir_is_readonly() {
 
 #[test]
 fn help_matches_install_config() {
-    let repo = common::TestRepo::new("aigit-bigfile-it", "help-reg", common::BIGFILE);
-    repo.link_bin(common::BIGFILE, "aigit-bigfile");
+    let repo = common::TestRepo::new("aigit-bigfile-it", "help-reg", common::bigfile_bin());
+    repo.link_bin(common::bigfile_bin(), "aigit-bigfile");
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     repo.init_aigit();
     let added = aigit_test_kit::assert_help_matches_install_config(
         &repo,
-        common::BIGFILE,
+        common::bigfile_bin(),
         Some("bigfile"),
         &["aigit."],
     );

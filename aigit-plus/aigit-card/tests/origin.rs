@@ -3,7 +3,9 @@ use aigit_test_kit::{TestRepo, copy_bin};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
+fn card_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-card")
+}
 
 fn run(repo: &TestRepo, dir: &Path, agent: &str, args: &[&str]) -> Value {
     let out = repo.aigit_raw(dir, args, &[("AIGIT_AGENT", agent)], None);
@@ -14,7 +16,7 @@ fn run(repo: &TestRepo, dir: &Path, agent: &str, args: &[&str]) -> Value {
 fn ask(repo: &TestRepo, dir: &Path, protocol: u32, commits: &[&str]) -> (i32, Value) {
     let input = json!({"protocol": protocol, "dir": dir, "commits": commits}).to_string();
     let out = repo.exec(
-        BIN,
+        card_bin(),
         dir,
         &["agent-origin", "--json"],
         &[],
@@ -25,9 +27,9 @@ fn ask(repo: &TestRepo, dir: &Path, protocol: u32, commits: &[&str]) -> (i32, Va
 
 #[test]
 fn landed_commit_names_its_written_card() {
-    let mut repo = TestRepo::new("aigit-card", "origin", BIN);
+    let mut repo = TestRepo::new("aigit-card", "origin", card_bin());
     copy_bin(
-        BIN,
+        card_bin(),
         repo.bin_dir
             .join(format!("aigit-card{}", std::env::consts::EXE_SUFFIX)),
     );

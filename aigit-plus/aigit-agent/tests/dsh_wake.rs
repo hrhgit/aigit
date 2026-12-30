@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -550,7 +549,7 @@ fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
 
 #[test]
 fn dsh_js_bridge_wake_server_validates_and_calls_followup() {
-    let test_file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/dsh/test/wake.test.mjs");
+    let test_file = aigit_test_kit::manifest_dir().join("hosts/dsh/test/wake.test.mjs");
     let out = Command::new("node")
         .args(["--test"])
         .arg(&test_file)
@@ -567,7 +566,7 @@ fn dsh_js_bridge_wake_server_validates_and_calls_followup() {
 #[test]
 fn e2e_dsh_js_bridge_woken_by_aigit_agent_tell() {
     let scene = Scene::new("dsh-bridge-wake-e2e", &["a"]);
-    let plugin_module = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/dsh/lib/index.js");
+    let plugin_module = aigit_test_kit::manifest_dir().join("hosts/dsh/lib/index.js");
     let script_path = scene.root.join("test-wake-e2e.mjs");
     let work_dir = scene.dir("a");
     let aigit_exe = bin_dir().join("aigit");

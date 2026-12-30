@@ -71,7 +71,7 @@ fn only_one_runner_works() {
     let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
     let id = entry["entry"].as_i64().unwrap();
 
-    let first = std::process::Command::new(common::AIGIT)
+    let first = std::process::Command::new(common::aigit_bin())
         .current_dir(lab.repo())
         .args(["--json", "queue", "run"])
         .env("PATH", common::test_path([lab.root.join("bin")]))

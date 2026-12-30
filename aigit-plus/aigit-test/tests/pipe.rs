@@ -11,7 +11,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let out = lab
-            .command(common::AIGIT_TEST, &lab.repo())
+            .command(common::test_bin(), &lab.repo())
             .args(args)
             .stdin(Stdio::null())
             .stdout(writer)

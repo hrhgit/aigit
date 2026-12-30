@@ -9,7 +9,7 @@ use common::{Scene, hold_keys, kernel_holds as held};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "src/lib.rs";
@@ -22,7 +22,7 @@ fn now_ms() -> u64 {
 }
 
 fn rows() -> Vec<Value> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex_unpolled.jsonl");
+    let path = aigit_test_kit::manifest_dir().join("tests/fixtures/codex_unpolled.jsonl");
     fs::read_to_string(path)
         .unwrap()
         .lines()

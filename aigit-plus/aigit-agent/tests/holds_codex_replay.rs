@@ -8,11 +8,10 @@ use crate::common;
 use common::{Scene, assert_idle_unconfirmed, hold_keys, kernel_holds as held, wait_for_ok};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn load_sample(scenario: &str) -> Vec<(u64, String, Value)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = aigit_test_kit::manifest_dir()
         .join("bench")
         .join("codex_bg_sample.jsonl");
     let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
