@@ -35,7 +35,7 @@
 - 文本：`<程序名> <版本> (<提交号前 8 位>[, dirty])`，例如 `aigit 0.1.0 (b69ff26b)` 或 `aigit-agent 0.1.0 (b69ff26b, dirty)`。
 - JSON（`--version --json` 或 `--json --version`）：`{"name","version","commit","dirty"}`。
 
-提交号与脏状态在编译期取得（`crates/aigit/build.rs` 与 `aigit-plus/aigit-plugin-kit/build.rs`，只看已跟踪文件的未提交改动，口径同 `git describe --dirty`）。没有 git 的构建环境（如从源码压缩包编译）下提交号退回 `unknown`、`dirty` 为 `false`，不阻断编译。
+提交号与脏状态由 `release/package.sh` 和 `aigit plugins dev` 在编译时经 `AIGIT_BUILD_COMMIT`、`AIGIT_BUILD_DIRTY` 传入，只看已跟踪文件的未提交改动，口径同 `git describe --dirty`。平时直接 `cargo build` 出来的程序，提交号写 `unknown`、`dirty` 为 `false`，这样提交、落地和查看状态都不会引起重编。
 
 ### 自用版
 

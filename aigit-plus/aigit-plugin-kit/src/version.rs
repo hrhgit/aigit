@@ -6,9 +6,9 @@
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
 
-/// 编译期取到的提交号前 8 位（没有 git 环境时为 `"unknown"`）。
+/// 打包和安装时传入的提交号前 8 位（平时编译为 `"unknown"`）。
 pub const COMMIT: &str = env!("AIGIT_BUILD_COMMIT");
-/// 编译期工作区是否有已跟踪文件的未提交改动。
+/// 打包和安装时，工作区是否有已跟踪文件的未提交改动。
 pub const DIRTY: bool = matches!(env!("AIGIT_BUILD_DIRTY").as_bytes(), b"1");
 
 /// 单个程序的版本信息。
