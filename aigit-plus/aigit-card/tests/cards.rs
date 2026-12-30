@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "cards/fields.rs"]
+mod fields;
 #[path = "cards/on_write.rs"]
 mod on_write;
 
@@ -116,13 +118,11 @@ fn write_edit_finish_and_read() {
             "edit",
             "--file",
             "src/a.rs",
-            "--minutes",
-            "10",
             "--done-when",
             "通过",
             "--plan",
             "改",
-            "--test",
+            "--test-change",
             "测试",
         ],
     );
@@ -133,7 +133,6 @@ fn write_edit_finish_and_read() {
     assert_eq!(show["goal"], "目标");
     assert_eq!(show["files"], json!(["src/a.rs"]));
     assert_eq!(show["tests"], json!(["测试"]));
-    assert_eq!(show["minutes"], 10);
     assert_eq!(show["result"], "结果");
     assert_eq!(show["lessons"], json!(["教训"]));
     assert_eq!(show["id"], done["card"]["id"]);
@@ -235,10 +234,10 @@ fn three_rows_in_priority_order_and_full_query() {
     let lab = Lab::new();
     for (id, path, flag) in [
         ("one", "src/mod/a", "--alters"),
-        ("two", "src/mod/b", "--test"),
+        ("two", "src/mod/b", "--test-change"),
         ("three", "src/mod/x", "--alters"),
         ("four", "other/y", "--alters"),
-        ("five", "other/z", "--test"),
+        ("five", "other/z", "--test-change"),
     ] {
         lab.card(
             &format!("codex/{id}"),

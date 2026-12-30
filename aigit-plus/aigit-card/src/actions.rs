@@ -324,7 +324,7 @@ pub fn prepare_move(
     Ok(note)
 }
 
-fn require_worker(worker: &Card) -> Result<()> {
+pub fn require_worker(worker: &Card) -> Result<()> {
     if worker.unavailable {
         return err(
             "worker_unavailable",

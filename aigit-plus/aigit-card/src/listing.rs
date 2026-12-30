@@ -148,7 +148,7 @@ pub fn run(
         .filter(|c| (all || !c.closed()) && cards.visible(c))
     {
         lines.push(format!(
-            "{} {} {} {}{}{}{}",
+            "{} {} {} {}{}{}{}{}",
             card.id,
             card.label(),
             card.agent
@@ -158,6 +158,7 @@ pub fn run(
             if card.auto { "自动 " } else { "" },
             card.plan.headline().unwrap_or("原话未知"),
             wait::line_tag(wait::effective(&cards, card), at),
+            card.left_tag(),
             card.location()
         ));
         let mut row = if summary {

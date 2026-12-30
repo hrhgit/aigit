@@ -87,6 +87,14 @@ impl Card {
         }
     }
 
+    /// 列表里标出还有几项没做完或没验证。
+    pub fn left_tag(&self) -> String {
+        match self.left.len() {
+            0 => String::new(),
+            n => format!(" · 还剩 {n} 项没做完或没验证"),
+        }
+    }
+
     pub fn public(&self) -> Value {
         let mut value = json!(self);
         let fields = value.as_object_mut().unwrap();
@@ -113,13 +121,20 @@ impl Card {
             && self.by.as_deref().is_some_and(|by| by.contains('/'));
     }
 
-    pub fn finish(&mut self, reason: Close, result: Option<String>, lessons: Vec<String>) {
+    pub fn finish(
+        &mut self,
+        reason: Close,
+        result: Option<String>,
+        lessons: Vec<String>,
+        left: Vec<String>,
+    ) {
         self.edit_pending = false;
         self.end = Some(now());
         self.state = State::Closed(reason);
         self.wait = None;
         self.result = result;
         self.lessons = lessons;
+        self.left = left;
         self.mark_report();
     }
 
@@ -144,6 +159,7 @@ impl Card {
         self.state = State::Waiting;
         self.wait = None;
         self.result = None;
+        self.left.clear();
         self.order(say);
     }
     /// 交接失败后恢复原任务状态，保持指令时间单调递增并保留补充说明。
@@ -259,7 +275,8 @@ impl Cards {
             }
             let result = card.result.take();
             let lessons = std::mem::take(&mut card.lessons);
-            card.finish(Close::Done, result, lessons);
+            let left = std::mem::take(&mut card.left);
+            card.finish(Close::Done, result, lessons, left);
             card.manual_record_clean = None;
             card.save(root)?;
             finished = true;

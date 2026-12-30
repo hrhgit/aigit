@@ -21,6 +21,8 @@ pub enum Operation {
     Done {
         result: String,
         lesson: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<String>,
     },
     Stop {
         blocked: Option<String>,
@@ -39,6 +41,9 @@ pub enum Operation {
     },
     Drop {
         result: Option<String>,
+        /// 由哪张新卡接替。旧版执行机不认得它，按放弃处理。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_by: Option<String>,
     },
     Read {
         full: bool,
@@ -484,6 +489,7 @@ pub fn read(
             "goal",
             "result",
             "lessons",
+            "left",
             "plan",
             "bounds",
             "files",

@@ -21,6 +21,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actual: Vec<String>,
@@ -222,6 +224,7 @@ pub fn pass(git: &Git, history: &History, card: &mut Card, on: String) -> Result
         agent: card.agent.clone(),
         result: card.result.clone(),
         lessons: card.lessons.clone(),
+        left: card.left.clone(),
         requests,
         actual,
         landed: card.landed.clone(),

@@ -257,7 +257,7 @@ fn settle_offer(card: &mut Card, moving: &Moving, receipt: Option<Receipt>) -> b
         }
         Receipt::Dropped { result } => {
             restore(card, moving, true);
-            card.finish(Close::Dropped, result, vec![]);
+            card.finish(Close::Dropped, result, vec![], vec![]);
             cancelled()
         }
         Receipt::Failed { error, message } => {

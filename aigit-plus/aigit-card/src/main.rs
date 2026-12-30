@@ -2,6 +2,7 @@ mod actions;
 mod assign;
 mod card;
 mod changes;
+mod create;
 mod delivery;
 mod dispatch;
 mod facts;
@@ -23,12 +24,12 @@ use aigit_plugin_kit::{
     git::{self, Git},
     now, settings,
 };
-use card::{Card, Cards, Plan};
+use card::{Cards, Plan};
 use clap::{Parser, Subcommand};
 use history::History;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use state::{Close, Pause, State};
+use state::Pause;
 use std::{fs, path::Path};
 
 #[derive(Parser)]
@@ -42,13 +43,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// 动手前开一张卡，会列出有关的卡。小事只写 --goal 就够
     New {
         #[command(flatten)]
         plan: Plan,
+        /// 接替哪张还没结束的旧卡，写卡号。旧卡随即关闭，并记下新卡号
+        #[arg(long)]
+        replaces: Option<String>,
         /// 派出去的卡是谁发的，默认取当前会话
         #[arg(long, hide = true)]
         by: Option<String>,
     },
+    /// 改卡，写了哪项换哪项。不写卡号就是当前这张
     Edit {
         id: Option<String>,
         /// 同一份修改再发给这些卡，逐张核对
@@ -57,21 +63,30 @@ enum Action {
         #[command(flatten)]
         plan: Plan,
     },
+    /// 写结果，改动落地后自动关卡。不写卡号就是当前这张
     Done {
         id: Option<String>,
+        /// 做成了什么、和原打算不同的地方，写一句
         #[arg(long)]
         result: String,
+        /// 试过走不通的路和原因，让后来的人不用再试，一条写一个，没有就不填
         #[arg(long)]
         lesson: Vec<String>,
+        /// 还没做的，或做了但没验证的（没编译、没跑测试、没实测），一条写一个。都做完并验证过就不填
+        #[arg(long)]
+        left: Vec<String>,
     },
+    /// 放弃这张卡。改由新卡接着做时用 new --replaces
     Drop {
         id: Option<String>,
+        /// 为什么放弃
         #[arg(long)]
         result: Option<String>,
     },
     /// 暂停任务。做不下去时用 --blocked 写明原因
     Stop {
         id: Option<String>,
+        /// 做不下去的原因，写清缺什么
         #[arg(long)]
         blocked: Option<String>,
     },
@@ -97,18 +112,22 @@ enum Action {
         #[arg(long)]
         say: Option<String>,
     },
+    /// 列出没结束的卡
     Ls {
+        /// 连已结束的一起列
         #[arg(long)]
         all: bool,
         /// 省去各卡的请求原话和回复明细
         #[arg(long, conflicts_with = "related")]
         summary: bool,
+        /// 列出和这张卡有关的全部卡
         #[arg(long, conflicts_with = "all")]
         related: Option<String>,
         /// 与上次的 revision 相同时只返回 unchanged，供反复读总览的程序使用
         #[arg(long, requires = "all")]
         if_revision: Option<String>,
     },
+    /// 看一张卡的全部内容，包括实际改的文件和落地提交
     Show {
         id: String,
         /// 带上做这张卡的会话最近的几句话和几次工具调用，不写条数是各 5 条
@@ -412,6 +431,11 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         let starting_dispatch = matches!(action, Action::Start { .. });
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
+        let goal_hint = match &action {
+            Action::New { plan, by, .. } => create::goal_hint(plan, by.as_deref()),
+            Action::Edit { plan, .. } => create::goal_hint(plan, None),
+            _ => None,
+        };
         let done = matches!(action, Action::Done { .. });
         let mut received_stop = false;
         let starting_handoff = if let Action::Start { id, .. } = &action {
@@ -483,15 +507,24 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             aigit_plugin_kit::warn!(code = error.code, "更新任务卡事实失败：{error}");
         }
         drop(lock);
-        let dropped = dropping.then(|| cards.items[index].id.clone());
+        // 被接替的旧卡可能还在跑，和放弃一样告诉派工插件停下。
+        let id = &cards.items[index].id;
+        let dropped = cards
+            .items
+            .iter()
+            .filter(|c| c.machine.is_none() && c.plan.to.is_some())
+            .find(|c| created && c.replaced_by.as_ref() == Some(id))
+            .map(|c| c.id.clone())
+            .or_else(|| dropping.then(|| id.clone()));
         let told = assign::notify(&git, work, &cards, dropped.as_slice())?;
         let card = &cards.items[index];
         lines.push(format!(
-            "{} {} {}{}",
+            "{} {} {}{}{}",
             card.id,
             card.label(),
             card.plan.headline().unwrap_or_default(),
-            wait::line_tag(wait::effective(&cards, card), now())
+            wait::line_tag(wait::effective(&cards, card), now()),
+            card.left_tag()
         ));
         answer["card"] = history.detail(card);
         if starting_dispatch && card.edit_pending {
@@ -505,7 +538,12 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             lines.push(note.into());
         }
         answer["told"] = json!(told);
-        if let Some(note) = write_note.or(vetted) {
+        let notes: Vec<_> = [write_note.or(vetted), goal_hint]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !notes.is_empty() {
+            let note = notes.join("\n");
             answer["note"] = json!(note);
             lines.push(note);
         }
@@ -586,32 +624,9 @@ fn write(
     let dir = &*work.to_string_lossy();
     let execution = std::env::var("AIGIT_CARD_EXECUTION").ok();
     let index = match action {
-        Action::New { mut plan, by } => {
-            if plan.goal.is_none() {
-                return err("usage", "需要 --goal");
-            }
-            references(cards, &mut plan)?;
-            assign::check(git, work, &mut plan)?;
-            let id = cards.id()?;
-            let main = git.ok(&["rev-parse", git::MAIN_REF])?;
-            if plan.to.is_some() {
-                let mut card = Card::queue(id, plan, by.or(agent), main);
-                card.by_dir = Some(dir.into());
-                card.save(root)?;
-                cards.items.insert(0, card);
-                return Ok((0, None));
-            }
-            let current = cards.current(agent.as_deref(), dir);
-            let mut card = Card::new(id, plan, agent, dir.into(), main, now());
-            if !card.plan.after.is_empty() {
-                card.state = State::Waiting;
-            }
-            if let Some(old) = current {
-                cards.items[old].finish(Close::Replaced, None, vec![]);
-                cards.items[old].save(root)?;
-            }
-            cards.items.insert(0, card);
-            0
+        Action::New { plan, by, replaces } => {
+            let new = create::New { plan, by, replaces };
+            return create::write(git, root, cards, new, agent, work);
         }
         action => {
             let id = match &action {
@@ -755,15 +770,6 @@ fn status(global: &Global, git: &Git, cards: &Cards, all_machines: bool) -> Resu
         .filter(|c| c.machine.is_none() && c.active())
         .collect::<Vec<_>>();
     let at = now();
-    let overdue = open
-        .iter()
-        .filter(|c| {
-            c.plan
-                .minutes
-                .is_some_and(|m| at - c.start > i64::from(m) * 120)
-        })
-        .map(|c| &c.id)
-        .collect::<Vec<_>>();
     let queued = cards
         .items
         .iter()
@@ -781,9 +787,6 @@ fn status(global: &Global, git: &Git, cards: &Cards, all_machines: bool) -> Resu
     );
     if queued > 0 {
         text.push_str(&format!("，排着 {queued} 张"))
-    }
-    for id in &overdue {
-        text.push_str(&format!("\n{id} 已超过预计用时两倍"))
     }
     let mut daemon = None;
     let sent = cards
@@ -804,7 +807,7 @@ fn status(global: &Global, git: &Git, cards: &Cards, all_machines: bool) -> Resu
             row
         })
         .collect::<Vec<_>>();
-    global.say(json!({"ok":true,"paused":paused,"sent":sent,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"queued":queued,"overdue":overdue,"errors":cards.errors,"alarms":[],"held":[]}),text);
+    global.say(json!({"ok":true,"paused":paused,"sent":sent,"installed":reg.complete,"registration":reg.to_json(),"open":open.len(),"queued":queued,"overdue":[],"errors":cards.errors,"alarms":[],"held":[]}),text);
     Ok(())
 }
 

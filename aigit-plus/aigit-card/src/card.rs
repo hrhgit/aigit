@@ -14,26 +14,35 @@ use std::{
 
 #[derive(Args, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Plan {
+    /// 要做成什么，只写一行。步骤和背景放 --plan
     #[arg(long)]
     pub goal: Option<String>,
+    /// 怎样算做完，写能核对的结果，包括要跑通哪些测试。目标本身说清了就不写
     #[arg(long)]
     pub done_when: Option<String>,
+    /// 打算怎么做：步骤、背景、先读哪些文件。派给别人做时写在这里，小事不写
     #[arg(long)]
     pub plan: Option<String>,
-    /// 做的时候不能越过的边界，一条写一个
+    /// 这件事特有的、不能越过的边界，一条写一个。项目说明（如 AGENTS.md）里已有的不用重复
     #[arg(long = "bound")]
     #[serde(default)]
     pub bounds: Vec<String>,
+    /// 预计要改的文件，仓库相对路径，一条写一个。说不准的写目录，以 / 结尾
     #[arg(long = "file")]
     pub files: Vec<String>,
+    /// 会改变的接口、格式或数值含义，一条写一个。别人照旧写就会出错的才填，比如“Input 不再带 state 字段”，没有就不填
     #[arg(long = "alters")]
     pub alters: Vec<String>,
-    #[arg(long = "test")]
+    /// 哪些已有测试的预期会变、要删或停用，写成“测试名：怎么变”，没有就不填。要跑的测试写进 --done-when
+    #[arg(long = "test-change")]
     pub tests: Vec<String>,
-    #[arg(long)]
+    /// 旧卡和旧版机器可能带着它，命令行不再收。
+    #[arg(skip)]
     pub minutes: Option<u32>,
+    /// 要等哪张卡做完并落地才开始，写卡号
     #[arg(long = "after")]
     pub after: Vec<String>,
+    /// 接着哪张已结束的卡做，写卡号
     #[arg(long)]
     pub follows: Option<String>,
     /// 派给哪家 agent，写了就自动开工
@@ -45,6 +54,7 @@ pub struct Plan {
     /// 思考强度
     #[arg(long)]
     pub effort: Option<String>,
+    /// 用标准速度还是快速
     #[arg(long, value_parser = ["standard", "fast"])]
     pub speed: Option<String>,
     /// 在哪台机器上做，默认本机
@@ -106,6 +116,8 @@ pub struct ExecutionResult {
     execution: String,
     result: String,
     lessons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -123,6 +135,12 @@ pub struct Card {
     pub state: State,
     pub result: Option<String>,
     pub lessons: Vec<String>,
+    /// 做完时还没做的或没验证的，由写结果的 agent 列出，不影响关卡。
+    #[serde(default)]
+    pub left: Vec<String>,
+    /// 接替这张卡的新卡号。
+    #[serde(default)]
+    pub replaced_by: Option<String>,
     /// 派出去的卡是谁发的，人发的或不知道是 `None`。
     pub by: Option<String>,
     /// 发卡的会话在哪个目录，做完了到那里告诉它。只在发卡的那台机器上有。
@@ -240,6 +258,8 @@ impl Card {
             state: State::Active,
             result: None,
             lessons: vec![],
+            left: vec![],
+            replaced_by: None,
             by: None,
             by_dir: None,
             report_pending: false,
@@ -302,6 +322,7 @@ impl Card {
         card.state = State::Waiting;
         card.wait = None;
         card.result = None;
+        card.left.clear();
         card.by_dir = None;
         card.report_pending = false;
         card.log = None;
@@ -413,12 +434,13 @@ impl Card {
         Ok(())
     }
 
-    pub fn record_result(&mut self, result: String, lessons: Vec<String>) {
+    pub fn record_result(&mut self, result: String, lessons: Vec<String>, left: Vec<String>) {
         if let Some(execution) = &self.execution {
             let record = ExecutionResult {
                 execution: execution.clone(),
                 result: result.clone(),
                 lessons: lessons.clone(),
+                left: left.clone(),
             };
             if let Some(last) = self
                 .execution_results
@@ -432,6 +454,7 @@ impl Card {
         }
         self.result = Some(result);
         self.lessons = lessons;
+        self.left = left;
     }
 
     pub fn handoff_receipt(&self, generation: u64) -> Option<&crate::handoff::progress::Receipt> {

@@ -26,17 +26,24 @@ impl Action {
                     plan: Box::new(plan.clone()),
                 },
             ),
-            Self::Done { id, result, lesson } => (
+            Self::Done {
+                id,
+                result,
+                lesson,
+                left,
+            } => (
                 id.as_deref(),
                 Operation::Done {
                     result: result.clone(),
                     lesson: lesson.clone(),
+                    left: left.clone(),
                 },
             ),
             Self::Drop { id, result } => (
                 id.as_deref(),
                 Operation::Drop {
                     result: result.clone(),
+                    replaced_by: None,
                 },
             ),
             Self::Stop { id, blocked } => (
@@ -87,7 +94,11 @@ pub fn apply(
     let mut note = None;
     match operation {
         Operation::Edit { plan } => note = edit(git, work, cards, card, *plan, caller)?,
-        Operation::Done { result, lesson } => {
+        Operation::Done {
+            result,
+            lesson,
+            left,
+        } => {
             if !card.active() {
                 return err("queued", "只有正在做的任务卡可以写完成结果");
             }
@@ -99,14 +110,27 @@ pub fn apply(
                     card.agent = caller.agent.map(str::to_owned);
                 }
             }
-            if card.result.as_ref() != Some(&result) || card.lessons != lesson {
-                card.record_result(result, lesson);
+            if card.result.as_ref() != Some(&result) || card.lessons != lesson || card.left != left
+            {
+                card.record_result(result, lesson, left);
                 card.revision += 1;
             }
         }
-        Operation::Drop { result } => {
+        Operation::Drop {
+            result,
+            replaced_by: None,
+        } => {
             progress::drop_unclaimed(card, result.clone());
-            card.finish(Close::Dropped, result, vec![]);
+            card.finish(Close::Dropped, result, vec![], vec![]);
+        }
+        Operation::Drop { replaced_by, .. } => {
+            // 旧卡停在哪、走不通什么，对接手的人仍有用。
+            let result = card.result.take();
+            let lessons = std::mem::take(&mut card.lessons);
+            let left = std::mem::take(&mut card.left);
+            progress::drop_unclaimed(card, result.clone());
+            card.finish(Close::Replaced, result, lessons, left);
+            card.replaced_by = replaced_by;
         }
         Operation::Stop { blocked } => {
             if !progress::stop(card, blocked) {
@@ -202,6 +226,7 @@ fn edit(
         card.execution = None;
         card.launch = None;
         card.result = None;
+        card.left.clear();
     }
     if content {
         card.auto = false;

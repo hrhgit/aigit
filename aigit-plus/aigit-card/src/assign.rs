@@ -319,6 +319,8 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             && there.start == card.start
             && there.end == card.end
             && there.lessons == card.lessons
+            && there.left == card.left
+            && there.replaced_by == card.replaced_by
             && there.execution_results == card.execution_results
             && there.revision == card.revision
             && there.plan.to == card.plan.to
@@ -337,6 +339,7 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         let wait = there.wait.clone();
         let (state, start, end) = (there.state, there.start, there.end);
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
+        let (left, replaced_by) = (there.left.clone(), there.replaced_by.clone());
         let execution_results = there.execution_results.clone();
         let delivery = there.complete_delivery();
         let mut plan = there.plan.clone();
@@ -355,6 +358,8 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             card.end = end;
             card.result = result;
             card.lessons = lessons;
+            card.left = left;
+            card.replaced_by = replaced_by;
             card.execution_results = execution_results;
             card.delivery = delivery;
             card.plan = plan;
@@ -431,8 +436,14 @@ fn send_result(sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<(
         .chars()
         .take(1000)
         .collect();
+    let left = if card.left.is_empty() {
+        String::new()
+    } else {
+        let left: String = card.left.join("；").chars().take(500).collect();
+        format!("\n没做完或没验证的：{left}")
+    };
     let text = format!(
-        "你派出去的任务卡 {id}（{goal}）{outcome}：{result}\n先核对再用：`aigit card show {id}` 看改动和落地提交，加 `--recent` 看它最后怎么做的{next}。",
+        "你派出去的任务卡 {id}（{goal}）{outcome}：{result}{left}\n先核对再用：`aigit card show {id}` 看改动和落地提交，加 `--recent` 看它最后怎么做的{next}。",
         id = card.id,
         goal = card.plan.headline().unwrap_or_default(),
     );
@@ -496,6 +507,7 @@ pub fn start(
     card.launch = None;
     card.result = None;
     card.lessons.clear();
+    card.left.clear();
     if fresh_session {
         card.agent = None;
     }
@@ -527,11 +539,12 @@ pub fn end(card: &mut Card, error: Option<String>, dropped: Option<String>) {
         card.pause(Pause::Failed, result);
     } else {
         let lessons = std::mem::take(&mut card.lessons);
+        let left = std::mem::take(&mut card.left);
         let reason = if abandoned {
             Close::Dropped
         } else {
             Close::Done
         };
-        card.finish(reason, result, lessons);
+        card.finish(reason, result, lessons, left);
     }
 }

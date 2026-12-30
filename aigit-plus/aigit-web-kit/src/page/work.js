@@ -520,13 +520,14 @@ function taskDetail(task) {
     ["边界", (task.bounds || []).join("；")],
     ["约定变化", (task.alters || []).join("；")],
     ["结果", task.result],
+    ["没做完或没验证", (task.left || []).join("\n")],
     ["走不通的路", (task.lessons || []).join("\n")],
   ].filter(([, v]) => v);
   if (kvs.length) {
     h += h3("任务说明", 0) + `<div class="kv">${kvs.map(([k, v]) => `<div class="kv-row text"><b>${esc(k)}</b>${rich(v)}</div>`).join("")}</div>`;
   }
 
-  const links = [...(task.after || []).map((id) => ["等", id]), ...(task.follows ? [["接着", task.follows]] : [])];
+  const links = [...(task.after || []).map((id) => ["等", id]), ...(task.follows ? [["接着", task.follows]] : []), ...(task.replaced_by ? [["改由", task.replaced_by]] : [])];
   if (links.length) {
     h += h3("关联任务", links.length) + `<div class="refs">${links.map(([kind, id]) => {
       const ref = taskById[id];

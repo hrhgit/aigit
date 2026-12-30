@@ -297,10 +297,8 @@ fn move_preserves_continue_say_repair_message_and_card_fields() {
             "docs/a.md",
             "--alters",
             "协议不变",
-            "--test",
+            "--test-change",
             "facts",
-            "--minutes",
-            "25",
             "--on",
             "beta",
             "--to",
@@ -349,7 +347,6 @@ fn move_preserves_continue_say_repair_message_and_card_fields() {
     assert_eq!(gamma["files"], json!(["docs/a.md"]));
     assert_eq!(gamma["alters"], json!(["协议不变"]));
     assert_eq!(gamma["tests"], json!(["facts"]));
-    assert_eq!(gamma["minutes"], 25);
     assert_eq!(gamma["dir"], "");
     assert!(gamma["agent"].is_null());
     assert!(gamma["log"].is_null());
@@ -455,6 +452,8 @@ fn answered_relay_requests_are_cleaned_from_snapshots_after_requester_observes_r
     assert!(beta_card.get("handoff").is_none(), "{beta_card}");
 }
 
+#[path = "relay/fields.rs"]
+mod fields;
 #[path = "relay/recovery.rs"]
 mod recovery;
 

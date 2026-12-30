@@ -364,6 +364,8 @@ fn build_card_task(
         "landings": landings,
         "changes": changes,
     });
+    row["left"] = array_or_empty(&card["left"]);
+    row["replaced_by"] = card["replaced_by"].clone();
     clip_card(&mut row);
     row
 }
@@ -534,6 +536,8 @@ fn build_unclaimed_changes(
             "landings": landings,
             "changes": changes,
         });
+        row["left"] = json!([]);
+        row["replaced_by"] = Value::Null;
         clip_card(&mut row);
         out.push(row);
     }

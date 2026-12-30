@@ -116,6 +116,7 @@ pub fn retry(
         card.launch = None;
         card.result = None;
         card.lessons.clear();
+        card.left.clear();
         card.wait = spec.map(|(reason, check_at)| Wait::new(reason, check_at, order_at));
         return Ok(());
     }

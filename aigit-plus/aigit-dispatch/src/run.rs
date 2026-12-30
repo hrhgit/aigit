@@ -667,7 +667,7 @@ fn prompt(card: &Value, goal: Option<&str>) -> String {
     let id = card["id"].as_str().unwrap_or_default();
     // 写明卡号：宿主报不出会话号时，`done` 也认得是哪张。
     text.push_str(&format!(
-        "\n这张卡已经是你当前的任务卡，不用另写。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。中途要等另一张卡就运行 `aigit card edit {id} --after <卡号>` 后退出。做完才运行 `aigit card done {} --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上。",
+        "\n这张卡已经是你当前的任务卡，不用另写。做不下去就运行 `aigit card stop {id} --blocked \"<原因>\"`。中途要等另一张卡就运行 `aigit card edit {id} --after <卡号>` 后退出。做完才运行 `aigit card done {} --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上，没做完或没验证的用 `--left` 写上。",
         card["id"].as_str().unwrap_or_default(),
     ));
     text
