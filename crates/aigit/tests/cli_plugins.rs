@@ -15,6 +15,7 @@ mod peer_conflict_status;
 #[path = "plugin_dispatch/main.rs"]
 mod plugin_dispatch;
 mod plugin_events;
+mod plugin_git_budget;
 mod plugin_lifecycle;
 mod plugin_path;
 mod plugin_points;
