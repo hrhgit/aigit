@@ -111,6 +111,13 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
 }
 
 /// 自用版排在上个稳定版之后、下个稳定版之前，后来的提交总比先前的新。
+fn lto_line(dry_out: &str) -> &str {
+    dry_out
+        .lines()
+        .find(|line| line.contains("LTO："))
+        .unwrap_or_else(|| panic!("missing LTO line in:\n{dry_out}"))
+}
+
 #[test]
 fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
     let lab = Lab::empty("package-dev-version");
@@ -154,6 +161,7 @@ fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
             .args(["--dry-run", "--target", "x86_64-unknown-linux-gnu"])
             .args(args)
             .env("AIGIT_RELEASE_DIR", lab.root.join("rel"))
+            .env_remove("CARGO_PROFILE_RELEASE_LTO")
             .output()
             .unwrap();
         let text = [out.stdout, out.stderr].concat();
@@ -167,12 +175,18 @@ fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
         assert!(ok, "{text}");
         let name = format!("/{version}/aigit-{version}-x86_64-unknown-linux-gnu.tar.gz");
         assert!(text.contains(&name), "want {name}:\n{text}");
+        assert!(lto_line(&text).ends_with("off"), "自用版不做 LTO：{text}");
     };
 
     git(&["init", "-q", "-b", "main"]);
     set_version("0.4.9");
     let first = commit();
     expect(format!("0.4.9-dev.1+{first}"));
+    let (ok, text) = package(&[]);
+    assert!(
+        ok && lto_line(&text).ends_with("按 Cargo.toml"),
+        "正式版照 Cargo.toml 做 LTO：{text}"
+    );
 
     git(&["tag", "v0.4.9"]);
     let one = commit();

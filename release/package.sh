@@ -26,7 +26,8 @@ usage() {
 选项：
   --version <X.Y.Z>         发行版本号（默认取所打程序的 Cargo 版本）
   --dev                     自用版：版本号按提交算成 X.Y.Z-dev.<上个稳定标签之后的提交数>+<提交号>，
-                            排在上个稳定版之后、下个稳定版之前，后来的提交总比先前的新
+                            排在上个稳定版之后、下个稳定版之前，后来的提交总比先前的新。
+                            为了编得快不做 LTO，要做就设 CARGO_PROFILE_RELEASE_LTO=thin
   --plugin <名字>            只打一个独立插件包（清单来自 release/plugins/<名字>.json）
   --target <triple>         目标平台 triple（默认当前 rustc host，如 x86_64-unknown-linux-gnu）
                             支持 Linux（.tar.gz）、Windows（x86_64-pc-windows-gnu，.zip）、
@@ -342,6 +343,11 @@ if [ -z "$PLUGIN" ]; then
     done
 fi
 
+# 自用版编得勤，每个程序各做一遍 LTO 太慢。正式版用 Cargo.toml 里的设置。
+if [ "$DEV" -eq 1 ]; then
+    export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] 打包计划："
     if [ -n "$PLUGIN" ]; then
@@ -350,6 +356,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     echo "  版本：    ${VERSION}（commit: ${COMMIT}, dirty: ${DIRTY}）"
     echo "  目标平台：${TARGET}"
+    echo "  LTO：     ${CARGO_PROFILE_RELEASE_LTO:-按 Cargo.toml}"
     if [ "$IS_LINUX_GNU" -eq 1 ]; then
         if [ "$USE_ZIGBUILD" -eq 1 ]; then
             echo "  构建方式：cargo zigbuild --target ${CARGO_BUILD_TARGET}（Linux 需要 glibc ${LINUX_GLIBC_VERSION} 以上）"

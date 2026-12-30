@@ -21,6 +21,11 @@ on:
         required: false
         default: true
         type: boolean
+      targets:
+        description: "只编这些平台，用空格或逗号分隔（如 x86_64-unknown-linux-gnu）；留空编全部。只用于开发版，填了 tag 时须留空"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -41,6 +46,7 @@ jobs:
       draft: ${{ steps.plan.outputs.draft }}
       with_multi: ${{ steps.plan.outputs.with_multi }}
       publish: ${{ steps.plan.outputs.publish }}
+      matrix: ${{ steps.targets.outputs.matrix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -127,44 +133,41 @@ jobs:
 
           echo "Release plan: tag=${tag} version=${version} checkout_ref=${checkout_ref} publish=${publish} draft=${draft} prerelease=${prerelease} with_multi=${with_multi}"
 
+      - name: Select target platforms
+        id: targets
+        env:
+          PUBLISH: ${{ steps.plan.outputs.publish }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          PLATFORMS: |
+            [
+              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04", "use_zigbuild": true, "use_mingw": false, "native_smoke": true, "archive_ext": "tar.gz"},
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "use_zigbuild": true, "use_mingw": false, "native_smoke": true, "archive_ext": "tar.gz"},
+              {"target": "x86_64-pc-windows-gnu", "os": "ubuntu-24.04", "use_zigbuild": false, "use_mingw": true, "native_smoke": false, "archive_ext": "zip"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15", "use_zigbuild": false, "use_mingw": false, "native_smoke": true, "archive_ext": "tar.gz"},
+              {"target": "x86_64-apple-darwin", "os": "macos-15", "use_zigbuild": false, "use_mingw": false, "native_smoke": false, "archive_ext": "tar.gz"}
+            ]
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          platforms = json.loads(os.environ["PLATFORMS"])
+          wanted = os.environ["INPUT_TARGETS"].replace(",", " ").split()
+          known = [p["target"] for p in platforms]
+          unknown = [t for t in wanted if t not in known]
+          if unknown:
+              sys.exit(f"::error::不支持的平台：{' '.join(unknown)}；可选：{' '.join(known)}")
+          if wanted and os.environ["PUBLISH"] == "true":
+              sys.exit("::error::发布 Release 要编全部平台，填了 tag 时 targets 须留空")
+          chosen = [p for p in platforms if not wanted or p["target"] in wanted]
+          print("matrix=" + json.dumps({"include": chosen}))
+          PY
+
   build:
     name: Build (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            use_zigbuild: true
-            use_mingw: false
-            native_smoke: true
-            archive_ext: tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            use_zigbuild: true
-            use_mingw: false
-            native_smoke: true
-            archive_ext: tar.gz
-          - target: x86_64-pc-windows-gnu
-            os: ubuntu-24.04
-            use_zigbuild: false
-            use_mingw: true
-            native_smoke: false
-            archive_ext: zip
-          - target: aarch64-apple-darwin
-            os: macos-15
-            use_zigbuild: false
-            use_mingw: false
-            native_smoke: true
-            archive_ext: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-15
-            use_zigbuild: false
-            use_mingw: false
-            native_smoke: false
-            archive_ext: tar.gz
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -181,7 +184,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          # 开发版不做 LTO，编出的依赖和正式版不通用。
+          key: ${{ needs.prepare.outputs.publish == 'true' && 'release' || 'dev' }}-${{ matrix.target }}
 
       - name: Install Zig
         if: matrix.use_zigbuild
