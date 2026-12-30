@@ -22,6 +22,8 @@ cd formal && ./check.sh
 
 还没实现的方案，先证道理。证了固定槽位一定挡得住短任务，不设槽位时等待的上限，长任务什么条件下一定跑完，以及合并相同测试、缩小范围各要什么前提才不出错。只证模型，没有对照文件。指标和实测见[测试怎么排](../docs/plan-native/test-scheduling.md)。
 
+[TestScheduleRun.lean](TestScheduleRun.lean) 把各方案写成可执行的规则，按真实记录算耗时，结果见[各方案耗时](../docs/plan-native/test-scheduling-designs.md)。
+
 ## 旧版的（对的是旧版服务器）
 
 从旧版的 `aformal` 原样搬来，对的是旧版服务器（`crates/aigit-server`，现在已经没有了），新内核不能直接用：
