@@ -168,13 +168,26 @@ impl DemoLab {
         fs::read_to_string(self.repo.repo.join(".git/info/exclude")).unwrap_or_default()
     }
 
+    /// Nothing but the list of connected repositories, which `aigit init` keeps.
     pub fn assert_home_untouched(&self) {
-        let entries: Vec<PathBuf> = fs::read_dir(&self.home)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        assert!(entries.is_empty(), "isolated HOME was written: {entries:?}");
+        let registry = self.home.join(".local/aigit");
+        let known = [registry.join("repos.json"), registry.join(".repos.lock")];
+        let mut written = Vec::new();
+        let mut dirs = vec![self.home.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    if !registry.starts_with(&path) {
+                        written.push(path.clone());
+                    }
+                    dirs.push(path);
+                } else if !known.contains(&path) {
+                    written.push(path);
+                }
+            }
+        }
+        assert!(written.is_empty(), "isolated HOME was written: {written:?}");
     }
 
     pub fn assert_demo_registration(&self) {
