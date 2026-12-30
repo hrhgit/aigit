@@ -1,4 +1,4 @@
-use super::{Job, State, admission, history, home, live_jobs, now_ms, settings};
+use super::{Job, State, admission, history, home, live_jobs, now_ms};
 use crate::Result;
 use crate::git::short_id;
 use serde::Serialize;
@@ -6,6 +6,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub struct Report {
     ok: bool,
+    /// Always 0, no limit. Kept for readers of the JSON.
     limit: usize,
     jobs: Vec<Job>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,10 +44,7 @@ fn details(agent: Option<&str>, submitted: u64, wait: u64, estimate: Option<u64>
 
 impl Report {
     pub fn text(&self) -> String {
-        let mut lines = vec![match self.limit {
-            0 => "本机测试并发不限".to_owned(),
-            limit => format!("本机最多同时运行 {limit} 路测试"),
-        }];
+        let mut lines = Vec::new();
         if self.jobs.is_empty() {
             lines.push("没有已登记的测试命令".into());
         }
@@ -112,15 +110,8 @@ impl Report {
     }
 }
 
-pub fn report(limit: Option<usize>) -> Result<Report> {
-    report_with_recent(limit, None)
-}
-
-pub fn report_with_recent(limit: Option<usize>, recent: Option<usize>) -> Result<Report> {
+pub fn report(recent: Option<usize>) -> Result<Report> {
     let home = home().ok_or_else(|| crate::Error::new("home", "找不到用户目录"))?;
-    if let Some(limit) = limit {
-        settings::set(&home, limit)?;
-    }
     let mut jobs = if home.join("jobs").try_exists()? {
         let _admission = admission(&home)?;
         live_jobs(&home)?
@@ -133,7 +124,7 @@ pub fn report_with_recent(limit: Option<usize>, recent: Option<usize>) -> Result
     }
     Ok(Report {
         ok: true,
-        limit: settings::Limit::default().read(&home)?,
+        limit: 0,
         jobs,
         recent: recent
             .map(|count| history::recent(&home, count))

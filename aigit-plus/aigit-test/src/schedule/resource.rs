@@ -1,5 +1,5 @@
-//! Resolve conflicts before a job takes a machine slot. Worker and shared
-//! locks remain authoritative, including for holders outside this queue.
+//! Decide which waiting job may use a contested directory or lock next. Worker
+//! and shared locks remain authoritative, including for holders outside this queue.
 
 use super::{Job, State};
 use crate::state::WorkerLock;
@@ -10,9 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-#[path = "policy.rs"]
-mod policy;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,8 +157,21 @@ fn is_cargo<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> bool {
         matches!(
             arg.to_str(),
             Some(
-                "build" | "b" | "check" | "c" | "test" | "t" | "clippy" | "bench"
-                    | "run" | "r" | "doc" | "rustc" | "rustdoc" | "nextest" | "clean"
+                "build"
+                    | "b"
+                    | "check"
+                    | "c"
+                    | "test"
+                    | "t"
+                    | "clippy"
+                    | "bench"
+                    | "run"
+                    | "r"
+                    | "doc"
+                    | "rustc"
+                    | "rustdoc"
+                    | "nextest"
+                    | "clean"
             )
         )
     })
@@ -190,7 +200,7 @@ fn build(dir: &Path, root: &Path, target: Option<OsString>) -> Resource {
 
 /// The caller can be registering, polling or switching resources. Use its
 /// current request in place of the saved one, including on the first pass.
-pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
+pub(super) fn can_start(job: &Job, jobs: &[Job]) -> Result<bool> {
     let mut resources = Reservations::default();
     let others = jobs.iter().filter(|other| other.id != job.id);
     for child in others.clone().chain([job]) {
@@ -198,21 +208,12 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
             resources.children.entry(parent).or_default().push(child);
         }
     }
-    // Every running root has a place. Only a running leaf is using it.
-    let mut places = HashSet::new();
-    let mut active = HashSet::new();
-    let mut waiting = Vec::new();
+    let mut waiting = vec![job];
     for other in others {
         if other.state == State::Waiting {
             waiting.push(other);
-            continue;
-        }
-        places.insert(&other.root);
-        let parent = resources.children.contains_key(other.id.as_str());
-        if !parent {
-            active.insert(&other.root);
-        }
-        if let Some(resource) = &other.resource {
+        } else if let Some(resource) = &other.resource {
+            let parent = resources.children.contains_key(other.id.as_str());
             if parent && matches!(resource, Resource::Build(_) | Resource::Worktree(_)) {
                 resources.parents.entry(resource).or_default().push(other);
             } else {
@@ -220,75 +221,39 @@ pub(super) fn can_start(job: &Job, jobs: &[Job], limit: usize) -> Result<bool> {
             }
         }
     }
-    waiting.insert(
-        waiting.partition_point(|other| other.order < job.order),
-        job,
-    );
-
-    // All live controllers must agree on who owns the next slot. An older
-    // controller still polls in ticket order and can otherwise wait forever
-    // for the very job that has reserved its place for that controller.
-    let rank = job.submitted_at_ms != 0 && jobs.iter().all(|entry| entry.submitted_at_ms != 0);
-    // Keep ticket order among nested calls and continuations. If every
-    // child is blocked, a job resuming between steps can borrow the unused
-    // slot. Only such jobs can already own a needed lock.
-    let mut deferred = Vec::new();
-    let mut fresh = Vec::new();
-    for other in waiting {
-        // Planning a local selection alone does not make the first command
-        // a continuation. A real lock holder may need to unblock a child.
-        if rank
-            && other.parent.is_none()
-            && other.held_locks.is_empty()
-            && other.timing.started_at_ms.is_none()
-        {
-            fresh.push(other);
-            continue;
-        }
-        let continuing = other.state == State::Running || active.contains(&other.root);
-        let has_place = places.len() < limit || places.contains(&other.root);
-        if limit != 0 && !continuing && (active.len() >= limit || !has_place) {
-            if other.started && active.len() < limit {
-                deferred.push(other);
-            } else if other.id == job.id {
-                return Ok(false);
-            }
-            continue;
-        }
+    for other in line_up(waiting) {
         if other.id == job.id {
             return resources.reserve(job);
         }
         // An inaccessible checkout is reported by its own caller.
-        if resources.reserve(other).unwrap_or(false) {
-            active.insert(&other.root);
-            places.insert(&other.root);
-        }
+        let _ = resources.reserve(other);
     }
-    for other in deferred {
-        if active.len() >= limit && !active.contains(&other.root) {
-            continue;
-        }
-        if other.id == job.id {
-            return resources.reserve(job);
-        }
-        if resources.reserve(other).unwrap_or(false) {
-            active.insert(&other.root);
-        }
-    }
-    let slots = if limit == 0 {
-        fresh.len()
-    } else {
-        limit.saturating_sub(places.len())
+    unreachable!("the caller is in the line")
+}
+
+/// Nested calls and jobs between two commands keep ticket order and go first:
+/// others may be waiting for what they hold. New jobs go by submission time
+/// plus expected duration, so a short one passes a long one that has not
+/// waited out the difference. An unknown duration counts as a typical one.
+fn line_up(mut waiting: Vec<&Job>) -> Vec<&Job> {
+    // Planning a local selection alone does not make the first command
+    // a continuation.
+    let fresh = |job: &Job| {
+        job.parent.is_none() && job.held_locks.is_empty() && job.timing.started_at_ms.is_none()
     };
-    if slots == 0 || fresh.is_empty() {
-        return Ok(false);
-    }
-    if fresh.len() == 1 {
-        return resources.reserve(job);
-    }
-    // Count the root once, even when several children are using its place.
-    let occupants = jobs.iter().filter(|other| places.contains(&other.id));
-    policy::can_start(job, fresh, occupants, slots, &mut resources)
+    let mut known: Vec<u64> = waiting
+        .iter()
+        .filter(|job| fresh(job))
+        .filter_map(|job| job.estimated_ms)
+        .collect();
+    known.sort_unstable();
+    let typical = known.get(known.len() / 2).copied().unwrap_or(0);
+    waiting.sort_by_cached_key(|job| {
+        let expected = job.estimated_ms.unwrap_or(typical);
+        let score = fresh(job).then(|| job.submitted_at_ms.saturating_add(expected));
+        (score, job.order)
+    });
+    waiting
 }
 
 #[derive(Default)]

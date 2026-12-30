@@ -9,7 +9,7 @@
 
 ## 直接测试和编译
 
-宿主在工具执行前把一条能确认的命令交给本机队列。例如 `RUSTFLAGS="-D warnings" cargo check -p api` 变成 `RUSTFLAGS="-D warnings" aigit test exec -- cargo check -p api`。命令仍在原目录执行，排队和执行结果由 [aigit-test](../../test.md) 提供。用 `aigit test jobs` 查看，`aigit test jobs --limit N` 调整本机本账号并发数，`0` 表示不限。
+宿主在工具执行前把一条能确认的命令交给本机队列。例如 `RUSTFLAGS="-D warnings" cargo check -p api` 变成 `RUSTFLAGS="-D warnings" aigit test exec -- cargo check -p api`。命令仍在原目录执行，排队和执行结果由 [aigit-test](../../test.md) 提供。用 `aigit test jobs` 查看。
 
 | 宿主 | 接入工具 | 命中时 |
 |---|---|---|

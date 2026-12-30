@@ -75,6 +75,8 @@ pub struct Config {
     pub dir: PathBuf,
     pub alarm_after: u32,
     pub gone_days: u32,
+    /// `aigit-test.restHours`: how long background rounds pause after one ends.
+    pub rest_hours: u32,
     /// `aigit-test.readSet`: record what blocks read through `aigit-readfs`.
     pub read_set: bool,
     /// `aigit-test.graphCheck`: check blocks against the dependency graph.
@@ -196,6 +198,7 @@ impl Config {
             dir: repo.state_dir.join("work"),
             alarm_after: DEFAULT_ALARM_AFTER,
             gone_days: DEFAULT_GONE_DAYS,
+            rest_hours: 0,
             read_set: true,
             graph_check: true,
             auto_blocks: false,
@@ -289,6 +292,9 @@ impl Config {
                 }
                 "aigit-test.gonedays" => {
                     config.gone_days = positive("aigit-test.goneDays")? as u32;
+                }
+                "aigit-test.resthours" => {
+                    config.rest_hours = non_negative("aigit-test.restHours")? as u32;
                 }
                 _ => {}
             }

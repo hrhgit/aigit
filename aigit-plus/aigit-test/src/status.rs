@@ -138,6 +138,10 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         last_passed,
         running,
         untested,
+        rest_until: match db.as_ref() {
+            Some(db) if !config.receives() => crate::worker::resting_until(db, &config)?,
+            _ => None,
+        },
         failures,
         held,
         alarms,

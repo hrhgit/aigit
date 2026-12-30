@@ -21,6 +21,8 @@ use crate::state::{self, BlockRecord, FailureRow, NotRunRecord, StateDb};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// When the last round ended, for `aigit-test.restHours`.
+pub(crate) const META_TESTED_AT: &str = "tested_at";
 pub(crate) const META_PENDING_NOTE_COMMIT: &str = "pending_note_commit";
 pub(crate) const META_PENDING_NOTE_TEXT: &str = "pending_note_text";
 
@@ -380,6 +382,7 @@ pub(crate) fn commit_round(
         )?;
     }
     state::set_meta_tx(&tx, "last_tested", main_commit)?;
+    state::set_meta_tx(&tx, META_TESTED_AT, &crate::now().to_string())?;
     if round.passed {
         state::set_meta_tx(&tx, "last_passed", main_commit)?;
     }

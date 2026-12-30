@@ -30,7 +30,8 @@ pub(crate) fn file_mode(permissions: &std::fs::Permissions) -> u32 {
 
 pub use aigit_plugin_kit::platform::{is_process_alive, kill_pid, shell_program as shell};
 pub use imp::{
-    Interrupts, alternates_path, children_cpu, exit_code, prepare, spawn, terminate_stale_group,
+    Interrupts, alternates_path, children_cpu, exit_code, lower_group, nice, prepare, spawn,
+    terminate_stale_group,
 };
 
 /// 找唯一的 .d 文件，同时统计目录里各文件的长度。
@@ -187,6 +188,19 @@ mod imp {
         path.to_string_lossy().into_owned()
     }
 
+    /// This process's own priority: 0 is normal, 19 the lowest.
+    pub fn nice() -> i32 {
+        // SAFETY: getpriority only reads. An error reads as -1, above normal,
+        // and callers only ever lower.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+    }
+
+    /// Lower every process of the group. Those started later inherit it.
+    pub fn lower_group(group: u32, nice: i32) -> bool {
+        // SAFETY: setpriority takes plain numbers.
+        unsafe { libc::setpriority(libc::PRIO_PGRP, group as libc::id_t, nice) == 0 }
+    }
+
     pub fn children_cpu() -> Option<CpuUsage> {
         // SAFETY: `getrusage` initializes the provided `rusage` struct for reaped children.
         unsafe {
@@ -300,5 +314,13 @@ mod imp {
 
     pub fn children_cpu() -> Option<CpuUsage> {
         None
+    }
+
+    pub fn nice() -> i32 {
+        0
+    }
+
+    pub fn lower_group(_group: u32, _nice: i32) -> bool {
+        false
     }
 }

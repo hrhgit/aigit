@@ -3,7 +3,7 @@ use crate::common::Lab;
 use crate::common::test_bin;
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -130,29 +130,30 @@ fn launch(lab: &Lab, dir: &Path, args: &[&str]) -> Child {
 
 #[test]
 #[cfg(unix)]
-fn exec_takes_no_worktree_hold_while_waiting_for_a_slot() {
+fn exec_takes_no_worktree_hold_while_waiting_for_an_output() {
     let lab = Lab::new("exec-waiting");
     let home = &lab.root;
     let target = lab.connect("waiting");
-    result(spawn(home, home, &["jobs", "--limit", "1", "--json"]));
-    let first = launch(
-        &lab,
-        home,
-        &[
+    lab.write_exec(
+        lab.bin_dir.join("cargo"),
+        "#!/bin/sh\nif [ \"$1\" = build ]; then while [ ! -e \"$HOME/go\" ]; do sleep 0.05; done; fi\n",
+    );
+    let shared = home.join("shared-target");
+    let shared = shared.to_str().unwrap();
+    let args = |verb| {
+        [
             "exec",
             "--json",
             "--",
-            "sh",
-            "-c",
-            r#"while test -d "$HOME/waiting" && test ! -e go; do sleep 0.05; done"#,
-        ],
-    );
+            "cargo",
+            verb,
+            "--target-dir",
+            shared,
+        ]
+    };
+    let first = launch(&lab, home, &args("build"));
     wait_for_command(home, first.id());
-    let queued = launch(
-        &lab,
-        &target,
-        &["exec", "--json", "--", "sh", "-c", "exit 0"],
-    );
+    let queued = launch(&lab, &target, &args("check"));
     wait_for_queued(home, queued.id());
     let held = lab.aigit_ok(&target, &["hold"]);
     fs::write(home.join("go"), "").unwrap();
@@ -163,7 +164,7 @@ fn exec_takes_no_worktree_hold_while_waiting_for_a_slot() {
 
 #[test]
 #[cfg(unix)]
-fn build_waiters_keep_order_without_reserving_the_other_slot() {
+fn build_waiters_keep_order_without_holding_up_other_outputs() {
     let lab = Lab::new("build-queue");
     let home = &lab.root;
     let first = lab.connect("first");
@@ -182,7 +183,6 @@ fi
     lab.config("aigit-test.block.b.paths", "b/**");
     lab.config("aigit-test.block.b.cmd", "false");
     lab.write(&first, "a/file.txt", "changed");
-    result(spawn(home, home, &["jobs", "--limit", "2", "--json"]));
     let build = launch(
         &lab,
         &first.join("a"),
@@ -249,7 +249,7 @@ fi
 
 #[test]
 #[cfg(unix)]
-fn nested_plugin_uses_its_parents_slot_and_target_ahead_of_a_waiting_peer() {
+fn nested_plugin_uses_its_parents_target_ahead_of_a_waiting_peer() {
     let lab = Lab::new("nested-build");
     lab.install_mock_agent();
     let home = &lab.root;
@@ -266,7 +266,6 @@ case "$1" in
 esac
 "#,
     );
-    result(spawn(home, home, &["jobs", "--limit", "1", "--json"]));
     let outer = launch(&lab, &repo, &["exec", "--json", "--", "cargo", "test"]);
     wait_for_command(home, outer.id());
     let peer = launch(&lab, &repo, &["exec", "--json", "--", "cargo", "build"]);
@@ -284,7 +283,7 @@ esac
 
 #[test]
 #[cfg(unix)]
-fn waiting_for_an_external_fast_lock_is_interruptible_even_without_a_limit() {
+fn waiting_for_an_external_fast_lock_is_interruptible() {
     let lab = Lab::new("external-fast");
     let home = &lab.root;
     let dir = lab.test_state_dir().join("fast");
@@ -310,7 +309,6 @@ fn busy_fast_checkout_leaves_room_for_other_work_and_preserves_each_lookup() {
         "aigit-test.fastCmd",
         &format!("while [ ! -e '{}' ]; do sleep 0.05; done", gate.display()),
     );
-    result(spawn(home, home, &["jobs", "--limit", "2", "--json"]));
     let lookup = ["fast", "--commit", &base, "--block", "@all", "--json"];
     let first = spawn(home, &other, &lookup);
     wait_for_command(home, first.id());
@@ -342,11 +340,6 @@ fn busy_fast_checkout_leaves_room_for_other_work_and_preserves_each_lookup() {
 #[cfg(unix)]
 fn separate_repositories_share_the_same_fast_check_and_log() {
     let lab = Lab::new("same-fast-check");
-    result(spawn(
-        &lab.root,
-        &lab.root,
-        &["jobs", "--limit", "2", "--json"],
-    ));
     let origin = lab.repo();
     let other = lab.root.join("separate");
     lab.git(
@@ -467,64 +460,60 @@ fn separate_repositories_share_the_same_fast_check_and_log() {
 }
 
 #[test]
-fn job_limit_applies_across_directories_and_nested_tests_can_finish() {
+fn many_tests_run_side_by_side() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let a = home.join("first");
-    let b = home.join("second");
-    fs::create_dir_all(&a).unwrap();
-    fs::create_dir_all(&b).unwrap();
-    assert_eq!(
-        result(spawn(home, home, &["jobs", "--limit", "1", "--json"]))["limit"],
-        1
-    );
-
-    let exe = PathBuf::from(test_bin());
-    let exe = aigit_plugin_kit::platform::git_printed_path(&exe).unwrap_or(exe);
-    let script = "while [ ! -e go ]; do sleep 0.05; done; \"$1\" -C \"$2\" exec -- sh -c 'echo nested > nested'";
-    let first = spawn(
-        home,
-        &a,
-        &[
-            "exec",
-            "--json",
-            "--",
-            "sh",
-            "-c",
-            script,
-            "script",
-            exe.to_str().unwrap(),
-            b.to_str().unwrap(),
-        ],
-    );
-    wait_for_command(home, first.id());
-    let second = spawn(
-        home,
-        &b,
-        &[
-            "exec",
-            "--json",
-            "--",
-            "sh",
-            "-c",
-            "test -e nested && echo second > second",
-        ],
-    );
-    wait_for(|| {
-        jobs(home)["jobs"].as_array().unwrap().iter().any(|job| {
-            job["pid"] == second.id()
-                && job["state"] == "waiting"
-                && job["requested_command"]
-                    .as_str()
-                    .is_some_and(|cmd| cmd.contains("echo second"))
+    let script = "touch \"in-$1\"; while [ ! -e go ]; do sleep 0.05; done";
+    let running: Vec<_> = (0..8)
+        .map(|i| {
+            let i = i.to_string();
+            spawn(
+                home,
+                home,
+                &["exec", "--json", "--", "sh", "-c", script, "sh", &i],
+            )
         })
-    });
-    assert!(!b.join("second").exists());
-    fs::write(a.join("go"), "").unwrap();
-    assert_eq!(result(first)["passed"], true);
-    assert_eq!(result(second)["passed"], true);
-    assert!(b.join("second").exists());
-    assert_eq!(jobs(home)["jobs"], serde_json::json!([]));
+        .collect();
+    wait_for(|| (0..8).all(|i| home.join(format!("in-{i}")).exists()));
+    fs::write(home.join("go"), "").unwrap();
+    for child in running {
+        assert_eq!(result(child)["passed"], true);
+    }
+}
+
+/// The clock of a real run is too slow for a test, so start inside a process
+/// that has already been lowered, as a call nested in a long test is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_and_all_its_children_follow_the_lowered_outer_test() {
+    use std::os::unix::process::CommandExt;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let script = "sleep 30 & echo $! > child; while [ ! -e go ]; do sleep 0.05; done; kill %1";
+    let mut outer = command(home, home);
+    outer.args(["exec", "--json", "--", "bash", "-m", "-c", script]);
+    outer
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let outer = outer.spawn().unwrap();
+    wait_for(|| fs::read_to_string(home.join("child")).is_ok_and(|s| s.ends_with('\n')));
+    let pid = jobs(home)["jobs"][0]["command"]["pid"].as_u64().unwrap();
+    let nice = |pid: u64| -> i32 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after = stat.rsplit_once(')').unwrap().1;
+        after.split_whitespace().nth(16).unwrap().parse().unwrap()
+    };
+    let before = nice(pid);
+    let lowered = Command::new("renice")
+        .args(["-n", "7", "-g", &outer.id().to_string()])
+        .output()
+        .unwrap();
+    assert!(lowered.status.success(), "{lowered:?}");
+    wait_for(|| nice(pid) == 7);
+    fs::write(home.join("go"), "").unwrap();
+    assert_eq!(result(outer)["passed"], true);
+    assert!(before < 7);
 }
 
 #[cfg(unix)]
@@ -533,7 +522,10 @@ fn interrupting_a_queued_job_removes_it_without_starting() {
     use aigit_plugin_kit::platform::terminate_pid;
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    result(spawn(home, home, &["jobs", "--limit", "1", "--json"]));
+    let make = home.join("make");
+    let make = make.to_str().unwrap();
+    fs::write(make, "#!/bin/sh\nexec sh -c \"$1\"\n").unwrap();
+    fs::set_permissions(make, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let first = spawn(
         home,
         home,
@@ -541,8 +533,7 @@ fn interrupting_a_queued_job_removes_it_without_starting() {
             "exec",
             "--json",
             "--",
-            "sh",
-            "-c",
+            make,
             "while [ ! -e go ]; do sleep 0.05; done",
         ],
     );
@@ -550,7 +541,7 @@ fn interrupting_a_queued_job_removes_it_without_starting() {
     let second = spawn(
         home,
         home,
-        &["exec", "--json", "--", "sh", "-c", "touch did-start"],
+        &["exec", "--json", "--", make, "touch did-start"],
     );
     wait_for(|| {
         jobs(home)["jobs"]

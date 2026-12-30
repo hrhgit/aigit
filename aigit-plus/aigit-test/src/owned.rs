@@ -123,6 +123,7 @@ fn wait(
 ) -> Result<End> {
     let started = Instant::now();
     let mut poll = Duration::from_millis(2);
+    let mut priority = schedule::priority::Priority::new(child.id());
     loop {
         if crate::remote::cancelled() {
             return Ok(End::Interrupted(0));
@@ -136,6 +137,7 @@ fn wait(
         if let Some(hold) = &mut hold {
             hold.renew_if_due();
         }
+        priority.update(started.elapsed());
         let sleep = match timeout {
             Some(limit) => match limit.checked_sub(started.elapsed()) {
                 Some(left) => poll.min(left),

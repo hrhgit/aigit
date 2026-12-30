@@ -2,8 +2,8 @@
 
 use crate::item::Item;
 use crate::state::{FailureRow, RunningInfo};
-use aigit_plugin_kit::aigit::RegistrationReport;
 use aigit_diagnostics_kit::review::Test;
+use aigit_plugin_kit::aigit::RegistrationReport;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -150,6 +150,8 @@ pub struct StatusReport {
     pub last_passed: Option<String>,
     pub running: Option<RunningInfo>,
     pub untested: UntestedInfo,
+    /// Background rounds pause until this Unix second (`aigit-test.restHours`).
+    pub rest_until: Option<i64>,
     pub failures: Vec<FailureInfo>,
     pub held: Vec<HeldInfo>,
     pub alarms: Vec<AlarmInfo>,

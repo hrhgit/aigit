@@ -36,6 +36,12 @@ pub fn all() -> Vec<Setting> {
         repo(Kind::Number, "timeout", "一次测试最多跑多少秒")
             .default("1800")
             .min(1),
+        repo(
+            Kind::Number,
+            "restHours",
+            "后台测完一轮主干后，至少歇几小时再测，0 是不歇",
+        )
+        .default("0"),
         repo(Kind::Switch, "autoBlocks", "自动挑受影响的测试块").default("false"),
         repo(Kind::Switch, "graphCheck", "按依赖关系核对测试块").default("true"),
         repo(Kind::Number, "alarmAfter", "连续几次失败才报警")

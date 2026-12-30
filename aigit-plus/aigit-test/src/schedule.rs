@@ -1,15 +1,17 @@
 //! Per-user admission and visibility for commands from any test repository.
+//! There are no slots. A job starts once its directory and locks are free, and
+//! `priority` shares the CPU among the running ones.
 //! Liveness is an OS lock, so an exited controller cannot keep a place in line.
 
 mod history;
+pub(crate) mod priority;
 mod report;
 mod resource;
-mod settings;
 #[cfg(test)]
 mod tests;
 mod timing;
 
-pub use self::report::{Report, report, report_with_recent};
+pub use self::report::{Report, report};
 use self::resource::{Resource, can_start};
 use self::timing::Timing;
 pub(crate) use self::timing::now_ms;
@@ -88,7 +90,6 @@ struct Execution {
 
 struct Registration {
     home: PathBuf,
-    limit: settings::Limit,
     file: PathBuf,
     job: Job,
 }
@@ -100,7 +101,7 @@ impl Registration {
     }
 
     /// Both initial admission and changing resources use the original ticket.
-    /// Publish the released slot before dropping jobs.lock to sleep.
+    /// Publish the released resource before dropping jobs.lock to sleep.
     fn wait(
         &mut self,
         mut lock: FileLock,
@@ -113,7 +114,7 @@ impl Registration {
             if let Some(signal) = interrupts.received() {
                 return Ok(Some(signal));
             }
-            if can_start(&self.job, &jobs, self.limit.read(&self.home)?)? {
+            if can_start(&self.job, &jobs)? {
                 self.job.timing.end_wait();
                 self.job.started = true;
                 self.job.state = State::Running;
@@ -154,7 +155,7 @@ pub struct Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        // Release the slot before touching the per-user duration database.
+        // Leave the queue before touching the per-user duration database.
         drop(self.lease.take());
         if let Some(entry) = CURRENT.take() {
             entry.job.record(&entry.home);
@@ -287,7 +288,6 @@ fn register(
     }
     let mut registration = Registration {
         home,
-        limit: settings::Limit::default(),
         file: slot.path().join("job.json"),
         job: Job {
             agent,
@@ -499,7 +499,7 @@ pub(crate) fn shared_lock(path: &Path) -> Result<HeldLock> {
 }
 
 /// A successful probe is not ownership. If the actual lock is taken in
-/// between, give back the slot and try again through the same queue.
+/// between, go back and try again through the same queue.
 fn acquire<T>(resource: Resource, try_lock: impl Fn() -> Result<Option<T>>) -> Result<T> {
     let reserved = CURRENT.with_borrow(|current| {
         current

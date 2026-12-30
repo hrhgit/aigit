@@ -78,3 +78,44 @@ fn refresh_retries_delivery_while_the_author_is_absent_without_retesting() {
     assert_eq!(count(), initial_count);
     assert_eq!(run_records(), initial_records);
 }
+
+#[test]
+fn background_rounds_rest_and_then_test_what_came_in_together() {
+    let lab = Lab::new("rest-hours");
+    let runs = lab.root.join("runs");
+    lab.config(
+        "aigit-test.cmd",
+        &format!("echo ran >> '{}'", runs.display()),
+    );
+    lab.config("aigit-test.restHours", "6");
+    assert_eq!(lab.test_cmd(&["install"]).code, 0);
+    let count = || fs::read_to_string(&runs).unwrap().lines().count();
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert_eq!(count(), 1);
+
+    let work = lab.connect("author");
+    lab.land_file(&work, "a/file.txt", "one\n");
+    let latest = lab.land_file(&work, "a/file.txt", "two\n");
+    assert_eq!(lab.test_cmd(&["_tick"]).code, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(count(), 1);
+    let status = lab.test_status();
+    assert_eq!(status["untested"]["count"], 2, "{status}");
+    assert!(status["rest_until"].is_number(), "{status}");
+
+    let db = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
+    db.execute(
+        "UPDATE meta SET value = CAST(value - 6 * 3600 AS TEXT) WHERE key = 'tested_at'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(lab.test_cmd(&["_tick"]).code, 0);
+    lab.wait_tested(&latest);
+    assert_eq!(count(), 2);
+
+    // Asking for a run by hand never waits.
+    lab.land_file(&work, "a/file.txt", "three\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert_eq!(count(), 3);
+}

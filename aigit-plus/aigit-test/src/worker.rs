@@ -116,9 +116,25 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
     Ok(())
 }
 
+/// Until when background rounds pause. Landings that come in meanwhile are
+/// tested together afterwards. A foreground `run` never waits for this.
+pub(crate) fn resting_until(db: &StateDb, config: &Config) -> Result<Option<i64>> {
+    if config.rest_hours == 0 {
+        return Ok(None);
+    }
+    let ended = db
+        .get_meta(round_commit::META_TESTED_AT)?
+        .and_then(|at| at.parse::<i64>().ok());
+    let until = ended.map(|at| at + i64::from(config.rest_hours) * 3600);
+    Ok(until.filter(|until| *until > crate::now()))
+}
+
 /// Select a normal round for new work, or one automatic supplement for a
 /// completed but inconclusive round on the same main and definition.
 fn due_round(db: &StateDb, config: &Config, main: &str, retry: bool) -> Result<Option<RunOpts>> {
+    if resting_until(db, config)?.is_some() {
+        return Ok(None);
+    }
     // Missing evidence for a required unit is normal work. For example, a
     // foreground --all run cannot settle named blocks under part mode.
     if evidence::round_due(db, config, main)? {

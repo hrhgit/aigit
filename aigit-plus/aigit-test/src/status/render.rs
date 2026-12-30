@@ -71,6 +71,10 @@ pub fn render_text(s: &StatusReport) -> String {
             .collect();
         untested.push_str(&format!("（{}）", preview.join(", ")));
     }
+    if let Some(until) = s.rest_until {
+        let minutes = (until - crate::now()).max(0) / 60 + 1;
+        untested.push_str(&format!("，约 {minutes} 分钟后一起测"));
+    }
     lines.push(untested);
 
     if !s.failures.is_empty() {

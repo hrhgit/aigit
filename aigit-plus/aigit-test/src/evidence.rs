@@ -406,6 +406,7 @@ mod tests {
             dir: "work".into(),
             alarm_after: 3,
             gone_days: 14,
+            rest_hours: 0,
             read_set: true,
             graph_check: true,
             auto_blocks: false,
@@ -424,6 +425,7 @@ mod tests {
         let [suite, block] = defs(&base).try_into().unwrap();
         let mut c = base.clone();
         (c.timeout_secs, c.jobs, c.alarm_after, c.read_set) = (5, 8, 1, false);
+        c.rest_hours = 6;
         c.mode = Mode::All;
         assert_eq!(
             defs(&c),

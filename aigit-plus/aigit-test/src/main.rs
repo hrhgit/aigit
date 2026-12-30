@@ -71,11 +71,8 @@ enum Cmd {
     RemoteTests,
     #[command(name = "_remote-logs", hide = true)]
     RemoteLogs,
-    /// 查看本机各仓库的测试，或设置本机同时运行的路数
+    /// 查看本机各仓库正在运行和等候的测试
     Jobs {
-        /// 最多同时运行几路测试，0 为不限
-        #[arg(long)]
-        limit: Option<usize>,
         /// 同时列出最近结束的 N 次请求及其排队和执行用时
         #[arg(long, value_name = "N")]
         recent: Option<usize>,
@@ -238,8 +235,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let data = aigit_test::records::history(&discover()?, commit.as_deref())?;
             (data.to_string(), serde_json::to_string_pretty(&data)?, 0)
         }
-        Cmd::Jobs { limit, recent } => {
-            let report = schedule::report_with_recent(*limit, *recent)?;
+        Cmd::Jobs { recent } => {
+            let report = schedule::report(*recent)?;
             (serde_json::to_string(&report)?, report.text(), 0)
         }
         Cmd::Log { attempt, publish } => {

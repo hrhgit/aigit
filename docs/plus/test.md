@@ -10,7 +10,7 @@
 
 用 `exec --compare` 可以[对照输入是否相同、逐条核对实际结果](test-compare.md)。开启后命令照常执行。
 
-在甲目录开会话、到乙目录测试时，用 `aigit -C ../乙 test exec -- cargo test`，或先进入乙再运行 `aigit test exec -- cargo test`。排队期间目录可以跟上主干。拿到名额后，`exec` 在启动程序前用 `aigit hold` 占住实际启动目录所属的工作目录，直到本次进程组收尾。测试过程中主干的新内容暂缓自动并入，本目录仍可落地。最后一条命令放开后，下次自动并入或 `aigit publish --catch-up` 即可跟上。
+在甲目录开会话、到乙目录测试时，用 `aigit -C ../乙 test exec -- cargo test`，或先进入乙再运行 `aigit test exec -- cargo test`。排队期间目录可以跟上主干。轮到后，`exec` 在启动程序前用 `aigit hold` 占住实际启动目录所属的工作目录，直到本次进程组收尾。测试过程中主干的新内容暂缓自动并入，本目录仍可落地。最后一条命令放开后，下次自动并入或 `aigit publish --catch-up` 即可跟上。
 
 每次运行有独立的 `aigit-test-exec-…` 占位，可用 `aigit hold --list` 查看。占位有效期 15 秒，运行期间每 5 秒续一次。启动失败、命令报错、正常结束或收到可处理的中断都会释放。执行器被强杀后，最后一次占位到期即失效。某次没续上时提醒一次，命令照常跑，之后每秒重试。占位真的断过，结束时会说明目录可能并进了主干的新内容，退出码仍是命令自己的。未接入的目录或找不到 `aigit` 时，独立的 `aigit-test exec` 仍可运行。程序启动后在脚本内部再换目录，保护范围仍是启动时的工作目录。宿主能提供哪些目录信息见[目录占位](agent/holds.md#命令在哪个目录运行)。
 
@@ -18,17 +18,23 @@
 
 `aigit test jobs` 按取号顺序显示本账号各仓库正在运行和等候的测试。每项列出发起目录、入口、进程号、已知提交、实际命令、提交时间、Agent、累计排队和预计执行用时。加 `--recent 10` 同时看最近结束的 10 次请求，按结束时间倒序列出，程序读取加 `--json`。
 
-`aigit test jobs --limit 2` 让本账号最多同时开始两路测试，设为 `0` 恢复不限（默认）。每路可以包含编译、测试和复核。命令中启动的 AIGit 测试同属原来那一路，所以自己的测试可以临时建仓库再跑 AIGit。等候不计入单条测试命令的超时。修改上限时，已经开始的测试继续跑。状态保存在 `${XDG_STATE_HOME:-$HOME/.local/state}/aigit/test/`，无需启动常驻程序。
+不设并发上限。任务要用的目录和锁空着就开跑，CPU 按跑了多久分，见[怎样分 CPU](#怎样分-cpu)。命令中启动的 AIGit 测试同属原来那一项，所以自己的测试可以临时建仓库再跑 AIGit。等候不计入单条测试命令的超时。状态保存在 `${XDG_STATE_HOME:-$HOME/.local/state}/aigit/test/`，无需启动常驻程序。
 
-`exec`、实际执行的 `local`、本机 `run`、后台测试、手工和自动快检、复核以及本机接到的远程测试共用这条队列。`local --plan` 和查状态不占名额。直接在终端启动的程序只有通过 `aigit test exec -- <程序> <参数…>` 进入插件才参与调度。
+`exec`、实际执行的 `local`、本机 `run`、后台测试、手工和自动快检、复核以及本机接到的远程测试共用这条队列。`local --plan` 和查状态不进队列。直接在终端启动的程序只有通过 `aigit test exec -- <程序> <参数…>` 进入插件才参与调度。
 
-### 怎样分配空位
+### 谁先用同一个目录
 
-登记时持锁取号。调度器先按原号处理内嵌调用、已持锁或执行过命令的续跑请求，再给新任务分配空位。目录或共享检查被占用时，等候者在 `jobs --json` 中为 `waiting`，其他能运行的任务可先使用空位。执行中等资源也交回名额。每 100 毫秒核对一次，放开队列锁后才启动程序。上限为 0 时仍要等占用的资源。
+只有要用同一个编译目录、工作目录或检查锁的任务才需要排队。登记时持锁取号。先按原号处理内嵌调用、已持锁或执行过命令的续跑请求，再给新任务排先后。等候者在 `jobs --json` 中为 `waiting`。每 100 毫秒核对一次，放开队列锁后才启动程序。
 
-新任务按「提交时刻 + 预计用时 + 该 Agent 已占路数 × 典型用时」从小到大选择，同分按票号。每选一路就重新计入占用。例如 A 和 B 同时提交，A 有两条 10 秒的任务，B 有一条 15 秒的任务，两个空位先给 A 和 B 各一路。若同一会话选中两条，第一条的输出还被其他会话申请，第二条等第一条取得名额再启动。等待越久，较早的提交时刻越能抵消用时差。正在执行的命令会跑完。同一目录的独立请求也会重新排序，有先后关系的步骤应顺序提交。
+新任务按「提交时刻 + 预计用时」从小到大选择，同分按票号。短任务可以先用，长任务等的时间超过两者用时之差后轮到它。未知用时按正在等的任务里已知估计的中位数算，偶数时取偏大的那个。正在执行的命令会跑完。有先后关系的步骤应顺序提交。
 
-典型用时取新请求和已占位各路已知估计的中位数，偶数时取中间偏大的那个。未知用时暂按典型用时参与。完全没有历史时按提交所在的 100 毫秒轮次排，每占一路多计一轮，同分按票号。无法确认身份的请求各自参与。升级时队列中还有缺少提交时间的旧任务，全队暂按原取号规则排，旧任务退出后自动启用新规则。
+### 怎样分 CPU
+
+命令刚开始时是正常优先级。跑满 10 秒降一档，之后每翻一倍再降一档，每档 `nice` 加 2，最低到 19。机器有空闲时，长命令照样全速。CPU 不够时，新来的短命令几乎不受跑了很久的命令影响。最低档仍能分到一点 CPU，所以长命令总会跑完。这样不需要预先知道要跑多久。
+
+降的是命令所在的整个进程组。里面再启动的 AIGit 测试是另一组，会跟着外层降。Windows 上暂不调整优先级。档位怎么选的、和其他办法比各要多久，见[测试怎么排](../plan-native/test-scheduling.md)。
+
+在 `claude-code-dev`（2 核）实测，3 秒的计算单独跑要 3.8 秒。旁边有 4 个刚开始的满载命令时 11.6 秒，这 4 个跑了约 40 秒后再来只要 4.6 秒。
 
 ### 怎样记用时
 
@@ -40,13 +46,13 @@
 
 ### 嵌套命令和资源占用
 
-内嵌测试整路（`root`）共用一个名额。调度器沿直接上层（`parent`）和请求的输出目录查找依赖，让子命令重用上层目录，也让交叉等待对方目录的两路编译能继续。上层对无关任务仍保留预约。例如测试用着 X，子命令要 Y，另一条新来的 `cargo clean` 仍要等 X。兄弟命令使用同一输出时按取号顺序排队。并行发起子任务、同时自己继续写同一目录的程序仍需自行协调。
+`root` 相同的是同一次测试里的内嵌调用。调度器沿直接上层（`parent`）和请求的输出目录查找依赖，让子命令重用上层目录，也让交叉等待对方目录的两路编译能继续。上层对无关任务仍保留预约。例如测试用着 X，子命令要 Y，另一条新来的 `cargo clean` 仍要等 X。兄弟命令使用同一输出时按取号顺序排队。并行发起子任务、同时自己继续写同一目录的程序仍需自行协调。
 
-名额已满时，能开跑的子命令优先沿用上层名额。如果这一路的子命令全在等，已经开始过（`started: true`）、途中交回名额的任务可按原号借用空位。例如快检拿到锁后在等上层的输出，而上层又发起了同仓快检，前一次快检就能先跑完并解锁。快检目录和共享检查始终按实际文件锁互斥。排队时 `resource` 表示当前请求，`held_locks` 记录该次申请时已持有的锁，只有持有子命令要等的锁才可据此借用上层目录。
+运行中的任务要换用别的目录或锁时重新等候，等候期间放开原来的目录。排队时 `resource` 表示当前请求，`held_locks` 记录该次申请时已持有的锁，只有持有子命令要等的锁才可据此借用上层目录。例如快检拿到锁后在等上层的输出，而上层又发起了同仓快检，前一次快检就能先跑完并解锁。快检目录和共享检查始终按实际文件锁互斥。
 
 - 同仓库各工作目录的 `fast` 和自动快检共用 `test/fast`。每次手工查询都按请求的提交和块返回。每次自动唤醒都保留，轮到时再看最新主干，历史查询期间的落地也能被检查。普通测试使用单独的检出，只有实际需要快检时才争用快检目录。跨仓共用检查等候时另有 `waiting_for_shared_check: true`。
 - `exec` 直接运行 Cargo 的 build、check、test、clippy、bench、run、doc、rustc、rustdoc、nextest、clean 等命令以及 `cargo-nextest nextest run` 时，按 `--target-dir`、`CARGO_TARGET_DIR`、Git 工作目录根下的 `target` 依次确定输出。仓库外默认用当前目录下的 `target`。独立工作目录默认可以并行。配置的单条命令按实际执行目录和环境计算，支持 `--target-dir 'my output'` 和 `--target-dir="my output"`。遇到管道、组合命令或变量展开时，只按环境和默认目录预约，不从脚本中提取参数。快检沿用自己的输出目录。
-- make、ninja、pytest 以及 go、lake、npm、pnpm、yarn 的 build、test、run、check 按工作目录互斥。其他 `exec` 命令只受机器额度约束。调度器不展开 shell 脚本、Cargo 配置文件或另一个 manifest 的工作区，复杂脚本内部的并发由脚本自己管理。
+- make、ninja、pytest 以及 go、lake、npm、pnpm、yarn 的 build、test、run、check 按工作目录互斥。其他 `exec` 命令不排队。调度器不展开 shell 脚本、Cargo 配置文件或另一个 manifest 的工作区，复杂脚本内部的并发由脚本自己管理。
 
 需要复用独立仓库之间的编译结果时，见[本机共用快检](test-fast.md#本机共用快检)。
 
@@ -154,7 +160,7 @@
 - 顶层：`ok`、`configured`、`installed`、`mode`、`main`、`last_tested`、`last_passed`、`running`、`untested`、`failures`、`held`、`alarms`、`notice`、`registration`、`notifications`。多机共享可附 `shared`，已配置且有对应结果时附 `fast`。
 - `notifications[]` 含 `dir`、`key`、`main`、`block`、`culprit_commit`。仅列已投递或确认、有本机目录且已核实的失败。`aigit status` 用当前主干和归因提交核对后才显示已通知。
 - `running`：后台在跑时为对象 `{"pid", "commit", "phase", "block", "started_at", "target_commit"?}`（`phase` 为 `starting`、`testing`、`bisecting` 等；`target_commit` 仅在二分/确认时给出），否则为 `null`。
-- `untested`：`{"count", "commits": [...]}`。
+- `untested`：`{"count", "commits": [...]}`。`rest_until`：正在歇时是到期的 Unix 秒，否则为 `null`。
 - `failures[]`：每块一条，含 `block`、`state`（`"failing"` 或 `"flaky"`）、`since_commit`、`last_good_commit`、`culprit`（取最早来源）、`subsequent_failures`、`timed_out`、`output_tail`、`updated_at`、`items`（逐条失败明细，见[`test-failures.md`](test-failures.md)），按单个测试失败时附 `failed_tests`；未在最近测的主干上确认时附 `unverified: true`。
 - `aigit test run --json` 的 `units[]` 里，复核超时或没跑起来的那块附 `unverified: true`（没跑起来另附 `not_run: true`）。
   - `culprit`：找不到或时好时坏时为 `null`；找到时为**对象** `{"commit", "change", "dir", "external"}`（`commit` 是完整提交号，`change` 与 `dir` 找不到时为 `null`，`external` 为 `true` 表示非落地提交）。
@@ -187,6 +193,7 @@
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
 | `aigit-test.trimBuilds` | `true` | `exec` 编译后清掉旧结果，见[编译后清掉旧结果](test-trim.md) |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
+| `aigit-test.restHours` | `0` | 后台测完一轮主干后，至少歇这么多小时再测。期间的落地攒在一起，下次测最新主干，坏了再二分。`aigit test run` 不受影响，快速编译照常。`status` 的 `rest_until` 是歇到什么时候 |
 | `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |
 | `aigit-test.readSet` | `true` | 装了 `aigit-readfs` 且能挂时，经它跑块命令、记读集（稳定包默认不带 `aigit-readfs`；没装时直接原样跑，`autoBlocks` 下退回全跑） |
 | `aigit-test.graphCheck` | `true` | 沿依赖图核对块的 `paths`（`autoBlocks = true` 时同时纳入自动依赖集并检出 `unknown` 文件） |
