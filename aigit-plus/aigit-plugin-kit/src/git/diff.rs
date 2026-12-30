@@ -291,12 +291,29 @@ fn parse_range(text: &str) -> Option<(usize, usize)> {
 /// 一次 `git cat-file --batch` 批量读取多个对象内容；结果与 `specs` 一一对应，
 /// 对象缺失或歧义时对应位置为 `None`。
 pub fn cat_file_batch(dir: &Path, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    if super::read::IN_PROCESS.get().is_some()
+        && let Ok(dirs) = super::discover_dirs(dir, false)
+        && let Some(objects) = cat_file_in_process(&dirs, specs)
+    {
+        return Ok(objects);
+    }
     cat_file_batch_cmd(command(dir), specs)
 }
 
 /// 同 [`cat_file_batch`]，显式绑定到已发现的 [`RepoDirs`]。
 pub fn cat_file_batch_at(dirs: &RepoDirs, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    if let Some(objects) = cat_file_in_process(dirs, specs) {
+        return Ok(objects);
+    }
     cat_file_batch_cmd(command_for(dirs), specs)
+}
+
+fn cat_file_in_process(dirs: &RepoDirs, specs: &[&str]) -> Option<Vec<Option<Vec<u8>>>> {
+    let backend = super::read::IN_PROCESS.get()?;
+    if dirs.common_dir != dirs.git_dir && !dirs.git_dir.join("commondir").is_file() {
+        return None;
+    }
+    (backend.objects)(&dirs.git_dir, specs, false)
 }
 
 /// 用调用方的 Git 环境读一批对象（如接收钩子的临时对象目录）。

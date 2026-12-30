@@ -7,6 +7,7 @@ mod ignored;
 #[cfg(feature = "git-lib")]
 mod inside;
 mod ops;
+mod read;
 mod watch;
 
 pub(crate) use config::config_regexp_in_dirs;
@@ -30,7 +31,11 @@ use std::process::Command;
 /// 让此程序编入进程内的 Git 查询。其他插件与它一起打包时仍能保持较小的程序。
 #[cfg(feature = "git-lib")]
 pub fn enable_git_lib() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
     let _ = config::IN_PROCESS.set(inside::config);
+    inside::enable_reads();
 }
 
 /// 主干：中心自己的引用。
@@ -184,6 +189,9 @@ impl Git {
     /// 认得出就给完整的提交号，不然 `None`。
     pub fn commit(&self, name: &str) -> Result<Option<String>> {
         let name = format!("{name}^{{commit}}");
+        if let Some(id) = self.verify_in_process(&name) {
+            return Ok(Some(id));
+        }
         let out = self.run(&["rev-parse", "--verify", "--quiet", &name])?;
         let id = out.text();
         Ok((out.code == 0 && !id.is_empty()).then_some(id))

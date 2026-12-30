@@ -450,3 +450,111 @@ fn config_queries_match_git_for_values_origins_and_changes() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn object_queries_match_git_across_reference_updates() {
+    const CHILD: &str = "AIGIT_KIT_COMPARE_OBJECTS";
+    if let Some(path) = std::env::var_os(CHILD) {
+        #[cfg(feature = "git-lib")]
+        aigit_plugin_kit::git::enable_git_lib();
+        let git = Git::discover(Path::new(&path), false).unwrap();
+        let workdir = Path::new(&path);
+        let first = git.commit("refs/heads/first").unwrap().unwrap();
+        let second = git.commit("refs/heads/main").unwrap().unwrap();
+        let tag = git.read_ref("refs/tags/first").unwrap().unwrap();
+        assert_ne!(tag, first);
+        assert_eq!(
+            git.commit("refs/tags/first").unwrap().as_ref(),
+            Some(&first)
+        );
+        assert_eq!(
+            git.read_ref("refs/aigit/symbolic").unwrap().as_ref(),
+            Some(&first)
+        );
+        println!("result={tag}");
+
+        let refname = "refs/aigit/moving";
+        for commit in [&first, &second] {
+            git.update_ref(refname, commit).unwrap();
+            let rev = git.commit(refname).unwrap();
+            assert_eq!(rev.as_ref(), Some(commit));
+            let tree = git.tree_of(commit).unwrap();
+            let refs = git
+                .list_refs_many(&["refs/aigit", "refs/heads/first"])
+                .unwrap();
+            assert_eq!(refs.get(refname), Some(commit));
+            let parents = git.commit_parents_batch(&[&first, &second]).unwrap();
+            assert_eq!(parents, [Some(vec![]), Some(vec![first.clone()])]);
+            let spec = format!("{commit}:file");
+            let objects = aigit_plugin_kit::git::cat_file_batch(workdir, &[&spec, commit]).unwrap();
+            let missing = git
+                .missing_commits(&[tree.clone(), commit.clone()])
+                .unwrap();
+            assert_eq!(missing, [tree.clone()]);
+            println!("result={:?}", (rev, tree, refs, parents, objects, missing));
+        }
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    init_repo(&repo);
+    let git = Git::discover(&repo, false).unwrap();
+    git.set_local_config("user.name", "Tester").unwrap();
+    git.set_local_config("user.email", "tester@example.invalid")
+        .unwrap();
+    let first = commit_file(&repo, &git, "file", "first\n", "first");
+    let second = commit_file(&repo, &git, "file", "second\n", "second");
+    git.update_ref("refs/heads/first", &first).unwrap();
+    git.update_ref("refs/heads/main", &second).unwrap();
+    git.checked(&["tag", "--no-sign", "-am", "first", "first", &first])
+        .unwrap();
+    git.checked(&["symbolic-ref", "refs/aigit/symbolic", "refs/heads/first"])
+        .unwrap();
+    git.checked(&["pack-refs", "--all"]).unwrap();
+
+    let trace = root.path().join("object-compare.trace");
+    let run = |no_lib: bool| {
+        fs::write(&trace, "").unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "kit_git_config::object_queries_match_git_across_reference_updates",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, &repo)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.path().join("no-global"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("AIGIT_NO_LIB");
+        if no_lib {
+            cmd.env("AIGIT_NO_LIB", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let starts: Vec<_> = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["event"] == "start")
+            .filter_map(|row| row["argv"].as_array().cloned())
+            .collect();
+        for command in ["rev-parse", "for-each-ref", "cat-file"] {
+            assert_eq!(
+                starts
+                    .iter()
+                    .any(|args| args.iter().any(|arg| arg == command)),
+                no_lib || !cfg!(feature = "git-lib"),
+                "{command}: {starts:?}"
+            );
+        }
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("result="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(false), run(true));
+}

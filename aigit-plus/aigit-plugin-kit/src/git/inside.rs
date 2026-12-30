@@ -1,4 +1,6 @@
 //! 只读 Git 仓库。守住和内核相同的打开条件，拿不准的查询交还原来的 Git 命令。
+mod read;
+
 use super::{ConfigOriginEntry, RepoDirs};
 use gix::bstr::ByteSlice;
 use std::path::Path;
@@ -28,10 +30,13 @@ pub(super) fn open(dir: &Path) -> Option<gix::Repository> {
         .strict_config(true)
         .config_overrides(["core.useReplaceRefs=false"]);
     let repo = gix::open_opts(dir, options).ok()?;
-    let set = |key: &str| repo.config_snapshot().string(key);
+    let config = repo.config_snapshot();
+    let set = |key: &str| config.string(key);
     if repo.object_hash() != gix::hash::Kind::Sha1
         || set("extensions.refStorage").is_some_and(|kind| !kind.eq_ignore_ascii_case(b"files"))
         || set("core.worktree").is_some()
+        || config.boolean("extensions.worktreeConfig") == Some(true)
+        || config.plumbing().sections_by_name("includeIf").is_some()
         || repo.common_dir().join("info/grafts").exists()
         || repo.common_dir().join("shallow").exists()
     {
@@ -44,11 +49,6 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
     let repo = open(&dirs.git_dir)?;
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
-    if snapshot.boolean("extensions.worktreeConfig") == Some(true)
-        || config.sections_by_name("includeIf").is_some()
-    {
-        return None;
-    }
     let mut entries = Vec::new();
     for section in config.sections() {
         use gix::config::Source::*;
@@ -102,4 +102,14 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
         }
     }
     Some(entries)
+}
+
+pub(super) fn enable_reads() {
+    use super::read::{IN_PROCESS, ReadBackend};
+    let _ = IN_PROCESS.set(ReadBackend {
+        verify: read::verify,
+        refs: read::refs,
+        objects: read::objects,
+        missing_commits: read::commit_types,
+    });
 }

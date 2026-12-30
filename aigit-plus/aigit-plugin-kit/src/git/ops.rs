@@ -1,6 +1,6 @@
 //! 通用 git 引用、祖先关系、提交对象、本地配置写入与 `%x1e` 日志记录原语。
 
-use super::Git;
+use super::{Git, read::IN_PROCESS};
 use crate::{Error, Result, err};
 use std::collections::BTreeMap;
 
@@ -35,6 +35,12 @@ impl Git {
         if prefixes.is_empty() {
             return Ok(BTreeMap::new());
         }
+        if let Some(refs) = IN_PROCESS
+            .get()
+            .and_then(|backend| (backend.refs)(&self.common_dir, prefixes))
+        {
+            return Ok(refs);
+        }
         let mut args = Vec::with_capacity(2 + prefixes.len());
         args.push("for-each-ref");
         args.push("--format=%(refname)\t%(objectname)");
@@ -64,6 +70,9 @@ impl Git {
 
     /// 读一个本地引用指向的对象号：退出码 1 是不存在（`Ok(None)`），其它非 0 是错。
     pub fn read_ref(&self, refname: &str) -> Result<Option<String>> {
+        if let Some(oid) = self.verify_in_process(refname) {
+            return Ok(Some(oid));
+        }
         let out = self.run(&["rev-parse", "--verify", "--quiet", refname])?;
         match out.code {
             0 => {
@@ -146,6 +155,9 @@ impl Git {
     /// 读一个提交对象的树号。
     pub fn tree_of(&self, commit: &str) -> Result<String> {
         let spec = format!("{commit}^{{tree}}");
+        if let Some(oid) = self.verify_in_process(&spec) {
+            return Ok(oid);
+        }
         self.ok(&["rev-parse", "--verify", &spec])
     }
 
@@ -158,6 +170,12 @@ impl Git {
     pub fn missing_commits(&self, oids: &[String]) -> Result<Vec<String>> {
         if oids.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(missing) = IN_PROCESS
+            .get()
+            .and_then(|backend| (backend.missing_commits)(&self.common_dir, oids))
+        {
+            return Ok(missing);
         }
         let mut input = String::new();
         for oid in oids {
@@ -188,6 +206,13 @@ impl Git {
 
     /// 读取提交的父提交列表（直接读提交头，哪怕父提交对象不在本机库里也能拿到 SHA）。
     pub fn commit_parents(&self, oid: &str) -> Result<Vec<String>> {
+        if let Some(mut objects) = IN_PROCESS
+            .get()
+            .and_then(|backend| (backend.objects)(&self.common_dir, &[oid], true))
+            && let Some(bytes) = objects.pop().flatten()
+        {
+            return Ok(commit_parents_from_bytes(&bytes));
+        }
         let out = self.run(&["cat-file", "commit", oid])?;
         if out.code != 0 {
             return err("git", format!("读提交 {oid} 失败：{}", out.stderr.trim()));
@@ -197,7 +222,13 @@ impl Git {
 
     /// 一次读一批完整对象号的父提交。对象不存在或不是提交时，对应位置为 None。
     pub fn commit_parents_batch(&self, ids: &[&str]) -> Result<Vec<Option<Vec<String>>>> {
-        let objects = super::diff::cat_file_batch_filtered(self.command(), ids, Some("commit"))?;
+        let objects = match IN_PROCESS
+            .get()
+            .and_then(|backend| (backend.objects)(&self.common_dir, ids, true))
+        {
+            Some(objects) => objects,
+            None => super::diff::cat_file_batch_filtered(self.command(), ids, Some("commit"))?,
+        };
         Ok(objects
             .iter()
             .map(|raw| raw.as_deref().map(commit_parents_from_bytes))
