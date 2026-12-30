@@ -9,10 +9,10 @@ agent 只做两件事：一件事开头写卡，结尾写结果。中间不要�
 ```
 aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
                [--bound <不能越过的边界>]…
-               [--file <路径>]… [--alters <会改变的约定>]… [--test <已有测试：预期怎么变>]…
-               [--minutes <预计分钟>] [--after <卡号>]… [--follows <卡号>]
+               [--file <路径>]… [--alters <会改变的约定>]… [--test-change <已有测试：预期怎么变>]…
+               [--after <卡号>]… [--follows <卡号>] [--replaces <旧卡号>]
                [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]]
-aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
+aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]… [--left <没做完或没验证的>]…
 aigit card edit [<卡号>] [--also <另一张卡号>]… …  # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
 aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]] [--full] [--log]
@@ -23,13 +23,33 @@ aigit card continue <卡号> [--model <模型>] [--effort <强度>] [--speed sta
 aigit card install / uninstall / status [--all-machines]
 ```
 
-都有 `--json`。只有 `--goal` 和 `--result` 必填。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张卡做。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
+都有 `--json`。只有 `--goal` 和 `--result` 必填。各项写什么见[每一项写什么](#每一项写什么)，`aigit card new --help` 里也有。`--file` 是仓库相对路径，说不准的写目录，以 `/` 结尾。`--bound` 写做的时候不能越过的，比如“不推送”“不改内核”，一条写一个。`--after` 是要等的卡，`--follows` 是接着哪张已结束的卡做，`--replaces` 是接替哪张还没结束的卡。不写卡号就是本会话现在开着的那张。卡号是 8 位十六进制，可以只写开头几位，不唯一时报错并列出候选。
 
 新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
 
 `aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录、主干和有关改动都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。仅有排队等无关事件时推进查询位置。有变化时返回所选列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
 写了 `--to` 就是派给别的 agent 做，见[派出去的卡](#派出去的卡)。
+
+## 每一项写什么
+
+| 选项 | 写什么 | 什么时候不写 |
+|---|---|---|
+| `--goal` | 要做成什么，只写一行。列表和提醒里只显示第一行 | 必填 |
+| `--done-when` | 能核对的结果，包括要跑通哪些测试 | 目标本身说清了 |
+| `--plan` | 步骤、背景、先读哪些文件。派给别人做时写在这里 | 小事 |
+| `--bound` | 这件事特有的、不能越过的边界 | 项目说明（如 `AGENTS.md`）里已有的 |
+| `--file` | 预计要改的文件 | 不改文件 |
+| `--alters` | 别人照旧写就会出错的变化：接口、格式、数值含义 | 没有这种变化。“不改产品行为”不用写 |
+| `--test-change` | 哪些已有测试的预期会变、要删或停用 | 没有。要跑的测试写进 `--done-when` |
+| `--result` | 做成了什么、和原打算不同的地方 | 必填 |
+| `--lesson` | 试过走不通的路和原因 | 没有 |
+| `--left` | 还没做的，或做了但没验证的，比如“没编译”“没实测” | 都做完并验证过 |
+
+- 目标有换行或超过 120 字时，`new` 和 `edit` 在 `note` 里提示把步骤挪到 `--plan`，卡照样写成。
+- 写了 `--left` 的卡照常关闭，也照常放行等它的卡。列表上标出还剩几项，派出去的卡报信时一并带上。再写一次结果时，以最后一次的为准。
+- `--replaces` 开新卡的同时把旧卡关成 `closed/replaced`，在 `replaced_by` 记下新卡号，旧卡原有的结果和停下的原因保留。旧卡还在跑就和放弃一样叫停。旧卡在别的机器上时，新卡先开好，关闭的请求转给执行机。旧卡已经结束时报 `closed`，不开新卡。同一会话直接开新卡替换旧卡时，也记 `replaced_by`。
+- 没更新的机器不认得 `left` 和 `replaced_by`：由它写结果或转存时会丢掉这两项，请它接替旧卡时按放弃处理。
 
 ## 存什么
 
@@ -39,11 +59,13 @@ aigit card install / uninstall / status [--all-machines]
 
 ```json
 {"format":2,"id":"c81f03aa","goal":"…","done_when":null,"plan":null,"bounds":["不改内核"],
- "files":["src/scan.rs"],"alters":["Input 不再带 state 字段"],"tests":[],"minutes":30,
+ "files":["src/scan.rs"],"alters":["Input 不再带 state 字段"],"tests":[],"minutes":null,
  "after":[],"follows":null,
  "agent":"codex/01a2…","dir":"/w/a","main":"<提交号>","start":1798384000,
- "end":null,"state":"active","result":null,"lessons":[]}
+ "end":null,"state":"active","result":null,"lessons":[],"left":[],"replaced_by":null}
 ```
+
+`minutes` 是旧卡上的预计分钟，命令行不再收，字段保留。
 
 `state` 由下一步谁推动决定。暂停和关闭时同时记 `reason`。说明写在 `result`，程序只读固定取值判断。
 
@@ -166,7 +188,7 @@ aigit card install / uninstall / status [--all-machines]
 
 ## 登记
 
-`install` 登记 `aigit.status`、`aigit-agent.turnStart.card`、`aigit-agent.onWrite.card` 和 `aigit-agent.origin.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着几张，以及预计用时已经超过两倍的卡，只列出来，不算警报。
+`install` 登记 `aigit.status`、`aigit-agent.turnStart.card`、`aigit-agent.onWrite.card` 和 `aigit-agent.origin.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着、暂停和排着几张。JSON 里的 `overdue` 保留，总是空的。
 
 不装 `aigit-agent` 时命令照常能用，只是没有开头那句话，会话要靠 `AIGIT_AGENT`。
 
