@@ -263,3 +263,73 @@ fn pause_before_push_then_kill_and_recover() {
         "recovery round must push missing version ref"
     );
 }
+
+#[test]
+fn idle_daemon_compacts_repeated_subscription_packs() {
+    use aigit_plugin_kit::git::{cat_file_batch, command, output};
+    let c = Cluster::new("pack-maintenance", &["alpha", "beta"]);
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    b.install_origin();
+    b.config_unset("aigit-multi.paused");
+    b.config("aigit-multi.idleExit", "180");
+    let trace = c.root.join("pack-trace");
+    fs::create_dir(&trace).unwrap();
+    let mut daemon = spawn_daemon(b, &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())]);
+    let packs = b.repo().join(".git/objects/pack");
+    let count = || {
+        fs::read_dir(&packs)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pack"))
+            .count()
+    };
+    let mut received = Vec::new();
+    for wave in 0..3 {
+        // Exercise the packed receive path with tiny inputs. The objects
+        // model batches arriving without a local landing or queue check.
+        for batch in 0..40 {
+            let bytes = format!("subscription batch {wave}/{batch}\n");
+            let oid = output(
+                command(a.repo()).args(["hash-object", "-w", "--stdin"]),
+                Some(bytes.as_bytes()),
+            )
+            .unwrap()
+            .checked(|| "hash object".into())
+            .unwrap()
+            .text();
+            let pack = output(
+                command(a.repo()).args(["pack-objects", "--stdout"]),
+                Some(format!("{oid}\n").as_bytes()),
+            )
+            .unwrap()
+            .checked(|| "write pack".into())
+            .unwrap()
+            .stdout;
+            output(
+                command(b.repo()).args(["index-pack", "--stdin", "--fix-thin", "--strict"]),
+                Some(&pack),
+            )
+            .unwrap()
+            .checked(|| "receive pack".into())
+            .unwrap();
+            received.push((oid, bytes));
+        }
+        wait_for_ok("idle daemon merges accumulated packs", || {
+            let current = count();
+            if current < 32 {
+                Ok(())
+            } else {
+                Err(format!("{current} packs after wave {wave}"))
+            }
+        });
+    }
+    let ids: Vec<_> = received.iter().map(|(oid, _)| oid.as_str()).collect();
+    let objects = cat_file_batch(b.repo(), &ids).unwrap();
+    for ((oid, bytes), object) in received.into_iter().zip(objects) {
+        assert_eq!(object.as_deref(), Some(bytes.as_bytes()), "{oid}");
+    }
+    let messages = collect_git_trace(&trace);
+    assert!(messages.iter().any(|s| s == "repack"), "{messages:?}");
+    daemon.kill_and_wait();
+    c.stop_and_assert_clean();
+}

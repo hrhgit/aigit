@@ -8,6 +8,8 @@
 //! - 起中心流失败时同一原因只记一次日志、写入 `last_round`（错码 `center`）；
 //! - 配置写坏时保留旧配置、记一次日志和 `config` 警报，配置文件再变才重读。
 
+mod pack_maintenance;
+
 pub use crate::daemon_support::{BackgroundMode, DAEMON_LOG_MAX, trim_log_if_large};
 
 use crate::config::{Config, NOT_INSTALLED_REMOTE_MSG};
@@ -70,6 +72,7 @@ struct DaemonCtx {
     awaiting_check: bool,
     last_local_activity: Instant,
     skip_initial_round: bool,
+    pack_maintenance: pack_maintenance::PackMaintenance,
 }
 
 impl DaemonCtx {
@@ -257,6 +260,7 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
         };
 
     Some(DaemonCtx {
+        pack_maintenance: Default::default(),
         run_lock: RunLockWatch::from_env(),
         notifications: crate::notify::Notifications::open(repo, &cfg, &mut poll_center),
         cfg_watch,
@@ -395,6 +399,7 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
             }
         };
 
+        ctx.pack_maintenance.idle(repo);
         let sleep_for = due
             .saturating_duration_since(now_inst)
             .min(MIN_WAKE_STEP)

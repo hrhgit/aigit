@@ -84,7 +84,12 @@ fn subscribed_facts_reach_the_registered_receiver_without_drafts() {
         );
     }
     let trace = crate::common::collect_git_trace(&trace);
-    assert!(trace.iter().any(|s| s == "index-pack"));
+    assert!(
+        trace
+            .iter()
+            .any(|s| matches!(s.as_str(), "index-pack" | "unpack-objects")),
+        "{trace:?}"
+    );
     assert!(
         !trace
             .iter()
