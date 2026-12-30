@@ -20,6 +20,11 @@
 		set -- \"$libs\"/libstd-*.rlib; if ! test -f \"$1\"; then echo \"缺少 Rust 目标库 $target\" >&2; exit 127; fi; \
 		exec cargo check --workspace --all-targets --target \"$target\" --keep-going --message-format=json"
 
+# 用 Go 写的插件。没装 Go 时按命令未运行处理。
+[aigit-test "block.go"]
+	cmd = "command -v go >/dev/null || { echo '缺少 Go，见 docs/plugins/go.md' >&2; exit 127; }; \
+		go vet ./... && go tool errcheck ./... && go tool exhaustive ./... && exec go test ./..."
+
 [aigit-setup "dispatch"]
 	enabled = true
 [aigit-setup "issue"]

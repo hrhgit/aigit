@@ -8,7 +8,8 @@
 
 - `crates/aigit-core`：内核库。操作一个数据目录（`.git/aigit/`），不知道工作目录里的文件；库级集成测试在 `crates/aigit-core/tests`。
 - `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干），经固定边界和请求与内核来往（见 `docs/core/kernel-line.md`）。测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
-- `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（工作区里现在有 `aigit-agent`、`aigit-bigfile`、`aigit-card`、`aigit-crosscheck`、`aigit-daemon`、`aigit-disk`、`aigit-dispatch`、`aigit-files`、`aigit-graph`、`aigit-issue`、`aigit-line`、`aigit-logs`、`aigit-mergedriver`、`aigit-parallel`、`aigit-readfs`、`aigit-setup`、`aigit-test`、`aigit-web`；另有 `aigit-upstream`，已停用，不在工作区里，代码和文档留作材料）。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`），各自测试在自己的 `tests/` 下；加一个插件就在这里加一个目录，并加进工作区成员。各家宿主的插件包和安装说明放在 `aigit-agent/hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、内核请求客户端与流式封装、登记各插件点、跨平台原语、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
+- `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（工作区里现在有 `aigit-agent`、`aigit-bigfile`、`aigit-card`、`aigit-crosscheck`、`aigit-daemon`、`aigit-disk`、`aigit-dispatch`、`aigit-files`、`aigit-graph`、`aigit-issue`、`aigit-line`、`aigit-logs`、`aigit-mergedriver`、`aigit-parallel`、`aigit-readfs`、`aigit-setup`、`aigit-test`、`aigit-web`；另有 `aigit-upstream`，已停用，不在工作区里，代码和文档留作材料）。`aigit-logs` 用 Go 写，其余用 Rust。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`），各自测试在自己的 `tests/` 下，Go 的在同目录的 `*_test.go`；加一个插件就在这里加一个目录，Rust 的加进工作区成员，Go 的在 `release/plugins/` 的清单里写明。各家宿主的插件包和安装说明放在 `aigit-agent/hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、内核请求客户端与流式封装、登记各插件点、跨平台原语、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
+- `aigit-plus/aigit-go-kit`：Go 插件共用的库和测试夹具，作用同 `aigit-plugin-kit`，两边共同的格式用同一批样例核对。整个仓库一个 `go.mod`，在根上。
 - `aigit-plus/aigit-diagnostics-kit`：共用编译诊断库，读 Cargo 输出、描述构建环境和传递检查结果。只编进用到它的包。
 - `aigit-plus/aigit-test-kit`：共用测试库，提供临时仓库、测试程序构建和等待工具。各包只把它列在测试依赖里。
 - `aigit-plus/aigit-web-kit`：网页共用库，提供 HTTP、工作记录页、请求与改动和落地的整理，以及从 git 读提交和计算主干差距的代码。
@@ -29,6 +30,7 @@
 - 默认级测试（平时开发，覆盖全部核心功能与验收编号）：`cargo test`
 - 全量级测试（含重度压测、大批量差分、外部宿主冒烟与高用例数属性测试）：`AIGIT_TEST_LONG=1 cargo test`
 - 不用内置 git 库（纯 `git` 进程，可与以上各级组合）：`AIGIT_NO_LIB=1 cargo test` / `AIGIT_NO_LIB=1 AIGIT_TEST_LONG=1 cargo test`
+- Go 插件：测试 `go test ./...`，检查 `go vet ./... && go tool errcheck ./... && go tool exhaustive ./...`（详见 `docs/plugins/go.md`）
 - 单个场景：`cargo test -p <包> --test <入口> <文件名>::<测试名>`（详见 `docs/core/testing.md`）
 
 ## 开发顺序
@@ -54,6 +56,7 @@
 - 开发时按插件来想：内核以外的功能做成能单独装上、单独拿掉、互相并存的外部程序。现有的对外接口（hook、事件、JSON 命令、外部命令）不够某个功能用时，补的是接口本身，不为这一个功能在内核里开特例；补上的接口要让别的插件也能用。
 - 插件之间没有上下级，只有接口。一个插件可以同时提供、实现、使用几个接口：按别人的接口登记、等着被叫，是实现；直接调别人的命令，是使用。
 - 谁需要扩展能力，谁声明接口。声明的一方用命令和 JSON 约定所需事实、可调用的操作和结果含义，负责选择、失败处理和公共决策。实现的一方提供事实、执行操作，自己处理本家的差异。语言自选，共用库可选。只需复用代码时用模块或库，内核不记录插件之间的关系。
+- **新写的小插件默认用 Go。** 主要调 `aigit`、`git` 和读写 JSON 的算小插件。每次工具调用都要经过的、要直接用 Rust 库的仍用 Rust，以网页为主的用 TypeScript。已有的 Rust 插件不为统一而改写，也不再加别的语言。Go 里读 JSON 用 `kit.Decode`，缺的字段要报错，不能变成 0 或空。见[用 Go 写插件](docs/plugins/go.md)。
 - 每个插件都能独立装卸、升级和并存。例如 `aigit-agent` 决定何时落地、给谁送话，宿主适配器负责解析事件、输出回复和执行叫醒。已有接口能表达的宿主，只交付这一家的包就能接入，无需改源码、补固定名单或重编 `aigit-agent`、CLI 和安装程序。
 - 实现接口的插件按接口版本与声明的能力接入。不支持的接口版本明确拒绝，同协议版本的补丁升级尽量无感续跑，协议不兼容时明确拒绝并要求重开会话，不为新旧实现混用保留转发或两套判断。仍须防止迟到请求覆盖新状态、回执误结新待办和用户数据丢失。见[插件之间的接口](docs/plan-local/extensions.md)。
 - 内核只为修错和插件确实缺的接口改；做插件的工作不顺手改内核，缺接口就停下提出来。往内核加接口（请求、字段、配置项、事件）前先过三问：在外面用现有命令先查再写，能不能写出一个具体会出错的先后顺序；能不能不提任何插件名说清它，并有第二个用处；能不能给已有的请求加参数，而不是新开一个。前两问答不上的留在插件里做，慢一点也行。内核的新接口不交给派出去干活的 agent 写：它们碰到缺口只上报（写出具体会出错的先后），由主持这件事的那一方设计并写进内核。内核接口列在 `docs/plugins/kernel-interface/README.md`，测试核对它和代码一致。

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,8 @@ func (o Out) Error() string {
 	return code
 }
 
-func workspace(t *testing.T) string {
+// Workspace 是源码仓库的根。
+func Workspace(t *testing.T) string {
 	t.Helper()
 	out, err := exec.Command("go", "env", "GOMOD").Output()
 	if err != nil {
@@ -51,17 +53,19 @@ var built sync.Map // 程序名 -> func() (string, error)，每个测试进程�
 // Program 编出一个程序，给出它的路径。goDir 是 Go 插件相对仓库根的目录，Rust 程序写空的。
 func Program(t *testing.T, name, goDir string) string {
 	t.Helper()
-	root := workspace(t)
+	root := Workspace(t)
 	build, _ := built.LoadOrStore(name, sync.OnceValues(func() (string, error) {
 		if goDir == "" {
 			return cargoBuild(root, name)
 		}
-		dir, err := os.MkdirTemp("", "aigit-kittest-")
-		if err != nil {
-			return "", err
+		// 几个测试进程可能同时编，各写各的再换上去。跑的都是 Install 复制出来的那份。
+		path := filepath.Join(root, "target", "go", exe(name))
+		mine := fmt.Sprintf("%s.%d", path, os.Getpid())
+		err := command(root, "go", "build", "-o", mine, "./"+goDir)
+		if err == nil {
+			err = os.Rename(mine, path)
 		}
-		path := filepath.Join(dir, exe(name))
-		return path, command(root, "go", "build", "-o", path, "./"+goDir)
+		return path, err
 	}))
 	path, err := build.(func() (string, error))()
 	if err != nil {

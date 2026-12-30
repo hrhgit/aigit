@@ -63,7 +63,7 @@ aigit logs agent --since 2h --on wsl # 查看 wsl 机器的结果
 
 ## 在插件里记
 
-用 Rust 写的插件，`main` 第一行的 `aigit_plugin_kit::version::handle` 已经接上日志。命令经 `Global::fail` 出错退出、程序崩溃，都会自动记。另外：
+用 Go 写的插件，`kit.Start` 和 `App.Fail` 已经接好，见[用 Go 写插件](go.md)。用 Rust 写的插件，`main` 第一行的 `aigit_plugin_kit::version::handle` 已经接上日志。命令经 `Global::fail` 出错退出、程序崩溃，都会自动记。另外：
 
 ```rust
 // 照旧写标准错误，同时记一条警告。知道错误码就带上。

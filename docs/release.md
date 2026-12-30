@@ -8,6 +8,7 @@
 
 1. **检查与四种测试组合全绿**：
    - `cargo fmt --all -- --check`
+   - `go vet ./... && go tool errcheck ./... && go tool exhaustive ./... && go test ./...`
    - `cargo clippy --all-targets -- -D warnings`
    - `cargo test`（默认级，开内置 git 库）
    - `AIGIT_TEST_LONG=1 cargo test`（全量级，开内置 git 库）
@@ -93,7 +94,7 @@ release/package.sh --plugin agent --target x86_64-pc-windows-gnu
   - 编译完成后，脚本自动用 `objdump -T`（或 `readelf`）检查包内每个 ELF 程序所需的最高 `GLIBC_x.y`：默认模式下超过 `2.28`（或含 `GLIBC_PRIVATE`）直接失败；通过后在 `RELEASE.txt` 写明 `Linux 需要 glibc 2.28 以上`（`--native-glibc` 模式下写明实测最低 glibc 版本）。
 
 - **默认输出位置**：不给 `--out` 时默认输出到 `~/aigit-releases/<版本>/`（可用 `AIGIT_RELEASE_DIR` 改根目录，或用 `--out <目录>` 直接指定目录），压缩包和 `.sha256` 并排放。
-- **动态程序清单、`--with-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；插件通过 release/plugins/ 下的定义列出入口与资源。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。通过工作区路径识别 `aigit-pro/` 和 `aigit-integrations/` 下的可执行程序。传 `--with-multi` 时一并带上多机工具、`aigit-board`、`aigit-message` 与独立集成目录中的 `aigit-github`，见 [多机插件](multi/plugins.md)（Linux、Windows、macOS 目标均支持）。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
+- **动态程序清单、`--with-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；插件通过 release/plugins/ 下的定义列出入口与资源。用 Go 写的程序由定义里的 `go` 指明目录，改用 `go build` 静态编译，不走 zigbuild，也不核对 glibc（见 [用 Go 写插件](plugins/go.md)）。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。通过工作区路径识别 `aigit-pro/` 和 `aigit-integrations/` 下的可执行程序。传 `--with-multi` 时一并带上多机工具、`aigit-board`、`aigit-message` 与独立集成目录中的 `aigit-github`，见 [多机插件](multi/plugins.md)（Linux、Windows、macOS 目标均支持）。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
 - **产物**：输出 `aigit-<版本>-<目标>.tar.gz`（Windows 为 `.zip`）及同目录的 `<压缩包>.sha256`。
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 采用统一底座格式（见 [插件管理底座](plugins/base.md)）：
   - `release.json`（`schema: 1`）：大包总清单、内容校验和与组合定义（`default`、`multi`、`all`）；

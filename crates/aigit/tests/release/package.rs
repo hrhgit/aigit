@@ -124,11 +124,9 @@ fn package_script_dev_version_counts_commits_since_the_last_stable_tag() {
     let src = lab.root.join("src");
     fs::create_dir_all(src.join("release")).unwrap();
     fs::create_dir_all(src.join("aigit/src")).unwrap();
-    fs::copy(
-        repo_root().join("release/package.sh"),
-        src.join("release/package.sh"),
-    )
-    .unwrap();
+    for script in ["release/package.sh", "release/plugin_package.py"] {
+        fs::copy(repo_root().join(script), src.join(script)).unwrap();
+    }
     fs::write(src.join("aigit/src/main.rs"), "fn main() {}\n").unwrap();
     let set_version = |version: &str| {
         let manifest =
@@ -238,6 +236,7 @@ fn package_script_dry_run_multi_defaults_and_flag() {
             "aigit-agent-claude",
             "aigit-agent-codex",
             "aigit-agent-dsh",
+            "aigit-logs",
             "aigit-platform",
             "aigit-review",
         ] {
@@ -667,6 +666,7 @@ fn package_script_real_linux_build_and_install() {
             "aigit-agent-claude",
             "aigit-agent-codex",
             "aigit-agent-dsh",
+            "aigit-logs",
             "aigit-platform",
             "aigit-review",
         ],

@@ -283,18 +283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-logs"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "aigit-test-kit",
- "clap",
- "getrandom",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "aigit-max-kit"
 version = "0.4.0"
 dependencies = [

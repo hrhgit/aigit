@@ -48,7 +48,11 @@ fn formats_match_the_samples() {
         }
     }
     for case in list(&all["asks_version"]) {
-        assert_eq!(json!(version::parse_args(args(case))), case["json"], "{case}");
+        assert_eq!(
+            json!(version::parse_args(args(case))),
+            case["json"],
+            "{case}"
+        );
     }
     let error = &all["error"];
     let made = Error::new(text(&error["code"]).to_owned(), text(&error["message"]));
@@ -86,7 +90,10 @@ fn logs_match_the_samples() {
     }
     for case in list(&all["logged_args"]) {
         let (cmd, dir) = log::parse(&args(case));
-        assert_eq!((json!(cmd), json!(dir)), (case["cmd"].clone(), case["dir"].clone()));
+        assert_eq!(
+            (json!(cmd), json!(dir)),
+            (case["cmd"].clone(), case["dir"].clone())
+        );
     }
     let row = |text: &str| Row {
         level: Level::Warn,

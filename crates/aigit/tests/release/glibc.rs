@@ -75,6 +75,17 @@ fn make_isolated_bin(dir: &Path, skip: &[&str]) {
             symlink(real, dir.join(tool)).unwrap();
         }
     }
+    if !skip.contains(&"go") {
+        // 只认 `go build … -o <程序> <目录>`，写一个占位程序，把环境和参数记在旁边。
+        write_exec_script(
+            &dir.join("go"),
+            r#"printf '%s %s %s %s\n' "$CGO_ENABLED" "$GOOS" "$GOARCH" "$*" >> "$(dirname "$0")/go.log"
+while [ "$1" != "-o" ]; do shift; done
+mkdir -p "$(dirname "$2")"
+printf '#!/bin/sh\necho stub\n' > "$2"
+chmod +x "$2""#,
+        );
+    }
     write_exec_script(
         &dir.join("rustup"),
         "printf '%s\\n' x86_64-unknown-linux-gnu",
@@ -97,7 +108,7 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-card aigit-crosscheck aigit-disk aigit-dispatch aigit-files aigit-issue aigit-line aigit-logs aigit-graph aigit-mergedriver aigit-multi aigit-parallel aigit-park aigit-platform aigit-readfs aigit-daemon aigit-review aigit-settings aigit-setup aigit-test aigit-web; do
+for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-card aigit-crosscheck aigit-disk aigit-dispatch aigit-files aigit-issue aigit-line aigit-graph aigit-mergedriver aigit-multi aigit-parallel aigit-park aigit-platform aigit-readfs aigit-daemon aigit-review aigit-settings aigit-setup aigit-test aigit-web; do
     if [ "$b" = "${{AIGIT_TEST_OMIT_BIN:-}}" ]; then continue; fi
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"
@@ -388,4 +399,55 @@ fn package_script_native_glibc_uses_cargo_build_and_records_min_glibc() {
             && release_txt.contains("--native-glibc"),
         "native RELEASE.txt:\n{release_txt}"
     );
+}
+
+/// 只有 Go 程序的插件包不碰 cargo 的编译，也不要 zig、交叉链接器和 glibc 核对。
+#[test]
+fn go_plugins_are_built_for_every_target_without_the_rust_toolchain() {
+    let lab = Lab::empty("package-go");
+    let (bin, target) = (lab.root.join("bin"), lab.root.join("target"));
+    make_isolated_bin(&bin, &["cargo", "objdump", "readelf"]);
+    let cargo = find_in_path("cargo").expect("cargo in PATH");
+    let cargo_log = lab.root.join("cargo.log");
+    install_fake_cargo(&bin, &cargo, &cargo_log, &target);
+    let package = |triple: &str| {
+        let out = lab.root.join(triple);
+        run_package_sh(
+            &[
+                "--plugin",
+                "logs",
+                "--target",
+                triple,
+                "--out",
+                out.to_str().unwrap(),
+            ],
+            &[
+                ("PATH", bin.to_str().unwrap()),
+                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+            ],
+        )
+    };
+    for (triple, platform) in [
+        ("x86_64-unknown-linux-gnu", "linux amd64"),
+        ("aarch64-unknown-linux-gnu", "linux arm64"),
+        ("x86_64-pc-windows-gnu", "windows amd64"),
+        ("aarch64-apple-darwin", "darwin arm64"),
+    ] {
+        let (code, out, err) = package(triple);
+        assert_eq!(code, 0, "{triple}: out={out} err={err}");
+        let log = fs::read_to_string(bin.join("go.log")).unwrap();
+        let last = log.lines().last().unwrap();
+        assert!(last.starts_with(&format!("0 {platform} build ")), "{last}");
+        assert!(
+            last.contains(".Version=") && last.contains(".Commit="),
+            "{last}"
+        );
+        assert!(last.ends_with("./aigit-plus/aigit-logs"), "{last}");
+    }
+    assert!(!cargo_log.exists(), "不该叫 cargo 编译");
+
+    fs::remove_file(bin.join("go")).unwrap();
+    let (code, _, err) = package("x86_64-unknown-linux-gnu");
+    assert_ne!(code, 0);
+    assert!(err.contains("未找到 go"), "{err}");
 }

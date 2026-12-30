@@ -38,6 +38,8 @@ func missing(raw any, want reflect.Type, at string) string {
 		}
 		return at
 	}
+	// 只有这几种里面还有字段。
+	//exhaustive:ignore
 	switch want.Kind() {
 	case reflect.Struct:
 		object, ok := raw.(map[string]any)
@@ -71,7 +73,6 @@ func missing(raw any, want reflect.Type, at string) string {
 				return found
 			}
 		}
-	default:
 	}
 	return ""
 }
