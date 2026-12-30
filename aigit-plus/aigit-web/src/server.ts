@@ -648,11 +648,11 @@ async function serveInnerAsync(
 
   let listener: Deno.TcpListener | null = null;
   let stopReason: "shutdown" | "run_lock" | "upgrade" | null = null;
-  const runLock = RunLockWatch.fromEnv();
-  const watch = ExeWatch.forCurrentExe();
+  let watch: ExeWatch | null = null;
   let stableCwd = workdir(git, cwd);
 
   try {
+    // 占锁后立刻覆写旧 `server.json`，避免崩溃后重启窗口期被 `stop`/`status`/`start` 读到旧 PID。
     const started = nowSecs();
     Paths.writeJson(paths.infoPath, {
       state: "starting",
@@ -660,6 +660,8 @@ async function serveInnerAsync(
       pid: Deno.pid,
       started,
     });
+    const runLock = RunLockWatch.fromEnv();
+    watch = ExeWatch.forCurrentExe();
 
     let booted: Booted;
     try {

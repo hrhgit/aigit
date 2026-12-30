@@ -12,7 +12,7 @@ import {
   reqString,
   reqStringArray,
 } from "./decode.ts";
-import { isOid, KitError, utcTime } from "./error.ts";
+import { Fnv1a64, fnv1a64, isOid, KitError, utcTime } from "./error.ts";
 import {
   foldLogRows,
   type LogRow,
@@ -190,4 +190,31 @@ Deno.test("lock: exclusive lock blocks concurrent lock and releases cleanly", ()
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
+});
+
+Deno.test("fnv1a64: 32-bit fast implementation matches BigInt reference", () => {
+  const ref = (bytes: Uint8Array): bigint => {
+    let h = 0xcbf29ce484222325n;
+    for (const b of bytes) {
+      h ^= BigInt(b);
+      h = (h * 0x0100000001b3n) & 0xffffffffffffffffn;
+    }
+    return h;
+  };
+  const enc = new TextEncoder();
+  const samples = [
+    new Uint8Array(0),
+    enc.encode("a"),
+    enc.encode("foobar"),
+    enc.encode("aigit-web 64-bit FNV-1a fast path test 0123456789"),
+    new Uint8Array(256).map((_, i) => i),
+  ];
+  for (const s of samples) {
+    assert.equal(fnv1a64(s), ref(s));
+  }
+  const streamed = new Fnv1a64()
+    .update(samples[3]!.subarray(0, 10))
+    .update(samples[3]!.subarray(10))
+    .finish();
+  assert.equal(streamed, ref(samples[3]!));
 });

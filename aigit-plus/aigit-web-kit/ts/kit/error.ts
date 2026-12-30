@@ -116,26 +116,32 @@ export function cmpStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-const FNV_OFFSET = 0xcbf29ce484222325n;
-const FNV_PRIME = 0x0100000001b3n;
-const U64_MASK = 0xffffffffffffffffn;
+const FNV_OFFSET_HI = 0xcbf29ce4;
+const FNV_OFFSET_LO = 0x84222325;
 
-/** 流式 64 位 FNV-1a 散列器（与 Rust `aigit_plugin_kit::util::Fnv1a64` 一致）。 */
+/** 流式 64 位 FNV-1a 散列器（与 Rust `aigit_plugin_kit::util::Fnv1a64` 一致，用 32 位运算避免每字节 BigInt 分配）。 */
 export class Fnv1a64 {
-  private state = FNV_OFFSET;
+  private hi = FNV_OFFSET_HI;
+  private lo = FNV_OFFSET_LO;
 
   update(bytes: Uint8Array): this {
-    let h = this.state;
+    let hi = this.hi;
+    let lo = this.lo;
     for (let i = 0; i < bytes.length; i++) {
-      h ^= BigInt(bytes[i]!);
-      h = (h * FNV_PRIME) & U64_MASK;
+      lo = (lo ^ bytes[i]!) >>> 0;
+      // 0x00000100_000001b3 = 2^40 + 0x1b3；lo * 0x1b3 <= 435 * 2^32 < 2^41 < MAX_SAFE_INTEGER
+      const loProd = lo * 0x1b3;
+      const carry = Math.floor(loProd / 4294967296);
+      hi = (Math.imul(hi, 0x1b3) + ((lo << 8) >>> 0) + carry) >>> 0;
+      lo = loProd >>> 0;
     }
-    this.state = h;
+    this.hi = hi;
+    this.lo = lo;
     return this;
   }
 
   finish(): bigint {
-    return this.state;
+    return (BigInt(this.hi >>> 0) << 32n) | BigInt(this.lo >>> 0);
   }
 }
 
