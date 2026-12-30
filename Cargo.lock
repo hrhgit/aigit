@@ -83,6 +83,7 @@ dependencies = [
  "aigit-test-kit",
  "clap",
  "getrandom",
+ "jiff",
  "serde",
  "serde_json",
 ]

@@ -9,6 +9,8 @@ mod batch;
 mod quota;
 #[path = "dispatch/switch.rs"]
 mod switch;
+#[path = "dispatch/trigger.rs"]
+mod trigger;
 
 use aigit_test_kit::{RunOut, TestRepo, build_bin, wait_for, wait_for_ok};
 use serde_json::{Value, json};

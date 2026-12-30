@@ -641,6 +641,9 @@ fn prompt(card: &Value, goal: Option<&str>) -> String {
         card["id"].as_str().unwrap_or_default(),
         goal.or_else(|| card["goal"].as_str()).unwrap_or_default(),
     );
+    if let Some(reason) = card["watch"]["reason"].as_str() {
+        text.push_str(&format!("触发原因：{reason}\n"));
+    }
     for (key, title) in [("done_when", "怎样算做完"), ("plan", "打算怎么做")] {
         if let Some(value) = card[key].as_str() {
             text.push_str(&format!("{title}：{value}\n"));

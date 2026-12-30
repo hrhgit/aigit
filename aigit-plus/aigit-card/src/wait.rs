@@ -15,20 +15,20 @@ pub fn hint(
     if !card.here() || !card.waiting_until() {
         return None;
     }
-    let enabled = installed.get_or_insert_with(|| {
-        let status = aigit_plugin_kit::center::command_json(
-            &git.common_dir,
-            &["daemon", "status", "--json"],
-        )
-        .unwrap_or_default();
-        status["running"] == true
-            && status["repos"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|repo| repo["dir"].as_str() == git.common_dir.to_str())
-    });
+    let enabled = installed.get_or_insert_with(|| daemon_running(git));
     (!*enabled).then_some("要到点自动续做，请在本仓库运行 aigit daemon install")
+}
+
+pub fn daemon_running(git: &aigit_plugin_kit::git::Git) -> bool {
+    let status =
+        aigit_plugin_kit::center::command_json(&git.common_dir, &["daemon", "status", "--json"])
+            .unwrap_or_default();
+    status["running"] == true
+        && status["repos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|repo| repo["dir"].as_str() == git.common_dir.to_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

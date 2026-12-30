@@ -20,6 +20,7 @@ mod shared;
 mod state;
 mod target;
 mod wait;
+mod watch;
 use aigit_plugin_kit::{
     Error, Global, Result, err, fsutil,
     git::{self, Git},
@@ -44,6 +45,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// 自动派工规则，按时间或条件反复开卡
+    #[command(subcommand)]
+    Watch(watch::Command),
     /// 动手前开一张卡，会列出有关的卡。小事只写 --goal 就够
     New {
         #[command(flatten)]
@@ -251,6 +255,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         config_error: Some("config"),
     };
     let root = git.data_dir.join("card");
+    if let Action::Watch(command) = action {
+        return watch::run(global, &git, &root, dirs.worktree.as_deref(), command);
+    }
     if matches!(action, Action::Install | Action::Uninstall) {
         return register::register(global, &git, matches!(action, Action::Install));
     }
@@ -278,8 +285,10 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if matches!(action, Action::Tick) {
         let mut cards = Cards::checked(&root, &start)?;
         facts::load(&root, &mut cards)?;
+        let checked = watch::check(&git, &root, &mut cards);
         cards.prepare_prerequisites(&git, &start, None)?;
         let told = assign::notify(&git, &start, &cards, &[])?;
+        checked?;
         if told.iter().any(|v| v["ok"] != true) {
             return err("dispatch", format!("派工失败：{}", json!(told)));
         }

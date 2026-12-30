@@ -49,6 +49,10 @@ pub struct Plan {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append: Option<String>,
+    /// 由自动派工规则创建时保留触发依据。
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<crate::watch::Origin>,
     /// 派给哪家 agent，写了就自动开工
     #[arg(long)]
     pub to: Option<String>,
@@ -386,7 +390,8 @@ impl Card {
         }
     }
     pub fn save(&self, root: &Path) -> Result<()> {
-        let durable = self.moving.is_some()
+        let durable = (self.plan.watch.is_some() && self.dir.is_empty())
+            || self.moving.is_some()
             || !self.relay_results.is_empty()
             || !self.handoff_receipts.is_empty();
         fsutil::write_atomic(
