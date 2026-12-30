@@ -97,6 +97,12 @@ enum Cmd {
         #[arg(last = true, required = true, value_name = "命令及参数")]
         command: Vec<std::ffi::OsString>,
     },
+    /// 清掉这个工作目录的 target 里不会再用到的旧编译结果，exec 编译后会自动做
+    Trim {
+        /// 只说会清什么，不动手
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     #[cfg(windows)]
     #[command(name = "_launch", hide = true)]
     Launch {
@@ -260,6 +266,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let all = aigit_test::settings::all();
             let json = aigit_plugin_kit::settings::answer(&all).to_string();
             (json, aigit_plugin_kit::settings::text(&all), 0)
+        }
+        Cmd::Trim { dry_run } => {
+            let root = aigit_plugin_kit::git::discover_dirs(&start, false)?
+                .worktree
+                .ok_or_else(|| aigit_test::Error::new("no_worktree", "这里不是工作目录"))?;
+            let done = aigit_test::trim::trim(&root, &root.join("target"), *dry_run);
+            let mut json = serde_json::to_value(&done)?;
+            json["ok"] = true.into();
+            json["dry_run"] = (*dry_run).into();
+            (json.to_string(), done.to_string(), 0)
         }
         Cmd::Exec { command } => return aigit_test::owned::exec(&start, command, cli.global.json),
         Cmd::Repair => {

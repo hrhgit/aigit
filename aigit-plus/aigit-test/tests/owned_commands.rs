@@ -8,6 +8,75 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+fn exec_trims_only_the_outer_cargo_build_when_enabled() {
+    let lab = Lab::new("exec-trim");
+    lab.link_bin(crate::common::aigit_bin(), "aigit");
+    let root = lab.repo();
+    lab.write(
+        &root,
+        "Cargo.toml",
+        "[package]\nname='local'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    lab.write(&root, "src/lib.rs", "pub fn n() {}\n");
+    let cargo = env!("CARGO");
+    let build = ["exec", "--", cargo, "check", "--offline"];
+    let run = |args: &[&str]| {
+        let result = lab.test_cmd(args);
+        assert_eq!(result.code, 0, "{args:?} {result:?}");
+    };
+    run(&build);
+    let dir = root.join("target/debug/build/local");
+    let old = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let dep = fs::File::open(old.join("fingerprint/dep-lib-local")).unwrap();
+    dep.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    let other = [
+        "exec",
+        "--",
+        cargo,
+        "check",
+        "--offline",
+        "--target-dir",
+        "target/elsewhere",
+    ];
+    run(&other);
+    assert!(old.exists());
+    let elsewhere = root.join("target/elsewhere");
+    // A standalone target below target can look like a Cargo platform directory.
+    fs::write(elsewhere.join("CACHEDIR.TAG"), "").unwrap();
+    let external = fs::read_dir(elsewhere.join("debug/build/local"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::File::open(external.join("fingerprint/dep-lib-local"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    lab.config("aigit-test.trimBuilds", "false");
+    let feature = ["exec", "--", cargo, "build", "--offline"];
+    run(&feature);
+    assert!(old.exists());
+    lab.config("aigit-test.trimBuilds", "true");
+    run(&[
+        "exec",
+        "--",
+        "aigit",
+        "test",
+        "exec",
+        "--",
+        cargo,
+        "build",
+        "--offline",
+    ]);
+    assert!(old.exists());
+    run(&feature);
+    assert!(!old.exists());
+    assert!(external.is_dir());
+}
+
+#[test]
 fn successful_command_reaps_its_background_process() {
     check_leftover(0);
 }

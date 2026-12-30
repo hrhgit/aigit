@@ -21,6 +21,89 @@ pub use imp::{
     Interrupts, alternates_path, children_cpu, exit_code, prepare, spawn, terminate_stale_group,
 };
 
+/// 找唯一的 .d 文件，同时统计目录里各文件的长度。
+pub(crate) fn build_outputs(dir: &Path) -> Option<(std::path::PathBuf, u64)> {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = bulk_outputs(dir) {
+        return Some(result);
+    }
+    let mut dep = None;
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        bytes += meta.len();
+        if entry.path().extension() == Some(OsStr::new("d")) && dep.replace(entry.path()).is_some()
+        {
+            return None;
+        }
+    }
+    Some((dep?, bytes))
+}
+
+/// 一个 out 目录里可能有几千个增量编译产生的对象文件。一次读一批名字和长度。
+#[cfg(target_os = "macos")]
+fn bulk_outputs(dir: &Path) -> Option<(std::path::PathBuf, u64)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let file = std::fs::File::open(dir).ok()?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: libc::ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut dep = None;
+    let mut bytes = 0;
+    loop {
+        // SAFETY: file 在调用期间保持打开，两个指针都指向有效的可写内存。
+        let count = unsafe {
+            libc::getattrlistbulk(
+                file.as_raw_fd(),
+                std::ptr::from_mut(&mut attrs).cast(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+            )
+        };
+        if count < 0 {
+            return None;
+        }
+        if count == 0 {
+            return Some((dep?, bytes));
+        }
+        let mut rest = buffer.as_slice();
+        for _ in 0..count {
+            // 记录依次为长度、五组属性位、名字引用、文件长度、名字。
+            let len = u32::from_ne_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+            let (record, tail) = rest.split_at_checked(len)?;
+            rest = tail;
+            let flags = u32::from_ne_bytes(record.get(16..20)?.try_into().ok()?);
+            if flags != libc::ATTR_FILE_DATALENGTH {
+                return None;
+            }
+            let offset = u32::from_ne_bytes(record.get(24..28)?.try_into().ok()?) as usize;
+            let length = u32::from_ne_bytes(record.get(28..32)?.try_into().ok()?) as usize;
+            bytes += u64::from_ne_bytes(record.get(32..40)?.try_into().ok()?);
+            let name = record
+                .get(24 + offset..)?
+                .get(..length)?
+                .strip_suffix(&[0])?;
+            if name.ends_with(b".d") && dep.replace(dir.join(OsStr::from_bytes(name))).is_some() {
+                return None;
+            }
+        }
+    }
+}
+
 /// Cumulative user and system CPU time consumed by reaped child processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuUsage {

@@ -73,6 +73,12 @@ pub fn all() -> Vec<Setting> {
             "直接 Cargo 快检只继承工具链、系统必需项和本机指定的变量",
         )
         .default("false"),
+        machine(
+            Kind::Switch,
+            "trimBuilds",
+            "编译后清掉构建目录里不会再用到的旧结果",
+        )
+        .default("true"),
         machine(Kind::Switch, "readSet", "记录测试读了哪些文件").default("true"),
         machine(Kind::Number, "readSetRefreshDays", "几天重新记录一次").default("7"),
         machine(Kind::Number, "readSetRefreshRuns", "几轮重新记录一次").default("50"),

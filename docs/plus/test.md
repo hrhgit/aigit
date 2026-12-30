@@ -50,7 +50,7 @@
 
 - macOS 和 Linux 按进程组回收。主动脱离进程组的服务不在其中。Windows 先把启动器加入独立作业，再启动测试，关闭作业时系统会结束它的进程。
 - 主干测试记录正在运行的命令。执行器被强制终止后，下次接管测试时收回上次登记的资源。前台的 `exec` 和 `local` 没有后台接管记录，强制杀死执行器可能留下资源。
-- 持久构建缓存的清理规则见 [磁盘插件](disk/README.md)，和这里的测试收尾分开。
+- `exec` 跑完 Cargo 命令后会清掉不会再用到的旧编译结果，见[编译后清掉旧结果](test-trim.md)。整块缓存的清理规则见[磁盘插件](disk/README.md)。
 
 ## 先落地再测
 
@@ -129,6 +129,7 @@
 |---|---|
 | `aigit test local [--plan] [--json]` | 按工作目录实际基线选块，范围无法缩小时报告原因并停下 |
 | `aigit test exec [--json] -- <命令及参数>` | 在当前目录运行指定命令并收回该次测试资源 |
+| `aigit test trim [-n] [--json]` | 清掉本工作目录 `target` 里不会再用到的[旧编译结果](test-trim.md)，`-n` 只说会清什么 |
 | `aigit test install`（运行机选项见上文） | 把 `test` 登记到 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.test`，只订阅 `landed`、`main_advanced` 和 `reverted`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
@@ -178,6 +179,7 @@
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
 | `aigit-test.env` | 无 | 只属于这台机器的环境变量，写成 `名字=值`（可多值），运行测试命令时带上，如构建目录 `CARGO_TARGET_DIR=/data/target`。命令本身归仓库共用（见[统一设置](settings.md)），快速检查仍用自己的构建目录 |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
+| `aigit-test.trimBuilds` | `true` | `exec` 编译后清掉旧结果，见[编译后清掉旧结果](test-trim.md) |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
 | `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |
 | `aigit-test.readSet` | `true` | 装了 `aigit-readfs` 且能挂时，经它跑块命令、记读集（稳定包默认不带 `aigit-readfs`；没装时直接原样跑，`autoBlocks` 下退回全跑） |

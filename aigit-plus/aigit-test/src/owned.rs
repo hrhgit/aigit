@@ -157,6 +157,12 @@ pub fn exec(dir: &Path, argv: &[OsString], json: bool) -> Result<i32> {
         End::Interrupted(signal) => 128 + signal,
         End::Timeout => unreachable!("local commands have no deadline"),
     };
+    // 外层还在跑时，它的程序可能正要用，留给外层去清。
+    if !schedule::nested()
+        && let Some((root, target)) = schedule::own_target(dir, argv)
+    {
+        crate::trim::after_build(&root, &target);
+    }
     if json {
         aigit_plugin_kit::out::line(
             serde_json::json!({"ok": true, "passed": code == 0, "exit_code": code}),

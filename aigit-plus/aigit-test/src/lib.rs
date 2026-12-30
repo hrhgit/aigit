@@ -39,6 +39,7 @@ pub mod settings;
 pub mod shared;
 pub mod state;
 pub mod status;
+pub mod trim;
 pub mod worker;
 pub mod xml;
 

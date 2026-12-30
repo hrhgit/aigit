@@ -406,6 +406,30 @@ pub(crate) fn pass_to(cmd: &mut Command) {
     });
 }
 
+/// 在另一次测试里面跑。
+pub(crate) fn nested() -> bool {
+    CURRENT.with_borrow(|current| {
+        current.as_ref().map_or_else(
+            || std::env::var_os(PARENT_ENV).is_some(),
+            |entry| entry.job.parent.is_some(),
+        )
+    })
+}
+
+/// 这条 Cargo 命令编到哪：工作目录根和它自己的 `target`。编到别处的不算，
+/// 那里可能还有别的工作目录的结果。
+pub(crate) fn own_target(dir: &Path, argv: &[OsString]) -> Option<(PathBuf, PathBuf)> {
+    let Resource::Build(output) = Resource::initial(dir, "exec", Some(argv)).ok()?? else {
+        return None;
+    };
+    let root = aigit_plugin_kit::git::discover_dirs(dir, false)
+        .ok()?
+        .worktree?;
+    let target = root.join("target");
+    (target.is_dir() && fsutil::dir_key(&target).to_string_lossy() == output)
+        .then_some((root, target))
+}
+
 pub(crate) fn parent_job() -> Option<std::ffi::OsString> {
     CURRENT
         .with_borrow(|current| current.as_ref().map(|entry| entry.job.id.clone().into()))
