@@ -25,7 +25,7 @@ pub const PROGRAM: &str = "aigit-settings";
 const MERGE_DEFAULT: &str = "merge.default";
 
 /// `aigit.*` 里不当成设置的：主干分支由 `aigit init` 定，其余是安装时记下的结果。
-pub const NOT_SETTINGS: [&str; 7] = [
+pub const NOT_SETTINGS: [&str; 8] = [
     "aigit.main",
     "aigit.onEvent",
     "aigit.status",
@@ -33,6 +33,7 @@ pub const NOT_SETTINGS: [&str; 7] = [
     "aigit.*.program",
     "aigit.*.registered",
     "aigit.*.events",
+    "aigit.daemon.*",
 ];
 
 /// 内核和命令行自己的设置（`docs/plugins/kernel-interface/README.md` 的配置表）。

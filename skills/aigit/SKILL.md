@@ -66,7 +66,7 @@ aigit -C backend test exec -- pytest -k 'create or update'
 |---|---|
 | 一键初始化并接入插件/全局宿主 hook | `aigit setup [--dry-run] [--remote <远端>]` |
 | 只读诊断中心、插件与宿主接入 | `aigit setup --check` |
-| 派给别的 agent 做（要先 `aigit dispatch install`） | `aigit card new --goal <一行目标> --plan <步骤和背景> --done-when <怎样算做完> --to <宿主> --model <模型> --effort <强度> [--bound <这件事特有的边界>]… [--on <机器或 auto>]`。接替还没结束的旧卡加 `--replaces <旧卡号>`。用 `aigit agent models <宿主> [--on <机器>]` 查目标机器的模型和强度，`--all-machines` 查看全部机器 |
+| 派给别的 agent 做（`aigit setup` 默认已启用派工） | `aigit card new --goal <一行目标> --plan <步骤和背景> --done-when <怎样算做完> --to <宿主> --model <模型> --effort <强度> [--bound <这件事特有的边界>]… [--on <机器或 auto>]`。接替还没结束的旧卡加 `--replaces <旧卡号>`。用 `aigit agent models <宿主> [--on <机器>]` 查目标机器的模型和强度，`--all-machines` 查看全部机器 |
 | 在任一台机器跟进派出去的卡 | `aigit card show <卡号> --recent` 看进展，`aigit card say <卡号> --text …` 补话，`aigit card stop <卡号>` 停下，`aigit card continue <卡号> [--say …]` 继续，`aigit card move <卡号> --on <机器>` 交接 |
 | 记下这次不修的问题（详见 `aigit-issue` skill） | `aigit issue list` / `aigit issue new <英文短名> --area … --title … --what …` |
 | 查任务卡 | `aigit card ls` / `aigit card ls --related <卡号>` / `aigit card show <卡号>` |

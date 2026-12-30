@@ -31,7 +31,7 @@
 其他工作目录照常跟随和落地。在当前实验合并过新主干后切换版本，已并入的同伴成果
 也参与合并。一次切换遇到冲突会报告文件，当前内容留在原地。
 
-`aigit line install` 登记状态。进行中的实验可在 `aigit line status` 和
+`aigit setup` 默认登记状态，单独登记用 `aigit line install`。进行中的实验可在 `aigit line status` 和
 `aigit status --json` 的 `plugins[].notifications` 中查看。占位消失时每个实验报一次警，
 三天未保存时每个停滞版本报一次警。可以随时查看或继续实验。进行中的实验结束
 以后，`aigit line uninstall` 才允许撤掉登记。

@@ -4,10 +4,9 @@
 
 ## 怎么用
 
-每个仓库启用一次。要求已经装了 `aigit-card` 和 `aigit-agent`。
+`aigit setup` 默认启用，单独启用用 `aigit dispatch install`。要求已经装了 `aigit-card` 和 `aigit-agent`。
 
 ```sh
-aigit dispatch install
 aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effort high
 ```
 

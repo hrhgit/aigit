@@ -15,7 +15,11 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 | 角色 | 默认安装的插件 | 说明 |
 |---|---|---|
-| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test` | 一台机器上多个工作目录 |
+| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`issue`、`dispatch`、`line`、`files`、`disk`、`web` | 一台机器上多个工作目录 |
+
+要登记的插件默认都装，2026-12-30 负责人定。例外是后台底座和停放。底座会给整台电脑装登录服务，没有 systemd 的环境装不上，停放又要靠底座续占位，所以仍用 `aigit daemon install`、`aigit park install` 单独启用。
+
+`web` 装上只登记，不起服务。`disk` 装上后，空间紧时会清旧编译缓存。`dispatch` 只在任务卡写明派给谁时启动 agent。
 
 旧的多机方案（`aigit-upstream`）已停用：`--role client`、`--role server` 以及 `--only`/`--skip upstream`
 仍明确拒绝（退出码非 0，错误码 `disabled`），并提示改用 `aigit setup --remote <远端>`；
@@ -33,10 +37,10 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit setup --remove --only disk` 只撤销仓库里的插件登记和配置，独立包文件由
 `aigit plugins remove disk` 单独卸载。没有独立清单的名字不会被 setup 解析为插件。
 
-主干上有 `.aigit/config` 的仓库，装哪些插件由仓库定，用 `aigit settings on|off <插件>` 改，对所有机器生效，见[统一设置](settings.md)。`--only` 和 `--skip` 在这样的仓库里报 `managed`。磁盘清理和网页仍由各机自己装卸。下面讲没有这个文件的仓库。
+主干上有 `.aigit/config` 的仓库，装哪些插件由仓库定，用 `aigit settings on|off <插件>` 改，对所有机器生效，见[统一设置](settings.md)。`--only` 和 `--skip` 在这样的仓库里报 `managed`。后台底座和停放仍由各机自己装卸。下面讲没有这个文件的仓库。
 
 **增删托管插件（`--skip` / `--only` 与 `--no-skip` / `--no-only`）**：
-- 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选 `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`web`）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `disk`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
+- 去掉一个或多个内置插件：`aigit setup --skip <插件…>`（逗号分隔或重复传入，可选上表里的名字）；已安装独立包的 ID 也可以传给 `--only <插件…>`（例如 `platform`）。两者互斥。选定结果记入本仓库 `aigit-setup.*` 配置，不再包含的旧托管插件会自动卸载。
 - 装回跳过的插件、恢复默认清单：照 git 列表选项的写法用 `aigit setup --no-skip` 清除记住的 `--skip`，用 `aigit setup --no-only` 清除记住的 `--only`。
 - 开头一行明示：`aigit setup` 与 `aigit setup --check` 开头一行会照实写出当前记住的 `--skip` / `--only` 清单（没有就不写）。
 - 与单独卸载的分工：各插件自己的 `aigit <插件> uninstall` 不改 `aigit-setup.*`；`aigit plugin remove <插件>` 只撤内核插件点而不卸插件自己的 git 配置。若单卸了清单里该有的插件，`aigit setup --check` 会报缺并同时给出两条路：运行 `aigit setup` 补齐，或不想要就运行 `aigit setup --skip <插件>`。

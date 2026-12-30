@@ -18,9 +18,10 @@ pub(crate) struct ClosedChange {
     pub landed_main: Option<String>,
 }
 
-/// Close this directory's open change once its files equal `main` and nothing
-/// is in line (`queue::is_in_line`, including `waiting`). Always fetches a fresh
-/// `op:"changes"` AFTER the directory moved to `main`.
+/// Close this directory's open change once its files equal `main` (the main
+/// commit the directory sits on) and nothing is in line (`queue::is_in_line`,
+/// including `waiting`). Always fetches a fresh `op:"changes"` AFTER the
+/// directory moved to `main`.
 fn end_if_done(
     center: &Center,
     wd: &mut WorkDir,
@@ -143,6 +144,21 @@ pub(crate) fn reached_main(
         wd.save()?;
     }
     Ok(ended)
+}
+
+/// Close the change when edits were taken back while the directory still sits on
+/// an earlier main (a hold keeps it from following): files that equal `base`
+/// carry nothing of their own, and the version recorded before must not land.
+pub(super) fn back_at_base(
+    center: &Center,
+    wd: &mut WorkDir,
+    tree: &str,
+    base: &str,
+) -> Result<Option<ClosedChange>> {
+    if wd.state.merging.is_some() || !wd.state.unresolved.is_empty() {
+        return Ok(None);
+    }
+    end_if_done(center, wd, tree, base)
 }
 
 impl WorkDir {

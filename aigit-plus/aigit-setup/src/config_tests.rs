@@ -19,6 +19,12 @@ fn role_defaults_match_design() {
             Plugin::Card,
             Plugin::Mergedriver,
             Plugin::Test,
+            Plugin::Issue,
+            Plugin::Dispatch,
+            Plugin::Line,
+            Plugin::Files,
+            Plugin::Disk,
+            Plugin::Web,
         ]
     );
 }
@@ -35,6 +41,12 @@ fn resolve_preserves_saved_and_updates_filters() {
             Plugin::Card,
             Plugin::Mergedriver,
             Plugin::Test,
+            Plugin::Issue,
+            Plugin::Dispatch,
+            Plugin::Line,
+            Plugin::Files,
+            Plugin::Disk,
+            Plugin::Web,
         ],
         repo: None,
     };

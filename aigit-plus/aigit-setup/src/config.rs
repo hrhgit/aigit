@@ -56,20 +56,13 @@ impl Role {
     /// 该角色默认要装的插件。
     pub fn default_plugins(self) -> Vec<Plugin> {
         match self {
-            Self::Local => vec![
-                Plugin::Agent,
-                Plugin::Crosscheck,
-                Plugin::Bigfile,
-                Plugin::Card,
-                Plugin::Mergedriver,
-                Plugin::Test,
-            ],
+            Self::Local => Plugin::ALL.to_vec(),
             Self::Client | Self::Server => Vec::new(),
         }
     }
 }
 
-/// `aigit-setup` 管理的内置插件。
+/// `aigit-setup` 管理的内置插件，默认全装。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Plugin {
     Agent,
@@ -78,6 +71,11 @@ pub enum Plugin {
     Card,
     Mergedriver,
     Test,
+    Issue,
+    Dispatch,
+    Line,
+    Files,
+    Disk,
     Web,
     /// 从用户本地独立包发现的插件。
     ///
@@ -91,13 +89,19 @@ pub enum Plugin {
 }
 
 impl Plugin {
-    pub const ALL: [Self; 7] = [
+    /// 按安装先后排：派工和网页要用任务卡，排在它后面。
+    pub const ALL: [Self; 12] = [
         Self::Agent,
         Self::Crosscheck,
         Self::Bigfile,
         Self::Card,
         Self::Mergedriver,
         Self::Test,
+        Self::Issue,
+        Self::Dispatch,
+        Self::Line,
+        Self::Files,
+        Self::Disk,
         Self::Web,
     ];
 
@@ -109,6 +113,11 @@ impl Plugin {
             Self::Card => "card",
             Self::Mergedriver => "mergedriver",
             Self::Test => "test",
+            Self::Issue => "issue",
+            Self::Dispatch => "dispatch",
+            Self::Line => "line",
+            Self::Files => "files",
+            Self::Disk => "disk",
             Self::Web => "web",
             Self::Dynamic { id, .. } => id,
         }
@@ -122,6 +131,11 @@ impl Plugin {
             Self::Card => "aigit-card",
             Self::Mergedriver => "aigit-mergedriver",
             Self::Test => "aigit-test",
+            Self::Issue => "aigit-issue",
+            Self::Dispatch => "aigit-dispatch",
+            Self::Line => "aigit-line",
+            Self::Files => "aigit-files",
+            Self::Disk => "aigit-disk",
             Self::Web => "aigit-web",
             Self::Dynamic { program, .. } => program,
         }
@@ -137,17 +151,13 @@ impl Plugin {
                 "usage",
                 "multi 是多机同步插件，不通过 --only/--skip 管理；要接上多机同步请用 aigit setup --remote <远端>",
             ),
-            "agent" => Ok(Self::Agent),
-            "crosscheck" => Ok(Self::Crosscheck),
-            "bigfile" => Ok(Self::Bigfile),
-            "card" => Ok(Self::Card),
-            "mergedriver" => Ok(Self::Mergedriver),
-            "test" => Ok(Self::Test),
-            "web" => Ok(Self::Web),
-            other => {
-                let valid = Self::ALL.map(Self::as_str).join("、");
-                err("usage", format!("不认识的插件名：{other}（可选：{valid}）"))
-            }
+            name => match Self::ALL.into_iter().find(|p| p.as_str() == name) {
+                Some(plugin) => Ok(plugin),
+                None => {
+                    let valid = Self::ALL.map(Self::as_str).join("、");
+                    err("usage", format!("不认识的插件名：{name}（可选：{valid}）"))
+                }
+            },
         }
     }
 

@@ -52,15 +52,7 @@ pub fn install_command_label(plugin: Plugin) -> String {
     if plugin.command_only() {
         return format!("登记 {}", plugin.program_name());
     }
-    match plugin {
-        Plugin::Agent => "aigit agent install".into(),
-        Plugin::Crosscheck => "aigit crosscheck install".into(),
-        Plugin::Bigfile => "aigit bigfile install".into(),
-        Plugin::Mergedriver => "aigit mergedriver install".into(),
-        Plugin::Test => "aigit test install".into(),
-        Plugin::Web => "aigit web install".into(),
-        plugin => format!("aigit {} install", plugin.as_str()),
-    }
+    format!("aigit {} install", plugin.as_str())
 }
 
 /// 卸载该插件时会调用的命令说明。
@@ -68,15 +60,7 @@ pub fn uninstall_command_label(plugin: Plugin) -> String {
     if plugin.command_only() {
         return format!("撤销登记 {}", plugin.program_name());
     }
-    match plugin {
-        Plugin::Agent => "aigit agent uninstall".into(),
-        Plugin::Crosscheck => "aigit crosscheck uninstall".into(),
-        Plugin::Bigfile => "aigit bigfile uninstall".into(),
-        Plugin::Mergedriver => "aigit mergedriver uninstall".into(),
-        Plugin::Test => "aigit test uninstall".into(),
-        Plugin::Web => "aigit web uninstall".into(),
-        plugin => format!("aigit {} uninstall", plugin.as_str()),
-    }
+    format!("aigit {} uninstall", plugin.as_str())
 }
 
 /// 只读检查一个插件在当前仓库的安装与程序登记状态：统一调

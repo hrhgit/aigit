@@ -8,9 +8,21 @@ use std::path::Path;
 
 pub const SETTINGS_BIN: &str = env!("CARGO_BIN_EXE_aigit-settings");
 const FILE: &str = ".aigit/config";
+/// 默认要装、[`installed`] 没有链接程序的。
+pub const NOT_LINKED: [&str; 9] = [
+    "agent",
+    "card",
+    "mergedriver",
+    "issue",
+    "dispatch",
+    "line",
+    "files",
+    "disk",
+    "web",
+];
 
 /// 主干上有 `config`，本机先写好 `local`，再装上。主干上有设置时装哪些由它定，
-/// 没链接程序的那几个（agent、card、mergedriver）只报缺程序。
+/// 没链接程序的那几个（[`NOT_LINKED`]）只报缺程序。
 pub fn installed(name: &str, config: Option<&str>, local: &[(&str, &str)]) -> Env {
     let env = Env::empty(name);
     let repo = &env.repo;
@@ -112,9 +124,11 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
         "aigit-test",
     );
     // 这里只有 aigit-test 的程序，别的插件关着。
-    let off: String = ["agent", "crosscheck", "bigfile", "card", "mergedriver"]
+    let off: String = [&["crosscheck", "bigfile"], &NOT_LINKED[..]]
+        .concat()
+        .iter()
         .map(|p| format!("[aigit-setup \"{p}\"]\n\tenabled = false\n"))
-        .concat();
+        .collect();
     let checks = "[aigit]\n\tpreLand = rustfmt\n\tpreLand = buildcheck\n";
     let config = format!("{checks}[aigit-test]\n\tcmd = true\n{off}");
     repo.write(dir, FILE, &config);
@@ -416,13 +430,12 @@ fn the_first_change_takes_what_this_machine_already_uses() {
         ],
     );
     let first = set(&env, &["set", "aigit-bigfile.maxLines", "900"]);
-    assert_eq!(
-        first["taken"],
-        json!({"aigit-bigfile.exclude": ["a.lock"], "aigit-test.cmd": ["true"],
-               // 这台没装的照样不装。
-               "aigit-setup.agent.enabled": ["false"], "aigit-setup.card.enabled": ["false"],
-               "aigit-setup.mergedriver.enabled": ["false"]})
-    );
+    let mut taken = json!({"aigit-bigfile.exclude": ["a.lock"], "aigit-test.cmd": ["true"]});
+    // 这台没装的照样不装。
+    for name in NOT_LINKED {
+        taken[format!("aigit-setup.{name}.enabled")] = json!(["false"]);
+    }
+    assert_eq!(first["taken"], taken);
     let main = env.repo.on_main(FILE);
     assert!(
         main.contains("cmd = true") && !main.contains("jobs"),

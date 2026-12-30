@@ -147,7 +147,13 @@ fn aggregate_default_plugin_selection_stays_static() {
             "bigfile",
             "card",
             "mergedriver",
-            "test"
+            "test",
+            "issue",
+            "dispatch",
+            "line",
+            "files",
+            "disk",
+            "web"
         ])
     );
 }
@@ -163,6 +169,12 @@ fn default_plugins_switch_to_independent_packages_and_honor_program_overrides() 
         ("card", &["status"][..]),
         ("mergedriver", &["status"][..]),
         ("test", &["on-event", "status"][..]),
+        ("issue", &["on-event"][..]),
+        ("dispatch", &["status"][..]),
+        ("line", &["status"][..]),
+        ("files", &["status"][..]),
+        ("disk", &["on-event", "status"][..]),
+        ("web", &["status"][..]),
     ];
     let mut paths = Vec::new();
     for (id, points) in expected {

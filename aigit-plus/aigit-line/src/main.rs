@@ -99,7 +99,7 @@ fn main() {
 
 fn run(cli: &Cli) -> Result<()> {
     if let Some(Action::Settings) = cli.action {
-        let all = [Setting::enabled("line", false, "显示各目录线的实验状态")];
+        let all = [Setting::enabled("line", true, "显示各目录线的实验状态")];
         cli.global.say(settings::answer(&all), settings::text(&all));
         return Ok(());
     }

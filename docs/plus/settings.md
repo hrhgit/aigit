@@ -63,9 +63,9 @@ git 配置格式，键名和本机配置一样。
 | `aigit-agent` | 叫醒空闲的 agent（`wake`）、哪些命令算检查（`check`） | 各种等待时间 |
 | `aigit-mergedriver` | `merge.default` 用不用它。关着时是 git 平常的合并 | 驱动命令 |
 | 共享 | `aigit-multi.versions` 总开关，`drafts`、任务卡、黑板、消息，推前检查 | 接哪个远端、同步间隔、超时 |
-| 插件 | 装哪些：`aigit-setup.<插件>.enabled` | 磁盘清理和网页，用它们自己的 `install`、`uninstall` |
+| 插件 | 装哪些：`aigit-setup.<插件>.enabled` | 后台底座和停放，用它们自己的 `install`、`uninstall` |
 
-默认开着的插件是 agent、crosscheck、bigfile、card、mergedriver、test。默认关着的是 dispatch、issue、line。共享里默认开着草稿和任务卡，黑板和消息默认关着。
+插件默认都开着，名单见 [`aigit setup`](setup.md#角色与插件)。后台底座和停放不在里面，各机用 `aigit daemon install`、`aigit park install` 启用。共享里默认开着草稿和任务卡，黑板和消息默认关着。
 
 ## 各机怎么采用
 

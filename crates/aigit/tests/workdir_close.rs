@@ -54,6 +54,36 @@ fn publish_ends_a_change_that_is_all_in_main() {
     assert!(said.contains("没有进行中的改动"), "{said}");
 }
 
+// 目录被占着没跟上主干时改回去，照样关掉改动。否则改到一半的那一版一直算最新，
+// 下一次落地就把它送上主干。
+#[test]
+fn publish_ends_a_change_taken_back_while_held_behind_main() {
+    let lab = Lab::new("close-behind");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.ok(&a, &["hold", "bg", "--for", "600"]);
+    lab.set_line(&a, "f.txt", 2, "half done");
+    lab.ok(&a, &["publish"]);
+    lab.write(&b, "other.txt", "b\n");
+    lab.ok(&b, &["land", "-m", "b"]);
+    lab.settle();
+    assert_ne!(lab.git(&a, &["rev-parse", "HEAD"]), lab.main());
+
+    lab.set_line(&a, "f.txt", 2, "2");
+    let r = lab.ok(&a, &["publish"]);
+    assert_eq!(r["closed"], "empty", "{r}");
+    assert!(r["change"].is_null() && r["version"].is_null(), "{r}");
+    assert_eq!(open_changes(&lab), 0);
+
+    // Edits after that start a new change, and only they land.
+    lab.set_line(&a, "f.txt", 3, "three");
+    lab.ok(&a, &["hold", "--release", "bg"]);
+    lab.ok(&a, &["land", "-m", "a"]);
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    assert_eq!(lab.main_line("f.txt", 3), "three");
+}
+
 // 154. 落地请求在等 hook（“还要等”）时，目录的文件就算已经和主干一样也不关：
 // 那次请求的结果说了算。
 #[test]

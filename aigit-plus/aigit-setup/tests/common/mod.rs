@@ -15,7 +15,7 @@ pub const SETUP_BIN: &str = env!("CARGO_BIN_EXE_aigit-setup");
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 11] = [
+const REAL_PLUGINS: [(&str, &str); 16] = [
     ("aigit-host-agy", "aigit-agent-agy"),
     ("aigit-host-claude", "aigit-agent-claude"),
     ("aigit-host-codex", "aigit-agent-codex"),
@@ -26,6 +26,11 @@ const REAL_PLUGINS: [(&str, &str); 11] = [
     ("aigit-bigfile", "aigit-bigfile"),
     ("aigit-mergedriver", "aigit-mergedriver"),
     ("aigit-test", "aigit-test"),
+    ("aigit-issue", "aigit-issue"),
+    ("aigit-dispatch", "aigit-dispatch"),
+    ("aigit-line", "aigit-line"),
+    ("aigit-files", "aigit-files"),
+    ("aigit-disk", "aigit-disk"),
     ("aigit-web", "aigit-web"),
 ];
 

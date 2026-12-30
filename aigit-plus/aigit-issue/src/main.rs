@@ -253,7 +253,7 @@ fn declared() -> Vec<Setting> {
         Setting::new(Scope::Repo, kind, &key, "问题记录", title).default(default)
     };
     vec![
-        Setting::enabled("issue", false, "攒反复出现的问题，落地后提醒记下"),
+        Setting::enabled("issue", true, "攒反复出现的问题，落地后提醒记下"),
         of(Kind::Text, "dir", DEFAULT_DIR, "问题放在仓库的哪个目录"),
         of(Kind::Switch, "collect", "true", "自动攒反复出现的候选"),
         of(Kind::Switch, "tell", "true", "落地后把新候选告诉 agent"),

@@ -31,7 +31,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 |---|---|---|---|
 | `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
 | `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
-| `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 用 `aigit park install` 启用 | [park.md](park.md) |
+| `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 不装，要先有后台底座，用 `aigit park install` 启用 | [park.md](park.md) |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
 | `aigit-platform` | 查看本机能力、Git 文件设置与进程占用检查状态 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
@@ -41,16 +41,16 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
 | `aigit-settings` | 看和改设置，归仓库的改一次各机都采用 | 和 `aigit-setup` 同一个包，就是 `aigit settings` 这条命令 | `settings.md` |
 | `aigit-daemon` | 后台底座：常驻一个进程，登录时启动，叫各插件把中断的工作接着做 | 不装，用 `aigit daemon install` 启用 | [后台底座](../plugins/daemon.md) |
-| `aigit-web` | 网页：工作记录、仓库状况与操作入口 | 不装：包里带着，要用时 `aigit web install` | `work.md`、`web.md` |
+| `aigit-web` | 网页：工作记录、仓库状况与操作入口 | 装，只登记。要看时 `aigit web start` | `work.md`、`web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
-| `aigit-files` | 分类被忽略的文件，报告可能进版本的私密文件 | 不装：用 `aigit files install` 登记报警 | [files.md](files.md) |
-| `aigit-issue` | 记下发现但当次不修的问题，攒反复出现的候选 | 不装：命令直接能用，自动收集用 `aigit issue install` 启用 | [issue.md](issue.md) |
+| `aigit-files` | 分类被忽略的文件，报告可能进版本的私密文件 | 装 | [files.md](files.md) |
+| `aigit-issue` | 记下发现但当次不修的问题，攒反复出现的候选 | 装 | [issue.md](issue.md) |
 | `aigit-card` | 任务卡、相关改动和请求记录 | 装 | [card.md](card.md) |
-| `aigit-dispatch` | 任务卡写明派给谁，就自动启动那个 agent | 用 `aigit dispatch install` 启用 | [dispatch.md](dispatch.md) |
-| `aigit-line` | 目录线、按目录撤回和实验 | 用 `aigit line install` 登记实验状态 | [line.md](line.md) |
+| `aigit-dispatch` | 任务卡写明派给谁，就自动启动那个 agent | 装 | [dispatch.md](dispatch.md) |
+| `aigit-line` | 目录线、按目录撤回和实验 | 装 | [line.md](line.md) |
 | `aigit-logs` | 按时间合起来看各插件的报错、警告和决定 | 不用装：命令直接能用 | [插件日志](../plugins/logs.md) |
-| `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收整目录（`du`/`clean`/`prune` 已做，`dedup` 未做） | 没定 | `disk/README.md` |
+| `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收整目录（`du`/`clean`/`prune` 已做，`dedup` 未做） | 装 | `disk/README.md` |
 
 ## 一圈怎么转
 

@@ -3,7 +3,8 @@
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::git::Git;
-use aigit_web::{REGISTER_POINTS, Result, server};
+use aigit_plugin_kit::settings::{self, Setting};
+use aigit_web::{NAME, REGISTER_POINTS, Result, server};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -41,6 +42,8 @@ enum Cmd {
     Install,
     #[command(about = uninstall_about())]
     Uninstall,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 在后台起服务（每个仓库一个）
     Start,
     /// 停掉服务
@@ -68,9 +71,19 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if let Cmd::Settings = cli.cmd {
+        let all = [Setting::enabled(
+            NAME,
+            true,
+            "网页总览，用 aigit web start 打开",
+        )];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let start = cli.global.start()?;
     let git = Git::discover(&start, false)?;
     let (said, text) = match &cli.cmd {
+        Cmd::Settings => unreachable!("上面已经答完"),
         Cmd::Install => {
             let r = server::install(&git, &start)?;
             let keys = format_point_keys(REGISTER_POINTS);

@@ -1,6 +1,6 @@
 //! Publishing versions (`WorkDir::publish`) and the `aigit publish` command.
 use super::adopt::{ChangeVersions, fetch_change_versions};
-use super::done::reached_main;
+use super::done::{back_at_base, reached_main};
 use super::report::{ReportMode, report_with};
 use super::snapshot::SnapshotScope;
 use super::{Describe, Outcome, WorkDir, clean};
@@ -396,9 +396,12 @@ pub fn publish_only(
         (base, head)
     };
     let mut out = Outcome::from_workdir(wd);
-    if base == main
-        && let Some(ended) = reached_main(center, wd, Some(&tree), &main, false)?
-    {
+    let ended = if base == main {
+        reached_main(center, wd, Some(&tree), &main, false)?
+    } else {
+        back_at_base(center, wd, &tree, &base)?
+    };
+    if let Some(ended) = ended {
         out.closed = Some((ended.change, ended.reason));
     }
     if wd.state.merging.is_none() {

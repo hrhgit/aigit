@@ -96,7 +96,7 @@ fn act(global: &Global, action: Action) -> Result<()> {
     if matches!(action, Action::Settings) {
         let all = [Setting::enabled(
             "dispatch",
-            false,
+            true,
             "任务卡派给谁，就启动谁来做",
         )];
         global.say(settings::answer(&all), settings::text(&all));

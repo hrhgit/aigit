@@ -2,7 +2,9 @@
 
 use crate::common::{Env, SETUP_BIN};
 use crate::multi::{MultiGuard, init_bare_remote};
-use crate::settings::{SETTINGS_BIN, arrives, installed, local, row, set, settings, values};
+use crate::settings::{
+    NOT_LINKED, SETTINGS_BIN, arrives, installed, local, row, set, settings, values,
+};
 use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -54,9 +56,9 @@ fn a_plugin_is_switched_for_the_whole_repository() {
     // 别的机器关的、开的，这里跟着变。
     arrives(&env, Some(&plugin("bigfile", false)));
     assert!(!registered(&env, "bigfile"));
-    // 只影响本机的不归仓库开关。
-    let disk = settings(&env, &["on", "disk"]);
-    assert_eq!(disk.json["error"], "unknown_setting", "{}", disk.out);
+    // 装在整台电脑上的不归仓库开关。
+    let daemon = settings(&env, &["on", "daemon"]);
+    assert_eq!(daemon.json["error"], "unknown_setting", "{}", daemon.out);
 }
 
 /// 缺一个程序不影响别的设置；程序装上后自动登记。
@@ -67,10 +69,9 @@ fn a_missing_program_is_reported_and_registered_once_it_is_there() {
         Some("[aigit-bigfile]\n\tdays = 3\n"),
         &[],
     );
-    let off = ["agent", "card", "mergedriver"]
-        .map(|p| plugin(p, false))
-        .concat();
-    arrives(&env, Some(&format!("{off}{}", plugin("issue", true))));
+    let others = NOT_LINKED.iter().filter(|p| **p != "issue");
+    let off: String = others.map(|p| plugin(p, false)).collect();
+    arrives(&env, Some(&off));
     assert_eq!(kinds(&env), ["program_missing"]);
     assert_eq!(values(&env, "aigit-bigfile.days"), json!([]));
     let checked = env.setup(&["--check"]);
@@ -157,7 +158,7 @@ fn two_machines_follow_one_repository_and_see_each_other() {
     guard.track(&env, env.repo.repo.clone());
     guard.track(&other, other.repo.repo.clone());
     // 仓库里先关掉这里没有程序的，两台各缺什么才看得清。
-    for name in ["agent", "card", "mergedriver"] {
+    for name in NOT_LINKED {
         set(&env, &["off", name]);
     }
     for env in [&env, &other] {

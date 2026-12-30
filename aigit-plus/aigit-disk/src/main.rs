@@ -10,6 +10,7 @@ use aigit_disk::{
 };
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::{format_point_keys, set_registered_points_with_events};
+use aigit_plugin_kit::settings::{self, Setting};
 use clap::{Parser, Subcommand};
 use std::io::Read;
 use std::path::PathBuf;
@@ -48,6 +49,8 @@ enum Cmd {
     Install,
     #[command(about = uninstall_about())]
     Uninstall,
+    /// 列出可以设置的项（供 `aigit settings` 调用）
+    Settings,
     /// 查看各工作目录、缓存与中心数据目录的占用
     Du {
         /// 显示附加诊断提示（如进程信息不完整的数量）
@@ -100,10 +103,16 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if let Cmd::Settings = cli.cmd {
+        let all = [Setting::enabled(NAME, true, "空间紧时在后台清理旧缓存")];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
     let start = cli.global.start()?;
     let repo = Repo::discover(&start)?;
 
     match &cli.cmd {
+        Cmd::Settings => unreachable!("上面已经答完"),
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
             let keys = format_point_keys(REGISTER_POINTS);

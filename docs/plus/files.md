@@ -39,7 +39,7 @@
 ## 查看与报警
 
 - `aigit files [--json]` 查看当前工作目录。用 `aigit -C <目录> files` 换目录。
-- `aigit files install [--json]` 登记 `aigit.status`，此后 `aigit status` 汇总报警。
+- `aigit files install [--json]` 登记 `aigit.status`，此后 `aigit status` 汇总报警。`aigit setup` 默认会登记。
 - `aigit files uninstall [--json]` 撤掉登记。两条命令的 JSON 都是 `{"ok":true,"installed":…,"changed":…}`。
 - `aigit files status [--json]` 主动检查中心接入的各个工作目录（含主检出），即使尚未登记也可执行。
 
