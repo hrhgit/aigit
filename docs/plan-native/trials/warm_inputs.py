@@ -1,5 +1,6 @@
 """Inputs and rebuild estimates for the AIGit Cargo 1.100 APFS trial."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import tomllib
 
@@ -38,29 +40,66 @@ def sources(root, *, built=False):
     return result
 
 
-def target_stamp(target):
-    """Detect writes to a sealed APFS tree, including replacements preserving mtime.
+# Darwin sys/attr.h. Request NAME, OBJTYPE, MODTIME, CHGTIME, FILEID and the
+# returned attribute mask. FILE_DATALENGTH (not TOTALSIZE) matches st_size.
+_COMMON = 0x01 | 0x08 | 0x400 | 0x800 | 0x02000000 | 0x80000000
+_DATA_LENGTH = 0x200
+_ATTRIBUTES = struct.pack('=HHIIIII', 5, 0, _COMMON, 0, 0, _DATA_LENGTH, 0)
+# 64-bit macOS packs attributes on four-byte boundaries. The name offset is
+# relative to the reference just after the length and five returned masks.
+_NAME_REF = 24
+_HEADER = struct.Struct('=II8xI4xiIIqqqqQ')
+_LENGTH = struct.Struct('=q')
 
-    Compare on the original before cloning. A clone has new inodes and ctimes.
-    """
+
+def _build_entries(folder, read_batch, buffer):
+    """Read all entries, retaining exactly the fields in the existing stamp."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while True:
+            count = read_batch(fd, _ATTRIBUTES, buffer, len(buffer), 0)
+            if count < 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), folder)
+            if count == 0:
+                return
+            pos = 0
+            for _ in range(count):
+                (length, flags, file_flags, offset, size, kind, mtime, mns,
+                 ctime, cns, inode) = _HEADER.unpack_from(buffer, pos)
+                if flags != _COMMON:
+                    raise ValueError(f'incomplete build file attributes in {folder}')
+                start = pos + _NAME_REF + offset
+                name = os.fsdecode(buffer[start:start + size - 1])
+                if kind == 2:  # VDIR
+                    yield name, None
+                elif kind == 1 and file_flags == _DATA_LENGTH:  # VREG
+                    data_len, = _LENGTH.unpack_from(buffer, pos + _HEADER.size)
+                    yield name, (inode, ctime * 10**9 + cns, data_len, mtime * 10**9 + mns)
+                else:
+                    raise ValueError(f'unexpected build file or missing size: {folder / name}')
+                pos += length
+    finally:
+        os.close(fd)
+
+
+def target_stamp(target):
+    """Check the original APFS tree before cloning, since clones get new file IDs."""
+    read_batch = ctypes.CDLL(None, use_errno=True).getattrlistbulk
+    read_batch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p,
+                           ctypes.c_size_t, ctypes.c_uint64]
+    buffer = ctypes.create_string_buffer(64 * 1024)
     checksum = hashlib.sha256()
     count = 0
     todo = ['']
-    if target.is_symlink():
-        raise ValueError(f'unexpected target link: {target}')
     while todo:
         folder = todo.pop()
-        with os.scandir(target / folder) as entries:
-            for entry in sorted(entries, key=lambda e: e.name):
-                name = os.path.join(folder, entry.name)
-                if entry.is_dir(follow_symlinks=False):
-                    todo.append(name)
-                    continue
-                info = entry.stat(follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError(f'unexpected build file: {entry.path}')
-                stamp = (info.st_ino, info.st_ctime_ns, info.st_size, info.st_mtime_ns)
-                checksum.update(os.fsencode(name) + b'\0' + str(stamp).encode())
+        for name, stamp in sorted(_build_entries(target / folder, read_batch, buffer)):
+            path = os.path.join(folder, name)
+            if stamp is None:
+                todo.append(path)
+            else:
+                checksum.update(os.fsencode(path) + b'\0' + str(stamp).encode())
                 count += 1
     return count, checksum.hexdigest()
 
