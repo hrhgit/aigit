@@ -33,6 +33,68 @@ fn failing_checkout(name: &str) -> (Lab, PathBuf) {
     (lab, a)
 }
 
+fn interrupted_main_checkout(name: &str, point: &str) -> (Lab, PathBuf) {
+    let lab = Lab::new(name);
+    let repo = lab.repo();
+    lab.no_follow();
+    let peer = lab.connect("peer");
+    lab.write(&peer, "f.txt", "incoming text\n");
+    lab.quiet(&peer, &["land"]);
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    let crash = lab.run(
+        &repo,
+        &["status"],
+        &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_FAILPOINT", point)],
+        None,
+    );
+    assert_eq!(crash.code, 86, "{} {}", crash.out, crash.err);
+    assert!(lab.data().join("mainhook.json").is_file());
+    (lab, repo)
+}
+
+#[test]
+fn interrupted_main_checkout_moves_only_the_missing_ref() {
+    let (lab, repo) = interrupted_main_checkout("main-ref", "ref_recorded");
+    assert_ne!(lab.branch_main(), lab.main());
+    assert_eq!(lab.read(&repo, "f.txt"), "incoming text\n");
+    assert_eq!(lab.git(&repo, &["show", ":f.txt"]), "incoming text");
+    lab.quiet(&repo, &["sync"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.status(&repo), "");
+    assert!(!lab.data().join("mainhook.json").exists());
+}
+
+#[test]
+fn interrupted_main_checkout_recovers_empty_and_prefix_files() {
+    for (name, bytes) in [("empty", ""), ("prefix", "incom")] {
+        let (lab, repo) = interrupted_main_checkout(name, "main_checkout_before_files");
+        lab.write(&repo, "f.txt", bytes);
+        lab.quiet(&repo, &["sync"]);
+        assert_eq!(lab.read(&repo, "f.txt"), "incoming text\n");
+        assert_eq!(lab.branch_main(), lab.main());
+        assert_eq!(lab.status(&repo), "");
+        assert!(!lab.data().join("mainhook.json").exists());
+        let backups = fs::read_dir(repo.join(".git/aigit-recover")).unwrap();
+        assert!(backups.filter_map(|entry| entry.ok()).any(|entry| {
+            fs::read(entry.path().join("files/f.txt")).is_ok_and(|data| data == bytes.as_bytes())
+        }));
+    }
+}
+
+#[test]
+fn interrupted_main_checkout_keeps_user_edit() {
+    let (lab, repo) = interrupted_main_checkout("user-edit", "main_checkout_before_files");
+    lab.write(&repo, "f.txt", "incoming but edited\n");
+    let result = lab.run(&repo, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(
+        lab.read(&repo, "f.txt"),
+        "incoming but edited\n",
+        "{}",
+        result.out
+    );
+    assert_ne!(lab.branch_main(), lab.main());
+}
+
 #[test]
 fn failed_checkout_never_publishes_half_of_a_peer_update() {
     let (lab, a) = failing_checkout("partial-checkout");

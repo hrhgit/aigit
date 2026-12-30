@@ -1,8 +1,8 @@
 """落地中途杀进程。甲：真实的 aigit。乙：状态只有一份的原型（SQLite），外加导出到 Git。看杀完有几处对不上，照常再跑一次能不能全部恢复。"""
-# 用法：crash.py aigit|原型 <最多几次> <随机种子>。只在临时目录里建仓库，约 50 秒
+# 用法：crash.py aigit|原型 <次数> <随机种子>。只在临时目录里建仓库
 import collections, hashlib, os, random, shutil, signal, sqlite3, subprocess as sp, sys, tempfile, time
 MODE, N, SEED = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); FILES = 40
-rnd = random.Random(SEED); root = tempfile.mkdtemp(); A, B = f"{root}/a", f"{root}/b"
+rnd = random.Random(SEED); root = os.path.realpath(tempfile.mkdtemp()); A, B = f"{root}/a", f"{root}/b"
 env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "AIGIT_", "CLAUDE"))}
 env |= dict(HOME=root, XDG_CONFIG_HOME=f"{root}/.config", GIT_CONFIG_GLOBAL=f"{root}/gc", GIT_CONFIG_NOSYSTEM="1", TRIAL=root)
 def run(d, *a, ok=True, inp=None):
@@ -12,30 +12,52 @@ def run(d, *a, ok=True, inp=None):
 def tree(d): return {f: open(f"{d}/{f}").read() for f in sorted(os.listdir(d)) if f.startswith("f")}
 def edit(d, r):
     for i in range(FILES): open(f"{d}/f{i:02}", "w").write(f"{r} {i}\n" * 50)
+def trial_pids():
+    marker = f"TRIAL={root}".encode()
+    if sys.platform == "darwin":
+        # Detached runners escape the original process group. Check the exact
+        # trial marker and skip zombies that are already waiting to be reaped.
+        rows = sp.check_output(["ps", "-axww", "-E", "-o", "pid=,stat=,command="])
+        for row in rows.splitlines():
+            parts = row.split()
+            if len(parts) >= 3 and not parts[1].startswith(b"Z") and marker in parts[2:]:
+                yield int(parts[0])
+    else:
+        for x in os.listdir("/proc"):
+            if x.isdigit():
+                try:
+                    with open(f"/proc/{x}/environ", "rb") as f:
+                        if marker in f.read().split(b"\0"): yield int(x)
+                except OSError: pass
 def kill_all(p):
     try: os.killpg(p, signal.SIGKILL)
     except ProcessLookupError: pass
-    for x in os.listdir("/proc"):  # aigit 会留后台程序做收尾，一起杀掉，等同断电
-        if x.isdigit():
-            try:
-                if f"TRIAL={root}".encode() in open(f"/proc/{x}/environ", "rb").read(): os.kill(int(x), signal.SIGKILL)
-            except (OSError, PermissionError): pass
+    except PermissionError:
+        # macOS returns EPERM for a process group containing only a zombie.
+        if sys.platform != "darwin": raise
+        try: os.kill(p, signal.SIGKILL)
+        except ProcessLookupError: pass
+    for pid in trial_pids():
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
 def idle():
     for _ in range(200):
-        if not any(x.isdigit() and f"TRIAL={root}".encode() in rd(x) for x in os.listdir("/proc")): return
+        if not any(trial_pids()): return
         time.sleep(0.02)
-def rd(x):
-    try: return open(f"/proc/{x}/environ", "rb").read()
-    except OSError: return b""
+    raise RuntimeError("试验进程仍在运行")
 def put(p, t): open(p + ".tmp", "w").write(t); os.replace(p + ".tmp", p)
 run(root, "git", "init", "-q", "-b", "main", A); run(A, "git", "config", "--global", "user.name", "t"); run(A, "git", "config", "--global", "user.email", "t@example.invalid")
 edit(A, "init"); run(A, "git", "add", "-A"); run(A, "git", "commit", "-qm", "init")
 
 if MODE == "aigit":
+    print("试验程序", shutil.which("aigit"), "种子", SEED, flush=True)
     run(A, "aigit", "init"); run(A, "aigit", "connect", B); idle()
     def cmd(): return ["aigit", "land", "-m", "x"]
     def places():
-        t = run(A, "git", "rev-parse", "refs/aigit/main"); q = lambda d, *a: run(d, "git", *a, ok=False)
+        t = run(A, "git", "rev-parse", "refs/aigit/main")
+        def q(d, *args):
+            res = sp.run(["git", *args], cwd=d, env=env, capture_output=True, text=True)
+            return res.stdout.strip() if res.returncode == 0 else None
         return {"main 分支": q(A, "rev-parse", "main") == t, "主检出的文件或索引": q(A, "status", "--porcelain") == "" and q(A, "rev-parse", "HEAD") == t,
                 "干活目录的分支或索引": q(B, "status", "--porcelain") == "" and q(B, "rev-parse", "HEAD^{tree}") == q(B, "rev-parse", t + "^{tree}")}
     def repair():
@@ -83,23 +105,30 @@ else:
     def trunk(): c = db(); v = ver(c, top(c)); return v, c.execute("select t from blob where h=?", (v["f39"],)).fetchone()[0].strip()
 
 def start():
-    if MODE == "aigit": return sp.Popen(cmd(), cwd=B, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True).pid
+    if MODE == "aigit":
+        return sp.Popen(cmd(), cwd=B, env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True)
     p = os.fork()
     if p == 0: os.setsid(); land(); os._exit(0)
     return p
+def wait(proc):
+    if MODE == "aigit": return proc.wait()
+    return os.waitstatus_to_exitcode(os.waitpid(proc, 0)[1])
 ds = []
 for i in range(4):
-    edit(B, f"warm{i}"); t = time.time(); p = start(); os.waitpid(p, 0); idle(); ds.append(time.time() - t)
-T = sorted(ds)[1]; seen = collections.Counter(); bad = 0; behind = collections.Counter(); end = time.time() + 48; done = 0; miss = collections.Counter(); extra = collections.Counter(); stale = collections.Counter()
+    edit(B, f"warm{i}"); t = time.time(); p = start(); wait(p); idle(); ds.append(time.time() - t)
+T = sorted(ds)[1]; seen = collections.Counter(); bad = 0; behind = collections.Counter(); done = killed = 0; miss = collections.Counter(); extra = collections.Counter(); stale = collections.Counter()
 for i in range(N):
-    if time.time() > end: break
-    edit(B, f"{MODE}{i}"); p = start(); time.sleep(rnd.uniform(0, T)); kill_all(p)
-    try: os.waitpid(p, 0)
-    except ChildProcessError: pass
+    edit(B, f"{MODE}{i}"); p = start(); time.sleep(rnd.uniform(0, T)); kill_all(p.pid if MODE == "aigit" else p)
+    if wait(p) == -signal.SIGKILL: killed += 1
+    idle()
     off = [k for k, v in places().items() if not v]; landed = trunk()[1].startswith(f"{MODE}{i} "); done += 1
     seen[("已进主干" if landed else "没进主干", "、".join(off) or "都一致")] += 1; behind[len(off)] += 1
-    repair(); pl = places(); good = all(pl.values()) and trunk()[1].startswith(f"{MODE}{i} ") and tree(A) == tree(B)
+    repair(); pl = places()
+    expected = {f"f{j:02}": f"{MODE}{i} {j}\n" * 50 for j in range(FILES)}
+    good = all(pl.values()) and trunk()[1].startswith(f"{MODE}{i} ") and tree(A) == tree(B) == expected
+    if (i + 1) % 25 == 0: print(f"已做 {i+1} 次，前台被杀 {killed} 次，未恢复 {bad}", flush=True)
     if not good:
+        print(f"第 {i+1} 次，现场 {root}，再跑后 {pl}", flush=True)
         r = sp.run(["aigit", "sync"], cwd=B, env=env, capture_output=True, text=True) if MODE == "aigit" else None
         why = "aigit 说判断不了，要手工 --recover" if r and "--recover" in r.stderr else "其他：" + str([k for k, v in pl.items() if not v])
         same = MODE == "aigit" and tree(A) == tree(B) and run(B, "git", "write-tree") == run(B, "git", "rev-parse", "refs/aigit/main^{tree}")
@@ -122,6 +151,7 @@ for i in range(N):
             repair(); repair(); ok = all(places().values()); stale["剩下的文件：" + "、".join(kinds) + ("；还原它就好" if ok else "；还原也不行")] += 1
             if not ok: break
 
-print(f"{MODE}：落地一次约 {T*1000:.0f} 毫秒，随机杀 {done} 次，照常再跑一次后仍没恢复 {bad}", dict(miss), "又跑几遍", dict(extra), dict(stale))
+print(f"{MODE}：落地一次约 {T*1000:.0f} 毫秒，随机杀 {done} 次（前台被杀 {killed} 次），照常再跑一次后仍没恢复 {bad}", dict(miss), "又跑几遍", dict(extra), dict(stale))
 for k, v in seen.most_common(): print("  ", v, *k)
-shutil.rmtree(root, ignore_errors=True)
+if not bad: shutil.rmtree(root, ignore_errors=True)
+else: sys.exit(1)

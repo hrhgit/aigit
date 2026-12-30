@@ -218,7 +218,7 @@ fn mid_sync_power_cut_with_plain_git_commit_and_unsettled_isolation_in_three_dir
     // Part 1: `merge_head` crash + plain Git commit recovers cleanly and publishes only A's change.
     let m3 = verify_merge_head_recovery_with_plain_commit(&lab, &a, &b, &c);
 
-    // Part 2 (counterexample): `ref_recorded` crash halts A (`unsettled`) while B and C keep moving.
+    // Part 2: a soft reset after the move halts A (`unsettled`) while B and C keep moving.
     let head_at_m3 = head(&lab, &a);
     assert_eq!(lab.git(&a, &["merge-base", &head_at_m3, &m3]), m3);
     hold(&lab, &a, &["h2"]);
@@ -229,12 +229,13 @@ fn mid_sync_power_cut_with_plain_git_commit_and_unsettled_isolation_in_three_dir
     let crash2 = lab.run(
         &a,
         &["sync"],
-        &[NR, ("AIGIT_FAILPOINT", "ref_recorded")],
+        &[NR, ("AIGIT_FAILPOINT", "merge_head")],
         None,
     );
     assert_eq!(crash2.code, 86, "{} {}", crash2.out, crash2.err);
     let journal = gitdir(&lab, &a).join("aigit-apply.json");
     assert!(journal.is_file());
+    lab.git(&a, &["reset", "--soft", &head_at_m3]);
     assert_eq!(head(&lab, &a), head_at_m3);
 
     for args in [&["publish"][..], &["sync"][..]] {

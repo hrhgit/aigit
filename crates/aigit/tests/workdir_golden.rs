@@ -41,6 +41,12 @@ impl Scene {
             }
             scene.lab.git(&scene.dir, &["add", "x", "y"]);
         } else {
+            // The model's pending state has no proof that the ref stayed put.
+            if phase == "ref_recorded" {
+                scene
+                    .lab
+                    .git(&scene.dir, &["config", "core.logAllRefUpdates", "false"]);
+            }
             scene.interrupt("sync", phase);
         }
         scene

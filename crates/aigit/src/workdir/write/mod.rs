@@ -12,8 +12,10 @@ mod apply;
 mod finalize;
 mod index_guard;
 mod index_undo;
+mod partial_file;
 mod recover_exit;
 mod recover_files;
+mod ref_move;
 mod step_verdict;
 
 // Crate-facing entry (for `mirror` and `mainhook`, plus `workdir`).

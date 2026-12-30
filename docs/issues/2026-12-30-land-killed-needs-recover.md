@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit
 seen: 2026-12-30 claude-code-dev ac64cbe7
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev ac64cbe7
 **影响：** 干活的目录停在那里，不能继续落地，直到有人按确认码恢复。7 次里有 2 次恢复一次后仍不一致，原因没查。
 
 **已知原因：** crates/aigit/src/workdir/write/step_verdict.rs 判成 Unknown。文件和暂存区都已等于目标时，也许可以直接补挪分支，没有验证。
+
+**处理：** 分支变动记录、实际文件和暂存区共同证明这一回只差挪分支时，普通 sync 续完。重置或记录缺失时保留现场。手工恢复也会列出只改过暂存区的路径。原试验的两次额外复跑没有保留现场，不能逐次确认未对齐的位置。

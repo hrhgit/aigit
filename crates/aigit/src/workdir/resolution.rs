@@ -440,14 +440,15 @@ pub(crate) fn scoped_effective_base(
 }
 
 /// Undo file-level changes between `step_from` and `step_to` (`diff-tree -r`):
-/// every path whose current entry in `now` still equals `step_to` (including
-/// absent) is restored to `step_from` (deletions first, then writes, so
-/// file<->dir swaps succeed cleanly without clobbering post-crash user edits).
+/// restore paths still at their target entry (including deletion), plus any
+/// partial writes the caller has identified and backed up. Delete before
+/// writing so file/directory swaps preserve other paths.
 pub(super) fn rollback_tree(
     center: &Center,
     now: &str,
     step_from: &str,
     step_to: &str,
+    mut partial: impl FnMut(&[u8], &super::write::IndexEntry, &super::write::IndexEntry) -> Result<bool>,
 ) -> Result<String> {
     if step_from == step_to {
         return Ok(now.to_string());
@@ -461,8 +462,16 @@ pub(super) fn rollback_tree(
     let mut sets = Vec::new();
     for diff in diffs {
         let now_file = file_entry_as_index(editor.lookup(now, &diff.path)?);
-        if now_file != diff.dst || now_file == diff.src {
+        if now_file == diff.src {
             continue;
+        }
+        if now_file != diff.dst {
+            let (Some(current), Some(target)) = (&now_file, &diff.dst) else {
+                continue;
+            };
+            if !partial(&diff.path, current, target)? {
+                continue;
+            }
         }
         match diff.src {
             None => removals.push((diff.path, TreeEdit::Remove)),

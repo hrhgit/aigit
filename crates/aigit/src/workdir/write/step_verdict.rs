@@ -12,6 +12,8 @@
 //!   Join that history to the recorded target without changing its tree.
 //! - `NotStarted`: the record says the ref move never started and this step's
 //!   target is not in the history now. Unchanged step writes are rolled back.
+//! - `Resume`: the recorded ref has not moved and all installed entries
+//!   still match. Complete the exact move without writing files again.
 //! - `Undone`: the ref move had started, but HEAD is back on the recorded
 //!   branch at `from` and the worktree and real index hold their pre-step state
 //!   on every affected path. Nothing is left to undo; only the record goes.
@@ -33,6 +35,7 @@ pub(super) const STEP_FORMAT: u32 = 2;
 
 pub(in crate::workdir) enum Verdict {
     Done,
+    Resume,
     Received { head: String },
     NotStarted,
     Undone,
@@ -53,7 +56,7 @@ impl WriteStep {
         }
     }
 
-    pub(super) fn verdict(&self, center: &Center, wd: &WorkDir) -> Result<Verdict> {
+    pub(super) fn verdict(&self, center: &Center, wd: &WorkDir, path: &Path) -> Result<Verdict> {
         let pos = wd.position()?;
         let settled = match &self.action {
             Action::Adopt { version } => {
@@ -72,7 +75,7 @@ impl WriteStep {
                 }
                 None => false,
             },
-            _ => return self.ref_verdict(center, wd, &pos),
+            _ => return self.ref_verdict(center, wd, &pos, path),
         };
         Ok(if settled {
             Verdict::Done
@@ -81,7 +84,13 @@ impl WriteStep {
         })
     }
 
-    fn ref_verdict(&self, center: &Center, wd: &WorkDir, pos: &Position) -> Result<Verdict> {
+    fn ref_verdict(
+        &self,
+        center: &Center,
+        wd: &WorkDir,
+        pos: &Position,
+        path: &Path,
+    ) -> Result<Verdict> {
         let at = self.moved_ref(center, pos)?;
         let Some(want) = self.ref_to.as_deref() else {
             if self.target_in_history(center, at.as_deref(), &pos.0)? {
@@ -96,8 +105,13 @@ impl WriteStep {
             return Ok(Verdict::Done);
         }
         if at.as_deref() == Some(self.from.as_str()) {
-            if self.writes_undone(center, wd, pos)? {
-                return Ok(Verdict::Undone);
+            if pos.0 == self.from && pos.1 == self.branch {
+                if self.ref_unchanged(wd, path) && self.writes_installed(center, wd, want)? {
+                    return Ok(Verdict::Resume);
+                }
+                if self.writes_undone(center, wd)? {
+                    return Ok(Verdict::Undone);
+                }
             }
             let why = "引用在原处，可这一步可能已经动过它，文件或暂存区也没回到写之前";
             return Ok(unknown(why, at));
@@ -224,14 +238,50 @@ impl WriteStep {
         Ok(false)
     }
 
+    // The intended worktree can include unstaged local changes. Compare it
+    // with files.to, and compare the index separately with the exact entries
+    // installed, including paths already staged at their destination.
+    fn writes_installed(&self, center: &Center, wd: &WorkDir, want: &str) -> Result<bool> {
+        if wd.index_install_pending()? {
+            return Ok(false);
+        }
+        let git = &center.git;
+        if wd.peek_tree_for_step(self)? != self.files.to {
+            return Ok(false);
+        }
+        let mut expected = BTreeMap::new();
+        for entry in diff_tree_entries(git, &self.from, want)? {
+            let path = path_to_utf8(entry.path)?;
+            expected.insert(
+                path.clone(),
+                IndexPathRecord {
+                    path,
+                    before: entry.dst,
+                    after: None,
+                },
+            );
+        }
+        for entry in self.index.iter().flatten() {
+            expected.insert(
+                entry.path.clone(),
+                IndexPathRecord {
+                    path: entry.path.clone(),
+                    before: entry.after.clone(),
+                    after: None,
+                },
+            );
+        }
+        let records: Vec<_> = expected.into_values().collect();
+        Ok(IndexCopy::new(wd)?
+            .unexpected_entries(wd, &records)?
+            .is_empty())
+    }
+
     /// Independent evidence for a ref back at `from`: HEAD is on the recorded
     /// branch (or detached) at `from`, every affected worktree path equals
     /// `files.from`, and every affected real-index entry holds its pre-step
     /// value (recorded `before`, otherwise HEAD's entry).
-    fn writes_undone(&self, center: &Center, wd: &WorkDir, pos: &Position) -> Result<bool> {
-        if pos.0 != self.from || pos.1 != self.branch {
-            return Ok(false);
-        }
+    fn writes_undone(&self, center: &Center, wd: &WorkDir) -> Result<bool> {
         // Use the same raw, no-renames diff as the index writer. Both ends
         // of a rename matter and lossy filenames cannot prove equality.
         let git = &center.git;
@@ -300,10 +350,13 @@ impl WriteStep {
 
     /// Read-only description of `Unknown` for `status` and the refusal.
     pub(super) fn diagnosis(&self, center: &Center, why: &str, at: Option<&str>) -> Value {
-        let paths = center
+        let mut paths: BTreeSet<_> = center
             .git
             .changed_paths(&self.files.from, &self.files.to)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        paths.extend(self.index.iter().flatten().map(|entry| entry.path.clone()));
         let (next, hint) = self.next_step(at);
         json!({
             "verdict": "unsettled",

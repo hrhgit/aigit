@@ -130,6 +130,7 @@ impl WriteStep {
     }
 
     pub(crate) fn clear(path: &Path) -> Result<()> {
+        Self::forget_witness(path)?;
         match fs::remove_file(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             result => Ok(result?),
@@ -192,7 +193,13 @@ impl WriteStep {
         message: &str,
     ) -> Result<RefUpdate> {
         if let Some(path) = journal {
-            Self::edit(path, |s| s.ref_to = Some(to.to_string()))?;
+            Self::forget_witness(path)?;
+            let mut step = Self::parse(path, &fs::read(path)?)?;
+            step.ref_to = Some(to.to_string());
+            // Publish the proof first. A crash before the rename still sees
+            // the old journal without ref_to and follows the normal rollback.
+            step.remember_ref(git, path, name)?;
+            step.save(path)?;
             failpoint("ref_recorded");
         }
         let res = git.update_ref(name, to, Some(from), Some(message))?;
@@ -200,6 +207,7 @@ impl WriteStep {
             && !res.is_at_target()
             && !raced_past(git, &res, to)?
         {
+            Self::forget_witness(path)?;
             Self::edit(path, |s| s.ref_to = None)?;
         }
         Ok(res)
@@ -214,8 +222,12 @@ impl WriteStep {
     }
 
     fn finish_inner(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
-        match self.verdict(center, wd)? {
+        match self.verdict(center, wd, path)? {
             Verdict::Done => self.tail(center, wd)?,
+            Verdict::Resume => {
+                self.resume_ref(center, wd, path)?;
+                self.tail(center, wd)?;
+            }
             Verdict::Received { head } => {
                 wd.join_received(center, self, &head, path)?;
                 self.tail(center, wd)?;
@@ -264,6 +276,7 @@ impl WriteStep {
                 &now,
                 &self.files.from,
                 &self.files.to,
+                |path, current, target| self.preserve_partial_file(wd, path, current, target),
             )?;
             if target != now {
                 if let Err(e) = wd.apply(&now, &target) {

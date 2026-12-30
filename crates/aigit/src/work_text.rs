@@ -381,6 +381,7 @@ fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<Str
             s(&detail["why"]),
             s(&detail["hint"])
         ));
+        return lines;
     } else if r["unfinished_write"] == true {
         lines.push("有一步写盘没做完，运行 aigit sync 接着做。".to_string());
     }

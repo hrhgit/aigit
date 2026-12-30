@@ -92,13 +92,13 @@ impl WorkDir {
         let step = fs::read(&path)
             .map_err(Error::from)
             .and_then(|bytes| WriteStep::parse(&path, &bytes));
-        let mut found = match step.map(|s| (s.verdict(center, self), s)) {
+        let mut found = match step.map(|s| (s.verdict(center, self, &path), s)) {
             Err(e) => json!({"verdict": "unreadable", "why": e.message}),
             Ok((Ok(Verdict::Unknown { why, at }), s)) => s.diagnosis(center, &why, at.as_deref()),
             Ok((Ok(v), _)) => json!({"verdict": match v {
                 Verdict::Done => "done",
                 Verdict::Received { .. } => "received",
-                Verdict::NotStarted => "not_started",
+                Verdict::NotStarted | Verdict::Resume => "not_started",
                 _ => "undone",
             }}),
             Ok((Err(e), _)) => json!({"verdict": "error", "why": e.message}),
@@ -111,7 +111,7 @@ impl WorkDir {
 fn look(center: &Center, wd: &mut WorkDir, path: PathBuf) -> Result<Scene> {
     let bytes = fs::read(&path)?;
     let step = WriteStep::parse(&path, &bytes)?;
-    let (why, at) = match step.verdict(center, wd)? {
+    let (why, at) = match step.verdict(center, wd, &path)? {
         Verdict::Unknown { why, at } => (why, at),
         _ => return err("nothing", "这一步能自动处理，直接运行 aigit sync"),
     };
@@ -137,6 +137,13 @@ fn look(center: &Center, wd: &mut WorkDir, path: PathBuf) -> Result<Scene> {
             reverts.push(path.clone());
         }
         publish.push(path);
+    }
+    // An own landing may have changed only the index: the worktree already
+    // contained the target bytes when the step started.
+    for entry in step.index.iter().flatten() {
+        changes
+            .entry(entry.path.clone())
+            .or_insert_with(|| (entry.before.clone(), entry.after.clone()));
     }
     let affected = changes.into_keys().collect();
     let mut scene = Scene {

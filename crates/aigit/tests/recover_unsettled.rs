@@ -132,15 +132,93 @@ fn reset_soft_or_mixed_keeps_scene_until_recovered() {
     }
 }
 
-// `ref_to` persisted, then the process died before `update-ref`: the ref is
-// at `from` but files and index carry the step. Same exit; editing after the
-// preview makes its code stale.
+// Same disk, index and HEAD as a soft reset, but the branch never moved.
 #[test]
 fn died_between_recording_and_moving_the_ref() {
-    let (lab, a, _b, from) = crashed("unsettled-ref-recorded", "ref_recorded");
+    let (lab, a, b, from) = crashed("unsettled-ref-recorded", "ref_recorded");
     assert_eq!(head(&lab, &a), from);
-    let text = fs::read_to_string(journal(&lab, &a)).unwrap();
-    assert!(text.contains("\"ref_to\""), "{text}");
+    assert_eq!(
+        lab.git(&a, &["write-tree"]),
+        lab.git(&a, &["rev-parse", "refs/aigit/main^{tree}"])
+    );
+    assert_eq!(lab.read(&a, "f.txt"), lab.read(&b, "f.txt"));
+    lab.quiet(&a, &["sync"]);
+    assert_eq!(head(&lab, &a), lab.main());
+    assert_eq!(lab.status(&a), "");
+    assert!(!journal(&lab, &a).exists());
+}
+
+#[test]
+fn reset_soft_with_exact_target_contents_keeps_scene() {
+    let (lab, a, _b, from) = crashed("exact-soft-reset", "merge_head");
+    lab.git(&a, &["reset", "--soft", &from]);
+    assert_kept(&lab, &a, "recover");
+    let said = lab.text(&a, &["status", "--no-plugins"]);
+    assert!(!said.contains("运行 aigit sync 把它做完"), "{said}");
+}
+
+#[test]
+fn ref_recorded_with_later_staging_keeps_scene() {
+    let (lab, a, _, _) = crashed("ref-recorded-stage", "ref_recorded");
+    lab.set_line(&a, "f.txt", 3, "mine");
+    lab.git(&a, &["add", "f.txt"]);
+    lab.git(
+        &a,
+        &["restore", "--source=refs/aigit/main", "--worktree", "f.txt"],
+    );
+    assert_kept(&lab, &a, "recover");
+}
+
+fn own_landing_interrupted_before_ref(name: &str) -> (Lab, PathBuf) {
+    let lab = Lab::new(name);
+    lab.no_follow();
+    let a = lab.connect("a");
+    lab.set_line(&a, "f.txt", 1, "mine");
+    let crash = lab.run(
+        &a,
+        &["land"],
+        &[NR, ("AIGIT_FAILPOINT", "ref_recorded")],
+        None,
+    );
+    assert_eq!(crash.code, 86, "{} {}", crash.out, crash.err);
+    assert!(journal(&lab, &a).is_file());
+    assert_ne!(head(&lab, &a), lab.main());
+    (lab, a)
+}
+
+#[test]
+fn own_landing_needs_only_the_missing_ref_move() {
+    let (lab, a) = own_landing_interrupted_before_ref("own-landing-ref");
+    lab.quiet(&a, &["sync"]);
+    assert_eq!(head(&lab, &a), lab.main());
+    assert_eq!(lab.status(&a), "");
+    assert!(!journal(&lab, &a).exists());
+}
+
+#[test]
+fn own_landing_without_reflog_can_rejoin_after_manual_recovery() {
+    let (lab, a) = own_landing_interrupted_before_ref("own-landing-no-log");
+    let branch = lab.git(&a, &["symbolic-ref", "HEAD"]);
+    fs::remove_file(lab.repo().join(".git/logs").join(branch)).unwrap();
+    assert_kept(&lab, &a, "recover");
+    recover(&lab, &a);
+    lab.quiet(&a, &["sync"]);
+    assert_eq!(head(&lab, &a), lab.main());
+    assert_eq!(lab.status(&a), "");
+}
+
+#[test]
+fn missing_reflog_cannot_prove_ref_was_never_moved() {
+    let (lab, a, _b, _) = crashed("no-reflog", "ref_recorded");
+    let branch = lab.git(&a, &["symbolic-ref", "HEAD"]);
+    fs::remove_file(lab.repo().join(".git/logs").join(branch)).unwrap();
+    assert_kept(&lab, &a, "recover");
+}
+
+#[test]
+fn ref_recorded_with_later_edits_keeps_scene_and_invalidates_preview() {
+    let (lab, a, _b, _) = crashed("ref-recorded-edited", "ref_recorded");
+    lab.set_line(&a, "f.txt", 6, "edited");
     assert_kept(&lab, &a, "recover");
     let code = lab.quiet(&a, &["sync", "--recover"])["recover"]["code"].clone();
     lab.set_line(&a, "f.txt", 7, "later");
