@@ -7,6 +7,7 @@ pub(super) struct ReadBackend {
     pub verify: fn(&Path, &str) -> Option<String>,
     pub refs: fn(&Path, &[&str]) -> Option<RefList>,
     pub objects: fn(&Path, &[&str], bool) -> Option<Objects>,
+    pub log_records: fn(&Path, &[&str]) -> Option<Vec<String>>,
     pub missing_commits: fn(&Path, &[String]) -> Option<Vec<String>>,
 }
 

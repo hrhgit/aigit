@@ -1,4 +1,5 @@
 //! 只读 Git 仓库。守住和内核相同的打开条件，拿不准的查询交还原来的 Git 命令。
+mod history;
 mod read;
 
 use super::{ConfigOriginEntry, RepoDirs};
@@ -111,5 +112,6 @@ pub(super) fn enable_reads() {
         refs: read::refs,
         objects: read::objects,
         missing_commits: read::commit_types,
+        log_records: history::records,
     });
 }

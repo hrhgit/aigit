@@ -473,6 +473,32 @@ fn object_queries_match_git_across_reference_updates() {
         );
         println!("result={tag}");
 
+        let range = format!("{first}..{second}");
+        for (args, expected) in [
+            (
+                vec![
+                    "log",
+                    "--first-parent",
+                    "--format=%H%x1f%P%x1f%ct%x1f%B%x1e",
+                    &range,
+                ],
+                1,
+            ),
+            (
+                vec![
+                    "log",
+                    "--first-parent",
+                    "--reverse",
+                    "--format=%H%x1f%P%x1f%s%x1f%B%x1e",
+                    &second,
+                ],
+                2,
+            ),
+        ] {
+            let records = git.log_records(&args, "git log").unwrap();
+            assert_eq!(records.len(), expected);
+            println!("result={records:?}");
+        }
         let refname = "refs/aigit/moving";
         for commit in [&first, &second] {
             git.update_ref(refname, commit).unwrap();
@@ -540,7 +566,7 @@ fn object_queries_match_git_across_reference_updates() {
             .filter(|row| row["event"] == "start")
             .filter_map(|row| row["argv"].as_array().cloned())
             .collect();
-        for command in ["rev-parse", "for-each-ref", "cat-file"] {
+        for command in ["rev-parse", "for-each-ref", "cat-file", "log"] {
             assert_eq!(
                 starts
                     .iter()

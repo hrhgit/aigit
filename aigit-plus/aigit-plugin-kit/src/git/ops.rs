@@ -245,6 +245,12 @@ impl Git {
 
     /// 运行带 `%x1e` 记录分隔符的 `git log` 命令，按记录切分并去掉前导换行和空项。
     pub fn log_records(&self, args: &[&str], what: &str) -> Result<Vec<String>> {
+        if let Some(records) = IN_PROCESS
+            .get()
+            .and_then(|backend| (backend.log_records)(&self.common_dir, args))
+        {
+            return Ok(records);
+        }
         let out = self.run(args)?;
         if out.code != 0 {
             return err("git", format!("{what}失败：{}", out.stderr.trim()));
