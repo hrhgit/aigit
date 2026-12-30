@@ -514,7 +514,7 @@ fn sync_conflict_exits_one_preserving_output_and_json_while_merge_and_publish_ex
 
     // 3. Human-readable `sync` also exits 1 with the usual stdout text (not error stderr).
     let text_out = lab
-        .command(common::AIGIT, &w2)
+        .command(common::aigit_bin(), &w2)
         .arg("sync")
         .output()
         .unwrap();

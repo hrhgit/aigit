@@ -306,9 +306,7 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
     fs::create_dir_all(&codex_home).unwrap();
     fs::create_dir_all(&work_cwd).unwrap();
 
-    let package_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("hosts")
-        .join("codex");
+    let package_dir = aigit_test_kit::manifest_dir().join("hosts").join("codex");
     assert!(package_dir.is_dir(), "missing plugin package dir");
 
     let run_codex = |args: &[&str]| -> Value {

@@ -294,7 +294,7 @@ fn temporary_alarm_setting_bypasses_warm_cache_without_overwriting_it() {
     let cache_file = scene.data().join("agent/config-cache.json");
     let before = fs::read(&cache_file).unwrap();
 
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = std::process::Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     scene.env(&mut cmd);
     let out = cmd
         .current_dir(&dir)

@@ -229,15 +229,16 @@ fn bundled_path(adapter: &Path) -> Result<PathBuf, String> {
         }
         return Ok(installed);
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hosts/dsh");
-    fs::canonicalize(&source)
-        .ok()
-        .and_then(|dir| platform::git_printed_path(&dir))
+    // 开发版从正在运行的 target/<profile> 或 target/<triple>/<profile> 找源码。
+    root.ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "target"))
+        .and_then(Path::parent)
+        .map(|dir| dir.join("aigit-plus/aigit-agent/hosts/dsh"))
+        .filter(|dir| dir.is_dir())
         .ok_or_else(|| {
             format!(
-                "找不到 DSH bundle {} 或 {}，请设置 AIGIT_AGENT_DSH_PACKAGE",
-                installed.display(),
-                source.display()
+                "找不到 DSH bundle {} 或当前工作区的 hosts/dsh，请设置 AIGIT_AGENT_DSH_PACKAGE",
+                installed.display()
             )
         })
 }

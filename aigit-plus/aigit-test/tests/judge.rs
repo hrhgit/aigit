@@ -126,7 +126,8 @@ fn calls_v1_subscribers_on_changed_failure_facts() {
 #[test]
 fn repository_checks_have_a_global_compiler_and_require_the_windows_library() {
     let lab = Lab::new("repository-checks");
-    let settings = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.aigit/config");
+    let settings = aigit_test_kit::workspace_root().join(".aigit/config");
+    let settings = settings.to_str().unwrap();
     let setting = |key: &str| lab.git(&lab.repo(), &["config", "--file", settings, "--get", key]);
     let global = setting("aigit-test.fastCmd");
     assert!(global.contains("--workspace"));
@@ -157,7 +158,8 @@ fn repository_checks_have_a_global_compiler_and_require_the_windows_library() {
 #[test]
 fn nextest_reuses_one_global_compile_for_lookup_and_precheck() {
     let lab = Lab::new("global-compile");
-    let settings = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.aigit/config");
+    let settings = aigit_test_kit::workspace_root().join(".aigit/config");
+    let settings = settings.to_str().unwrap();
     let key = "aigit-test.block.nextest.useGlobalFast";
     let runs = lab.root.join("builds");
     lab.config(

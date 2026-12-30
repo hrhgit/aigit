@@ -17,7 +17,9 @@ use std::{
     time::Duration,
 };
 
-const SITE: &str = env!("CARGO_BIN_EXE_aigit-site");
+fn site_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-site")
+}
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SECRET: &str = "private-message-body";
 
@@ -155,7 +157,7 @@ impl Lab {
     }
 
     fn work(&self) -> Value {
-        let result = Command::new(SITE)
+        let result = Command::new(site_bin())
             .arg("work")
             .arg(&self.repo.common_dir)
             .arg("--json")
@@ -379,7 +381,7 @@ impl Drop for Server {
 
 fn serve(lab: &Lab) -> (Server, SocketAddr) {
     let mut server = Server(
-        Command::new(SITE)
+        Command::new(site_bin())
             .arg("serve")
             .arg(&lab.repo.common_dir)
             .args(["--listen", "127.0.0.1:0"])
@@ -447,7 +449,7 @@ fn connected_page_receives_new_sheet() {
 #[test]
 fn only_local_gets_and_declared_routes() {
     let lab = Lab::new();
-    let invalid = Command::new(SITE)
+    let invalid = Command::new(site_bin())
         .arg("serve")
         .arg(&lab.repo.common_dir)
         .args(["--listen", "0.0.0.0:0", "--json"])

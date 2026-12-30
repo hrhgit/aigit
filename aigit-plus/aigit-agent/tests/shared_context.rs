@@ -18,7 +18,10 @@ fn new_scene(label: &str, dirs: &[&str]) -> Scene {
     let scene = Scene::new(label, dirs);
     // Explicitly pin the plugin binary so `aigit agent context` always invokes
     // the `aigit-agent` built alongside this test binary.
-    scene.config("aigit.agent.program", env!("CARGO_BIN_EXE_aigit-agent"));
+    scene.config(
+        "aigit.agent.program",
+        aigit_test_kit::cargo_bin!("aigit-agent"),
+    );
     scene
 }
 

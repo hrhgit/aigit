@@ -1,0 +1,15 @@
+---
+status: open
+area: aigit
+seen: 2026-12-30 ruihuas-MacBook-Air.local 8a1985d4f0df3813869297c2ab90c358bca72d1a
+---
+
+# 平台代码检查把安装中断测试的 cfg!(debug_assertions) 判成了平台调用
+
+**现象：** Mac 上定向运行 workdir_changes::platform_code_lives_in_one_file，报 crates/aigit/src/pkg/transaction.rs mentions cfg!(。从 8a1985d4f 原样导出、空 target 重编也在同一处失败。
+
+**重现：** cargo test --locked --offline -p aigit --test workdirs workdir_changes::platform_code_lives_in_one_file -- --exact
+
+**影响：** 该检查在原主干和改用运行时路径的副本中都失败。
+
+**已知原因：** b7c75a847 引入的 interrupt_after 用 cfg!(debug_assertions) 控制中断测试，检查按字面禁止了所有 cfg!(。

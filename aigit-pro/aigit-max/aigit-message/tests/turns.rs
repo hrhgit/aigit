@@ -2,17 +2,19 @@
 use aigit_test_kit::TestRepo;
 use serde_json::json;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_aigit-message");
+fn message_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-message")
+}
 
 #[test]
 fn conditional_turns_track_replacements_and_the_requested_fields() {
-    let repo = TestRepo::new("aigit-message", "conditional-turns", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "conditional-turns", message_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     let ask = |args: &[&str]| {
         let mut cmd = vec!["turns", "--json"];
         cmd.extend_from_slice(args);
-        let output = repo.exec(PROGRAM, &repo.repo, &cmd, &[], None);
+        let output = repo.exec(message_bin(), &repo.repo, &cmd, &[], None);
         assert_eq!(output.code, 0, "{output:?}");
         output.json
     };

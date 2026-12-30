@@ -67,7 +67,7 @@ fn paused_worker_probe_does_not_consume_the_last_wakeup() {
             fs::write(dir.join("state.db"), []).unwrap();
         }
         let mut child = lab
-            .command(common::AIGIT_TEST, &lab.repo())
+            .command(common::test_bin(), &lab.repo())
             .env("AIGIT_EXE", common::aigit_bin())
             .arg(cmd)
             .stdin(Stdio::piped())

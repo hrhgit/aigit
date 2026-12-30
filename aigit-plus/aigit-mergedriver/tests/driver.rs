@@ -1,6 +1,6 @@
 //! 驱动边界行为：干净合并的退出码、遥测日志失败等。
 
-use crate::common::{DRIVER, Lab};
+use crate::common::{Lab, mergedriver_bin};
 use std::fs;
 use std::process::{Command, Stdio};
 
@@ -23,7 +23,7 @@ fn clean_merge_with_39_equals_line_exits_zero() {
     fs::write(&o, &base).unwrap();
     fs::write(&a, &ours).unwrap();
     fs::write(&b, &theirs).unwrap();
-    let out = Command::new(DRIVER)
+    let out = Command::new(mergedriver_bin())
         .current_dir(&repo)
         .args(["driver"])
         .arg(&o)
@@ -79,7 +79,7 @@ fn telemetry_log_write_failure_warns_and_keeps_clean_exit_code() {
         path.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        let out = Command::new(DRIVER)
+        let out = Command::new(mergedriver_bin())
             .current_dir(&repo)
             .env("PATH", std::env::join_paths(path).unwrap())
             .args(["driver"])
@@ -195,7 +195,7 @@ fn preserves_zdiff3_conflict_style_on_unresolved_hunks() {
     fs::write(&o, base).unwrap();
     fs::write(&a, ours).unwrap();
     fs::write(&b, theirs).unwrap();
-    let out = Command::new(DRIVER)
+    let out = Command::new(mergedriver_bin())
         .current_dir(&repo)
         .args(["driver"])
         .arg(&o)
@@ -278,7 +278,7 @@ fn zdiff3_trailing_newline_conflicts_match_native_git_merge_file() {
             .unwrap();
         assert_eq!(native.status.code(), Some(1), "{tag}");
 
-        let out = Command::new(DRIVER)
+        let out = Command::new(mergedriver_bin())
             .current_dir(&repo)
             .args(["driver"])
             .arg(&o)
@@ -341,7 +341,7 @@ fn zdiff3_mixed_hunk_trailing_newline_conflicts_stay_accurate() {
         fs::write(&o, base).unwrap();
         fs::write(&a, ours).unwrap();
         fs::write(&b, theirs).unwrap();
-        let out = Command::new(DRIVER)
+        let out = Command::new(mergedriver_bin())
             .current_dir(&repo)
             .args(["driver"])
             .arg(&o)
@@ -379,7 +379,7 @@ fn unexpanded_label_placeholders_from_old_git_never_appear_in_markers() {
         fs::write(&a, ours).unwrap();
         fs::write(&b, theirs).unwrap();
 
-        let out = Command::new(DRIVER)
+        let out = Command::new(mergedriver_bin())
             .current_dir(&repo)
             .args(["driver"])
             .arg(&o)
@@ -447,7 +447,7 @@ fn unexpanded_label_placeholders_are_resolved_for_external_tool() {
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let out = Command::new(DRIVER)
+    let out = Command::new(mergedriver_bin())
         .current_dir(&repo)
         .env("PATH", std::env::join_paths(path).unwrap())
         .args(["driver"])

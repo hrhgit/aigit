@@ -1,6 +1,6 @@
-use crate::common::AIGIT_TEST;
 #[cfg(unix)]
 use crate::common::Lab;
+use crate::common::test_bin;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn command(home: &Path, dir: &Path) -> Command {
-    let mut command = Command::new(AIGIT_TEST);
+    let mut command = Command::new(test_bin());
     command
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
@@ -479,7 +479,7 @@ fn job_limit_applies_across_directories_and_nested_tests_can_finish() {
         1
     );
 
-    let exe = PathBuf::from(AIGIT_TEST);
+    let exe = PathBuf::from(test_bin());
     let exe = aigit_plugin_kit::platform::git_printed_path(&exe).unwrap_or(exe);
     let script = "while [ ! -e go ]; do sleep 0.05; done; \"$1\" -C \"$2\" exec -- sh -c 'echo nested > nested'";
     let first = spawn(

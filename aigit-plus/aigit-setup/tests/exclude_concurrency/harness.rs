@@ -14,7 +14,7 @@ pub const DEMO_BLOCK: &str =
     "# aigit-agent-demo start\n/.demo-host/aigit-agent.json\n# aigit-agent-demo end\n";
 
 fn demo_source() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    aigit_test_kit::manifest_dir()
         .parent()
         .expect("aigit-plus")
         .join("aigit-agent")

@@ -1,7 +1,7 @@
 //! Path resolution, outside-workdir rejection, symlinks, and non-UTF-8 paths
 //! for `publish --path` (docs/core/acceptance/README.md #79, #81).
 
-use crate::common::{AIGIT, Lab};
+use crate::common::{Lab, aigit_bin};
 use std::fs;
 use std::path::Path;
 
@@ -195,7 +195,7 @@ fn path_publish_accepts_an_untouched_non_utf8_tracked_path() {
     let full_tree = full_publish_tree(&lab, &full, "first version");
     assert_eq!(fast_tree, full_tree);
 
-    let mut command = lab.command(AIGIT, &fast);
+    let mut command = lab.command(aigit_bin(), &fast);
     command.args(["--json", "publish", "--path"]).arg(bad);
     let out = command.output().unwrap();
     assert_eq!(
@@ -228,7 +228,7 @@ fn path_publish_transmits_non_utf8_path_bytes_and_matches_full_scan_error() {
         fs::write(dir.join(name), b"content\n").unwrap();
     }
     let path = OsString::from_vec(vec![b'b', b'a', b'd', 0xff, b'.', b't']);
-    let mut command = lab.command(AIGIT, &fast);
+    let mut command = lab.command(aigit_bin(), &fast);
     command.args(["--json", "publish", "--path"]).arg(path);
     let fast = command.output().unwrap();
     assert_eq!(fast.status.code(), Some(1));
@@ -540,7 +540,7 @@ fn path_publish_uses_only_the_explicit_test_identity() {
     // Even when the outer test runner sets AIGIT_AGENT, lab.command strips it
     // so publishing an untouched path does not re-record a version.
     let out = lab
-        .command(AIGIT, &dir)
+        .command(aigit_bin(), &dir)
         .args(["--json", "publish", "--path", "f.txt"])
         .output()
         .unwrap();

@@ -3,7 +3,7 @@
 //! `followCommand` error isolation, and missing-worktree recovery during `settle`
 //! (migrated from round-named `spread_and_follow_fixes.rs`).
 
-use crate::common::{AIGIT, Lab, MAIN, ReleaseGate, WAIT_LIMIT, write_exec};
+use crate::common::{Lab, MAIN, ReleaseGate, WAIT_LIMIT, aigit_bin, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -144,7 +144,7 @@ fn stream_advance_triggers_spread_before_eof() {
         &["commit-tree", &tree, "-p", &m0, "-m", "ext-stream"],
     );
 
-    let mut cmd = Command::new(AIGIT);
+    let mut cmd = Command::new(aigit_bin());
     cmd.current_dir(&repo)
         .args(["request", "--stream"])
         .stdin(Stdio::piped())

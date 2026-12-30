@@ -140,7 +140,7 @@ fn assert_logged_claude_events(log_path: &Path) {
 
 #[test]
 fn claude_plugin_package_hooks_and_manifests_are_valid() {
-    let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/claude");
+    let pkg_dir = aigit_test_kit::manifest_dir().join("hosts/claude");
 
     let load = |path: &str| -> Value {
         serde_json::from_slice(&fs::read(pkg_dir.join(path)).unwrap()).unwrap()
@@ -176,7 +176,7 @@ fn validate_and_smoke_install_plugin_package_in_temp_home() {
     if !common::expensive() {
         return;
     }
-    let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/claude");
+    let pkg_dir = aigit_test_kit::manifest_dir().join("hosts/claude");
     let tmp_home = TempDirGuard::new("aigit-agent-claude-home");
     let claude_config_dir = tmp_home.path().join(".claude");
     let xdg_config_home = tmp_home.path().join(".config");

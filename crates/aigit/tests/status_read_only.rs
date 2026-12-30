@@ -5,7 +5,7 @@
 //! followups 81②; migrated from `workdir_status_consistency.rs`).
 
 #[cfg(unix)]
-use crate::common::{self, AIGIT};
+use crate::common::{self, aigit_bin};
 use crate::common::{Lab, event_storage::EventStorage, landed};
 use serde_json::{Value, json};
 use std::fs;
@@ -259,7 +259,8 @@ fn sync_and_publish_do_not_reuse_stale_status_on_concurrent_close_or_enqueue() {
     let trigger = lab.root.join("trigger-close");
     let fired = lab.root.join("fired-close");
     let script = format!(
-        "#!/bin/sh\nif [ -f '{t}' ] && [ ! -f '{f}' ]; then\n  touch '{f}'\n  cid=$(cat '{t}')\n  env -u AIGIT_NESTED '{AIGIT}' -C '{r}' --json close \"$cid\" >/dev/null 2>&1 || true\nfi\ngit merge-file \"$2\" \"$1\" \"$3\"\n",
+        "#!/bin/sh\nif [ -f '{t}' ] && [ ! -f '{f}' ]; then\n  touch '{f}'\n  cid=$(cat '{t}')\n  env -u AIGIT_NESTED '{aigit}' -C '{r}' --json close \"$cid\" >/dev/null 2>&1 || true\nfi\ngit merge-file \"$2\" \"$1\" \"$3\"\n",
+        aigit = aigit_bin(),
         t = trigger.display(),
         f = fired.display(),
         r = lab.repo().display(),
@@ -288,7 +289,8 @@ fn sync_and_publish_do_not_reuse_stale_status_on_concurrent_close_or_enqueue() {
     let trigger2 = lab2.root.join("trigger-enq");
     let fired2 = lab2.root.join("fired-enq");
     let script2 = format!(
-        "#!/bin/sh\nif [ -f '{t}' ] && [ ! -f '{f}' ]; then\n  touch '{f}'\n  cid=$(cat '{t}')\n  ver=$(env -u AIGIT_NESTED '{AIGIT}' -C '{r}' --json show \"$cid\" | sed -n 's/.*\"commit\":\"\\([0-9a-f]\\{{40\\}}\\)\".*/\\1/p' | head -n1)\n  printf '{{\"protocol\":2,\"op\":\"enqueue\",\"change\":\"%s\",\"version\":\"%s\"}}\\n' \"$cid\" \"$ver\" | env -u AIGIT_NESTED AIGIT_NO_RUNNER=1 '{AIGIT}' -C '{r}' request >/dev/null 2>&1 || true\nfi\ngit merge-file \"$2\" \"$1\" \"$3\"\n",
+        "#!/bin/sh\nif [ -f '{t}' ] && [ ! -f '{f}' ]; then\n  touch '{f}'\n  cid=$(cat '{t}')\n  ver=$(env -u AIGIT_NESTED '{aigit}' -C '{r}' --json show \"$cid\" | sed -n 's/.*\"commit\":\"\\([0-9a-f]\\{{40\\}}\\)\".*/\\1/p' | head -n1)\n  printf '{{\"protocol\":2,\"op\":\"enqueue\",\"change\":\"%s\",\"version\":\"%s\"}}\\n' \"$cid\" \"$ver\" | env -u AIGIT_NESTED AIGIT_NO_RUNNER=1 '{aigit}' -C '{r}' request >/dev/null 2>&1 || true\nfi\ngit merge-file \"$2\" \"$1\" \"$3\"\n",
+        aigit = aigit_bin(),
         t = trigger2.display(),
         f = fired2.display(),
         r = lab2.repo().display(),

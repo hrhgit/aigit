@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::fs;
 
 #[cfg(unix)]
-use crate::common::{BIGFILE, aigit_bin};
+use crate::common::{aigit_bin, bigfile_bin};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -206,7 +206,7 @@ fn corrupt_state_interrupted_during_replay_clear_redoes_safely() {
     fs::write(&state_path, "{corrupt").unwrap();
 
     let (enter, release, probe) = install_blocking_clear_agent(&lab, &state_path);
-    let mut cmd = lab.command(BIGFILE, &lab.repo().join(".git"));
+    let mut cmd = lab.command(bigfile_bin(), &lab.repo().join(".git"));
     cmd.arg("on-event")
         .env("AIGIT_EXE", aigit_bin())
         .env("AIGIT_DIR", lab.data_dir())
@@ -311,7 +311,7 @@ exit 1
     );
     lab.write_exec(&fake_aigit, &script);
 
-    let mut cmd = lab.command(BIGFILE, &lab.repo().join(".git"));
+    let mut cmd = lab.command(bigfile_bin(), &lab.repo().join(".git"));
     cmd.arg("on-event")
         .env("AIGIT_EXE", &fake_aigit)
         .env("AIGIT_DIR", lab.data_dir())

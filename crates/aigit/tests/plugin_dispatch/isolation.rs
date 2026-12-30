@@ -1,7 +1,7 @@
 //! Scratch-file isolation, `hooks/on-event` vs `aigit-hook` identity encoding,
 //! callback recursion, and `AIGIT_LOCKS` isolation.
 use super::{barrier_script, has_version, keeper, kept, listed, wait_all_event_locks_free, work};
-use crate::common::{AIGIT, Lab};
+use crate::common::{Lab, aigit_bin};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -136,7 +136,7 @@ fn callback_does_not_spawn_recursive_worker_when_all_busy() {
         log = solo_log.display(),
         once = once.display(),
         dir = dir.display(),
-        aigit = AIGIT,
+        aigit = aigit_bin(),
     );
     lab.plugin("solo", &script);
     lab.quiet(&repo, &["plugin", "add", "solo", "--on-event"]);
@@ -182,7 +182,7 @@ fn callback_exports_only_own_lock_and_nested_run_serves_idle_peer() {
         entered = entered.display(),
         locks = locks_out.display(),
         go = go.display(),
-        aigit = AIGIT,
+        aigit = aigit_bin(),
         repo = repo.display(),
         nested = nested_run_out.display(),
         done = done.display(),

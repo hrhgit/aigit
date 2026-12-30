@@ -1,6 +1,6 @@
 //! 真实进程在扫描和试锁之间相遇，或在移入回收站后中断。
 
-use crate::common::{self, DISK, Lab, Out, make_tagged_cache};
+use crate::common::{self, Lab, Out, disk_bin, make_tagged_cache};
 use aigit_plugin_kit::fsutil;
 use aigit_test_kit::wait_for_ok;
 use std::fs;
@@ -12,7 +12,7 @@ fn paused_with<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -
     std::thread::scope(|scope| {
         let child = scope.spawn(|| {
             lab.exec(
-                DISK,
+                disk_bin(),
                 &lab.repo(),
                 args,
                 &[
@@ -189,7 +189,7 @@ fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let trash = lab.data_dir().join("disk/trash");
     let killed = lab.exec(
-        DISK,
+        disk_bin(),
         &lab.repo(),
         &["clean"],
         &[
@@ -329,7 +329,7 @@ fn one_changed_cache_does_not_interrupt_or_multiply_other_reviews() {
         let out = std::thread::scope(|scope| {
             let child = scope.spawn(|| {
                 lab.exec(
-                    DISK,
+                    disk_bin(),
                     &lab.repo(),
                     &["clean", "--json"],
                     &[

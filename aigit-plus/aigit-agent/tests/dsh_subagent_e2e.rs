@@ -21,7 +21,7 @@ fn apply_isolated_env(root: &Path, cmd: &mut Command) {
 }
 
 fn package_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/dsh")
+    aigit_test_kit::manifest_dir().join("hosts/dsh")
 }
 
 const SUBAGENT_BRIDGE_SCRIPT: &str = r#"

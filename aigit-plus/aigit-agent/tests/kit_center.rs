@@ -57,7 +57,7 @@ fn footprint_fetch_versions_propagates_changes_errors_without_serial_show() {
         perms.set_mode(0o755);
         fs::set_permissions(&fake, perms).unwrap();
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         cmd.args(["status", "--json"])
             .current_dir(scene.dir("a"))
             .stdin(Stdio::null())
@@ -152,7 +152,7 @@ sys.exit(1)
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
 
     let run_event = |seq: i64, change: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         cmd.arg("on-event")
             .current_dir(scene.repo.join(".git"))
             .stdin(Stdio::piped())
@@ -213,7 +213,7 @@ sys.exit(1)
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.arg("on-event")
         .current_dir(scene.repo.join(".git"))
         .stdin(Stdio::piped())

@@ -11,7 +11,11 @@ fn configure(lab: &Lab, hub: &Path) {
     lab.git(&repo, &["config", "aigit-multi.remote", "shared"]);
     for name in ["multi", "versions"] {
         let program = format!("aigit-{name}");
-        let binary = build_bin(Path::new(env!("CARGO_BIN_EXE_aigit")), &program, &program);
+        let binary = build_bin(
+            Path::new(aigit_test_kit::cargo_bin!("aigit")),
+            &program,
+            &program,
+        );
         lab.git(
             &repo,
             &[

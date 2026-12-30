@@ -1,5 +1,5 @@
 //! 临时 Git 远端 + gh 协议替身。用 Git 的 insteadOf 只访问临时裸仓库。
-use crate::common::{Cluster, MULTI, Machine, has_alarm};
+use crate::common::{Cluster, Machine, has_alarm, multi_bin};
 use aigit_test_kit::{RunOut, build_bin};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -45,7 +45,7 @@ fn setup(m: &Machine, extra: &[&str]) -> RunOut {
 
 fn prepare(m: &Machine, c: &Cluster) {
     m.inner.link_bin(
-        build_bin(Path::new(MULTI), "aigit-github", "aigit-github"),
+        build_bin(Path::new(multi_bin()), "aigit-github", "aigit-github"),
         "aigit-github",
     );
     m.inner.write_exec(m.inner.bin_dir.join("gh"), SCRIPT);

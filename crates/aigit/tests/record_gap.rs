@@ -1,6 +1,6 @@
 //! CLI record observations and backfill, with no host plugins installed.
 
-use crate::common::{AIGIT, Lab};
+use crate::common::{Lab, aigit_bin};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -114,7 +114,7 @@ fn normal_versions_restart_the_wait_and_concurrent_runners_backfill_once() {
     }
     age(&lab, 2);
     let spawn = || {
-        lab.command(AIGIT, &lab.repo())
+        lab.command(aigit_bin(), &lab.repo())
             .env("AIGIT_NO_RUNNER", "1")
             .args(["queue", "run"])
             .spawn()

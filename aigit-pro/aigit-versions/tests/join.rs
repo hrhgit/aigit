@@ -5,7 +5,7 @@ use std::path::Path;
 const CHANGE: &str = "abcdef0123456789";
 
 fn setup() -> TestRepo {
-    let bin = env!("CARGO_BIN_EXE_aigit-versions");
+    let bin = aigit_test_kit::cargo_bin!("aigit-versions");
     let lab = TestRepo::new("versions", "join", bin);
     lab.link_bin(bin, "aigit-versions");
     lab.write(&lab.repo, "shared", "old\n\n\n\nend\n");

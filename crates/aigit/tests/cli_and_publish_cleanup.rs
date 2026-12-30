@@ -1,13 +1,13 @@
 //! Tests for architecture review items #12, #13, #15 and `queue run`'s `brought` field.
 
-use crate::common::{self, AIGIT, Lab, MAIN, test_path};
+use crate::common::{self, Lab, MAIN, aigit_bin, test_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn raw_aigit(lab: &Lab, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
-    let mut c = Command::new(AIGIT);
+    let mut c = Command::new(aigit_bin());
     c.current_dir(dir)
         .args(args)
         .env("HOME", &lab.root)

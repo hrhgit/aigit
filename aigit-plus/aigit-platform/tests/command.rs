@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::process::Command;
 
 fn run(args: &[&str]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_aigit-platform"))
+    let out = Command::new(aigit_test_kit::cargo_bin!("aigit-platform"))
         .args(args)
         .arg("--json")
         .env("GIT_CONFIG_COUNT", "2")
@@ -47,7 +47,7 @@ fn directory_identity_uses_the_caller_directory() {
 
 #[test]
 fn permission_request_can_be_disabled_without_showing_a_system_prompt() {
-    let out = Command::new(env!("CARGO_BIN_EXE_aigit-platform"))
+    let out = Command::new(aigit_test_kit::cargo_bin!("aigit-platform"))
         .args(["process-table", "--request-permission", "--caller-pid"])
         .arg(std::process::id().to_string())
         .arg("--json")

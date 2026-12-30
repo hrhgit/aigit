@@ -38,7 +38,7 @@ fn help_prints_usage_and_runs_nothing() {
     ];
     for command in commands {
         for flag in ["--help", "-h"] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+            let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
             cmd.args([command, flag])
                 .current_dir(&dir)
                 .stdin(Stdio::null());
@@ -51,7 +51,7 @@ fn help_prints_usage_and_runs_nothing() {
     }
     // Top-level help prints Chinese summary, each subcommand on its own line, and --version.
     for args in [&["--help"][..], &["-h"][..], &["help"][..]] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         cmd.args(args).current_dir(&dir).stdin(Stdio::null());
         scene.env(&mut cmd);
         let out = cmd.output().unwrap();
@@ -69,7 +69,7 @@ fn help_prints_usage_and_runs_nothing() {
             );
         }
     }
-    let mut help_sub = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut help_sub = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     help_sub
         .args(["help", "status"])
         .current_dir(&dir)
@@ -169,16 +169,18 @@ fn leading_json_and_human_error_contract() {
 
 #[test]
 fn help_matches_install_config() {
-    const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
-    let repo = aigit_test_kit::TestRepo::new("aigit-agent-it", "help-reg", AGENT);
-    repo.link_bin(AGENT, "aigit-agent");
+    fn agent_bin() -> &'static str {
+        aigit_test_kit::cargo_bin!("aigit-agent")
+    }
+    let repo = aigit_test_kit::TestRepo::new("aigit-agent-it", "help-reg", agent_bin());
+    repo.link_bin(agent_bin(), "aigit-agent");
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     repo.init_aigit();
     let added = aigit_test_kit::assert_help_matches_install_config(
         &repo,
-        AGENT,
+        agent_bin(),
         Some(aigit_agent::core::NAME),
         &["aigit."],
     );

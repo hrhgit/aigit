@@ -3,7 +3,7 @@ mod common;
 
 use aigit_plugin_kit::now;
 use aigit_test_kit::{RunOut, TestRepo, wait_for};
-use common::{BIN, machines, sync};
+use common::{card_bin, machines, sync};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -20,8 +20,8 @@ struct Lab {
 
 impl Lab {
     fn new(name: &str) -> Self {
-        let mut repo = TestRepo::new("card-wait", name, BIN);
-        repo.link_bin(BIN, "aigit-card");
+        let mut repo = TestRepo::new("card-wait", name, card_bin());
+        repo.link_bin(card_bin(), "aigit-card");
         repo.set_env("AIGIT_NO_RUNNER", "1");
         repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
         repo.init_aigit();

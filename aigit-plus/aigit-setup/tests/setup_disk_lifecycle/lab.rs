@@ -14,7 +14,9 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
-pub const SETUP_BIN: &str = env!("CARGO_BIN_EXE_aigit-setup");
+pub fn setup_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-setup")
+}
 pub const DEMO_CFG: &str = ".demo-host/aigit-agent.json";
 pub const DEMO_EVIDENCE: &str = "aigit-agent-demo-owned.json";
 pub const CLAUDE_CFG: &str = ".claude/settings.json";
@@ -72,7 +74,7 @@ pub fn require_demo_tools(test_name: &str) -> bool {
 fn cached_real_bins() -> &'static (PathBuf, PathBuf) {
     static BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     BINS.get_or_init(|| {
-        let setup = Path::new(SETUP_BIN);
+        let setup = Path::new(setup_bin());
         let agent = build_bin(setup, "aigit-agent", "aigit-agent");
         let disk = build_bin(setup, "aigit-disk", "aigit-disk");
         (agent, disk)
@@ -81,11 +83,11 @@ fn cached_real_bins() -> &'static (PathBuf, PathBuf) {
 
 pub fn cached_bigfile_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin(Path::new(SETUP_BIN), "aigit-bigfile", "aigit-bigfile"))
+    BIN.get_or_init(|| build_bin(Path::new(setup_bin()), "aigit-bigfile", "aigit-bigfile"))
 }
 
 pub fn agent_asset(parts: &[&str]) -> PathBuf {
-    let mut path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let mut path = aigit_test_kit::manifest_dir()
         .parent()
         .expect("aigit-plus")
         .join("aigit-agent");
@@ -173,20 +175,20 @@ impl LifecycleLab {
     }
 
     fn build(name: &str, with_agy_and_demo: bool) -> Self {
-        let mut repo = TestRepo::new("aigit-setup-disk-it", name, SETUP_BIN);
+        let mut repo = TestRepo::new("aigit-setup-disk-it", name, setup_bin());
         configure_disk_processes(&mut repo);
         let (agent_bin, disk_bin) = cached_real_bins();
         let aigit_bin = repo.aigit.clone();
         repo.link_bin(&aigit_bin, "aigit");
-        repo.link_bin(SETUP_BIN, "aigit-setup");
+        repo.link_bin(setup_bin(), "aigit-setup");
         link_bin(&repo.bin_dir, agent_bin, "aigit-agent");
         let claude = build_bin(
-            Path::new(SETUP_BIN),
+            Path::new(setup_bin()),
             "aigit-host-claude",
             "aigit-agent-claude",
         );
         link_bin(&repo.bin_dir, &claude, "aigit-agent-claude");
-        let agy = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
+        let agy = build_bin(Path::new(setup_bin()), "aigit-host-agy", "aigit-agent-agy");
         link_bin(&repo.bin_dir, &agy, "aigit-agent-agy");
         link_bin(&repo.bin_dir, disk_bin, "aigit-disk");
         let _ = link_python3(&repo.bin_dir);

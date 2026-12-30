@@ -15,7 +15,9 @@ mod concurrent;
 #[path = "setup/recovery.rs"]
 mod recovery;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-agent-codex");
+fn agent_codex_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent-codex")
+}
 const SOURCE: &str = "aigit-marketplace";
 const CACHE: &str = "plugins/cache/aigit/aigit-agent/0.1.0";
 const USER_CONFIG: &str = "# keep this comment\nmodel = 'example'\n";
@@ -75,7 +77,7 @@ impl Sandbox {
         let bin = root.path().join("user's tools");
         fs::create_dir(&bin).unwrap();
         let program = bin.join("aigit-agent-codex");
-        symlink(BIN, &program).unwrap();
+        symlink(agent_codex_bin(), &program).unwrap();
         fs::write(bin.join("codex"), FAKE).unwrap();
         platform::set_executable(&bin.join("codex")).unwrap();
         let path =
@@ -245,7 +247,7 @@ fn preview_check_and_invalid_requests_leave_a_fresh_home_absent() {
         ("id", json!("other")),
         ("op", json!({"install":null})),
         ("version", json!(2)),
-        ("program", json!(BIN)),
+        ("program", json!(agent_codex_bin())),
         ("dirs", json!([lab.repo, lab.repo])),
         ("dirs", json!(["."])),
         ("dirs", json!([lab.root.path()])),
@@ -449,7 +451,7 @@ fn two_worktrees_share_one_install_and_the_original_registration() {
         assert_eq!(item["changed"], true);
     }
     let mut moved = lab;
-    moved.program = PathBuf::from(BIN);
+    moved.program = PathBuf::from(agent_codex_bin());
     // Moved binary path marks the managed marketplace/cache outdated and self-upgrades in place.
     moved.call("check", false, false);
     moved.call("plan", false, true);
@@ -459,7 +461,7 @@ fn two_worktrees_share_one_install_and_the_original_registration() {
     assert!(
         fs::read_to_string(moved.home.join(SOURCE).join("hooks/hooks.json"))
             .unwrap()
-            .contains(BIN)
+            .contains(agent_codex_bin())
     );
     moved.call("check", true, false);
     moved.call("remove", false, true);

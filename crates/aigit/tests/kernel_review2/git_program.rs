@@ -6,7 +6,7 @@
 //! `platform_util.rs` (`git_helper_dir_in_front_of_path_is_skipped`).
 #![cfg(unix)]
 use super::tree_of;
-use crate::common::{AIGIT, Lab, helper_version, test_path, write_exec};
+use crate::common::{Lab, aigit_bin, helper_version, test_path, write_exec};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -44,7 +44,7 @@ fn path_of(front: &[&str]) -> OsString {
 /// Run one request in `dir` with this `PATH` and `GIT_EXEC_PATH`; returns
 /// the merge-cache key the center then holds.
 fn key_after(lab: &Lab, dir: &Path, path: &OsString, exec: Option<&Path>, req: &Value) -> String {
-    let mut c = lab.command(AIGIT, dir);
+    let mut c = lab.command(aigit_bin(), dir);
     c.args(["--json", "request"])
         .env("AIGIT_NO_RUNNER", "1")
         .env("PATH", path)

@@ -87,7 +87,7 @@ fn on_event_main_advanced_skips_wake_for_idle_zero_todo_dirs() {
     let log_file = scene.root.join("on-event-aigit.log");
     let wrapper = make_aigit_logger(&scene.root, &log_file);
     let ev = json!({"seq": 500, "kind": "main_advanced", "data": {"to": "1".repeat(40)}});
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.arg("on-event")
         .current_dir(scene.repo.join(".git"))
         .stdin(Stdio::piped())
@@ -131,7 +131,7 @@ fn on_event_isolates_single_dir_lock_failure_from_healthy_siblings() {
 
     let new_main = "2".repeat(40);
     let ev = json!({"seq": 600, "kind": "main_advanced", "data": {"to": new_main}});
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.arg("on-event")
         .current_dir(scene.repo.join(".git"))
         .stdin(Stdio::piped())
@@ -275,8 +275,8 @@ fn install_on_event_wrapper(scene: &Scene) -> (std::path::PathBuf, std::path::Pa
          exec '{}' \"$@\"\n",
         calls_log.display(),
         recv_log.display(),
-        env!("CARGO_BIN_EXE_aigit-agent"),
-        env!("CARGO_BIN_EXE_aigit-agent"),
+        aigit_test_kit::cargo_bin!("aigit-agent"),
+        aigit_test_kit::cargo_bin!("aigit-agent"),
     );
     fs::write(&wrapper, script).unwrap();
     let mut perms = fs::metadata(&wrapper).unwrap().permissions();

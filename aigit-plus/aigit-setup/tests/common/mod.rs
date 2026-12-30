@@ -11,7 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const SETUP_BIN: &str = env!("CARGO_BIN_EXE_aigit-setup");
+pub fn setup_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-setup")
+}
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
@@ -38,7 +40,7 @@ const REAL_PLUGINS: [(&str, &str); 16] = [
 fn cached_real_bins() -> &'static Vec<(&'static str, PathBuf)> {
     static BINS: OnceLock<Vec<(&'static str, PathBuf)>> = OnceLock::new();
     BINS.get_or_init(|| {
-        let setup = Path::new(SETUP_BIN);
+        let setup = Path::new(setup_bin());
         REAL_PLUGINS
             .iter()
             .map(|&(pkg, bin)| (bin, build_bin(setup, pkg, bin)))
@@ -49,12 +51,12 @@ fn cached_real_bins() -> &'static Vec<(&'static str, PathBuf)> {
 /// 按需缓存编译好的 `aigit-multi` 路径（与 `aigit-setup` 同构建目录，照 `testing/build.rs`）。
 pub fn cached_multi_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin(Path::new(SETUP_BIN), "aigit-multi", "aigit-multi"))
+    BIN.get_or_init(|| build_bin(Path::new(setup_bin()), "aigit-multi", "aigit-multi"))
 }
 
 /// 源码仓库里的 `aigit-plus/aigit-agent/hosts` 目录。
 pub fn source_hosts_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    aigit_test_kit::manifest_dir()
         .parent()
         .expect("aigit-plus")
         .join("aigit-agent")
@@ -104,9 +106,9 @@ impl Env {
 
     /// 创建只链接了 `aigit` 与 `aigit-setup`、还没提交的仓库。
     pub fn empty(name: &str) -> Self {
-        let mut repo = TestRepo::new("aigit-setup-test", name, SETUP_BIN);
+        let mut repo = TestRepo::new("aigit-setup-test", name, setup_bin());
         repo.link_bin(&repo.aigit, "aigit");
-        repo.link_bin(SETUP_BIN, "aigit-setup");
+        repo.link_bin(setup_bin(), "aigit-setup");
         let path_env = isolated_path(&repo.bin_dir);
         repo.set_env("PATH", path_env.to_string_lossy().into_owned());
         repo.set_env(
@@ -156,7 +158,7 @@ impl Env {
     /// 按需链接真实 `aigit-multi` 程序到隔离 `bin/`。
     pub fn link_multi(&self) {
         link_bin(&self.repo.bin_dir, cached_multi_bin(), "aigit-multi");
-        let versions = build_bin(Path::new(SETUP_BIN), "aigit-versions", "aigit-versions");
+        let versions = build_bin(Path::new(setup_bin()), "aigit-versions", "aigit-versions");
         link_bin(&self.repo.bin_dir, &versions, "aigit-versions");
     }
 

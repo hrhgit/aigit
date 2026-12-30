@@ -1,8 +1,8 @@
-use super::{PROGRAM, TestRepo, Value, json, saved};
+use super::{TestRepo, Value, json, message_bin, saved};
 
 #[test]
 fn activity_requests_one_batch_per_host_and_keeps_previous_entries_on_partial_failure() {
-    let mut repo = TestRepo::new("aigit-message", "recent-batch", PROGRAM);
+    let mut repo = TestRepo::new("aigit-message", "recent-batch", message_bin());
     let script = repo.root.join("fake-aigit");
     repo.write_exec(&script, r#"#!/bin/sh
 case "$*" in
@@ -28,7 +28,7 @@ esac
         );
         let request = json!({"protocol":1,"op":"refresh","machine":"m"});
         let reply = repo.exec(
-            PROGRAM,
+            message_bin(),
             &repo.repo,
             &["multi-facts", "--json"],
             &[],

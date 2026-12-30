@@ -8,6 +8,7 @@
 //! - [`wait_center_idle`]：等待中心、订阅者和各工作目录的后台锁释放。
 
 mod build;
+mod cargo_paths;
 mod path;
 mod repo;
 mod run_lock_owner;
@@ -15,6 +16,7 @@ mod wait;
 
 pub use aigit_plugin_kit::test_env::isolate_test_env;
 pub use build::{aigit_bin, build_bin, is_bin_fresh, use_built_aigit};
+pub use cargo_paths::{cargo_path, manifest_dir, workspace_root};
 pub use path::test_path;
 pub use repo::{MAIN_REF, RunOut, TestRepo};
 pub use run_lock_owner::{run_lock_owner, spawn_run_lock_owner};
@@ -389,11 +391,7 @@ pub fn assert_doc_matches_install_config(
     added: &std::collections::BTreeSet<String>,
     prefixes: &[&str],
 ) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let path = root.join(doc_rel);
+    let path = workspace_root().join(doc_rel);
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("读取文档 {} 失败：{e}", path.display()));
     for cmd in cmds {

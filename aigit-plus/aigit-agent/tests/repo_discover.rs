@@ -46,7 +46,7 @@ fn on_event_in_the_git_directory_marks_dirs_with_zero_git_subprocesses() {
     let trace = scene.root.join("trace-on-event");
     fs::create_dir_all(&trace).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.arg("on-event")
         .current_dir(scene.repo.join(".git"))
         .env_remove("AIGIT_DIR")
@@ -77,7 +77,7 @@ fn search_ceiling_stops_ascent_but_allows_the_starting_repository() {
         (&src, &scene.repo, false),
         (&src, &scene.root, true),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         scene.env(&mut cmd);
         let out = cmd
             .args(["status", "--json"])
@@ -108,7 +108,7 @@ fn git_dir_and_work_tree_env_discovery_succeeds_from_outside_cwd() {
     let outside = scene.root.join("outside-cwd");
     fs::create_dir_all(&outside).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.args(["status", "--json"])
         .current_dir(&outside)
         .stdin(Stdio::null())
@@ -128,7 +128,7 @@ fn git_dir_and_work_tree_env_discovery_succeeds_from_outside_cwd() {
     assert_eq!(val["ok"], true, "{val}");
     assert!(!val["dirs"].as_array().unwrap().is_empty(), "{val}");
 
-    let mut tok = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut tok = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     tok.args(["wake-token", "--json"])
         .current_dir(&outside)
         .stdin(Stdio::null())
@@ -277,7 +277,7 @@ fn aigit_dir_env_is_always_ignored_in_favor_of_common_aigit() {
     fs::create_dir_all(custom.join("hooks")).unwrap();
 
     let run_with_dir = |cwd: &Path, env_dir: &Path, args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -332,7 +332,7 @@ fn aigit_dir_env_is_always_ignored_in_favor_of_common_aigit() {
     assert!(scene.data().join("agent/wake-token").is_file());
     assert!(!foreign.join("agent/wake-token").exists());
 
-    let mut ev_cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut ev_cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     ev_cmd
         .arg("on-event")
         .current_dir(scene.repo.join(".git"))

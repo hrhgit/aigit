@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-agent-dsh");
+fn agent_dsh_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent-dsh")
+}
 const FAKE_DSH: &str = r##"#!/bin/sh
 set -eu
 mkdir -p "$DSH_HOME"
@@ -62,7 +64,7 @@ impl Sandbox {
         let bin = root.path().join("user tools");
         fs::create_dir_all(&bin).unwrap();
         let program = bin.join("aigit-agent-dsh");
-        symlink(BIN, &program).unwrap();
+        symlink(agent_dsh_bin(), &program).unwrap();
         let fake = bin.join("dsh");
         fs::write(&fake, FAKE_DSH).unwrap();
         platform::set_executable(&fake).unwrap();
@@ -185,7 +187,7 @@ impl Sandbox {
 }
 
 fn copy_package(dst: &Path) {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hosts/dsh");
+    let src = aigit_test_kit::manifest_dir().join("../../hosts/dsh");
     fs::create_dir_all(dst.join("lib")).unwrap();
     for file in ["package.json", "cordis.patch.yml"] {
         fs::copy(src.join(file), dst.join(file)).unwrap();
@@ -194,6 +196,25 @@ fn copy_package(dst: &Path) {
         let file = entry.unwrap();
         fs::copy(file.path(), dst.join("lib").join(file.file_name())).unwrap();
     }
+}
+
+#[test]
+fn copied_dev_adapter_reads_the_bundle_next_to_its_own_target() {
+    let mut sandbox = Sandbox::new();
+    let workspace = sandbox.root.path().join("copy");
+    let bundle = workspace.join("aigit-plus/aigit-agent/hosts/dsh");
+    copy_package(&bundle);
+    sandbox.program = workspace.join("target/debug/aigit-agent-dsh");
+    fs::create_dir_all(sandbox.program.parent().unwrap()).unwrap();
+    aigit_test_kit::copy_bin(agent_dsh_bin(), &sandbox.program);
+    let plan = |ok| {
+        let mut command = sandbox.command(&sandbox.program);
+        command.env_remove("AIGIT_AGENT_DSH_PACKAGE");
+        sandbox.send_request(&mut command, sandbox.request("plan"), ok);
+    };
+    plan(true);
+    fs::write(bundle.join("lib/index.js"), "wrong version").unwrap();
+    plan(false);
 }
 
 #[test]
@@ -399,7 +420,7 @@ fn readonly_preview_never_creates_dsh_home_and_program_upgrade_self_updates() {
 
     // Switching adapter binary path must self-upgrade cleanly and allow removal.
     let v2 = sandbox.program.with_file_name("aigit-agent-dsh-v2");
-    std::os::unix::fs::symlink(BIN, &v2).unwrap();
+    std::os::unix::fs::symlink(agent_dsh_bin(), &v2).unwrap();
     let mut moved = sandbox;
     moved.program = v2.clone();
     let chk = moved.send("check", true);

@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
-const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
+fn agent_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent")
+}
 
 /// Parsers shipped as standalone host adapters.
 pub fn native_hosts() -> impl Iterator<Item = Box<dyn Host>> {
@@ -27,28 +29,36 @@ pub fn native_hosts() -> impl Iterator<Item = Box<dyn Host>> {
 pub fn agy_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-agy", "aigit-agent-agy")
+        aigit_test_kit::build_bin(Path::new(agent_bin()), "aigit-host-agy", "aigit-agent-agy")
     })
 }
 
 pub fn claude_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-claude", "aigit-agent-claude")
+        aigit_test_kit::build_bin(
+            Path::new(agent_bin()),
+            "aigit-host-claude",
+            "aigit-agent-claude",
+        )
     })
 }
 
 pub fn dsh_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-dsh", "aigit-agent-dsh")
+        aigit_test_kit::build_bin(Path::new(agent_bin()), "aigit-host-dsh", "aigit-agent-dsh")
     })
 }
 
 pub fn codex_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        aigit_test_kit::build_bin(Path::new(AGENT), "aigit-host-codex", "aigit-agent-codex")
+        aigit_test_kit::build_bin(
+            Path::new(agent_bin()),
+            "aigit-host-codex",
+            "aigit-agent-codex",
+        )
     })
 }
 
@@ -95,7 +105,7 @@ pub fn assert_old_hook_rejected(host: &str) {
         _ => ("SessionStart", base(&dir, "retired", "SessionStart")),
     };
     let reject = |event: Option<&str>| {
-        let mut cmd = Command::new(AGENT);
+        let mut cmd = Command::new(agent_bin());
         scene.env(&mut cmd);
         let mut child = cmd
             .current_dir(&dir)
@@ -167,7 +177,7 @@ pub fn replay_hook(
 
 /// Check the shipped template even on machines without the host CLI.
 pub fn assert_hook_commands<const N: usize>(host: &str, events: [&str; N]) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = aigit_test_kit::manifest_dir()
         .join("hosts")
         .join(host)
         .join("hooks/hooks.json");

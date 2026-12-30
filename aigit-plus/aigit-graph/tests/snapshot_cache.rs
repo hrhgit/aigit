@@ -134,7 +134,7 @@ fn concurrent_processes_building_same_tree_produce_identical_output_and_single_s
     let mut children = Vec::new();
     for _ in 0..6 {
         let child = lab
-            .cmd(Path::new(common::GRAPH_BIN), &lab.repo())
+            .cmd(Path::new(common::graph_bin()), &lab.repo())
             .args(["--commit", &commit, "--name", "compute", "--all"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

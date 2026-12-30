@@ -181,8 +181,8 @@ fn accepts_global_json_and_dir_flags() {
     assert_eq!(json["read"], serde_json::json!(["hello.txt"]));
 
     // 经 `aigit --json readfs check` 转发（用本工作区编出的 `aigit`，并把当前 `aigit-readfs` 放在 PATH 最前）。
-    let aigit = aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
-    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_aigit-readfs"))
+    let aigit = aigit_test_kit::aigit_bin(aigit_test_kit::cargo_bin!("aigit-readfs"));
+    let bin_dir = std::path::Path::new(aigit_test_kit::cargo_bin!("aigit-readfs"))
         .parent()
         .unwrap();
     let mut paths = vec![bin_dir.to_path_buf()];

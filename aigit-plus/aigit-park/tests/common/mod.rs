@@ -5,7 +5,9 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const PARK: &str = env!("CARGO_BIN_EXE_aigit-park");
+pub fn park_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-park")
+}
 pub const OLD: &str = "value=old\n\napi=old\n\nbeta=initial\n";
 pub const BAD: &str = "value=broken\n\napi=new\n\nbeta=initial\n";
 pub const FIXED: &str = "value=fixed\n\napi=new\n\nbeta=initial\n";
@@ -27,7 +29,7 @@ pub fn plugin(name: &str) -> &'static Path {
         "aigit-dispatch" => &DISPATCH,
         _ => panic!("unknown plugin {name}"),
     };
-    bin.get_or_init(|| build_bin(Path::new(PARK), name, name))
+    bin.get_or_init(|| build_bin(Path::new(park_bin()), name, name))
 }
 
 pub struct Lab(TestRepo);
@@ -41,7 +43,7 @@ impl Deref for Lab {
 
 impl Lab {
     pub fn new(name: &str) -> Self {
-        let lab = TestRepo::new("aigit-park-it", name, PARK);
+        let lab = TestRepo::new("aigit-park-it", name, park_bin());
         let repo = &lab.repo;
         lab.write(repo, "api.txt", OLD);
         lab.write(repo, "caller.txt", "call=none\n");
@@ -54,7 +56,7 @@ impl Lab {
     }
 
     pub fn setup(mut lab: TestRepo) -> Self {
-        lab.link_bin(PARK, "aigit-park");
+        lab.link_bin(park_bin(), "aigit-park");
         lab.link_bin(plugin("aigit-test"), "aigit-test");
         lab.add_extra_lock(lab.data_dir().join("park/worker.lock"));
         lab.add_extra_lock(lab.data_dir().join("test/worker.lock"));
@@ -233,7 +235,7 @@ if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.
 
     pub fn through(&self, wrapper: &Path) -> RunOut {
         self.exec(
-            PARK,
+            park_bin(),
             &self.repo,
             &["_reconcile", "--json"],
             &[("AIGIT_EXE", wrapper.to_str().unwrap())],

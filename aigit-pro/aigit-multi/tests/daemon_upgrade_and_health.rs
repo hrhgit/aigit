@@ -2,7 +2,7 @@
 
 use crate::common::{Cluster, WAIT_LIMIT, spawn_daemon, wait_until};
 #[cfg(unix)]
-use crate::common::{MULTI, ManagedChild, wait_for_ok};
+use crate::common::{ManagedChild, multi_bin, wait_for_ok};
 #[cfg(unix)]
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
@@ -98,8 +98,8 @@ fn daemon_hands_off_to_new_binary_without_an_event() {
     let inst_root = cluster.root.join("install-root");
     let v1_bin = inst_root.join("0.1.0").join("bin").join("aigit-multi");
     let v2_bin = inst_root.join("0.2.0").join("bin").join("aigit-multi");
-    copy_with_marker(Path::new(MULTI), &v1_bin, None);
-    copy_with_marker(Path::new(MULTI), &v2_bin, Some("\n#aigit-multi-v2\n"));
+    copy_with_marker(Path::new(multi_bin()), &v1_bin, None);
+    copy_with_marker(Path::new(multi_bin()), &v2_bin, Some("\n#aigit-multi-v2\n"));
 
     let cur_link = inst_root.join("current");
     atomic_symlink("0.1.0", &cur_link);
@@ -188,7 +188,7 @@ fn daemon_ignores_unreadable_binary_then_hands_off_when_replaced() {
     a.config("aigit-multi.idleExit", "180");
 
     let bin_path = cluster.root.join("ephemeral-bin").join("aigit-multi");
-    copy_with_marker(Path::new(MULTI), &bin_path, None);
+    copy_with_marker(Path::new(multi_bin()), &bin_path, None);
 
     let mut cmd = a.inner.command(&bin_path, a.repo());
     cmd.args(["run"])
@@ -222,7 +222,7 @@ fn daemon_ignores_unreadable_binary_then_hands_off_when_replaced() {
     assert_eq!(a.daemon_pid(), Some(pid));
 
     // 放回一份内容不同的新程序：原进程交接后继续同步。
-    copy_with_marker(Path::new(MULTI), &bin_path, Some("\n#replacement\n"));
+    copy_with_marker(Path::new(multi_bin()), &bin_path, Some("\n#replacement\n"));
     wait_until("daemon hands off", WAIT_LIMIT, || {
         fs::read_to_string(a.data_dir().join("multi/daemon.log"))
             .is_ok_and(|log| log.contains("程序文件已更新"))
@@ -321,7 +321,7 @@ fn daemon_reports_unreachable_center_without_spam() {
 
     let no_aigit_dir = path_without_aigit(&cluster.root);
     let lonely_bin = cluster.root.join("lonely-bin").join("aigit-multi");
-    copy_with_marker(Path::new(MULTI), &lonely_bin, None);
+    copy_with_marker(Path::new(multi_bin()), &lonely_bin, None);
 
     let mut cmd = a.inner.command(&lonely_bin, a.repo());
     cmd.args(["run"])
@@ -385,7 +385,7 @@ fn daemon_finds_aigit_via_sibling_or_aigit_exe_without_path() {
     let pair_dir = cluster.root.join("pair-bin");
     let pair_multi = pair_dir.join("aigit-multi");
     let pair_aigit = pair_dir.join("aigit");
-    copy_with_marker(Path::new(MULTI), &pair_multi, None);
+    copy_with_marker(Path::new(multi_bin()), &pair_multi, None);
     std::os::unix::fs::symlink(&a.inner.aigit, &pair_aigit).unwrap();
 
     let wa = a.connect("wa");
@@ -417,7 +417,7 @@ fn daemon_finds_aigit_via_sibling_or_aigit_exe_without_path() {
 
     // 2. 经 on-event 且带 AIGIT_EXE（PATH 无 aigit、无同目录 aigit）：继承 AIGIT_EXE 正常同步。
     let lonely_bin = cluster.root.join("lonely-bin").join("aigit-multi");
-    copy_with_marker(Path::new(MULTI), &lonely_bin, None);
+    copy_with_marker(Path::new(multi_bin()), &lonely_bin, None);
     a.write(&wa, "via-env.txt", "inherited AIGIT_EXE\n");
     let pub2 = a.publish(&wa);
     let c2 = pub2["status"]["change"]["id"].as_str().unwrap().to_string();

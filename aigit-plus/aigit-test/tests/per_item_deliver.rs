@@ -25,7 +25,7 @@ exec "$LOOKUP_AIGIT" "$@"
 "#,
     );
     let result = lab.run_program(
-        std::path::Path::new(common::AIGIT_TEST),
+        std::path::Path::new(common::test_bin()),
         &lab.repo(),
         &["run", "--json"],
         &[

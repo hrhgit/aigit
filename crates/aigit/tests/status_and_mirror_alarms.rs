@@ -310,7 +310,7 @@ fn main_checkout_conflict_hint_avoids_contradictory_sync_instruction() {
 
     // `aigit sync` in the main checkout fails with conflict (exit 1).
     let sync_out = lab
-        .command(common::AIGIT, &repo)
+        .command(common::aigit_bin(), &repo)
         .arg("sync")
         .output()
         .unwrap();

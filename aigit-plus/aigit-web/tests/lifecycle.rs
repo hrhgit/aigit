@@ -56,7 +56,7 @@ fn restart_window_with_stale_server_json_status_and_stop_do_not_use_dead_pid() {
 
     // 直接拉起 `_serve`，模拟崩溃后刚拿到 `server.lock`、正在跑耗时 `Hub::new` 的启动窗口。
     let repo_str = lab.repo().to_string_lossy().into_owned();
-    let mut child = Command::new(common::WEB)
+    let mut child = Command::new(common::web_bin())
         .current_dir(lab.repo())
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
@@ -148,7 +148,7 @@ fn concurrent_start_during_restart_window_returns_new_ready_url() {
     fs::write(web_dir.join("server.json"), stale.to_string()).unwrap();
 
     let repo_str = lab.repo().to_string_lossy().into_owned();
-    let mut child = Command::new(common::WEB)
+    let mut child = Command::new(common::web_bin())
         .current_dir(lab.repo())
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
@@ -237,7 +237,7 @@ fn start_and_status_ignore_stale_server_json_before_starting_is_written() {
     // `start` 进入 `wait_ready` 时锁仍被占且 `server.json` 仍是旧文件，必须等待而不是返回 999999998。
     let root = lab.root.clone();
     let handle = std::thread::spawn(move || {
-        let out = Command::new(common::WEB)
+        let out = Command::new(common::web_bin())
             .current_dir(root.join("repo"))
             .env("HOME", &root)
             .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
@@ -445,7 +445,7 @@ fn install_uninstall_and_status_installed_field() {
         serde_json::json!(["aigit.status"]),
         "{after}"
     );
-    let after_txt = lab.exec(common::WEB, &lab.repo(), &["status"], &[], None);
+    let after_txt = lab.exec(common::web_bin(), &lab.repo(), &["status"], &[], None);
     assert_eq!(after_txt.code, 0, "{} {}", after_txt.out, after_txt.err);
     assert!(
         after_txt.out.contains("aigit.status") && after_txt.out.contains("aigit web install"),
@@ -462,13 +462,19 @@ fn install_uninstall_and_status_installed_field() {
 
 #[test]
 fn status_without_data_dir_is_readonly() {
-    let repo = common::TestRepo::new("aigit-web-it", "status-ro", common::WEB);
+    let repo = common::TestRepo::new("aigit-web-it", "status-ro", common::web_bin());
     repo.write(&repo.repo, "f.txt", "one\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     assert!(!repo.data_dir().exists());
 
-    let r = repo.exec(common::WEB, &repo.repo, &["status", "--json"], &[], None);
+    let r = repo.exec(
+        common::web_bin(),
+        &repo.repo,
+        &["status", "--json"],
+        &[],
+        None,
+    );
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(r.json["ok"], true, "{}", r.out);
     assert_eq!(r.json["installed"], false, "{}", r.out);
@@ -484,7 +490,7 @@ fn help_matches_install_config() {
     let lab = Lab::new("help-reg");
     let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
-        common::WEB,
+        common::web_bin(),
         Some("web"),
         &["aigit."],
     );

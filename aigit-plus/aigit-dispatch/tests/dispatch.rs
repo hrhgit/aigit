@@ -16,7 +16,9 @@ use aigit_test_kit::{RunOut, TestRepo, build_bin, wait_for, wait_for_ok};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-dispatch");
+fn dispatch_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-dispatch")
+}
 
 /// 适配器把请求记下来，让 `native` 按模型名决定怎么干活。`$3` 是续开的会话，新开时是空的，
 /// `$4` 是提示里写的卡号。它不答 `current-session`，和只接了基本接口的外部宿主一样。
@@ -129,13 +131,16 @@ struct Lab {
 
 impl Lab {
     fn new(name: &str) -> Self {
-        let mut repo = TestRepo::new("dispatch", name, BIN);
+        let mut repo = TestRepo::new("dispatch", name, dispatch_bin());
         // 只读程序共用，替身脚本先移走本仓库的链接再写，不能原地改程序。
         repo.link_bin(&repo.aigit, "aigit");
         for package in ["aigit-card", "aigit-agent"] {
-            repo.link_bin(build_bin(Path::new(BIN), package, package), package);
+            repo.link_bin(
+                build_bin(Path::new(dispatch_bin()), package, package),
+                package,
+            );
         }
-        repo.link_bin(BIN, "aigit-dispatch");
+        repo.link_bin(dispatch_bin(), "aigit-dispatch");
         repo.set_env("AIGIT_NO_RUNNER", "0");
         let main = repo.repo.to_string_lossy().into_owned();
         repo.set_env("LAB_REPO", &main);

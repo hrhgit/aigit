@@ -120,7 +120,7 @@ fn queue_closes_detached_revert_before_checking_the_next_entry() {
     lab.set_line(&b, "f.txt", 8, "other");
     let published = lab.quiet(&b, &["publish"]);
     let log = lab.root.join("observed-open");
-    lab.hook(&format!("cat >/dev/null\necho '{{\"protocol\":2,\"op\":\"changes\",\"open\":true}}' | '{}' request > '{}'",common::AIGIT,log.display()));
+    lab.hook(&format!("cat >/dev/null\necho '{{\"protocol\":2,\"op\":\"changes\",\"open\":true}}' | '{}' request > '{}'",common::aigit_bin(),log.display()));
     lab.quiet(
         &repo,
         &["revert", "--no-wait", first["candidate"].as_str().unwrap()],

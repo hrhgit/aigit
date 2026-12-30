@@ -6,7 +6,7 @@
 //! 平台说明：依赖 POSIX `sh` 包装 `git` 拦截 `diff-tree`，按 `#[cfg(unix)]` 编入。
 #![cfg(unix)]
 
-use crate::common::{BIGFILE, Lab, aigit_bin, lines};
+use crate::common::{Lab, aigit_bin, bigfile_bin, lines};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -110,7 +110,7 @@ fn spawn_on_event(
     let input: String = events.iter().map(|e| format!("{e}\n")).collect();
     let mut bins: Vec<PathBuf> = extra_bins.to_vec();
     bins.push(lab.bin_dir.clone());
-    let mut cmd = lab.command(BIGFILE, &lab.repo().join(".git"));
+    let mut cmd = lab.command(bigfile_bin(), &lab.repo().join(".git"));
     cmd.arg("on-event")
         .env("PATH", aigit_test_kit::test_path(bins))
         .env("AIGIT_EXE", aigit_bin())

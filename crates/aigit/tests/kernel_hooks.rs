@@ -244,7 +244,7 @@ fn land_run_by_the_pre_land_hook_does_not_wait_for_the_queue() {
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.write(&w2, "other.txt", "other\n");
     let said = lab.root.join("said.txt");
-    let aigit = common::AIGIT;
+    let aigit = common::aigit_bin();
     let (dir, said_in) = (w2.display(), said.display());
     lab.hook(&format!(
         "cat > /dev/null\n'{aigit}' -C '{dir}' --json land > '{said_in}' 2>&1\n'{aigit}' -C '{dir}' --json land --no-wait >> '{said_in}' 2>&1\nexit 0"

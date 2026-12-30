@@ -18,7 +18,7 @@ fn run_agent_status(
     in_plugin_status: bool,
     trace_dir: Option<&Path>,
 ) -> (Value, Duration) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.args(["status", "--json"])
         .args(args)
         .current_dir(cwd)

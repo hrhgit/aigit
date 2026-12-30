@@ -4,7 +4,7 @@ const SENDER: &str = "0123456789abcdef0123456789abcdef";
 
 fn reply(repo: &TestRepo, id: &str) -> RunOut {
     repo.exec(
-        PROGRAM,
+        message_bin(),
         &repo.repo,
         &["reply", id, "装好了", "--json"],
         &[("AIGIT_AGENT", "codex/me")],
@@ -14,7 +14,7 @@ fn reply(repo: &TestRepo, id: &str) -> RunOut {
 
 #[test]
 fn reply_takes_the_address_from_the_received_message() {
-    let repo = TestRepo::new("aigit-message", "reply", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "reply", message_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     let info = repo.exec(
@@ -74,7 +74,7 @@ fn reply_takes_the_address_from_the_received_message() {
 #[test]
 #[cfg(unix)]
 fn delivered_text_carries_the_reply_command_only_with_a_sender_session() {
-    let repo = TestRepo::new("aigit-message", "reply-hint", PROGRAM);
+    let repo = TestRepo::new("aigit-message", "reply-hint", message_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     repo.init_aigit();
     repo.config("aigit-card.ready.dispatch", "v1");

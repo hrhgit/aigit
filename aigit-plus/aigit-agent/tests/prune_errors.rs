@@ -98,7 +98,7 @@ fn on_event_reports_a_state_read_error_and_preserves_the_key() {
         ErrorKind::NotFound
     );
     let result = repo.exec(
-        env!("CARGO_BIN_EXE_aigit-agent"),
+        aigit_test_kit::cargo_bin!("aigit-agent"),
         &repo.repo.join(".git"),
         &["on-event"],
         &[],

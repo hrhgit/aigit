@@ -1,4 +1,4 @@
-use crate::common::{AIGIT_TEST, Lab, agent_bin};
+use crate::common::{Lab, agent_bin, test_bin};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -83,7 +83,7 @@ fn running_exec(lab: &Lab, dir: &Path, marker: &str) -> Child {
 
 fn running_exec_with(lab: &Lab, dir: &Path, marker: &str, aigit: &Path) -> Child {
     let mut child = lab
-        .command(AIGIT_TEST, &lab.repo())
+        .command(test_bin(), &lab.repo())
         .env("AIGIT_EXE", aigit)
         .arg("-C")
         .arg(dir)
@@ -239,7 +239,7 @@ fn exec_still_runs_without_aigit_or_a_connected_directory() {
         (&lab.connect("connected"), missing.as_path()),
     ] {
         let result = lab
-            .command(AIGIT_TEST, dir)
+            .command(test_bin(), dir)
             .env("AIGIT_EXE", exe)
             .args(["exec", "--", "sh", "-c", "exit 23"])
             .output()

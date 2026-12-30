@@ -1,6 +1,6 @@
 //! `install` / `uninstall`、事件订阅、`--help` 一致性、只读 `status`（第 10 条）与非法配置报错。
 
-use crate::common::{self, DISK, Lab, TestRepo};
+use crate::common::{self, Lab, TestRepo, disk_bin};
 use aigit_plugin_kit::platform;
 use serde_json::json;
 
@@ -90,13 +90,13 @@ fn install_uninstall_idempotent_and_subscribes_events() {
 
 #[test]
 fn status_is_strictly_readonly_without_data_dir_or_lock() {
-    let repo = TestRepo::new("aigit-disk-it", "status-ro", DISK);
+    let repo = TestRepo::new("aigit-disk-it", "status-ro", disk_bin());
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     assert!(!repo.data_dir().exists());
 
-    let r = repo.exec(DISK, &repo.repo, &["status", "--json"], &[], None);
+    let r = repo.exec(disk_bin(), &repo.repo, &["status", "--json"], &[], None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(r.json["ok"], true);
     assert_eq!(r.json["installed"], false);
@@ -108,21 +108,21 @@ fn status_is_strictly_readonly_without_data_dir_or_lock() {
 
     // 即使 .git/aigit 已存在，也不得建 disk/ 目录或锁文件。
     std::fs::create_dir_all(repo.data_dir()).unwrap();
-    let r2 = repo.exec(DISK, &repo.repo, &["status", "--json"], &[], None);
+    let r2 = repo.exec(disk_bin(), &repo.repo, &["status", "--json"], &[], None);
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
     assert_eq!(std::fs::read_dir(repo.data_dir()).unwrap().count(), 0);
 }
 
 #[test]
 fn help_hides_sweep_and_matches_install_config() {
-    let repo = TestRepo::new("aigit-disk-it", "help-reg", DISK);
-    repo.link_bin(DISK, "aigit-disk");
+    let repo = TestRepo::new("aigit-disk-it", "help-reg", disk_bin());
+    repo.link_bin(disk_bin(), "aigit-disk");
     repo.write(&repo.repo, "README.md", "# demo\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     repo.init_aigit();
 
-    let help = repo.exec(DISK, &repo.repo, &["--help"], &[], None);
+    let help = repo.exec(disk_bin(), &repo.repo, &["--help"], &[], None);
     assert_eq!(help.code, 0);
     assert!(
         !help.out.contains("sweep"),
@@ -140,8 +140,12 @@ fn help_hides_sweep_and_matches_install_config() {
         help.out
     );
 
-    let added =
-        aigit_test_kit::assert_help_matches_install_config(&repo, DISK, Some("disk"), &["aigit."]);
+    let added = aigit_test_kit::assert_help_matches_install_config(
+        &repo,
+        disk_bin(),
+        Some("disk"),
+        &["aigit."],
+    );
     aigit_test_kit::assert_doc_matches_install_config(
         "docs/plus/disk/README.md",
         &["aigit disk install"],

@@ -1,9 +1,9 @@
 //! 仓库定装哪些插件、共享什么，以及各机采用到哪。
 
-use crate::common::{Env, SETUP_BIN};
+use crate::common::{Env, setup_bin};
 use crate::multi::{MultiGuard, init_bare_remote};
 use crate::settings::{
-    NOT_LINKED, SETTINGS_BIN, arrives, installed, local, row, set, settings, values,
+    NOT_LINKED, arrives, installed, local, row, set, settings, settings_bin, values,
 };
 use aigit_test_kit::build_bin;
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ fn a_missing_program_is_reported_and_registered_once_it_is_there() {
     let checked = env.setup(&["--check"]);
     assert_eq!(checked.json["ok"], false, "{}", checked.out);
 
-    let bin = build_bin(Path::new(SETUP_BIN), "aigit-issue", "aigit-issue");
+    let bin = build_bin(Path::new(setup_bin()), "aigit-issue", "aigit-issue");
     env.repo.link_bin(bin, "aigit-issue");
     assert_eq!(env.setup(&["_tick"]).code, 0);
     assert_eq!(local(&env, "aigit.onEvent").matches("issue").count(), 1);
@@ -97,7 +97,7 @@ fn sharing_and_the_merge_driver_follow_the_repository() {
     env.link_all_plugins();
     for name in ["aigit-board", "aigit-message", "aigit-versions"] {
         env.repo
-            .link_bin(build_bin(Path::new(SETUP_BIN), name, name), name);
+            .link_bin(build_bin(Path::new(setup_bin()), name, name), name);
     }
     arrives(&env, Some("[aigit-bigfile]\n\tdays = 3\n"));
     assert_eq!(effective(&env, "aigit-multi.fact.card"), "v1:both");
@@ -148,9 +148,9 @@ fn two_machines_follow_one_repository_and_see_each_other() {
     let env = installed("plugins-two", None, &[("aigit-test.cmd", "true")]);
     env.link_multi();
     let other = Env::empty("plugins-two-b");
-    other.repo.link_bin(SETTINGS_BIN, "aigit-settings");
+    other.repo.link_bin(settings_bin(), "aigit-settings");
     for name in ["aigit-test", "aigit-crosscheck"] {
-        let bin = build_bin(Path::new(SETUP_BIN), name, name);
+        let bin = build_bin(Path::new(setup_bin()), name, name);
         other.repo.link_bin(bin, name);
     }
     other.link_multi();
@@ -224,7 +224,7 @@ fn two_machines_follow_one_repository_and_see_each_other() {
 
     // 插件自己的安装命令改的也是仓库的，另一台跟着开。
     for env in [&env, &other] {
-        let bin = build_bin(Path::new(SETUP_BIN), "aigit-board", "aigit-board");
+        let bin = build_bin(Path::new(setup_bin()), "aigit-board", "aigit-board");
         env.repo.link_bin(bin, "aigit-board");
     }
     let board = env.repo.aigit(&env.repo.repo, &["board", "setup"]);

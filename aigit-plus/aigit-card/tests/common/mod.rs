@@ -1,12 +1,14 @@
 use aigit_test_kit::{TestRepo, build_bin};
 use std::{fs, path::Path};
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_aigit-card");
+pub fn card_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-card")
+}
 
 pub fn install(repo: &mut TestRepo) {
     repo.set_env("AIGIT_NO_RUNNER", "1");
     repo.link_bin(&repo.aigit, "aigit");
-    repo.link_bin(BIN, "aigit-card");
+    repo.link_bin(card_bin(), "aigit-card");
     repo.init_aigit();
     repo.aigit(&repo.repo, &["card", "install"]);
 }
@@ -19,7 +21,7 @@ pub fn machines<const N: usize>(
     initial_files: &[(&str, &[u8])],
     install_flags: &[&str],
 ) -> (TestRepo, [TestRepo; N]) {
-    let seed = TestRepo::new(prefix, case, BIN);
+    let seed = TestRepo::new(prefix, case, card_bin());
     if initial_files.is_empty() {
         seed.git(&seed.repo, &["commit", "--allow-empty", "-qm", "init"]);
     } else {
@@ -37,9 +39,9 @@ pub fn machines<const N: usize>(
     let path = remote.to_str().unwrap();
     seed.git(&seed.repo, &["init", "-q", "--bare", "-b", "main", path]);
     seed.git(&seed.repo, &["push", "-q", path, "main"]);
-    let mut repos = names.map(|name| TestRepo::from_seed(prefix, name, BIN, &remote));
+    let mut repos = names.map(|name| TestRepo::from_seed(prefix, name, card_bin(), &remote));
     for bin in ["aigit-multi", "aigit-versions"] {
-        let path = build_bin(Path::new(BIN), bin, bin);
+        let path = build_bin(Path::new(card_bin()), bin, bin);
         for repo in &repos {
             repo.link_bin(&path, bin);
         }

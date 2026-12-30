@@ -8,11 +8,13 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const CROSSCHECK: &str = env!("CARGO_BIN_EXE_aigit-crosscheck");
+pub fn crosscheck_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-crosscheck")
+}
 
 /// 和 `aigit-crosscheck` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(CROSSCHECK)
+    aigit_test_kit::aigit_bin(crosscheck_bin())
 }
 
 pub struct Lab {
@@ -30,8 +32,8 @@ impl Deref for Lab {
 impl Lab {
     /// 新仓库：`src/lib.rs` 里有 `old_helper` 和 `keep_me`，一个迁移、一张错误码表。
     pub fn new(name: &str) -> Self {
-        let inner = TestRepo::new("aigit-crosscheck-it", name, CROSSCHECK);
-        inner.link_bin(CROSSCHECK, "aigit-crosscheck");
+        let inner = TestRepo::new("aigit-crosscheck-it", name, crosscheck_bin());
+        inner.link_bin(crosscheck_bin(), "aigit-crosscheck");
         let lab = Self { inner };
         let repo = lab.repo();
         lab.write(
@@ -70,7 +72,9 @@ impl Lab {
 
     /// Run `aigit-crosscheck` directly with isolated lab environment and return stdout text.
     pub fn crosscheck_text(&self, args: &[&str]) -> String {
-        let r = self.inner.exec(CROSSCHECK, &self.repo(), args, &[], None);
+        let r = self
+            .inner
+            .exec(crosscheck_bin(), &self.repo(), args, &[], None);
         assert_eq!(r.code, 0, "aigit-crosscheck {args:?}: {}", r.err);
         r.out
     }
@@ -217,7 +221,7 @@ echo ']}'
     }
 
     pub fn crosscheck_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
-        let r = self.inner.exec(CROSSCHECK, dir, args, envs, None);
+        let r = self.inner.exec(crosscheck_bin(), dir, args, envs, None);
         assert_eq!(r.code, 0, "aigit-crosscheck {args:?}: {} {}", r.out, r.err);
         r.json
     }
@@ -243,7 +247,7 @@ pub fn next_second() {
 
 #[cfg(unix)]
 pub mod barrier {
-    use super::{CROSSCHECK, Lab};
+    use super::{Lab, crosscheck_bin};
     use aigit_crosscheck::locks::dir_lock_key;
     use aigit_plugin_kit::fsutil::probe_lock_busy;
     use aigit_test_kit::{WAIT_LIMIT, wait_child_output, wait_for, write_stdin};
@@ -253,7 +257,7 @@ pub mod barrier {
     use std::process::{Child, Stdio};
 
     pub fn start(lab: &Lab, op: &str, env: &[(&str, &str)]) -> Child {
-        let mut cmd = lab.command(CROSSCHECK, &lab.repo());
+        let mut cmd = lab.command(crosscheck_bin(), &lab.repo());
         cmd.env("AIGIT_EXE", &lab.aigit).env("AIGIT_NO_RUNNER", "1");
         for (k, v) in env {
             cmd.env(k, v);

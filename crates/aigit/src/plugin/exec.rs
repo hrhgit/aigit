@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     fn env_cleanup_lists_match_documented_single_source() {
-        let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins/environment.md");
+        let doc = aigit_test_kit::workspace_root().join("docs/plugins/environment.md");
         let text = std::fs::read_to_string(&doc)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", doc.display()));
         let extract = |prefix: &str| -> Vec<String> {

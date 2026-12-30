@@ -7,7 +7,7 @@
 //! 6. 让路提交三段格式（`git log --oneline` 只有标题、`interpret-trailers`、旧格式兼容）与只含让路的合并说明。
 
 use crate::common::{
-    Cluster, MULTI, Machine, PausedRun, TestRepo, WAIT_LIMIT, find_alarm, spawn_daemon,
+    Cluster, Machine, PausedRun, TestRepo, WAIT_LIMIT, find_alarm, multi_bin, spawn_daemon,
     wait_for_ok, wait_until,
 };
 use aigit_plugin_kit::platform;
@@ -223,13 +223,13 @@ fn foreground_run_prints_startup_line_and_second_run_reports_pid_exit_zero() {
 #[test]
 fn merge_rules_install_hint_alarm_wording_and_auto_republish_on_fix() {
     // 1. 未初始化中心跑 install 应提示运行 aigit setup。
-    let raw_repo = TestRepo::new("aigit-multi-uninit-msg", "raw", MULTI);
+    let raw_repo = TestRepo::new("aigit-multi-uninit-msg", "raw", multi_bin());
     raw_repo.write(&raw_repo.repo, "f.txt", "hi\n");
     raw_repo.git(&raw_repo.repo, &["add", "-A"]);
     raw_repo.git(&raw_repo.repo, &["commit", "-q", "-m", "init"]);
     let aigit_exe = raw_repo.aigit.to_string_lossy().into_owned();
     let res = raw_repo.exec(
-        MULTI,
+        multi_bin(),
         &raw_repo.repo,
         &["install", "origin", "--json"],
         &[("AIGIT_EXE", aigit_exe.as_str())],

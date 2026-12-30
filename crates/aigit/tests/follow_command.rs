@@ -122,7 +122,7 @@ fn killed_half_way_the_next_command_looks() {
     let st = lab.quiet(&w2, &["status"]);
     assert_eq!(st["following"], main.as_str(), "{st}");
     let out = lab
-        .command(common::AIGIT, &w2)
+        .command(common::aigit_bin(), &w2)
         .args(["status"])
         .env("AIGIT_NO_RUNNER", "1")
         .output()

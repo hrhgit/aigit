@@ -1,4 +1,4 @@
-use crate::common::{BAD, FIXED, Lab, OLD, PARK, plugin};
+use crate::common::{BAD, FIXED, Lab, OLD, park_bin, plugin};
 use aigit_plugin_kit::fsutil::lock_exclusive;
 use aigit_test_kit::TestRepo;
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ fn pair(name: &str) -> (Lab, Lab) {
     let beta = Lab::setup(TestRepo::from_seed(
         "aigit-park-it",
         "author",
-        PARK,
+        park_bin(),
         &remote,
     ));
     let runner = machine(&alpha);

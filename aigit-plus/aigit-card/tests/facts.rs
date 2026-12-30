@@ -2,7 +2,7 @@ mod common;
 
 use aigit_plugin_kit::now;
 use aigit_test_kit::{RunOut, TestRepo};
-use common::{BIN, install, machines, sync};
+use common::{card_bin, install, machines, sync};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -63,7 +63,7 @@ fn two_machines_exchange_only_their_own_cards_and_forget() {
 }
 
 fn solo() -> TestRepo {
-    let mut repo = TestRepo::new("card", "facts", BIN);
+    let mut repo = TestRepo::new("card", "facts", card_bin());
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
     install(&mut repo);
     repo

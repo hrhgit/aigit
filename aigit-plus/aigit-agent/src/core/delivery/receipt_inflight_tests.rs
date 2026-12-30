@@ -523,7 +523,7 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
 // Use an existing file and a path beneath that file, which cannot exist.
 // The fixture is read-only, including when multiple test binaries run together.
 fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
-    let mut s = DirState::fresh(env!("CARGO_MANIFEST_DIR"));
+    let mut s = DirState::fresh(aigit_test_kit::manifest_dir().to_str().unwrap());
     let paths = vec!["Cargo.toml".into(), "Cargo.toml/missing".into()];
     s.put(
         Note::new(

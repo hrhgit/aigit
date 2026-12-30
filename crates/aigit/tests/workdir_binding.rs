@@ -205,7 +205,7 @@ fn gone_directory_with_queued_landing_and_stream_once() {
     assert_eq!(lab.quiet(&repo, &["show", &c1])["change"]["state"], "open");
 
     let c2 = lab.change(&w2);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit"))
+    let mut child = Command::new(aigit_test_kit::cargo_bin!("aigit"))
         .args(["request", "--stream"])
         .current_dir(&repo)
         .env("HOME", &lab.root)

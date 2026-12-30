@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
-const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
+fn aigit_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit")
+}
 const TARGET: &str = env!("AIGIT_BUILD_TARGET");
 
 struct UnitDef<'a> {
@@ -199,7 +201,7 @@ fn run_aigit(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> (bool, Value, String) {
-    let mut cmd = Command::new(AIGIT);
+    let mut cmd = Command::new(aigit_bin());
     cmd.current_dir(cwd)
         .args(args)
         .env("AIGIT_INSTALL_ROOT", home.join(".local/aigit"))
@@ -251,7 +253,7 @@ fn version_script(id: &str, version: &str) -> String {
 #[test]
 fn dev_dry_run_reads_real_workspace_and_includes_assets_and_dependencies() {
     let tmp = TempDir::new().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = aigit_test_kit::manifest_dir();
     let install = tmp.path().join("isolated");
     let (ok, plan, raw) = run_aigit(
         tmp.path(),
@@ -442,7 +444,7 @@ fn bundle_apply_deps_version_constraints_and_remove_cascade() {
     // 2. check 通过，且外部命令 `aigit web` 直接通过底座 bin/ 找到（无需改 PATH）。
     let (ok, check_val, raw) = run_aigit(&home, &work, &["plugins", "check", "--json"], &[]);
     assert!(ok && check_val["ok"] == true, "check failed: {raw}");
-    let out = Command::new(AIGIT)
+    let out = Command::new(aigit_bin())
         .current_dir(&work)
         .env("AIGIT_INSTALL_ROOT", home.join(".local/aigit"))
         .env("HOME", &home)

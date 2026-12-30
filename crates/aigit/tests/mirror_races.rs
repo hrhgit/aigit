@@ -2,7 +2,7 @@
 //! with main (docs/core/main-branch.md; docs/core/acceptance/README.md #44, #45, #46,
 //! #47, #51, #52, #58, #102, #125).
 
-use crate::common::{self, AIGIT, Lab, MAIN, landed, mirror, moves_of_main, parents};
+use crate::common::{self, Lab, MAIN, aigit_bin, landed, mirror, moves_of_main, parents};
 use std::fs;
 
 // 那个目录里正有 aigit 命令在运行：不在它脚下挪，下一个命令再带。
@@ -267,8 +267,9 @@ fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
     // The hook does not wait for it. Were it not refused, it would go ahead
     // once the command outside is done: the test would fail, not hang.
     let script = format!(
-        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\ngrep -q ' refs/heads/main$' || exit 0\n'{AIGIT}' --json status > '{}' 2>&1 &\n",
-        said.display()
+        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\ngrep -q ' refs/heads/main$' || exit 0\n'{aigit}' --json status > '{}' 2>&1 &\n",
+        said.display(),
+        aigit = aigit_bin()
     );
     let hook = repo.join(".git/hooks/reference-transaction");
     common::write_exec(&hook, &script);

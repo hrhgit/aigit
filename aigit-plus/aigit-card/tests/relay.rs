@@ -3,7 +3,7 @@ mod common;
 
 use aigit_test_kit::{RunOut, TestRepo};
 #[cfg(unix)]
-use common::BIN;
+use common::card_bin;
 use common::{machines, sync};
 use serde_json::{Value, json};
 use std::fs;

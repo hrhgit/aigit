@@ -1,7 +1,7 @@
 //! 集成测试：项目级 `agy` 安装保留额外用户文件且不误判升级，同时仍检测包内文件缺失、
 //! 手改和包内同名符号链接，不误删、不改变文件归属链。
 
-use crate::common::{self, Env, MERGING_CLAUDE, SETUP_BIN, is_ignored, manifest_path};
+use crate::common::{self, Env, MERGING_CLAUDE, is_ignored, manifest_path, setup_bin};
 use aigit_test_kit::{build_bin, link_bin};
 use serde_json::Value;
 use std::fs;
@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 fn env_with_agent(name: &str) -> Env {
     let env = Env::empty(name);
-    let agent = build_bin(Path::new(SETUP_BIN), "aigit-agent", "aigit-agent");
+    let agent = build_bin(Path::new(setup_bin()), "aigit-agent", "aigit-agent");
     link_bin(&env.repo.bin_dir, &agent, "aigit-agent");
-    let agy = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
+    let agy = build_bin(Path::new(setup_bin()), "aigit-host-agy", "aigit-agent-agy");
     link_bin(&env.repo.bin_dir, &agy, "aigit-agent-agy");
     env.commit_init();
     env
@@ -291,7 +291,7 @@ fn post_install_extras_skip_rerun_and_survive_package_upgrade() {
     // 适配器路径切换模拟真正升级：--check 检出过期，setup 仅原地更新已认领包内文件并保留额外文件且不认领它们。
     let v2_dir = env.repo.root.join("bin-v2");
     fs::create_dir_all(&v2_dir).unwrap();
-    let agy_real = build_bin(Path::new(SETUP_BIN), "aigit-host-agy", "aigit-agent-agy");
+    let agy_real = build_bin(Path::new(setup_bin()), "aigit-host-agy", "aigit-agent-agy");
     let v2_bin = link_bin(&v2_dir, &agy_real, "aigit-agent-agy");
     env.repo.git(
         &env.repo.repo,

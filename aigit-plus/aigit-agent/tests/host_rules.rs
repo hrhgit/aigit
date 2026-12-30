@@ -354,7 +354,7 @@ fn codex_and_agy_failed_background_post_tool_clears_background() {
 
 #[test]
 fn all_four_host_bundles_use_unified_630s_turn_end_timeout() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts");
+    let root = aigit_test_kit::manifest_dir().join("hosts");
 
     let agy: Value =
         serde_json::from_str(&fs::read_to_string(root.join("agy/hooks.json")).unwrap()).unwrap();
@@ -444,7 +444,7 @@ fn read_dir_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn dsh_lib_matches_compiled_src() {
-    let dsh_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/dsh");
+    let dsh_dir = aigit_test_kit::manifest_dir().join("hosts/dsh");
     let Some(tsc) = find_tsc(&dsh_dir) else {
         eprintln!("skipping dsh_lib_matches_compiled_src: tsc not found on PATH");
         return;

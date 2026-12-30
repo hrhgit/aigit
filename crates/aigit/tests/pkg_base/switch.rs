@@ -18,7 +18,7 @@ impl Lab {
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, Value) {
-        let out = Command::new(AIGIT)
+        let out = Command::new(aigit_bin())
             .current_dir(&self.repo)
             .args(args)
             .arg("--json")

@@ -1,13 +1,13 @@
 //! `status --json` reuses its last answer only while nothing it read changed.
 
-use crate::common::{AIGIT_TEST, Lab};
+use crate::common::{Lab, test_bin};
 use aigit_plugin_kit::snapshot;
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 
 fn ask(lab: &Lab, env: &[(&str, &str)]) -> Value {
     let args = ["status", "--json"];
-    let out = lab.run_program(Path::new(AIGIT_TEST), &lab.repo(), &args, env, None);
+    let out = lab.run_program(Path::new(test_bin()), &lab.repo(), &args, env, None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     out.json
 }

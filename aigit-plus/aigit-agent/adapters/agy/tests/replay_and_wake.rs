@@ -15,16 +15,18 @@ use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
 
-const AGY_BIN: &str = env!("CARGO_BIN_EXE_aigit-agent-agy");
+fn agent_agy_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent-agy")
+}
 
 fn aigit_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin(Path::new(AGY_BIN), "aigit", "aigit"))
+    BIN.get_or_init(|| build_bin(Path::new(agent_agy_bin()), "aigit", "aigit"))
 }
 
 fn agent_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin(Path::new(AGY_BIN), "aigit-agent", "aigit-agent"))
+    BIN.get_or_init(|| build_bin(Path::new(agent_agy_bin()), "aigit-agent", "aigit-agent"))
 }
 
 struct ReplayLab {
@@ -81,7 +83,12 @@ impl ReplayLab {
         lab.run(
             platform::git_program(),
             &lab.repo,
-            &["config", "--local", "aigit-agent.host.agy.path", AGY_BIN],
+            &[
+                "config",
+                "--local",
+                "aigit-agent.host.agy.path",
+                agent_agy_bin(),
+            ],
         );
         lab.run(
             aigit_bin(),
@@ -112,7 +119,7 @@ impl ReplayLab {
 
     fn hook(&self, event: &str, payload: &Value) -> Output {
         let mut child = self
-            .cmd(Path::new(AGY_BIN), &self.wt)
+            .cmd(Path::new(agent_agy_bin()), &self.wt)
             .args(["hook", event])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -146,7 +153,7 @@ impl ReplayLab {
 }
 
 fn load_fixture(name: &str, dir: &Path) -> Vec<(String, Value)> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = aigit_test_kit::manifest_dir()
         .join("../../tests/fixtures")
         .join(name);
     let raw = fs::read_to_string(&path).unwrap();
@@ -215,7 +222,7 @@ fn pre_tool_use_short_circuits_without_base_and_guards_whole_file_write() {
     let lab = ReplayLab::new();
 
     // 1. Ordinary `edit_file` PreToolUse short-circuits locally even with unusable base binary.
-    let mut child = Command::new(AGY_BIN)
+    let mut child = Command::new(agent_agy_bin())
         .env_clear()
         .env("HOME", lab.root.path())
         .env("AIGIT_AGENT_BIN", "/nonexistent/aigit-agent")
@@ -321,7 +328,7 @@ fn wake_output(cmd: &mut Command, req: &Value) -> Output {
 fn run_wake_raw(home: &Path, req: &Value) -> Output {
     // No PATH or override. Resolve the real base next to the adapter while
     // starting outside the worktree named in the request.
-    let mut cmd = Command::new(AGY_BIN);
+    let mut cmd = Command::new(agent_agy_bin());
     cmd.env_clear()
         .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -494,7 +501,7 @@ echo '{"ok":true,"token":"query-sentinel"}'
         b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 14\r\n\r\nquery-sentinel".to_vec(),
         Duration::ZERO,
     );
-    let mut cmd = Command::new(AGY_BIN);
+    let mut cmd = Command::new(agent_agy_bin());
     cmd.env_clear()
         .current_dir(tmp.path())
         .env("AIGIT_AGENT_BIN", &base)
@@ -523,7 +530,7 @@ echo '{"ok":true,"token":"query-sentinel"}'
 fn missing_sibling_never_uses_path_or_the_request_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let adapter = tmp.path().join("aigit-agent-agy");
-    std::os::unix::fs::symlink(AGY_BIN, &adapter).unwrap();
+    std::os::unix::fs::symlink(agent_agy_bin(), &adapter).unwrap();
     let dir = tmp.path().join("work");
     fs::create_dir(&dir).unwrap();
     // A plain Git repository keeps discovery from reaching an enclosing AIGit
@@ -574,7 +581,7 @@ fn failed_or_timed_out_queries_are_private_and_never_fall_back() {
             &base,
             &format!("#!/bin/sh\necho private-sentinel >&2\n{script}\n"),
         );
-        let mut cmd = Command::new(AGY_BIN);
+        let mut cmd = Command::new(agent_agy_bin());
         cmd.env_clear()
             .current_dir(dir)
             .env("PATH", dir)

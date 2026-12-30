@@ -232,7 +232,7 @@ fn many_requests_on_one_stream() {
         json!({"protocol": 2, "op": "changes", "ids": [change], "with": ["dir"]}).to_string(),
         json!({"protocol": 2, "op": "enqueue", "change": change, "version": version}).to_string(),
     ];
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit"))
+    let mut child = Command::new(aigit_test_kit::cargo_bin!("aigit"))
         .args(["request", "--stream"])
         .current_dir(lab.repo())
         .env("HOME", &lab.root)

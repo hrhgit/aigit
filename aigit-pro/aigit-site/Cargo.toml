@@ -12,4 +12,5 @@ clap.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+aigit-test-kit = { path = "../../aigit-plus/aigit-test-kit" }
 tempfile = "3"

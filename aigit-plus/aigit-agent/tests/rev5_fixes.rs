@@ -14,7 +14,7 @@ fn run_plugins(scene: &Scene) {
 }
 
 fn agent_text(scene: &Scene, dir: &str) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.current_dir(scene.dir(dir)).arg("status");
     scene.env(&mut cmd);
     let out = cmd.output().unwrap();

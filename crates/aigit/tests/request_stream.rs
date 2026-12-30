@@ -63,7 +63,7 @@ struct StreamProc {
 
 impl StreamProc {
     fn spawn(lab: &Lab, envs: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit"));
         cmd.current_dir(lab.repo())
             .args(["request", "--stream"])
             .env("HOME", &lab.root)

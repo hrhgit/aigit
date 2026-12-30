@@ -198,7 +198,7 @@ fn cancelled_local_test_reaps_group_and_scratch() {
     let lab = Lab::new("cancel-command");
     let record = lab.root.join("active");
     let script = r#"sleep 60 & echo $! > child; echo "$TMPDIR" > scratch; touch active; wait"#;
-    let mut run = Command::new(common::AIGIT_TEST)
+    let mut run = Command::new(common::test_bin())
         .current_dir(&lab.root)
         .args(["exec", "--", "sh", "-c", script])
         .spawn()

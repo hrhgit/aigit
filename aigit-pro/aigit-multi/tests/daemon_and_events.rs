@@ -2,7 +2,7 @@
 //! 常驻模式拒收 `--json`、`idleExit` 自动退出、`on-event` 零 git 进程、暂停后强杀恢复。
 
 use crate::common::{
-    Cluster, MULTI, PausedRun, WAIT_LIMIT, collect_git_trace, spawn_daemon, wait_for_ok,
+    Cluster, PausedRun, WAIT_LIMIT, collect_git_trace, multi_bin, spawn_daemon, wait_for_ok,
 };
 use std::fs;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ fn on_event_runs_zero_git_processes() {
     let aigit_exe = a.inner.aigit.to_string_lossy().into_owned();
     let data_dir = a.data_dir().to_string_lossy().into_owned();
     let out = a.inner.exec(
-        MULTI,
+        multi_bin(),
         &a.repo().join(".git"),
         &["on-event"],
         &[

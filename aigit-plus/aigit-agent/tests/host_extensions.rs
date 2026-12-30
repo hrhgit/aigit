@@ -23,12 +23,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
+fn agent_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-agent")
+}
 const LIMIT: Duration = Duration::from_secs(5);
 
 fn repository() -> TestRepo {
-    let mut repo = TestRepo::new("aigit-agent", "extensions", AGENT);
-    repo.set_env("TEST_AGENT", AGENT);
+    let mut repo = TestRepo::new("aigit-agent", "extensions", agent_bin());
+    repo.set_env("TEST_AGENT", agent_bin());
     repo
 }
 
@@ -73,7 +75,7 @@ fn register(repo: &TestRepo, id: &str, program: &Path) {
 
 fn setup(repo: &TestRepo, input: Value) -> RunOut {
     let out = repo.exec(
-        AGENT,
+        agent_bin(),
         &repo.repo,
         &["host", "setup"],
         &[],
@@ -104,7 +106,7 @@ fn packaged_hosts_are_discovered_and_old_hook_route_is_rejected() {
     }
     let matchers = || {
         repo.exec(
-            AGENT,
+            agent_bin(),
             &repo.repo,
             &["hosts", "--emit-matchers", "--json"],
             &[],
@@ -113,17 +115,17 @@ fn packaged_hosts_are_discovered_and_old_hook_route_is_rejected() {
     };
     let before = matchers();
     assert_eq!(before.code, 0, "{before:?}");
-    let out = repo.exec(AGENT, &repo.repo, &["hosts", "--json"], &[], None);
+    let out = repo.exec(agent_bin(), &repo.repo, &["hosts", "--json"], &[], None);
     assert_eq!(out.code, 0, "{out:?}");
     assert_eq!(out.json, json!({"ok":true,"hosts":expected}));
 
     register(&repo, "dsh", &repo.root.join("gone"));
     assert_eq!(matchers().out, before.out);
-    let listed_again = repo.exec(AGENT, &repo.repo, &["hosts", "--json"], &[], None);
+    let listed_again = repo.exec(agent_bin(), &repo.repo, &["hosts", "--json"], &[], None);
     assert_eq!(listed_again.json, out.json);
 
     let hook = repo.exec(
-        AGENT,
+        agent_bin(),
         &repo.repo,
         &["hook", "dsh", "tools/pre-execute"],
         &[],
@@ -293,7 +295,7 @@ fn missing_fields_positional_arrays_or_multiple_requests_are_global_errors() {
     invalid.push(req.to_string());
     for text in invalid {
         let out = repo.exec(
-            AGENT,
+            agent_bin(),
             &repo.repo,
             &["host", "setup"],
             &[],

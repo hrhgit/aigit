@@ -1,11 +1,11 @@
 //! 用真实 Git 接收钩子检查快进、拒收后往前修、SSH 登记身份和卸载。
-use crate::common::{Cluster, MULTI, Machine, has_alarm};
+use crate::common::{Cluster, Machine, has_alarm, multi_bin};
 use aigit_test_kit::{RunOut, build_bin};
 use std::fs;
 use std::path::Path;
 
 fn server() -> std::path::PathBuf {
-    build_bin(Path::new(MULTI), "aigit-server", "aigit-server")
+    build_bin(Path::new(multi_bin()), "aigit-server", "aigit-server")
 }
 
 fn setup(m: &Machine, dir: &Path, args: &[&str]) -> RunOut {

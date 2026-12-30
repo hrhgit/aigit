@@ -1,12 +1,12 @@
 //! 端到端场景 3：抢输让路（单笔冲突 + aigit-agent 通知、多笔只退到最早冲突落地、两步退到 merge-base）。
 
-use crate::common::{Cluster, MULTI, Machine, wait_for};
+use crate::common::{Cluster, Machine, multi_bin, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
 fn agent_bin() -> std::path::PathBuf {
-    aigit_test_kit::build_bin(Path::new(MULTI), "aigit-agent", "aigit-agent")
+    aigit_test_kit::build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent")
 }
 
 fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Value {
@@ -48,7 +48,8 @@ fn check_yield_notification(host: &str) {
     b.inner.link_bin(&b.inner.aigit, "aigit");
     b.inner.link_bin(agent_bin(), "aigit-agent");
     let bin = format!("aigit-agent-{host}");
-    let adapter = aigit_test_kit::build_bin(Path::new(MULTI), &format!("aigit-host-{host}"), &bin);
+    let adapter =
+        aigit_test_kit::build_bin(Path::new(multi_bin()), &format!("aigit-host-{host}"), &bin);
     let agent = b.inner.link_bin(adapter, &bin);
     b.config(
         &format!("aigit-agent.host.{host}.path"),
@@ -463,8 +464,11 @@ fn scenario3_second_conflict_falls_back_to_merge_base() {
 fn two_centers_choose_the_same_side_for_peer_notes() {
     let c = Cluster::new("peer-order", &["alpha", "beta"]);
     let agent = agent_bin();
-    let host =
-        aigit_test_kit::build_bin(Path::new(MULTI), "aigit-host-claude", "aigit-agent-claude");
+    let host = aigit_test_kit::build_bin(
+        Path::new(multi_bin()),
+        "aigit-host-claude",
+        "aigit-agent-claude",
+    );
     let mut work = Vec::new();
     for m in &c.machines {
         m.inner.link_bin(&m.inner.aigit, "aigit");

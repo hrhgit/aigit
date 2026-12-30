@@ -9,7 +9,7 @@ use std::fs;
 use std::process::Command;
 
 fn run_plugin_status(scene: &Scene, dir: &str) -> Value {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.current_dir(scene.dir(dir))
         .args(["status", "--json"])
         .env("AIGIT_IN_PLUGIN_STATUS", "1");
@@ -106,7 +106,7 @@ fn status_top_level_alarms_keep_plain_text_and_prioritize_current_dir() {
 }
 
 fn run_status_text(scene: &Scene, dir: &str) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.current_dir(scene.dir(dir)).arg("status");
     scene.env(&mut cmd);
     let out = cmd.output().unwrap();

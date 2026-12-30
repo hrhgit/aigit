@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-pub const BIGFILE: &str = env!("CARGO_BIN_EXE_aigit-bigfile");
+pub fn bigfile_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-bigfile")
+}
 
 /// 和 `aigit-bigfile` 同一个构建目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    aigit_test_kit::aigit_bin(BIGFILE)
+    aigit_test_kit::aigit_bin(bigfile_bin())
 }
 
 pub struct Lab {
@@ -32,8 +34,8 @@ impl Deref for Lab {
 impl Lab {
     /// 一个 `aigit init` 过的仓库，PATH 上有 `aigit-bigfile`，登记好了。
     pub fn new(name: &str) -> Self {
-        let inner = TestRepo::new("aigit-bigfile-it", name, BIGFILE);
-        inner.link_bin(BIGFILE, "aigit-bigfile");
+        let inner = TestRepo::new("aigit-bigfile-it", name, bigfile_bin());
+        inner.link_bin(bigfile_bin(), "aigit-bigfile");
         let lab = Self { inner };
         let repo = lab.repo();
         lab.write(&repo, "README.md", "# demo\n");
@@ -158,7 +160,7 @@ impl Lab {
     /// 直接叫 `aigit-bigfile on-event`，标准输入是这些事件，和 aigit 叫它时一样。
     pub fn on_event(&self, events: &[Value]) {
         let input: String = events.iter().map(|e| format!("{e}\n")).collect();
-        let mut c = self.inner.command(BIGFILE, &self.repo().join(".git"));
+        let mut c = self.inner.command(bigfile_bin(), &self.repo().join(".git"));
         c.arg("on-event")
             .env("AIGIT_EXE", aigit_bin())
             .env("AIGIT_DIR", self.data_dir())

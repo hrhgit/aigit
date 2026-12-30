@@ -126,7 +126,7 @@ fn old_agy_hook_rejects_without_output_or_state_writes() {
 
 #[test]
 fn shipped_agy_hooks_manifest_has_single_standalone_entry_per_event() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("hosts/agy/hooks.json");
+    let path = aigit_test_kit::manifest_dir().join("hosts/agy/hooks.json");
     let manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let top = manifest.as_object().unwrap();
     assert_eq!(top.len(), 1);
@@ -166,7 +166,7 @@ fn validate_and_smoke_install_plugin_package_with_agy_cli() {
     let temp_home = tmp.path().join("home");
     fs::create_dir_all(&temp_home).expect("create isolated HOME");
 
-    let pkg_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("hosts/agy");
+    let pkg_dir = aigit_test_kit::manifest_dir().join("hosts/agy");
     assert!(pkg_dir.join("plugin.json").is_file());
     assert!(pkg_dir.join("hooks.json").is_file());
     assert!(pkg_dir.join("README.md").is_file());

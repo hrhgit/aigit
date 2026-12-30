@@ -1,6 +1,6 @@
 //! Events delivered on either side of the cleanup lock release.
 
-use crate::common::{DISK, Lab, make_tagged_cache};
+use crate::common::{Lab, disk_bin, make_tagged_cache};
 use aigit_test_kit::wait_for_ok;
 use serde_json::{Value, json};
 use std::fs;
@@ -13,7 +13,7 @@ fn refresh_recovers_a_sweep_killed_after_consuming_the_event() {
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);
     let gate = lab.root.join("pause");
     let mut child = lab
-        .command(DISK, &lab.repo())
+        .command(disk_bin(), &lab.repo())
         .env("AIGIT_EXE", &lab.aigit)
         .env(
             "AIGIT_DISK_TEST_PAUSE",
@@ -98,7 +98,7 @@ fn last_event_starts_a_full_round_after_delivery() {
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
                 lab.exec(
-                    DISK,
+                    disk_bin(),
                     &lab.repo(),
                     &["sweep"],
                     &[

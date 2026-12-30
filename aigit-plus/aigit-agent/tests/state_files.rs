@@ -11,7 +11,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn status_text(scene: &Scene) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.args(["status"]).current_dir(&scene.repo);
     scene.env(&mut cmd);
     let out = cmd.output().unwrap();
@@ -20,7 +20,7 @@ fn status_text(scene: &Scene) -> String {
 }
 
 fn run_on_event(scene: &Scene, jsonl: &str) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.arg("on-event")
         .current_dir(&scene.repo)
         .stdin(Stdio::piped())

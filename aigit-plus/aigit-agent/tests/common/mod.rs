@@ -24,14 +24,14 @@ use std::time::Duration;
 
 /// The directory holding both programs.
 pub fn bin_dir() -> PathBuf {
-    let agent = PathBuf::from(env!("CARGO_BIN_EXE_aigit-agent"));
+    let agent = PathBuf::from(aigit_test_kit::cargo_bin!("aigit-agent"));
     agent.parent().expect("bin dir").to_path_buf()
 }
 
 /// `aigit` is another package's program: let cargo rebuild it if its sources changed,
 /// at most once per test process.
 fn ensure_aigit() {
-    aigit_test_kit::aigit_bin(env!("CARGO_BIN_EXE_aigit-agent"));
+    aigit_test_kit::aigit_bin(aigit_test_kit::cargo_bin!("aigit-agent"));
 }
 
 pub struct Scene {

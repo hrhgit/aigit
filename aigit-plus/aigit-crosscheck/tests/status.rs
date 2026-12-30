@@ -552,14 +552,14 @@ fn clear_told_retries_after_transient_agent_failure() {
 
 #[test]
 fn status_without_data_dir_is_readonly() {
-    let repo = common::TestRepo::new("aigit-crosscheck-it", "status-ro", common::CROSSCHECK);
+    let repo = common::TestRepo::new("aigit-crosscheck-it", "status-ro", common::crosscheck_bin());
     repo.write(&repo.repo, "src/lib.rs", "pub fn demo() {}\n");
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     assert!(!repo.data_dir().exists());
 
     let r = repo.exec(
-        common::CROSSCHECK,
+        common::crosscheck_bin(),
         &repo.repo,
         &["status", "--json"],
         &[],
@@ -579,7 +579,7 @@ fn help_matches_install_config() {
     let lab = Lab::new("help-reg");
     let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
-        common::CROSSCHECK,
+        common::crosscheck_bin(),
         Some("crosscheck"),
         &["aigit."],
     );

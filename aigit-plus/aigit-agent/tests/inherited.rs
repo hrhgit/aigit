@@ -22,7 +22,7 @@ impl ReviewScene {
     fn new(label: &str) -> Self {
         let scene = Scene::new(label, &["a", "b", "c"]);
         aigit_test_kit::build_bin(
-            Path::new(env!("CARGO_BIN_EXE_aigit-agent")),
+            Path::new(aigit_test_kit::cargo_bin!("aigit-agent")),
             "aigit-test",
             "aigit-test",
         );
@@ -163,7 +163,7 @@ impl ReviewScene {
     }
 
     fn status_text(&self, dir: &str) -> String {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         self.env(&mut cmd);
         let out = cmd
             .current_dir(self.scene.dir(dir))
@@ -183,7 +183,7 @@ impl ReviewScene {
     }
 
     fn agent(&self, cmd: &str) -> Child {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        let mut run = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
         self.env(&mut run);
         run.current_dir(&self.scene.repo).arg(cmd).spawn().unwrap()
     }

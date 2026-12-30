@@ -401,7 +401,7 @@ fn landing_without_waiting_goes_on_when_nobody_reads_the_answer() {
     lab.hook("cat > /dev/null; exit 0");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
-    let mut child = std::process::Command::new(common::AIGIT)
+    let mut child = std::process::Command::new(common::aigit_bin())
         .current_dir(&w)
         .env("PATH", common::test_path([lab.root.join("bin")]))
         .env("HOME", &lab.root)

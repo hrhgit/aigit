@@ -1,5 +1,5 @@
 use super::{assert_ok, run};
-use crate::common::{Cluster, MULTI};
+use crate::common::{Cluster, multi_bin};
 use aigit_test_kit::build_bin;
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -10,16 +10,20 @@ fn native_sender_is_saved_and_received_with_a_reply_address() {
     let sender = &cluster.machines[0];
     let receiver = &cluster.machines[1];
     for machine in [sender, receiver] {
-        let bin = build_bin(Path::new(MULTI), "aigit-message", "aigit-message");
+        let bin = build_bin(Path::new(multi_bin()), "aigit-message", "aigit-message");
         machine.inner.link_bin(bin, "aigit-message");
         machine.install_origin();
         assert_ok(&run(machine, "message", &["setup"]));
     }
     sender.inner.link_bin(
-        build_bin(Path::new(MULTI), "aigit-agent", "aigit-agent"),
+        build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent"),
         "aigit-agent",
     );
-    let adapter = build_bin(Path::new(MULTI), "aigit-host-codex", "aigit-agent-codex");
+    let adapter = build_bin(
+        Path::new(multi_bin()),
+        "aigit-host-codex",
+        "aigit-agent-codex",
+    );
     sender.inner.link_bin(&adapter, "aigit-agent-codex");
     sender
         .inner

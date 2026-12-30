@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::ops::Deref;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-issue");
+fn issue_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-issue")
+}
 
 struct Lab(TestRepo);
 
@@ -17,8 +19,8 @@ impl Deref for Lab {
 
 impl Lab {
     fn new(name: &str) -> Self {
-        let lab = Self(TestRepo::new("aigit-issue-it", name, BIN));
-        lab.link_bin(BIN, "aigit-issue");
+        let lab = Self(TestRepo::new("aigit-issue-it", name, issue_bin()));
+        lab.link_bin(issue_bin(), "aigit-issue");
         lab.write(&lab.repo, "f.txt", "one\n");
         lab.git(&lab.repo, &["add", "-A"]);
         lab.git(&lab.repo, &["commit", "-q", "-m", "init"]);

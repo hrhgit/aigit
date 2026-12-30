@@ -3,12 +3,14 @@
 use serde_json::Value;
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_aigit-multi");
+fn multi_bin() -> &'static str {
+    aigit_test_kit::cargo_bin!("aigit-multi")
+}
 
 #[test]
 fn plugin_version_text_and_json_match_spec() {
     let run = |args: &[&str]| {
-        let out = Command::new(BIN).args(args).output().unwrap();
+        let out = Command::new(multi_bin()).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "aigit-multi {args:?} failed: {}",

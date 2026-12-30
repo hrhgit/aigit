@@ -8,20 +8,16 @@ use aigit_host_agy::Agy;
 use aigit_host_claude::Claude;
 use aigit_host_codex::Codex;
 use aigit_host_dsh::Dsh;
+use aigit_test_kit::manifest_dir;
 use common::{Scene, base, kernel_holds};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
 
 #[test]
 fn host_bundle_matchers_match_rust_table() {
     let adapters = common::adapters();
-    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+    let bin = aigit_test_kit::cargo_bin!("aigit-agent");
     let out = Command::new(bin)
         .args(["hosts", "--emit-matchers", "--json"])
         .output()
@@ -303,7 +299,7 @@ fn pre_tool_use_short_circuits_without_parsing_payload() {
 
 #[test]
 fn agy_pre_tool_matcher_narrows_and_big_write_short_circuits() {
-    let hooks_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("hosts/agy/hooks.json");
+    let hooks_path = manifest_dir().join("hosts/agy/hooks.json");
     let hooks_json: Value =
         serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
     let matcher = hooks_json["aigit"]["PreToolUse"][0]["matcher"]

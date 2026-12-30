@@ -1,6 +1,7 @@
 //! 按构建输入的时间戳判断目标二进制是否已最新，最新时跳过 `cargo build`，
 //! 避免集成测试与并发的 `cargo clippy` 在 `target/.cargo-lock` 上互等（followups #84）。
 
+use crate::workspace_root;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-/// 和 `plugin_bin`（通常是 `env!("CARGO_BIN_EXE_<插件>")`）在同一个构建目录里的 `aigit`。
+/// 和 `plugin_bin`（通常是 `aigit_test_kit::cargo_bin!("<插件>")`）在同一个构建目录里的 `aigit`。
 /// 每个测试进程第一次用到时检查它是否已比工作区源码新，过期才跑 `cargo build -q -p aigit --bin aigit`，
 /// 同时通过 [`aigit_plugin_kit::aigit::set_default_exe`] 登记为本测试进程内调 `aigit` 的默认路径。
 pub fn aigit_bin(plugin_bin: impl AsRef<Path>) -> &'static Path {
@@ -48,16 +49,14 @@ fn prepare_bin(exe: &Path, package: &str, force: bool, build: impl FnOnce()) {
         return build();
     }
     build_round(exe, package).get_or_init(|| {
-        if let Some(root) = workspace_root()
-            && is_bin_fresh(exe, &root, package)
-        {
+        if is_bin_fresh(exe, workspace_root(), package) {
             return;
         }
         build();
     });
 }
 
-// 工作区由本程序编入的 CARGO_MANIFEST_DIR 确定，目标路径区分构建目录和程序。
+// 工作区由测试进程的 CARGO_MANIFEST_DIR 确定，目标路径区分构建目录和程序。
 // 只在登记时锁表。OnceLock::get 不等待构建，构建失败时下一位可重试。
 fn build_round(exe: &Path, package: &str) -> Arc<OnceLock<()>> {
     type Rounds = BTreeMap<(PathBuf, String), Arc<OnceLock<()>>>;
@@ -79,10 +78,7 @@ fn cargo_build(dir: &Path, package: &str, bin: &str) {
     if dir.file_name().is_some_and(|n| n == "release") {
         cmd.arg("--release");
     }
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.is_dir() {
-        cmd.current_dir(manifest_dir);
-    }
+    cmd.current_dir(workspace_root());
     let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("没能启动 cargo build -p {package} --bin {bin}：{e}"));
@@ -90,14 +86,6 @@ fn cargo_build(dir: &Path, package: &str, bin: &str) {
         status.success(),
         "cargo build -p {package} --bin {bin} 失败"
     );
-}
-
-fn workspace_root() -> Option<PathBuf> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir.parent()?.parent()?;
-    root.join("Cargo.toml")
-        .is_file()
-        .then(|| root.to_path_buf())
 }
 
 /// 判断已编好的二进制 `exe` 是否严格新于 `package` 的构建输入。
@@ -443,7 +431,7 @@ mod tests {
         assert!(!is_bin_fresh(&exe, &root, "app"));
 
         // Real workspace root resolves `aigit` and sees a newly written file as fresh.
-        let ws = workspace_root().expect("workspace root");
+        let ws = workspace_root();
         let fake_plugin = root.join("bin").join("aigit-fake");
         let fake_aigit = root
             .join("bin")
@@ -451,7 +439,7 @@ mod tests {
         fs::create_dir_all(fake_plugin.parent().unwrap()).unwrap();
         std::thread::sleep(Duration::from_millis(25));
         fs::write(&fake_aigit, "bin").unwrap();
-        assert!(is_bin_fresh(&fake_aigit, &ws, "aigit"));
+        assert!(is_bin_fresh(&fake_aigit, ws, "aigit"));
 
         // `build_bin` returns the fresh binary directly without spawning cargo.
         let got = super::build_bin(&fake_plugin, "aigit", "aigit");

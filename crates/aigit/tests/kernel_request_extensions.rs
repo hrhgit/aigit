@@ -437,7 +437,7 @@ fn warnings_present_on_refresh_error_and_omitted_when_clean() {
     // 3. On `--stream`, warnings belong only to the line that produced them and never leak.
     let c3 = "33330000333300003333000033330000";
     let v3 = helper_version(&lab, c3, &main, &main, "c.txt", "c\n");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit"))
+    let mut child = Command::new(aigit_test_kit::cargo_bin!("aigit"))
         .current_dir(lab.repo())
         .args(["request", "--stream"])
         .env("HOME", &lab.root)

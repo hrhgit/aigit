@@ -155,7 +155,7 @@ fn interrupted_local_move_resumes_from_durable_stop() {
     );
     b.config("aigit-card.ready.testhold", "v1");
     let mut move_cmd = b
-        .command(BIN, &b.repo)
+        .command(card_bin(), &b.repo)
         .args(["--json", "move", &id, "--on", "gamma"])
         .stdout(Stdio::null())
         .spawn()

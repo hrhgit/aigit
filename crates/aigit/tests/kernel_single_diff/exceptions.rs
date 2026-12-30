@@ -13,7 +13,7 @@ fn landing(c: &Center, parent: &str, version: usize, extra: &str) -> String {
 fn pair() -> Option<[Center; 2]> {
     Some([
         Center::new(baseline()?),
-        Center::new(env!("CARGO_BIN_EXE_aigit").into()),
+        Center::new(aigit_test_kit::cargo_bin!("aigit").into()),
     ])
 }
 
@@ -99,7 +99,7 @@ fn mixed_trailers_count_as_an_external_commit() {
 #[test]
 fn orphan_rejection_reads_one_commit_at_any_indexed_depth_without_git_library() {
     for depth in [100, 2048] {
-        let c = Center::new(env!("CARGO_BIN_EXE_aigit").into());
+        let c = Center::new(aigit_test_kit::cargo_bin!("aigit").into());
         let mut input = String::new();
         for i in 0..depth {
             input.push_str(&format!(
@@ -231,7 +231,7 @@ fn rewrite_restoring_or_replacing_a_commit_preserves_the_final_legacy_view() {
 #[test]
 fn advance_reads_one_range_for_admission_and_reconcile() {
     for shared in [false, true] {
-        let c = Center::new(env!("CARGO_BIN_EXE_aigit").into());
+        let c = Center::new(aigit_test_kit::cargo_bin!("aigit").into());
         let middle = c.raw_commit(&c.base, "middle");
         let tip = c.raw_commit(&middle, "tip");
         let range = format!("{}..{tip}", c.base);
@@ -271,7 +271,7 @@ fn shared_verification_releases_queue_lock_and_rechecks_both_tips() {
         process::Stdio,
         time::{Duration, Instant},
     };
-    let c = Center::new(env!("CARGO_BIN_EXE_aigit").into());
+    let c = Center::new(aigit_test_kit::cargo_bin!("aigit").into());
     let to = c.raw_commit(&c.base, "the verified tip");
     let other = c.raw_commit(&c.base, "concurrent move");
     let dir = c.lab.root.join("pause-verify");
