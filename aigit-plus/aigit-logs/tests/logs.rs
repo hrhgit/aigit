@@ -38,6 +38,8 @@ fn row(program: &str, level: &str, code: &str, text: &str, minutes: i64) -> Stri
 #[test]
 fn rows_of_all_programs_come_in_order_and_can_be_narrowed() {
     let repo = repo("narrow");
+    let init = repo.aigit_plain(&repo.repo, &["init", "--json"], &[], None);
+    assert_eq!(init.code, 0, "{} {}", init.out, init.err);
     let data = repo.repo.join(".git/aigit");
     assert_eq!(texts(&logs(&repo, &[])).len(), 0);
     assert!(!data.join("log").exists(), "看日志不该建目录");
