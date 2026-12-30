@@ -185,11 +185,13 @@ fn events_due_for_kick(
     let mut unfiltered_min: Option<i64> = None;
     let mut filtered: Vec<(&str, i64, Vec<String>)> = Vec::new();
 
-    for cur in ready {
-        if locks::is_busy(&center.dir, cur.name) {
-            continue;
-        }
-        let kinds = state::subscribed_events(center, cur.name)?;
+    let idle: Vec<_> = ready
+        .into_iter()
+        .filter(|cur| !locks::is_busy(&center.dir, cur.name))
+        .collect();
+    let mut subscriptions = state::subscriptions(center, idle.iter().map(|cur| cur.name))?;
+    for cur in idle {
+        let kinds = subscriptions.remove(cur.name).unwrap_or_default();
         if kinds.is_empty() {
             unfiltered_min = Some(unfiltered_min.map_or(cur.at, |m| m.min(cur.at)));
         } else {

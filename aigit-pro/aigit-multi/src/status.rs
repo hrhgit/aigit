@@ -12,7 +12,6 @@ use crate::refs;
 use crate::state::{LastRound, State};
 use crate::trunk::{self, Relation};
 use crate::trunk_segment;
-use crate::versions;
 use crate::{CenterConn, MainInfo, Repo, Result, now};
 use aigit_multi_kit::versions::find_closed_locally;
 use serde_json::{Value, json};
@@ -54,7 +53,7 @@ fn collect_uninstalled(
     state: Option<&State>,
     now_secs: i64,
 ) -> Result<Value> {
-    let mut center = CenterConn::new(&repo.common_dir);
+    let mut center = CenterConn::new_no_runner(&repo.common_dir);
     let trunk_val = match center.main_info(true) {
         Ok(info) => Some(json!({
             "local": info.main,
@@ -172,7 +171,7 @@ fn read_consistent_snapshot(
 
 fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) -> Result<Value> {
     let remote_name = cfg.remote.as_deref().unwrap_or("");
-    let mut center = CenterConn::new(&repo.common_dir);
+    let mut center = CenterConn::new_no_runner(&repo.common_dir);
     let self_site = repo.site();
 
     let snap = read_consistent_snapshot(repo, cfg, remote_name, &mut center, now_secs)?;
@@ -302,18 +301,22 @@ fn build_trunk_json(
         synced_shared.as_deref(),
         Some(rel),
     )?;
-    let landed_calc = landed::compute(
-        repo,
-        center,
-        &LandedQuery {
-            self_machine: &main_info.machine,
-            local_main: &main_info.main,
-            shared_main: shared_main.as_deref(),
-            keep_days: cfg.keep_days,
-            now_secs,
-            on_disk: true,
-        },
-    )?;
+    let landed_calc = match rel {
+        // Both relationships put the whole local trunk on the shared trunk.
+        trunk::Relation::Same | trunk::Relation::Behind => landed::LandedCalc::default(),
+        _ => landed::compute(
+            repo,
+            center,
+            &LandedQuery {
+                self_machine: &main_info.machine,
+                local_main: &main_info.main,
+                shared_main: shared_main.as_deref(),
+                keep_days: cfg.keep_days,
+                now_secs,
+                on_disk: true,
+            },
+        )?,
+    };
     let pending_yield_json: Vec<Value> = if main_info.wanted > 0 {
         trunk_segment::pending_yield_rollbacks(center, &main_info.machine, true)?
             .iter()
@@ -424,7 +427,7 @@ fn compute_waiting_and_closed_here(
     }
     let closed_set = find_closed_locally(center, &candidate_closed, true)?;
 
-    let mut waiting = Vec::new();
+    let mut candidates = Vec::new();
     let mut closed_here = Vec::new();
     for (mid, parsed) in accepted {
         if mid == self_machine {
@@ -444,19 +447,50 @@ fn compute_waiting_and_closed_here(
             if open_latest.get(cid).and_then(|v| v.as_deref()) == Some(commit.as_str()) {
                 continue;
             }
-            let st_ref = refs::local_remote_version_ref(remote_name, cid, commit);
-            let exists = repo.read_ref(&st_ref)?.is_some() || repo.has_commit(commit)?;
-            if !exists {
-                continue;
+            candidates.push((mid, cid, commit));
+        }
+    }
+    let full_id = |oid: &str| {
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let specs: Vec<_> = candidates
+        .iter()
+        .map(|(_, _, oid)| oid.as_str())
+        .filter(|oid| full_id(oid))
+        .collect();
+    let mut objects = repo.commit_parents_batch(&specs)?.into_iter();
+    let mut waiting = Vec::new();
+    let mut bases = Vec::new();
+    for (mid, cid, commit) in candidates {
+        let parents = full_id(commit).then(|| objects.next().flatten()).flatten();
+        let parents = match parents {
+            Some(parents) => parents,
+            None => {
+                let st_ref = refs::local_remote_version_ref(remote_name, cid, commit);
+                if repo.read_ref(&st_ref)?.is_none()
+                    && (full_id(commit) || !repo.has_commit(commit)?)
+                {
+                    continue;
+                }
+                repo.commit_parents(commit)?
             }
-            if let Some(base) = versions::waiting_base_on_main(repo, local_main, commit)? {
-                waiting.push(json!({
-                    "change": cid,
-                    "machine": mid,
-                    "commit": commit,
-                    "base": base,
-                }));
-            }
+        };
+        if let [base] = parents.as_slice() {
+            bases.push((mid, cid, commit, base.clone()));
+        }
+    }
+    let unique_bases: BTreeSet<_> = bases.iter().map(|(_, _, _, base)| base.clone()).collect();
+    let all_bases: Vec<_> = unique_bases.into_iter().collect();
+    let missing: BTreeSet<_> = repo.missing_commits(&all_bases)?.into_iter().collect();
+    let mut reachable = BTreeSet::new();
+    for base in all_bases {
+        if !missing.contains(&base) && repo.is_ancestor(&base, local_main)? {
+            reachable.insert(base);
+        }
+    }
+    for (mid, cid, commit, base) in bases {
+        if !reachable.contains(&base) {
+            waiting.push(json!({"change": cid, "machine": mid, "commit": commit, "base": base}));
         }
     }
 

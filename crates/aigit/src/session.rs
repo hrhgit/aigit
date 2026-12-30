@@ -188,11 +188,11 @@ impl CenterSession {
             return;
         };
         let need_runner = mode.allows_runner();
-        let need_events = mode.allows_events() && !self.on_event_names.is_empty();
+        let allow_runner = std::env::var_os("AIGIT_NO_RUNNER").is_none();
+        let need_events = allow_runner && mode.allows_events() && !self.on_event_names.is_empty();
         // When an unfiltered `on-event` plugin is registered, ask without
         // `on_disk` so `last_event` is exact (0 fsync when idle).
         let exact_events = need_events && plugin::has_unfiltered(center, &self.on_event_names);
-        let allow_runner = std::env::var_os("AIGIT_NO_RUNNER").is_none();
         let queue_work = if need_runner && allow_runner {
             center
                 .main_info(!exact_events)

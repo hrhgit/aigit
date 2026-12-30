@@ -118,9 +118,7 @@ fn collect_candidates(
     {
         let range = format!("{sm}..{local_main}");
         let commits = log_first_parent(repo, &range, None)?;
-        for c in commits {
-            record_commit_and_side_branch(repo, &c, true, &mut cands)?;
-        }
+        record_segment(repo, &commits, true, &mut cands)?;
     }
 
     // 第 2 段：保留期内（keepDays == 0 进了共有主干就不留，跳过本段）。
@@ -130,13 +128,9 @@ fn collect_candidates(
             .saturating_mul(86_400);
         let cutoff = now_secs.saturating_sub(keep_secs);
         let tip = shared_main.unwrap_or(local_main);
-        let commits = log_first_parent(repo, tip, (cutoff > 0).then_some(cutoff))?;
-        for c in commits {
-            if c.time < cutoff {
-                continue;
-            }
-            record_commit_and_side_branch(repo, &c, false, &mut cands)?;
-        }
+        let mut commits = log_first_parent(repo, tip, (cutoff > 0).then_some(cutoff))?;
+        commits.retain(|c| c.time >= cutoff);
+        record_segment(repo, &commits, false, &mut cands)?;
     }
 
     Ok(cands)
@@ -192,41 +186,48 @@ fn parse_first_parent_log(records: &[String]) -> Result<Vec<LogCommit>> {
     Ok(out)
 }
 
-fn record_commit_and_side_branch(
+/// 相邻的第一父提交区间可以合并。遇到时间过滤留下的缺口就分开走，
+/// 避免把已经过期的侧枝算进来。侧枝的起算时间仍取带入它的合并提交。
+fn record_segment(
     repo: &Repo,
-    c: &LogCommit,
+    commits: &[LogCommit],
     unshared: bool,
     cands: &mut LandingCandidates,
 ) -> Result<()> {
-    if let Some(cid) = trailers(&c.message, "Aigit-Change").pop()
-        && !cid.is_empty()
-    {
-        cands.by_commit.entry(c.sha.clone()).or_insert(cid);
-        cands.commit_times.entry(c.sha.clone()).or_insert(c.time);
-        if unshared {
-            cands.unshared_shas.insert(c.sha.clone());
+    for segment in commits.chunk_by(|newer, older| newer.parents.first() == Some(&older.sha)) {
+        for c in segment {
+            if let Some(cid) = trailers(&c.message, "Aigit-Change").pop()
+                && !cid.is_empty()
+            {
+                cands.by_commit.entry(c.sha.clone()).or_insert(cid);
+                cands.commit_times.entry(c.sha.clone()).or_insert(c.time);
+                if unshared {
+                    cands.unshared_shas.insert(c.sha.clone());
+                }
+            }
         }
-    }
-    // 被合并提交带进第一父提交线的侧枝提交：起算时间就是这个合并提交的时间（已在调用处校验）。
-    if c.parents.len() >= 2 {
-        let range = format!("{}..{}", c.parents[0], c.sha);
+        let mut merges = segment.iter().filter(|c| c.parents.len() >= 2);
+        let Some(newest) = merges.next() else {
+            continue;
+        };
+        let oldest = merges.next_back().unwrap_or(newest);
+        let range = format!("{}..{}", oldest.parents[0], newest.sha);
         let records = repo.log_records(
             &["log", "--format=%H%x1f%B%x1e", &range],
-            &format!("读取合并提交 {} 带入的历史", c.sha),
+            &format!("读取合并提交 {} 带入的历史", newest.sha),
         )?;
         for rec in records {
             let Some((sha, msg)) = rec.split_once('\x1f') else {
                 continue;
             };
             let sha = sha.trim();
-            if sha.is_empty() {
+            if sha.is_empty() || cands.by_commit.contains_key(sha) {
                 continue;
             }
             if let Some(cid) = trailers(msg, "Aigit-Change").pop()
                 && !cid.is_empty()
             {
-                cands.by_commit.entry(sha.to_string()).or_insert(cid);
-                cands.commit_times.entry(sha.to_string()).or_insert(c.time);
+                cands.by_commit.insert(sha.to_string(), cid);
                 if unshared {
                     cands.unshared_shas.insert(sha.to_string());
                 }

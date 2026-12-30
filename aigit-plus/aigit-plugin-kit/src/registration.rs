@@ -173,7 +173,16 @@ pub fn check_registration(git: &Git, spec: &RegistrationSpec<'_>) -> Result<Regi
         let regex = keys_regex(&keys);
         git.config_regexp_opt(&regex)?
     };
-    Ok(evaluate_items(Some(git), spec, &pairs))
+    Ok(check_registration_from_pairs(git, spec, &pairs))
+}
+
+/// Evaluate registration using configuration already read by the caller.
+pub fn check_registration_from_pairs(
+    git: &Git,
+    spec: &RegistrationSpec<'_>,
+    pairs: &[(String, Option<String>)],
+) -> RegistrationReport {
+    evaluate_items(Some(git), spec, pairs)
 }
 
 /// 仅核对一组内核插件点（`REGISTER_POINTS`），只需一次 `git config` 调用。

@@ -67,13 +67,16 @@ pub fn touches(paths: &[String], wanted: &[String]) -> bool {
 /// active changes (`dirs`), batches their latest versions with one `latest`
 /// request, and reuses cached immutable `(base, commit)` diffs before running
 /// `git diff` in parallel only for uncached pairs.
-pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
+pub fn of_all(place: &Place, dirs: &[DirState], dir_status: Option<&Value>) -> Vec<Footprint> {
     if dirs.is_empty() {
         return Vec::new();
     }
-    let changes = center::command_json(&place.root, &["dirs"])
-        .map(|v| changes_by_dir(&v))
-        .map_err(|e| format!("{}: {}", e.code, e.message));
+    let changes = match dir_status {
+        Some(status) => Ok(changes_by_dir(status)),
+        None => center::command_json(&place.root, &["dirs"])
+            .map(|v| changes_by_dir(&v))
+            .map_err(|e| format!("{}: {}", e.code, e.message)),
+    };
     let dir_changes: Vec<Result<Option<String>, String>> = dirs
         .iter()
         .map(|s| match &changes {

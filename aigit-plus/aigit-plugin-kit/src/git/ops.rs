@@ -192,17 +192,16 @@ impl Git {
         if out.code != 0 {
             return err("git", format!("读提交 {oid} 失败：{}", out.stderr.trim()));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut parents = Vec::new();
-        for line in text.lines() {
-            if line.is_empty() {
-                break;
-            }
-            if let Some(p) = line.strip_prefix("parent ") {
-                parents.push(p.trim().to_string());
-            }
-        }
-        Ok(parents)
+        Ok(commit_parents_from_bytes(&out.stdout))
+    }
+
+    /// 一次读一批完整对象号的父提交。对象不存在或不是提交时，对应位置为 None。
+    pub fn commit_parents_batch(&self, ids: &[&str]) -> Result<Vec<Option<Vec<String>>>> {
+        let objects = super::diff::cat_file_batch_filtered(self.command(), ids, Some("commit"))?;
+        Ok(objects
+            .iter()
+            .map(|raw| raw.as_deref().map(commit_parents_from_bytes))
+            .collect())
     }
 
     /// 提交者时间戳（Unix 秒）。
@@ -223,6 +222,15 @@ impl Git {
             .map(str::to_string)
             .collect())
     }
+}
+
+fn commit_parents_from_bytes(raw: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix("parent "))
+        .map(|id| id.trim().to_string())
+        .collect()
 }
 
 /// 按 `\x1e` 切分 `git log --format=...%x1e` 输出并去掉每条前导换行与空记录。

@@ -78,7 +78,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             v
         })
         .collect();
-    let configured_tool = tool::read_config(repo)?;
+    let (st, configured_tool) = install::state_and_tool(repo)?;
     let tool = configured_tool.as_ref().map(|t| t.command.clone());
     let base_dir = repo.common_dir.parent().unwrap_or(&repo.common_dir);
     let mut alarms = vec![];
@@ -92,7 +92,6 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "since": since,
         }));
     }
-    let st = install::state(repo)?;
     let mut out = json!({
         "ok": true,
         "installed": st.installed,

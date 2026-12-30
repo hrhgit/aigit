@@ -8,8 +8,10 @@
 //! 跑的 `git merge` 用的都是它。
 
 use crate::git::Repo;
+use crate::tool::{self, ConfiguredTool};
 use crate::{NAME, PLUGIN_NAME, REGISTER_POINTS, Result, err};
 use aigit_plugin_kit::aigit::{Point, RegistrationItem, RegistrationReport, RegistrationSpec};
+use aigit_plugin_kit::registration::check_registration_from_pairs;
 use aigit_plugin_kit::settings::{self, Kind, Scope, Setting};
 
 /// 默认合并驱动的那一项配置。
@@ -82,33 +84,60 @@ const REGISTRATION_ITEMS: &[RegistrationItem<'static>] = &[
 ];
 
 /// 按统一规则核对 `mergedriver` 的全部登记（插件点、驱动命令、默认驱动或属性文件）。
-pub fn registration(repo: &Repo) -> Result<RegistrationReport> {
+fn registration_spec(repo: &Repo) -> Result<RegistrationSpec<'static>> {
     // 默认用不用它由仓库定时，关着也算装好了。
     let items = match settings::managed(repo)? {
         true => &REGISTRATION_ITEMS[..2],
         false => REGISTRATION_ITEMS,
     };
-    repo.check_registration(&RegistrationSpec {
+    Ok(RegistrationSpec {
         plugin: PLUGIN_NAME,
         items,
         fix: "aigit mergedriver install",
     })
 }
 
+pub fn registration(repo: &Repo) -> Result<RegistrationReport> {
+    repo.check_registration(&registration_spec(repo)?)
+}
+
 /// 读取当前生效的安装状态。
 pub fn state(repo: &Repo) -> Result<State> {
-    let default = repo.config("merge.default")?;
-    let driver = repo.config(&driver_key())?.filter(|s| !s.trim().is_empty());
-    let registration = registration(repo)?;
+    Ok(state_and_tool(repo)?.0)
+}
+
+pub(crate) fn state_and_tool(repo: &Repo) -> Result<(State, Option<ConfiguredTool>)> {
+    let pairs = repo.config_regexp_opt(
+        r"^(aigit\.status|merge\.(default|aigit-mergedriver\.(driver|tool)))$",
+    )?;
+    let last = |key| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, value)| value.clone())
+            .filter(|value| !value.trim_ascii().is_empty())
+    };
+    let default = last(DEFAULT_KEY);
+    let driver = last(DRIVER_KEY).filter(|value| !value.trim().is_empty());
+    let key = tool::config_key();
+    let tool = last(key.as_str())
+        .map(|command| command.trim().to_owned())
+        .filter(|command| !command.is_empty())
+        .map(|command| ConfiguredTool { command, key });
+    let registration = check_registration_from_pairs(repo, &registration_spec(repo)?, &pairs);
     let installed = registration.complete;
     let as_default = driver.is_some() && default.as_deref() == Some(NAME);
-    Ok(State {
-        installed,
-        as_default,
-        default,
-        driver,
-        registration,
-    })
+    Ok((
+        State {
+            installed,
+            as_default,
+            default,
+            driver,
+            registration,
+        },
+        tool,
+    ))
 }
 
 /// 装上了：驱动命令已配置。

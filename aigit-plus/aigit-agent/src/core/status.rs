@@ -18,7 +18,6 @@ use super::snapshot::LandingView;
 use super::state::{self, DirState, ReadResult};
 use super::tell::failure;
 use aigit_plugin_kit::center;
-use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -73,7 +72,10 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let scanned = scan_states(&data);
     let states = scanned.states;
     let summary = summary || (wanted.is_empty() && std::env::var_os(IN_PLUGIN_STATUS).is_some());
-    let views = fetch_kernel_views(&place, &states, summary, read_at);
+    let dir_status = fetch_dir_status(&place, &states, summary, read_at);
+    let views = dir_status
+        .as_ref()
+        .map(|v| LandingView::from_dirs_status(v).0);
     let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
     let settled_of = |s: &DirState| {
         s.has_publish_failed() && refresh::probe_dir_publish_settled(Path::new(&s.dir))
@@ -84,7 +86,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .map(|s| dir_json(&place, s, view_of(s), settled_of(s), None, read_at))
             .collect()
     } else {
-        let prints = footprint::of_all(&place, &states);
+        let prints = footprint::of_all(&place, &states, dir_status.as_ref());
         states
             .iter()
             .zip(&prints)
@@ -223,12 +225,12 @@ fn scan_states(data: &Path) -> ScannedStates {
 /// directory with an open change is ended, idle, has an env-fault entry, has a
 /// dormant `caught-up` candidate, or has a pending landing-failure
 /// note so active worktrees stay O(0) git subprocesses.
-fn fetch_kernel_views(
+fn fetch_dir_status(
     place: &Place,
     states: &[DirState],
     summary: bool,
     read_at: u64,
-) -> Option<DirMap<LandingView>> {
+) -> Option<Value> {
     if states.is_empty() {
         return None;
     }
@@ -254,9 +256,7 @@ fn fetch_kernel_views(
             return None;
         }
     }
-    center::command_json(&place.root, &["dirs", "--status"])
-        .ok()
-        .map(|resp| LandingView::from_dirs_status(&resp).0)
+    center::command_json(&place.root, &["dirs", "--status"]).ok()
 }
 
 struct DirReport {

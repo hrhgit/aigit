@@ -300,7 +300,15 @@ pub fn cat_file_batch_at(dirs: &RepoDirs, specs: &[&str]) -> Result<Vec<Option<V
 }
 
 /// 用调用方的 Git 环境读一批对象（如接收钩子的临时对象目录）。
-pub fn cat_file_batch_cmd(mut cmd: Command, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+pub fn cat_file_batch_cmd(cmd: Command, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    cat_file_batch_filtered(cmd, specs, None)
+}
+
+pub(super) fn cat_file_batch_filtered(
+    mut cmd: Command,
+    specs: &[&str],
+    kind: Option<&str>,
+) -> Result<Vec<Option<Vec<u8>>>> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }
@@ -311,10 +319,14 @@ pub fn cat_file_batch_cmd(mut cmd: Command, specs: &[&str]) -> Result<Vec<Option
     }
     cmd.args(["cat-file", "--batch"]);
     let out = output(&mut cmd, Some(&input))?.checked(|| "git cat-file --batch".into())?;
-    parse_cat_file_batch(&out.stdout, specs.len())
+    parse_cat_file_batch(&out.stdout, specs.len(), kind)
 }
 
-fn parse_cat_file_batch(stdout: &[u8], expected: usize) -> Result<Vec<Option<Vec<u8>>>> {
+fn parse_cat_file_batch(
+    stdout: &[u8],
+    expected: usize,
+    kind: Option<&str>,
+) -> Result<Vec<Option<Vec<u8>>>> {
     let mut results = Vec::with_capacity(expected);
     let mut pos = 0usize;
     while pos < stdout.len() && results.len() < expected {
@@ -330,7 +342,8 @@ fn parse_cat_file_batch(stdout: &[u8], expected: usize) -> Result<Vec<Option<Vec
             continue;
         }
         let mut parts = header.split_whitespace();
-        let (Some(_oid), Some(_kind), Some(size_str)) = (parts.next(), parts.next(), parts.next())
+        let (Some(_oid), Some(object_kind), Some(size_str)) =
+            (parts.next(), parts.next(), parts.next())
         else {
             results.push(None);
             continue;
@@ -342,7 +355,10 @@ fn parse_cat_file_batch(stdout: &[u8], expected: usize) -> Result<Vec<Option<Vec
         if pos + size > stdout.len() {
             return err("git", "git cat-file --batch 对象体截断");
         }
-        results.push(Some(stdout[pos..pos + size].to_vec()));
+        results.push(
+            kind.is_none_or(|kind| kind == object_kind)
+                .then(|| stdout[pos..pos + size].to_vec()),
+        );
         pos += size;
         if stdout.get(pos) == Some(&b'\n') {
             pos += 1;

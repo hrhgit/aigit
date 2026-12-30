@@ -7,6 +7,7 @@ use crate::plugin::{exec, locate};
 use aigit_core::error::Result;
 use aigit_core::platform::{self, now};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// Up to which event a program has been told: `event_seen:<name>`.
 const SEEN: &str = "event_seen";
@@ -118,8 +119,50 @@ pub(super) fn subscribed_events(center: &Center, name: &str) -> Result<Vec<Strin
     }
     let mut kinds = Vec::new();
     for kind in center.git.config_all(&locate::events_key(name))? {
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
+        add_kind(&mut kinds, &kind);
+    }
+    Ok(kinds)
+}
+
+fn add_kind(kinds: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        kinds.clear();
+    } else if !kinds.iter().any(|kind| kind == value) {
+        kinds.push(value.to_owned());
+    }
+}
+
+/// Read just the subscriptions needed for this scheduling decision. Delivery
+/// and cursor updates still recheck the individual subscription under lock.
+pub(super) fn subscriptions<'a>(
+    center: &Center,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<&'a str, Vec<String>>> {
+    let mut kinds: HashMap<_, _> = names.map(|name| (name, Vec::new())).collect();
+    if kinds.len() <= 1 || center.git.has_library() {
+        for (name, values) in &mut kinds {
+            *values = subscribed_events(center, name)?;
+        }
+        return Ok(kinds);
+    }
+    let out = center.git.exec(
+        &["config", "--null", "--get-regexp", r"^aigit\..+\.events$"],
+        &[],
+        None,
+    )?;
+    if out.code > 1 || out.code < 0 {
+        return aigit_core::error::err("git", format!("读取事件订阅失败：{}", out.stderr.trim()));
+    }
+    for entry in out.stdout.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if let Some(name) = key
+            .strip_prefix("aigit.")
+            .and_then(|k| k.strip_suffix(".events"))
+            && exec::plain(name)
+            && let Some(values) = kinds.get_mut(name)
+        {
+            add_kind(values, value);
         }
     }
     Ok(kinds)
@@ -235,9 +278,8 @@ pub(crate) fn notice(center: &Center) -> Result<Vec<String>> {
 
 /// Whether any plugin in `names` subscribes to all event kinds (no filter).
 pub(crate) fn has_unfiltered(center: &Center, names: &[String]) -> bool {
-    names
-        .iter()
-        .any(|name| subscribed_events(center, name).is_ok_and(|k| k.is_empty()))
+    subscriptions(center, names.iter().map(String::as_str))
+        .is_ok_and(|filters| filters.values().any(Vec::is_empty))
 }
 
 /// Load cursors and retry state for `names` in one batch, initializing any

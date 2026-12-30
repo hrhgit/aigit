@@ -89,26 +89,6 @@ pub(crate) fn receive(
     serde_json::from_value(result).map_err(|e| SyncError::Local(e.into()))
 }
 
-/// 核对版本提交的唯一基线是否已在本机主干历史里（`theirs_receive` 与 `status` 共用）：
-/// - `Ok(Some(base))`：是单父提交但基线 `base` 尚未进入 `local_main`（即 `waiting`）；
-/// - `Ok(None)`：基线已在主干里，或非单父提交。
-pub(crate) fn waiting_base_on_main(
-    repo: &Repo,
-    local_main: &str,
-    commit: &str,
-) -> Result<Option<String>> {
-    let parents = repo.commit_parents(commit)?;
-    if parents.len() != 1 {
-        return Ok(None);
-    }
-    let base = parents.into_iter().next().expect("single parent");
-    if repo.is_reachable_ancestor(&base, local_main)? {
-        Ok(None)
-    } else {
-        Ok(Some(base))
-    }
-}
-
 /// 把本轮所有对端机器缺失的版本合并成一次 `git fetch` 拉下来（遇 `MissingRef` 退回逐条跳过）。
 pub(crate) fn fetch_missing_versions(
     repo: &Repo,
