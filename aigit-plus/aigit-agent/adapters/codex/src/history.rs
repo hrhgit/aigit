@@ -268,6 +268,16 @@ struct RolloutMetadata {
     cwd: String,
 }
 
+/// Only the header of this exact thread can establish its original directory.
+pub(super) fn session_dir(path: &Path, session: &str) -> Option<PathBuf> {
+    let header: RolloutHeader = aigit_host_kit::files::read_json(path, true)?;
+    let meta = header.payload;
+    if header.kind != "session_meta" || meta.id.or(meta.session_id).as_deref() != Some(session) {
+        return None;
+    }
+    Some(PathBuf::from(meta.cwd))
+}
+
 fn read_rollout_header(
     home: &Path,
     path: &Path,

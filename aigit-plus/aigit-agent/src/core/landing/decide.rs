@@ -252,7 +252,9 @@ pub(super) fn land(
     if let Some(skipped) = skip_if_unneeded(state, place, snap, version) {
         return skipped;
     }
-    if externally_held(aigit) {
+    if hold::any_timed(aigit, |key| {
+        !hold::owns_key(key) && !aigit_plugin_kit::aigit::is_exec_hold(key)
+    }) {
         return Landing::Held;
     }
     state.landing.skipped_version = None;
@@ -285,20 +287,6 @@ pub(super) fn land(
         );
     }
     result
-}
-
-fn externally_held(aigit: &Client) -> bool {
-    let Ok(report) = aigit.json(&["hold", "--list"]) else {
-        return false;
-    };
-    report["holds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|item| {
-            item["until"].as_i64().is_some()
-                && item["key"].as_str().is_some_and(|key| !hold::owns_key(key))
-        })
 }
 
 fn skip_if_unneeded(

@@ -45,6 +45,8 @@ fn input(moment: Moment, cwd: PathBuf, session: &str, replies: ReplyCapabilities
         replies,
         before_model: true,
         foreground_hold: false,
+        background_cwd_unknown: false,
+        command_origin: None,
         wake_witness: WakeWitness::Keep,
     }
 }

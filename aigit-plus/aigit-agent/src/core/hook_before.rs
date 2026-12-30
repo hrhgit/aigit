@@ -47,12 +47,17 @@ pub(super) fn before_tool(
 ) -> Result<Reply, String> {
     let place = &call.place;
     let event = call.event;
-    let queued = if visitor {
+    let queued = if visitor && input.command_origin.is_none() {
         None
     } else {
         super::test_queue::before(place, input.replies, tool)
     };
     let needs_hold = tool.background != Some(false) || input.foreground_hold;
+    let runner_holds = matches!(queued, Some(Reply::Rewrite { .. }))
+        || tool
+            .command
+            .as_deref()
+            .is_some_and(super::check_cmd::runs_test_exec);
     let preview = !visitor && input.replies.context && tool.has_write_paths();
     let write_paths = if !visitor && event.subagent.is_none() {
         planned_write_paths(place, tool)
@@ -68,11 +73,11 @@ pub(super) fn before_tool(
     if !needs_hold && existing.is_empty() && !preview && !run_on_write && queued.is_none() {
         return Ok(Reply::Nothing);
     }
+    if visitor && (!needs_hold || runner_holds || queued.is_some()) {
+        return Ok(queued.unwrap_or(Reply::Nothing));
+    }
     let at = now();
     let mut locked = state::lock_light(&place.data(), &place.root.to_string_lossy())?;
-    if visitor && !needs_hold {
-        return Ok(Reply::Nothing);
-    }
     if visitor {
         hold::expire_stale(&mut locked.state, at);
         acquire_before_tool_hold(
@@ -82,6 +87,7 @@ pub(super) fn before_tool(
             &visitor_agent(event),
             true,
             at,
+            Config::load_for(place),
         );
         locked.save(false)?;
         return Ok(Reply::Nothing);
@@ -137,7 +143,16 @@ pub(super) fn before_tool(
             record_agent_head(&mut locked.state, &agent, Some(&head));
             super::landing::on_tool_head(&mut locked.state, &agent, tool.id.as_deref(), head);
         }
-        acquire_before_tool_hold(&mut locked.state, place, tool, &agent, false, at);
+        // A check still needs its starting version even while waiting for a slot.
+        let config = Config::load_for(place);
+        let record_start = if runner_holds {
+            true
+        } else {
+            acquire_before_tool_hold(&mut locked.state, place, tool, &agent, false, at, config)
+        };
+        if record_start && tool.command.is_some() {
+            super::landing::on_check_start(&mut locked.state, &agent, tool, place, &config.checks);
+        }
     }
     let context = if preview && locked.state.session.has_origins {
         locked.ensure_seen_loaded()?;
@@ -246,9 +261,9 @@ fn acquire_before_tool_hold(
     agent: &str,
     visitor: bool,
     at: u64,
-) {
-    let config = Config::load_for(place);
-    let record_start = if tool.background == Some(true) {
+    config: &Config,
+) -> bool {
+    if tool.background == Some(true) {
         let call_seq = if visitor { at } else { state.session.hook_seq };
         hold::acquire_background(
             state,
@@ -276,9 +291,6 @@ fn acquire_before_tool_hold(
             config.foreground_hold,
         );
         config.foreground_hold > 0
-    };
-    if !visitor && record_start && tool.command.is_some() {
-        super::landing::on_check_start(state, agent, tool, place, &config.checks);
     }
 }
 
@@ -292,15 +304,7 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
         return Reply::Nothing;
     };
     let v_agent = visitor_agent(call.event);
-    hold::on_after_tool(
-        state,
-        &call.place,
-        call.before_model,
-        tool,
-        &v_agent,
-        at,
-        at,
-    );
+    hold::on_after_tool(state, call, tool, &v_agent, at, at);
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     if let Some(snap) = &step.snapshot {
         delivery::refresh::refresh(state, &call.place, &call.aigit, snap);

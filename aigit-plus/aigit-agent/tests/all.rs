@@ -68,6 +68,7 @@ mod git_diff;
 mod holds;
 mod holds_codex_replay;
 mod holds_codex_unpolled;
+mod holds_command_dir;
 mod holds_edges;
 mod holds_open_task;
 mod holds_replay;

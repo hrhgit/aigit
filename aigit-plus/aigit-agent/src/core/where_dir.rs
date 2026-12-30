@@ -5,7 +5,7 @@
 
 use super::place::{self, Place};
 use super::texts;
-use crate::contract::{HookEvent, Moment};
+use crate::contract::{HookInput, Moment};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub enum Target {
     /// Normal call belonging to the session's own workdir (`cwd`).
     Local(Place),
-    /// Explicit cross-directory write into another workdir (not `aigit.main`):
+    /// Command in another workdir or explicit cross-directory write outside main:
     /// record version and report direct write-related notes without altering the
     /// target directory's session or looklog.
     Visitor(Place),
@@ -25,7 +25,7 @@ pub enum Target {
 /// Complete single-pass resolution result for one hook call.
 pub struct Resolved {
     pub target: Target,
-    /// `Place::locate(cwd)` when `cwd` lies inside an aigit workdir.
+    /// The session's workdir, when known, for delivering visitor replies.
     pub cwd_place: Option<Place>,
     /// Main-checkout write warnings across every affected repository.
     pub main_warnings: Vec<String>,
@@ -39,10 +39,40 @@ struct MainHit {
     files: Vec<String>,
 }
 
+/// A shell running elsewhere must not register its session in the target.
+fn command_target(cwd: &Path, origin: &Path) -> Option<Resolved> {
+    let target = Place::locate_at(cwd)?;
+    let source = Place::locate_at(origin);
+    let local = source
+        .as_ref()
+        .is_some_and(|place| place::same_dir(&place.root, &target.root));
+    Some(Resolved {
+        target: if local {
+            Target::Local(target)
+        } else {
+            Target::Visitor(target)
+        },
+        cwd_place: source,
+        main_warnings: Vec::new(),
+    })
+}
+
 /// Resolve target worktree, origin `cwd` place, and all main-checkout write
 /// warnings in a single pass over `tool.writes`, caching `Place::locate` per
 /// parent directory and `main_checkout` per repository.
-pub fn resolve(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Resolved> {
+pub fn resolve(input: &HookInput, cwd: Option<PathBuf>) -> Option<Resolved> {
+    let event = &input.event;
+    if let Some(origin) = input
+        .command_origin
+        .as_deref()
+        .filter(|path| path.is_absolute())
+        && event
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.command.is_some() && tool.writes.is_none())
+    {
+        return command_target(cwd.as_deref()?, origin);
+    }
     let cwd_place = cwd.as_deref().and_then(Place::locate);
     let writes = matches!(event.moment, Moment::BeforeTool | Moment::AfterTool)
         .then(|| event.tool.as_ref().and_then(|t| t.writes.as_deref()))

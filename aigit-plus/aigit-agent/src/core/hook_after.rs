@@ -102,15 +102,7 @@ pub(super) fn after_tool(
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
     let call_seq = locked.state.session.hook_seq;
     let freed = hold::released_last_task(&mut locked.state, at, |dir| {
-        hold::on_after_tool(
-            dir,
-            &call.place,
-            call.before_model,
-            tool,
-            &agent,
-            at,
-            call_seq,
-        );
+        hold::on_after_tool(dir, call, tool, &agent, at, call_seq);
     }) || call.freed;
 
     let (reads, read_ranges) = collect_reads(call, tool);

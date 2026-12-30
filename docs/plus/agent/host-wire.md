@@ -47,6 +47,8 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `replies` | object | `{context:false,deny:false,continue:false,shell:null}` | 本次 hook 能承接的回复种类（`nothing` 恒允许） |
 | `before_model` | `bool` | `false` | 宿主是否在工具批间发 `before_model`（影响占位回收/升格） |
 | `foreground_hold` | `bool` | `false` | `before_tool` 是否占前台 `hold`（shell/多文件工具置 `true`） |
+| `background_cwd_unknown` | `bool` | `false` | 后台回报无法确认任务使用 `cwd`。`after_tool` 放开这次暂占，`turn_end` 保留已确认的占位。任务仍算在运行。 |
+| `command_origin` | 绝对路径 | `null` | 命令的启动目录由 `event.cwd` 给出。会话另有已确认的目录时填在这里，跨工作目录的命令按访客处理。 |
 | `session_source` | `string\|null` | `null` | `session_start` 来源（如 `"startup"`/`"resume"`/`"compact"`） |
 | `diagnostics` | array | `[]` | 失败命令的完整编译错误集合。每项含 `code`、`target`、`path`、`line`、`column` 和 `source`（位置列表的摘要），按这六项排序。见[诊断约定](../test-fast.md) |
 | `failed_cargo_packages` | string[] | `[]` | 完整的 Cargo 失败输出中所有 `error` 级编译消息的 `package_id`，去重排序。缺少失败的 `build-finished` 或任一包身份时省略。仅供原目录对照依赖。 |

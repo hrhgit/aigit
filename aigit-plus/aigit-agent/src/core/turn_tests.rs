@@ -8,6 +8,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
         is_lead: true,
         disposition: TurnDisposition::Unverified,
         host_bg: None,
+        background_cwd_unknown: false,
         subtree_bg: true,
     });
     assert_eq!(
@@ -27,6 +28,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             is_lead: true,
             disposition: TurnDisposition::Complete,
             host_bg: Some(false),
+            background_cwd_unknown: false,
             subtree_bg: false,
         }),
         TurnPlan {
@@ -44,6 +46,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             is_lead: true,
             disposition: TurnDisposition::Unverified,
             host_bg: None,
+            background_cwd_unknown: false,
             subtree_bg: false,
         }),
         TurnPlan {
@@ -61,6 +64,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             is_lead: true,
             disposition: TurnDisposition::Failed,
             host_bg: Some(false),
+            background_cwd_unknown: false,
             subtree_bg: false,
         }),
         TurnPlan {
@@ -79,6 +83,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             is_lead: true,
             disposition: TurnDisposition::WaitingBackground,
             host_bg: Some(true),
+            background_cwd_unknown: false,
             subtree_bg: false,
         }),
         TurnPlan {
@@ -106,6 +111,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
             is_lead,
             disposition,
             host_bg: Some(false),
+            background_cwd_unknown: false,
             subtree_bg,
         });
         assert_eq!(p.holds, HoldAction::ReleaseSubtreeAll);
@@ -117,6 +123,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
             is_lead: false,
             disposition: TurnDisposition::Unverified,
             host_bg: None,
+            background_cwd_unknown: false,
             subtree_bg: true,
         }),
         TurnPlan {
@@ -134,6 +141,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
             is_lead: false,
             disposition: TurnDisposition::Complete,
             host_bg: Some(false),
+            background_cwd_unknown: false,
             subtree_bg: false,
         }),
         TurnPlan {

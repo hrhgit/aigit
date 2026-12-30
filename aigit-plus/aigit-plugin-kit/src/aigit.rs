@@ -340,6 +340,18 @@ pub fn set_points_with(
     crate::err(code, msg)
 }
 
+/// 测试占位只让主干暂缓并入工作目录。自动落地可照常排队，不能替测试放开这个键。
+const EXEC_HOLD_PREFIX: &str = "aigit-test-exec-";
+
+pub fn exec_hold_key(invocation: u64) -> String {
+    format!("{EXEC_HOLD_PREFIX}{invocation:016x}")
+}
+
+pub fn is_exec_hold(key: &str) -> bool {
+    key.strip_prefix(EXEC_HOLD_PREFIX)
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// 占着工作目录 `dir` 一阵（`aigit -C <dir> hold <key> --for <秒>`）：这期间主干的
 /// 新内容不自动并进来，到时自动放开；`secs` 是 `None` 时放开这个 key 的占用
 /// （`aigit -C <dir> hold --release <key>`）。后台命令、构建、测试在用目录时用它，不用自己起进程占锁。回答有

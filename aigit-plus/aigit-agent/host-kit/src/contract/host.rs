@@ -219,6 +219,14 @@ pub trait Host {
         self.before_tool_spec().needs_foreground_hold(&tool.name)
     }
 
+    fn background_cwd_unknown(&self, _event: &HookEvent) -> bool {
+        false
+    }
+
+    fn command_origin(&self, _event: &HookEvent) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Lifecycle and per-moment reply capabilities declared by this host.
     fn capabilities(&self) -> HostCapabilities;
 
@@ -335,6 +343,8 @@ pub trait Host {
             replies: self.reply_capabilities(event),
             before_model: self.capabilities().before_model,
             foreground_hold,
+            background_cwd_unknown: self.background_cwd_unknown(event),
+            command_origin: self.command_origin(event),
             wake_witness: self.wake_witness(event),
         }
     }

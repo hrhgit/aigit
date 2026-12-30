@@ -108,9 +108,11 @@ fn wait_for_command(home: &Path, pid: u32) {
 #[cfg(unix)]
 fn wait_for_queued(home: &Path, pid: u32) {
     wait_for(|| {
-        jobs(home)["jobs"].as_array().unwrap().iter().any(|job| {
-            job["pid"] == pid && job["state"] == "waiting" && job["command"].is_null()
-        })
+        jobs(home)["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["pid"] == pid && job["state"] == "waiting" && job["command"].is_null())
     });
 }
 
@@ -124,6 +126,39 @@ fn launch(lab: &Lab, dir: &Path, args: &[&str]) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn exec_takes_no_worktree_hold_while_waiting_for_a_slot() {
+    let lab = Lab::new("exec-waiting");
+    let home = &lab.root;
+    let target = lab.connect("waiting");
+    result(spawn(home, home, &["jobs", "--limit", "1", "--json"]));
+    let first = launch(
+        &lab,
+        home,
+        &[
+            "exec",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            r#"while test -d "$HOME/waiting" && test ! -e go; do sleep 0.05; done"#,
+        ],
+    );
+    wait_for_command(home, first.id());
+    let queued = launch(
+        &lab,
+        &target,
+        &["exec", "--json", "--", "sh", "-c", "exit 0"],
+    );
+    wait_for_queued(home, queued.id());
+    let held = lab.aigit_ok(&target, &["hold"]);
+    fs::write(home.join("go"), "").unwrap();
+    assert_eq!(result(first)["passed"], true);
+    assert_eq!(result(queued)["passed"], true);
+    assert_eq!(held["held"], false, "{held}");
 }
 
 #[test]

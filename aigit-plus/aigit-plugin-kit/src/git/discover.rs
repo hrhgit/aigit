@@ -27,6 +27,16 @@ impl RepoDirs {
     pub fn data_dir(&self) -> PathBuf {
         self.common_dir.join("aigit")
     }
+
+    /// 插件可能在 init 前写入自己的数据。用 init 建的 hooks 目录或主干引用确认中心。
+    pub fn initialized_data_dir(&self) -> Option<PathBuf> {
+        let data = self.data_dir();
+        let common = &self.common_dir;
+        (data.is_dir()
+            && (data.join("hooks").is_dir()
+                || resolve_ref_fast(common, common, super::MAIN_REF).is_some()))
+        .then_some(data)
+    }
 }
 
 /// 这些变量可以改变起点本身对应的仓库或配置。

@@ -86,6 +86,18 @@ fn clean_opt(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// Process holds cover the wait for a landing and have no expiry timestamp.
+pub(super) fn any_timed(aigit: &Client, matches: impl Fn(&str) -> bool) -> bool {
+    let Ok(report) = aigit.json(&["hold", "--list"]) else {
+        return false;
+    };
+    report["holds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| item["until"].as_i64().is_some() && item["key"].as_str().is_some_and(&matches))
+}
+
 fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
     if secs == 0 {
         return None;

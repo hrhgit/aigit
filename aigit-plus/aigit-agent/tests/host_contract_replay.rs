@@ -143,6 +143,8 @@ fn fifth_input(
         replies,
         before_model,
         foreground_hold: false,
+        background_cwd_unknown: false,
+        command_origin: None,
         wake_witness: WakeWitness::Keep,
     }
 }

@@ -66,7 +66,8 @@ fn claude_changes_only_the_command_and_tracks_the_same_check() {
             "hookEventName": "PreToolUse", "updatedInput": event["tool_input"]
         }})
     );
-    assert!(kernel_holds(&scene, "a"));
+    // The rewritten command can still be waiting for a slot. Exec takes the hold.
+    assert!(!kernel_holds(&scene, "a"));
     event["hook_event_name"] = json!("PostToolUseFailure");
     event["error"] = json!("exit status 1");
     scene.hook(&event);
@@ -117,6 +118,38 @@ fn retry_preserves_source_without_leaving_a_hold() {
         assert!(!kernel_holds(&scene, "a"));
     }
     assert!(pre(&scene, "codex", &bash(&scene, retry), false).is_null());
+    assert!(!kernel_holds(&scene, "a"));
+}
+
+#[test]
+fn codex_checks_in_a_different_workdir_still_use_its_queue() {
+    let scene = Scene::new("queue-command-dir", &["a", "b"]);
+    register(&scene);
+    let mut event = bash(&scene, "cargo test");
+    let transcript = scene.root.join("session.jsonl");
+    let header = json!({"type":"session_meta", "payload":{"id":"s", "cwd":scene.dir("a")}});
+    std::fs::write(&transcript, header.to_string()).unwrap();
+    event["cwd"] = json!(scene.dir("b"));
+    event["transcript_path"] = json!(transcript);
+    let reply = pre(&scene, "codex", &event, false);
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(!kernel_holds(&scene, "a"));
+    assert!(!kernel_holds(&scene, "b"));
+}
+
+#[test]
+fn exec_manages_its_own_hold_but_mentioning_it_does_not_opt_out() {
+    let scene = Scene::new("queue-holds", &["a"]);
+    for command in [
+        "aigit -C ../b test exec -- cargo test",
+        "aigit-test exec --json -- true",
+        "aigit test exec -C ../b -- cargo test",
+    ] {
+        assert!(pre(&scene, "codex", &bash(&scene, command), false).is_null());
+        assert!(!kernel_holds(&scene, "a"), "{command}");
+    }
+    let echo = bash(&scene, "echo 'aigit test exec -- cargo test'");
+    assert!(pre(&scene, "codex", &echo, false).is_null());
     assert!(kernel_holds(&scene, "a"));
 }
 

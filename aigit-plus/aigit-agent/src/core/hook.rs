@@ -27,6 +27,7 @@ pub struct Call<'a> {
     /// Only a successful native write may settle the notes on this ticket.
     pub ticket: &'a Ticket,
     pub before_model: bool,
+    pub background_cwd_unknown: bool,
     /// The host's records just closed the directory's last open task.
     pub freed: bool,
     pub diagnostics: &'a [aigit_diagnostics_kit::Diagnostic],
@@ -44,7 +45,7 @@ pub(super) fn decide_with(
     let event = &input.event;
     let observed_at = turns::records(event).then(now);
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let Some(resolved) = where_dir::resolve(event, cwd) else {
+    let Some(resolved) = where_dir::resolve(input, cwd) else {
         return Ok(Reply::Nothing);
     };
     let (place, visitor) = match resolved.target {
@@ -66,6 +67,7 @@ pub(super) fn decide_with(
         replies: input.replies,
         ticket,
         before_model: input.before_model,
+        background_cwd_unknown: input.background_cwd_unknown,
         freed: false,
         diagnostics: &input.diagnostics,
         failed_cargo_packages: &input.failed_cargo_packages,

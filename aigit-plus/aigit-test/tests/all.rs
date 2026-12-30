@@ -7,6 +7,7 @@ mod block_evidence;
 mod common;
 mod compare;
 mod coverage;
+mod exec_holds;
 mod exit_code;
 mod fast;
 mod find_dir;

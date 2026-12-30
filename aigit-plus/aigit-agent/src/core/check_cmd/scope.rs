@@ -3,45 +3,52 @@
 use super::simple_words;
 use aigit_plugin_kit::util::fnv1a64;
 
+pub(super) fn changes_context(words: &[&str]) -> bool {
+    matches!(words, ["cd" | "pushd" | "popd" | "export" | "unset", ..])
+}
+
 pub(super) fn remember_context(context: &mut Vec<String>, words: &[&str]) {
-    match words {
-        ["cd", "."] => (),
-        ["cd" | "pushd" | "popd" | "export" | "unset", ..] => {
-            context.extend(words.iter().map(|word| word.to_string()));
-        }
-        _ => (),
+    if changes_context(words) && words != ["cd", "."] {
+        context.extend(words.iter().map(|word| word.to_string()));
     }
 }
 
-/// Parse the aigit global options on either side of the plugin name.
-fn test_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
-    let (mut tail, mut plugin) = match words {
-        ["aigit", tail @ ..] => (tail, false),
-        ["aigit-test", tail @ ..] => (tail, true),
-        _ => return None,
-    };
-    let mut dir = None;
+/// Global options can appear before or after the plugin and its subcommand.
+fn skip_options<'a>(mut tail: &'a [&'a str], dir: &mut Option<&'a str>) -> &'a [&'a str] {
     loop {
         match tail {
             ["--json", rest @ ..] => tail = rest,
             ["-C", path, rest @ ..] if dir.is_none() => {
-                dir = Some(*path);
+                *dir = Some(*path);
                 tail = rest;
             }
-            ["test", rest @ ..] if !plugin => {
-                plugin = true;
-                tail = rest;
-            }
-            _ => return plugin.then_some((tail, dir)),
+            _ => return tail,
         }
     }
 }
 
-pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> (&'a [&'a str], Option<&'a str>) {
-    match test_command(words) {
-        Some((["exec", "--", args @ ..] | ["exec", "--json", "--", args @ ..], dir)) => (args, dir),
-        _ => (words, None),
-    }
+fn test_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
+    let mut dir = None;
+    let tail = match words {
+        ["aigit", rest @ ..] => skip_options(rest, &mut dir).strip_prefix(&["test"])?,
+        ["aigit-test", rest @ ..] => rest,
+        _ => return None,
+    };
+    Some((skip_options(tail, &mut dir), dir))
+}
+
+/// Identifying the runner does not require interpreting its private options
+/// (such as --compare). Attributing a check below requires a known scope.
+pub(super) fn is_exec(words: &[&str]) -> bool {
+    matches!(test_command(words), Some((["exec", rest @ ..], _))
+        if rest.windows(2).any(|pair| pair[0] == "--"))
+}
+
+pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
+    let (tail, mut dir) = test_command(words)?;
+    let options = tail.strip_prefix(&["exec"])?;
+    let args = skip_options(options, &mut dir).strip_prefix(&["--"])?;
+    (!args.is_empty()).then_some((args, dir))
 }
 
 pub(in crate::core) fn is_public_check(command: &str) -> bool {

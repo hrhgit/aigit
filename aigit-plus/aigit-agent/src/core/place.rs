@@ -2,7 +2,6 @@
 //! All git repository discovery, `packed-refs`, `reftable` ref resolution, and
 //! path normalization delegate to `aigit_plugin_kit`.
 
-use super::place_find::resolve_data;
 use super::run::{git_at, git_code_at};
 use aigit_plugin_kit::fsutil as kit_fsutil;
 use aigit_plugin_kit::git::{self as kit_git, RepoDirs};
@@ -49,8 +48,8 @@ impl Place {
             return None;
         }
         let dirs = kit_git::discover_dirs(cwd, keep_env).ok()?;
+        let data_dir = dirs.initialized_data_dir()?;
         let root = dirs.worktree?;
-        let data_dir = resolve_data(&dirs.common_dir)?;
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
@@ -80,7 +79,7 @@ impl Place {
             return None;
         }
         let dirs = kit_git::discover_dirs(cwd, keep_env).ok()?;
-        let data_dir = resolve_data(&dirs.common_dir)?;
+        let data_dir = dirs.initialized_data_dir()?;
         let (root, has_worktree) = match dirs.worktree {
             Some(wt) => (wt, true),
             None => {

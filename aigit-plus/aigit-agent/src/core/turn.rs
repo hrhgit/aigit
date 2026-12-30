@@ -29,6 +29,8 @@ struct TurnInput {
     disposition: TurnDisposition,
     /// Host-reported background status (`TurnEnd.background`).
     host_bg: Option<bool>,
+    /// The report establishes activity, but does not locate it in this directory.
+    background_cwd_unknown: bool,
     /// Whether `actor` or any of its descendants holds a confirmed background
     /// hold or a retained async-capable foreground hold (`may_promote_async`
     /// with reliable identity).
@@ -76,9 +78,9 @@ impl TurnPlan {
 /// follows (`landing::triggers::at_turn_end`).
 fn decide_turn(input: TurnInput) -> TurnPlan {
     let holds = match input.host_bg {
-        Some(true) => HoldAction::ConfirmBackground,
+        Some(true) if !input.background_cwd_unknown => HoldAction::ConfirmBackground,
         Some(false) => HoldAction::ReleaseSubtreeAll,
-        None => HoldAction::ReleaseSubtreeNonConfirmedBg,
+        Some(true) | None => HoldAction::ReleaseSubtreeNonConfirmedBg,
     };
     let bg_running = TurnPlan::bg_running(input);
     // Background work and model work are separate facts: an open task keeps its
@@ -145,6 +147,7 @@ pub fn turn_end(call: &Call, mut locked: Locked, at: u64) -> Reply {
         is_lead,
         disposition: turn_end.map_or(TurnDisposition::Unverified, TurnEnd::disposition),
         host_bg: turn_end.and_then(|t| t.background),
+        background_cwd_unknown: call.background_cwd_unknown,
         subtree_bg: hold::has_retained_task_in_subtree(&locked.state, &actor_id, at),
     };
     let plan = decide_turn(input);
@@ -451,7 +454,18 @@ fn publish_and_land_at_turn_end(
 ) -> (Option<i64>, Option<LandingView>, Option<String>) {
     let state = &mut locked.state;
     let catch_up = !hold::has_open_task(state, now());
-    let out = match call.aigit.publish_snapshot(&[], catch_up) {
+    let published = call.aigit.publish_snapshot(&[], catch_up).or_else(|error| {
+        // A previous landing may still be waiting for exec to let the files move.
+        // Record this turn now. The normal missed-landing rule defers the follow.
+        if catch_up
+            && error.is_code("busy")
+            && hold::any_timed(&call.aigit, aigit_plugin_kit::aigit::is_exec_hold)
+        {
+            return call.aigit.publish_snapshot(&[], false);
+        }
+        Err(error)
+    });
+    let out = match published {
         Ok(out) => out,
         Err(e) => {
             aigit_plugin_kit::warn!("aigit-agent: 回合结束时没能记下版本：{e}");

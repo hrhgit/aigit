@@ -39,10 +39,16 @@ fn run(on_pass: &[&str], on_fail: Option<&str>) -> Option<Kinds> {
 
 #[test]
 fn queue_preserves_shell_source_and_existing_scope() {
-    let checks = ["lake build".to_owned(), "cargo-nextest nextest run".to_owned()];
+    let checks = [
+        "lake build".to_owned(),
+        "cargo-nextest nextest run".to_owned(),
+    ];
     for (prefix, body) in [
         ("", "cargo test -p a -- --nocapture"),
-        ("  AIGIT_NO_LIB=1\t", "cargo nextest run -E 'test(foo | bar)'"),
+        (
+            "  AIGIT_NO_LIB=1\t",
+            "cargo nextest run -E 'test(foo | bar)'",
+        ),
         ("", "cargo-nextest nextest run --workspace --profile ci"),
         ("RUSTFLAGS=\"-D warnings\" ", "cargo build --release"),
         ("env FOO='two words' ", "cargo check --workspace"),
@@ -103,6 +109,26 @@ fn queue_leaves_other_or_ambiguous_commands_alone() {
         "AIGIT_TEST_PARENT_JOB=x cargo test",
     ] {
         assert_eq!(queued_command(command), None, "{command}");
+    }
+}
+
+#[test]
+fn only_delegate_holds_when_exec_owns_the_work() {
+    for command in [
+        "aigit test exec -- cargo test",
+        "cd ../work && env FOO=1 aigit-test exec -- cargo test",
+        "cd ../work; aigit test exec -- cargo test 2>&1",
+        "aigit -C ../work test exec --compare result.json --compare-input src/main.rs -- cargo test",
+    ] {
+        assert!(runs_test_exec(command), "{command}");
+    }
+    for command in [
+        "echo 'aigit test exec -- cargo test'",
+        "cargo build && aigit test exec -- cargo test",
+        "cargo build; aigit test exec -- cargo test",
+        "aigit test exec -- cargo test && cargo build",
+    ] {
+        assert!(!runs_test_exec(command), "{command}");
     }
 }
 

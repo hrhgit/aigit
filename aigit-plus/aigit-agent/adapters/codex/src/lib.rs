@@ -144,6 +144,23 @@ impl Host for Codex {
         HOLD_SPEC
     }
 
+    fn command_origin(&self, event: &HookEvent) -> Option<PathBuf> {
+        event.tool.as_ref()?.command.as_ref()?;
+        let target = event.cwd.as_deref()?;
+        let origin = PathBuf::from(event.raw["cwd"].as_str()?);
+        if origin != target {
+            return Some(origin);
+        }
+        // With native Bash hooks, cwd names the command and the hook process
+        // starts in the session. Only read the session header when they differ.
+        if std::env::current_dir().ok()?.as_path() == target {
+            return None;
+        }
+        let origin =
+            history::session_dir(lineage::own_transcript(event)?, event.session.as_deref()?)?;
+        (origin != target).then_some(origin)
+    }
+
     /// Codex `hooks.json` omits `PreModelRequest` (`before_model: false`),
     /// so unidentified foreground holds are reclaimed on subsequent tool
     /// progress (scoped M-06), while identified async shell holds wait for
@@ -166,7 +183,9 @@ impl Host for Codex {
         }
         let input = &event.raw["tool_input"];
         if let Some(shell) = input.get("shell") {
-            let name = std::path::Path::new(shell.as_str()?).file_name()?.to_str()?;
+            let name = std::path::Path::new(shell.as_str()?)
+                .file_name()?
+                .to_str()?;
             if !matches!(name, "bash" | "sh" | "zsh") {
                 return None;
             }
@@ -252,6 +271,25 @@ fn parse_payload(
     let parsed_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool)
         .then(|| parse_tool(&moment, obj))
         .transpose()?;
+    // Native Bash hooks report the launch directory as cwd. Some callers
+    // forward the original exec_command input with a separate workdir.
+    let mut cwd = opt_str(obj, "cwd")?.map(PathBuf::from);
+    if parsed_tool
+        .as_ref()
+        .is_some_and(|tool| listed(SHELL_TOOLS, &tool.name))
+        && let Some(workdir) = obj
+            .get("tool_input")
+            .and_then(|i| i.get("workdir"))
+            .and_then(Value::as_str)
+        && !workdir.is_empty()
+    {
+        let dir = PathBuf::from(workdir);
+        if dir.is_absolute() {
+            cwd = Some(dir);
+        } else if let Some(base) = &mut cwd {
+            base.push(dir);
+        }
+    }
     let prompt = (moment == Moment::TurnStart)
         .then(|| fields::original_text(obj, "prompt"))
         .flatten();
@@ -266,7 +304,7 @@ fn parse_payload(
         hook_name: event_name.into(),
         session: opt_str(obj, "session_id")?,
         subagent,
-        cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
+        cwd,
         tool: parsed_tool,
         prompt,
         turn_end,

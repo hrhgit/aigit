@@ -34,7 +34,6 @@ mod origin;
 pub mod peer;
 mod peer_texts;
 pub mod place;
-mod place_find;
 mod prune;
 mod quota;
 mod recent;

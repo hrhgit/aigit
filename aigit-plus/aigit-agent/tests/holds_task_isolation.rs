@@ -64,6 +64,8 @@ fn mock_input(
         replies: ReplyCapabilities::default(),
         before_model,
         foreground_hold,
+        background_cwd_unknown: false,
+        command_origin: None,
         wake_witness: WakeWitness::Keep,
     }
 }

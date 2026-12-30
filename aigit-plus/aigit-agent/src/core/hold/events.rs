@@ -10,6 +10,7 @@ use super::{
 };
 use crate::contract::{TaskState, Tool};
 use crate::core::config::Config;
+use crate::core::hook::Call;
 use crate::core::place::Place;
 use crate::core::state::{DirState, HoldKind};
 
@@ -90,15 +91,22 @@ pub fn confirm_turn_background(
 /// (`tool_id: None`, `task_id: None`).
 pub fn on_after_tool(
     state: &mut DirState,
-    place: &Place,
-    has_before_model: bool,
+    call: &Call,
     tool: &Tool,
     agent: &str,
     at: u64,
     call_seq: u64,
 ) {
+    let place = &call.place;
     expire_stale_with_place(state, place, at);
-    if tool.background == Some(true) && tool.ok != Some(false) {
+    if tool.background == Some(true)
+        && tool.ok != Some(false)
+        && !call.background_cwd_unknown
+        && !tool
+            .command
+            .as_deref()
+            .is_some_and(crate::core::check_cmd::runs_test_exec)
+    {
         let secs = Config::load_for(place).background_hold;
         acquire_background(
             state,
@@ -131,7 +139,7 @@ pub fn on_after_tool(
         tool.task_id.as_deref(),
         at,
     );
-    if !matched && !has_before_model {
+    if !matched && !call.before_model {
         // Scoped M-06: on hosts without `BeforeModel`, reclaim only foreground
         // holds with no reliable `tool_id`/`task_id`; never drop another
         // identified task on an unrelated `AfterTool`.

@@ -3,6 +3,27 @@
 
 use super::{QUEUED_CHECKS, Scanner, Tok, match_prefix_list};
 
+/// Only delegate the whole tool's hold if exec owns all the work. Shell setup
+/// can precede it, but its arguments never tell us which directory to hold.
+pub(in crate::core) fn runs_test_exec(command: &str) -> bool {
+    if !command.contains("aigit") {
+        return false;
+    }
+    let mut found = false;
+    let parsed = super::scan_statements(command, |statement| {
+        for segment in super::parse_and_segments(&statement)? {
+            let words = super::unwrap_segment(&segment, true)?;
+            if super::scope::is_exec(&words) {
+                found = true;
+            } else if !super::scope::changes_context(&words) {
+                return None;
+            }
+        }
+        Some(())
+    });
+    parsed.is_some() && found
+}
+
 pub(in crate::core) fn queued_command(source: &str) -> Option<String> {
     if source.contains(['\n', '\r', '\0', '`']) || source.contains("$(") || source.contains("${") {
         return None;
@@ -16,10 +37,11 @@ pub(in crate::core) fn queued_command(source: &str) -> Option<String> {
     let mut env = false;
     let mut words = Vec::new();
     // Scheduling a command does not make it a landing trigger.
-    let prefixes = QUEUED_CHECKS
-        .split(',')
-        .map(str::trim)
-        .chain(["cargo nextest run", "cargo-nextest nextest run", "lake build"]);
+    let prefixes = QUEUED_CHECKS.split(',').map(str::trim).chain([
+        "cargo nextest run",
+        "cargo-nextest nextest run",
+        "lake build",
+    ]);
     while scanner.skip_ws(false) {
         let offset = scanner.i;
         if source.as_bytes()[offset] == b'#' {

@@ -1,6 +1,9 @@
 //! One command owns one process group and one temporary directory.
 //! Checkout files, shared build caches and unrelated processes are never swept.
 
+mod hold;
+
+use self::hold::ExecHold;
 use crate::{Error, Result, compare, platform, schedule};
 use aigit_plugin_kit::hash::sha256_hex;
 use aigit_plugin_kit::platform::ProcessGroupChild;
@@ -17,25 +20,31 @@ pub(crate) enum End {
     Interrupted(i32),
 }
 
+pub(crate) enum Source<'a> {
+    Exec,
+    Local,
+    Worker(&'a Path),
+}
+
 pub(crate) fn run(
     cmd: Command,
-    state_dir: Option<&Path>,
+    source: Source<'_>,
     timeout: Option<Duration>,
     description: String,
     commit: Option<&str>,
     record: impl FnMut(Option<u32>) -> Result<()>,
 ) -> Result<End> {
-    run_observed(cmd, state_dir, timeout, description, commit, record, None)
+    run_observed(cmd, source, timeout, description, commit, record, None)
 }
 
 fn run_observed(
     mut cmd: Command,
-    state_dir: Option<&Path>,
+    source: Source<'_>,
     timeout: Option<Duration>,
     description: String,
     commit: Option<&str>,
     mut record: impl FnMut(Option<u32>) -> Result<()>,
-    observer: Option<&mut compare::Observation<'_>>,
+    mut observer: Option<&mut compare::Observation<'_>>,
 ) -> Result<End> {
     let directory = cmd
         .get_current_dir()
@@ -57,11 +66,20 @@ fn run_observed(
     if let Some(signal) = schedule::before_command(&cmd, &description, &interrupts)? {
         return Ok(End::Interrupted(signal));
     }
-    let mut observer = observer;
+    let scratch = scratch_dir(match source {
+        Source::Worker(state_dir) => Some(state_dir),
+        Source::Exec | Source::Local => None,
+    })?;
+    let mut hold = match source {
+        Source::Exec => ExecHold::acquire(&directory, scratch.path())?,
+        _ => None,
+    };
     if let Some(observation) = observer.as_mut() {
         observation.begin(&cmd);
+        if let Some(hold) = &mut hold {
+            hold.renew_if_due()?;
+        }
     }
-    let scratch = scratch_dir(state_dir)?;
     for name in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(name, scratch.path());
     }
@@ -72,7 +90,7 @@ fn run_observed(
     let observed_cmd = observer.as_ref().map(|_| cmd);
     let result = record(Some(child.id()))
         .and_then(|()| activity.start(&directory, description, commit, child.id()))
-        .and_then(|()| wait(&mut child, timeout, &interrupts).map_err(Into::into));
+        .and_then(|()| wait(&mut child, timeout, &interrupts, hold.as_mut()));
     let elapsed = started.elapsed();
 
     // The exit status is the command's. Reclaim its remaining children before
@@ -93,6 +111,7 @@ fn run_observed(
     {
         observation.finish(&cmd, platform::exit_code(*status), elapsed);
     }
+    drop(hold);
     result
 }
 
@@ -100,7 +119,8 @@ fn wait(
     child: &mut ProcessGroupChild,
     timeout: Option<Duration>,
     interrupts: &platform::Interrupts,
-) -> io::Result<End> {
+    mut hold: Option<&mut ExecHold>,
+) -> Result<End> {
     let started = Instant::now();
     let mut poll = Duration::from_millis(2);
     loop {
@@ -112,6 +132,9 @@ fn wait(
         }
         if let Some(status) = child.try_wait()? {
             return Ok(End::Exited(status));
+        }
+        if let Some(hold) = &mut hold {
+            hold.renew_if_due()?;
         }
         let sleep = match timeout {
             Some(limit) => match limit.checked_sub(started.elapsed()) {
@@ -181,7 +204,7 @@ pub fn exec(
     let mut observation = options.map(|options| compare::Observation::new(dir, argv, options));
     let code = match run_observed(
         cmd,
-        None,
+        Source::Exec,
         None,
         description,
         None,

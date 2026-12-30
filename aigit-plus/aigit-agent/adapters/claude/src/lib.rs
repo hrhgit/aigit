@@ -147,6 +147,20 @@ impl Host for Claude {
         HOLD_SPEC
     }
 
+    fn background_cwd_unknown(&self, event: &HookEvent) -> bool {
+        match event.moment {
+            // Claude supplies a hint, not the destination. Its wording is opaque.
+            Moment::AfterTool => event.raw["tool_response"]["backgroundCwdHint"].is_string(),
+            // Individual shell calls (or exec) already made their directory decisions.
+            Moment::TurnEnd => event.raw["background_tasks"]
+                .as_array()
+                .is_some_and(|tasks| {
+                    !tasks.is_empty() && tasks.iter().all(|task| task["type"] == "shell")
+                }),
+            _ => false,
+        }
+    }
+
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             before_model: true,

@@ -128,7 +128,7 @@ pub fn execute_command(
     let cpu_before = platform::children_cpu();
     let end = owned::run(
         cmd,
-        Some(state_dir),
+        owned::Source::Worker(state_dir),
         Some(Duration::from_secs(env.timeout_secs)),
         env.command.unwrap_or_default().to_owned(),
         Some(env.commit),

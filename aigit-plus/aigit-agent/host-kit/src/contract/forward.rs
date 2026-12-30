@@ -92,6 +92,12 @@ pub struct HookInput {
     pub before_model: bool,
     #[serde(default)]
     pub foreground_hold: bool,
+    /// Background activity without evidence that it uses the reported cwd.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_cwd_unknown: bool,
+    /// Session directory when a shell hook reports a different launch cwd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_origin: Option<std::path::PathBuf>,
     #[serde(default)]
     pub wake_witness: WakeWitness,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

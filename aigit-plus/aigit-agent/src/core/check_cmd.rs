@@ -27,7 +27,7 @@ const KEYWORDS: &[&str] = &[
 
 mod queue;
 mod scope;
-pub(super) use queue::queued_command;
+pub(super) use queue::{queued_command, runs_test_exec};
 pub(super) use scope::{covers, is_local, is_public_check, local_scope};
 
 /// Target scopes proved by a passing check. If the whole command failed,
@@ -55,7 +55,7 @@ pub(super) fn analyze_lazy<'a>(
     for (idx, seg) in segments.iter().enumerate() {
         let words = unwrap_segment(seg, idx + 1 == segments.len())?;
         let wrappers = &seg[..seg.len() - words.len()];
-        let (inner, dir) = scope::exec_command(&words);
+        let (inner, dir) = scope::exec_command(&words).unwrap_or((&words, None));
         if let Some(kind) = match_segment(inner, &mut extra_fn, &mut extra_slice) {
             let mut options = context.clone();
             options.extend(wrappers.iter().map(|w| w.text.clone()));
@@ -345,15 +345,9 @@ fn track_nesting(w: &Word, at_cmd: bool, brace: &mut usize, comp: &mut usize) ->
 /// Rejects unquoted `&`, heredoc `<<`, unclosed quotes/escapes, unbalanced
 /// blocks, leading `;`, or earlier statements with `exit`/`return`/`exec`.
 fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool, Vec<String>)> {
-    let mut sc = Scanner {
-        src: command,
-        b: command.as_bytes(),
-        i: 0,
-    };
-    let (mut last, mut cur, mut earlier_errexit) = (None, Vec::new(), false);
-    let (mut brace, mut comp, mut at_cmd) = (0usize, 0usize, true);
+    let (mut last, mut earlier_errexit) = (None, false);
     let mut context = vec![];
-    let mut finish = |stmt: Vec<Tok>| -> Option<()> {
+    scan_statements(command, |stmt| {
         if let Some(prev) = last.replace(stmt) {
             let (may_exit, errexit) = inspect_earlier_stmt(&prev);
             (!may_exit).then_some(())?;
@@ -366,7 +360,18 @@ fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool, Vec<String>)> {
             }
         }
         Some(())
+    })?;
+    Some((last?, earlier_errexit, context))
+}
+
+fn scan_statements(command: &str, mut finish: impl FnMut(Vec<Tok>) -> Option<()>) -> Option<()> {
+    let mut sc = Scanner {
+        src: command,
+        b: command.as_bytes(),
+        i: 0,
     };
+    let mut cur = Vec::new();
+    let (mut brace, mut comp, mut at_cmd) = (0usize, 0usize, true);
     while sc.skip_ws(true) {
         let tok = sc.next_token()?;
         match tok {
@@ -401,7 +406,7 @@ fn lex_last_statement(command: &str) -> Option<(Vec<Tok>, bool, Vec<String>)> {
     if !cur.is_empty() {
         finish(cur)?;
     }
-    Some((last?, earlier_errexit, context))
+    Some(())
 }
 
 struct Scanner<'a> {

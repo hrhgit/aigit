@@ -101,6 +101,8 @@ fn sub_read_input(cwd: PathBuf, session: &str, id: &str, parent: Option<&str>) -
         replies: ReplyCapabilities::default(),
         before_model: true,
         foreground_hold: false,
+        background_cwd_unknown: false,
+        command_origin: None,
         wake_witness: WakeWitness::Keep,
     }
 }
