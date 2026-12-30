@@ -244,6 +244,7 @@ pub fn run(
     if let Command::New(template) = &mut command {
         let work =
             work.ok_or_else(|| Error::new("not_a_worktree", "请在工作目录里设置自动派工"))?;
+        crate::aliases::expand(git, &mut template.plan)?;
         crate::target::vet(work, &mut template.plan)?;
     }
     fs::create_dir_all(root)?;

@@ -1,6 +1,6 @@
 # 自动派工规则
 
-在接入仓库的工作目录运行 `aigit card watch new`，把条件和任务卡模板存到本机。后台每分钟核对一次。每次命中都新开一张派工卡，卡上有独立的结果、日志和触发原因。要让同一会话接着做，模板里用 `--append <派工卡号>`。要单独启动 Agent，写 `--to`、`--model`、`--effort`，可以指定 `--on`。模型可用 `aigit agent models <宿主>` 查看。
+在接入仓库的工作目录运行 `aigit card watch new`，把条件和任务卡模板存到本机。后台每分钟核对一次。每次命中都新开一张派工卡，卡上有独立的结果、日志和触发原因。要让同一会话接着做，模板里用 `--append <派工卡号>`。要单独启动 Agent，写 `--to`、`--model`、`--effort`，或只写 `--model <快捷词>`，可以指定 `--on`。用 `aigit card aliases` 查快捷词，用 `aigit agent models <宿主>` 查模型。
 
 ## 举例
 

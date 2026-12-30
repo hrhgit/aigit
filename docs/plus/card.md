@@ -15,6 +15,7 @@ aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
                [--after <卡号>]… [--follows <卡号>] [--replaces <旧卡号>]
                [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]]
 aigit card new --append <派工卡号> --goal <下一项目标> [--plan <打算>] [--done-when <怎样算做完>] …
+aigit card aliases
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]… [--left <没做完或没验证的>]…
 aigit card edit [<卡号>] [--also <另一张卡号>]… …  # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
@@ -34,7 +35,7 @@ aigit card install / uninstall / status [--all-machines]
 
 `aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录、主干和有关改动都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。仅有排队等无关事件时推进查询位置。有变化时返回所选列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
-写了 `--to` 就是派给别的 agent 做，见[派出去的卡](#派出去的卡)。
+写了 `--to` 或用 `--model` 指定模型快捷词，就会派给别的 agent 做，见[派出去的卡](#派出去的卡)。
 
 ## 每一项写什么
 
@@ -157,6 +158,19 @@ aigit card install / uninstall / status [--all-machines]
 ## 派出去的卡
 
 怎么用、怎么启动 agent，见[派工](dispatch.md)。这里只讲卡这一边和给派工插件的接口。
+
+### 模型快捷词
+
+`aigit card aliases` 列出当前可用的约定。加 `--json` 读取 `aliases`，每项有 `name`、`to`、`model` 和 `effort`。
+
+```sh
+aigit card new --goal "复核扫描结果" --model sol
+aigit card new --goal "复核扫描结果" --model sol --effort xhigh
+```
+
+本仓库约定 `sol` 代表 Codex 的 `codex/gpt-6.2-sol`，默认强度 `high`。也可以临时指定强度。快捷词按原样匹配，写了 `--to` 时直接使用给出的模型名。发卡时仍按目标机器核对模型和强度。普通派卡和 `card watch new` 都在创建时保存完整配置，改约定只影响之后新建的卡和规则。
+
+在仓库的 `.aigit/config` 中给 `[aigit-card]` 加一行 `modelAlias = sol codex codex/gpt-6.2-sol high`，落地后各机采用。每行依次写快捷词、宿主、完整模型名和默认强度，快捷词不能重复。也可以用 `aigit settings set aigit-card.modelAlias 'sol codex codex/gpt-6.2-sol high'`，一次给出要保留的全部约定，每条单独加引号。
 
 - `new --to` 不会换掉发卡人现在开着的卡。排队、等前置、启动失败且核实没有改动的卡可以用 `edit` 改派。见[按卡号换配置](dispatch.md#按卡号换配置)。
 - 本机排着的卡到达 `wait.check_at` 且所有 `--after` 前置条件满足后可以开工。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。到点后由定时核对（`aigit daemon` 每分钟调 `_tick`）、写卡和请求开头的检查通知派工。

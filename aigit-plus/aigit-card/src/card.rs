@@ -56,7 +56,7 @@ pub struct Plan {
     /// 派给哪家 agent，写了就自动开工
     #[arg(long)]
     pub to: Option<String>,
-    /// 用哪个模型
+    /// 用哪个模型。新派卡时可只写快捷词，见 aigit card aliases
     #[arg(long)]
     pub model: Option<String>,
     /// 思考强度

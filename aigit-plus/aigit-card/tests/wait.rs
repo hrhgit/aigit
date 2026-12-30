@@ -12,6 +12,57 @@ use std::{
 
 const REF: &str = "refs/aigit/facts/card";
 
+#[test]
+fn model_aliases_expand_before_dispatch_and_watch_registration() {
+    let lab = Lab::new("model-aliases");
+    let repo = &lab.repo;
+    repo.config("aigit-card.modelAlias", "sol codex codex/gpt-6.2-sol high");
+    repo.git(
+        &repo.repo,
+        &["config", "--add", "aigit-card.modelAlias", "快 demo m2 low"],
+    );
+    let aliases = repo.aigit(&lab.dir, &["card", "aliases"]);
+    assert_eq!(
+        aliases["aliases"],
+        json!([
+            {"name":"sol","to":"codex","model":"codex/gpt-6.2-sol","effort":"high"},
+            {"name":"快","to":"demo","model":"m2","effort":"low"}
+        ])
+    );
+    repo.write_exec(repo.bin_dir.join("aigit-agent"), r#"#!/bin/sh
+echo '{"ok":true,"complete":true,"models":[{"model":"codex/gpt-6.2-sol","efforts":["high","xhigh"]},{"model":"sol","efforts":["low"]}]}'"#);
+    let new = |args: &[&str]| {
+        let mut command = vec!["card", "new", "--goal", "复核", "--model", "sol"];
+        command.extend_from_slice(args);
+        repo.aigit_raw(&repo.repo, &command, &[], None)
+    };
+    let sent = new(&[]);
+    assert_eq!(sent.code, 0, "{sent:?}");
+    assert_eq!(sent.json["card"]["to"], "codex");
+    assert_eq!(sent.json["card"]["model"], "codex/gpt-6.2-sol");
+    assert_eq!(sent.json["card"]["effort"], "high");
+    assert_eq!(new(&["--effort", "xhigh"]).json["card"]["effort"], "xhigh");
+    assert_eq!(new(&["--effort", "low"]).json["error"], "effort");
+    assert_eq!(
+        new(&["--to", "codex", "--effort", "low"]).json["card"]["model"],
+        "sol"
+    );
+    let rule = repo.aigit(
+        &repo.repo,
+        &[
+            "card", "watch", "new", "--every", "30m", "--goal", "复核", "--model", "sol",
+        ],
+    );
+    repo.git(
+        &repo.repo,
+        &["config", "--unset-all", "aigit-card.modelAlias"],
+    );
+    let saved = repo.aigit(&repo.repo, &["card", "watch", "ls"]);
+    assert_eq!(saved["rules"][0]["plan"], rule["rule"]["plan"]);
+    assert_eq!(saved["rules"][0]["plan"]["model"], "codex/gpt-6.2-sol");
+    assert_eq!(new(&[]).json["error"], "usage");
+}
+
 struct Lab {
     repo: TestRepo,
     dir: PathBuf,

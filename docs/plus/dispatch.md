@@ -7,10 +7,10 @@
 `aigit setup` 默认启用，单独启用用 `aigit dispatch install`。要求已经装了 `aigit-card` 和 `aigit-agent`。
 
 ```sh
-aigit card new --goal "给扫描加缓存" --to codex --model gpt-6.2-sol --effort high
+aigit card new --goal "给扫描加缓存" --model sol
 ```
 
-- `--to`、`--model`、`--effort` 三项都要写，缺了报 `usage`。`--to` 是[宿主 ID](agent/launch.md)，可以写什么用 `aigit agent models <宿主>` 查。发卡时会核对，宿主、模型或强度不对就不发（`host`、`model`、`effort`）。宿主没列全或答不上时照发，回答里带 `note` 说明。跨机时按指定机器上报的模型和强度核对。确认对方未启用派工会报 `no_dispatcher`，尚未上报时给出 `note`。
+- 用 `aigit card aliases` 查看[模型快捷词](card.md#模型快捷词)。也可以完整填写 `--to codex --model codex/gpt-6.2-sol --effort high`，三项都要写。`--to` 是[宿主 ID](agent/launch.md)，可以写什么用 `aigit agent models <宿主>` 查。发卡时会核对，宿主、模型或强度不对就不发（`host`、`model`、`effort`）。宿主没列全或答不上时照发，回答里带 `note` 说明。跨机时按指定机器上报的模型和强度核对。确认对方未启用派工会报 `no_dispatcher`，尚未上报时给出 `note`。
 - 新派卡可用 `--speed standard` 或 `--speed fast` 指定速度。不填时沿用宿主默认设置。
 - `--on <机器>` 指定在哪台机器上做，写机器名或机器号的前几位，不写就是本机。那台机器也要启用派工。用 `--on auto` 可以从确认有该模型和强度的机器中选工作量较小的一台，工作量相同时优先本机。
 - `--goal` 可以写多行，第一行当标题，列表和提醒里只显示它。

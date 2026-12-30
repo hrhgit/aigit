@@ -1,4 +1,5 @@
 mod actions;
+mod aliases;
 mod append;
 mod assign;
 mod card;
@@ -46,6 +47,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// 列出派卡时可用的模型快捷词、宿主、完整模型名和默认强度
+    Aliases,
     /// 自动派工规则，按时间或条件反复开卡
     #[command(subcommand)]
     Watch(watch::Command),
@@ -261,6 +264,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         config_error: Some("config"),
     };
     let root = git.data_dir.join("card");
+    if matches!(action, Action::Aliases) {
+        return aliases::list(global, &git);
+    }
     if let Action::Watch(command) = action {
         return watch::run(global, &git, &root, dirs.worktree.as_deref(), command);
     }
@@ -384,6 +390,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if let Action::New { plan, .. } = &mut action
         && plan.assigns()
     {
+        aliases::expand(&git, plan)?;
         vetted = target::vet(work, plan)?;
     }
     let mut resume = None;

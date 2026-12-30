@@ -3,7 +3,7 @@
 use aigit_plugin_kit::aigit::{
     Point, RegistrationItem, RegistrationReport, RegistrationSpec, check_registration,
 };
-use aigit_plugin_kit::settings::{self, Setting, shared, shared_refresh};
+use aigit_plugin_kit::settings::{self, Kind, Scope, Setting, shared, shared_refresh};
 use aigit_plugin_kit::{Global, Result, git::Git};
 use serde_json::json;
 
@@ -19,6 +19,13 @@ const KEYS: [(&str, &str); 5] = [
 pub fn declared() -> Vec<Setting> {
     vec![
         Setting::enabled("card", true, "开工前写任务卡，看别人在做什么"),
+        Setting::new(
+            Scope::Repo,
+            Kind::List,
+            crate::aliases::KEY,
+            "任务卡",
+            "派卡快捷词，每条写「快捷词 宿主 完整模型名 强度」",
+        ),
         shared("card", true, "任务卡"),
         shared_refresh("card", KEYS[4].1, "隔多少秒整理一次任务卡"),
     ]

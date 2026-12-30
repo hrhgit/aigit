@@ -69,6 +69,9 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = release/plugin_package.py
 	paths = release/plugins/
 
+[aigit-card]
+	modelAlias = sol codex codex/gpt-6.2-sol high
+
 [aigit-setup "dispatch"]
 	enabled = true
 [aigit-setup "issue"]
