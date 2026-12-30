@@ -411,7 +411,7 @@ pub(crate) fn pass_to(cmd: &mut Command) {
 pub(crate) fn nested() -> bool {
     CURRENT.with_borrow(|current| {
         current.as_ref().map_or_else(
-            || std::env::var_os(PARENT_ENV).is_some(),
+            || std::env::var_os(PARENT_ENV).is_some_and(|id| !id.is_empty()),
             |entry| entry.job.parent.is_some(),
         )
     })

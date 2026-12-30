@@ -373,6 +373,52 @@ fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
     );
 }
 
+/// The words say everything, the receipt of `aigit test exec` says one package.
+#[test]
+fn a_narrowed_run_answers_only_for_what_it_ran() {
+    let scene = Scene::new("narrowed-coverage", &["a"]);
+    scene.session_start("a", "s");
+    scene.edit("a", "s", "f.txt", "work");
+    let dir = scene.dir("a");
+    let gitdir = scene.git(&dir, &["rev-parse", "--absolute-git-dir"]);
+    let receipt = std::path::Path::new(gitdir.trim()).join("aigit-test-exec.json");
+    let command = "aigit test exec -- cargo test --workspace";
+    let run = |id: &str, passed: bool, ran: Option<&[&str]>| {
+        scene.pre_bash("a", "s", id, command);
+        if let Some(ran) = ran {
+            let ran = (!ran.is_empty()).then_some(ran);
+            let asked = ["cargo", "test", "--workspace"];
+            let record = json!({"run_id": id, "asked": asked, "ran": ran});
+            std::fs::write(&receipt, record.to_string()).unwrap();
+        }
+        let mut payload = post_tool(&dir, "s", "Bash", json!({"command": command}));
+        payload["tool_use_id"] = json!(id);
+        if passed {
+            payload["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false});
+        } else {
+            payload["hook_event_name"] = json!("PostToolUseFailure");
+            payload["error"] = json!("exit status 101");
+        }
+        scene.hook(&payload);
+        scene.state("a")["landing"]["check_failed"].clone()
+    };
+    let one = json!(["cargo test -p one"]);
+    assert_eq!(run("1", false, Some(&["cargo", "test", "-p", "one"])), one);
+    assert_eq!(run("2", true, Some(&["cargo", "test", "-p", "two"])), one);
+    // Nothing ran at all.
+    assert_eq!(run("3", true, Some(&[])), one);
+    assert!(scene.queue().is_empty());
+    let both = ["cargo", "test", "-p", "one", "-p", "two"];
+    assert!(run("4", true, Some(&both)).is_null());
+    assert_eq!(scene.queue().len(), 1);
+    scene.settle();
+
+    // The receipt of an earlier run says nothing about one that was not cut.
+    scene.edit("a", "s", "f.txt", "more");
+    assert_eq!(run("5", false, Some(&["cargo", "test", "-p", "one"])), one);
+    assert!(run("6", true, None).is_null());
+}
+
 #[test]
 fn local_result_must_be_fresh_and_cover_the_failed_block() {
     let scene = Scene::new("local-coverage", &["a"]);

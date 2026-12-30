@@ -87,6 +87,7 @@
 | [test.md](plus/test.md) | `aigit-test` 主干测试、按块结算和配置 |
 | [test-failures.md](plus/test-failures.md) | 按失败条目归因、三种判定、`rerun`/Nextest 配法与统一待办对账 |
 | [test-local.md](plus/test-local.md) | `aigit test local` 选块与 `exec` 指定命令 |
+| [test-narrow.md](plus/test-narrow.md) | `exec` 要测的范围写大了自动缩小 |
 | [test-fast.md](plus/test-fast.md) | 主干快速编译与本地检查对照 |
 | [test-trim.md](plus/test-trim.md) | 编译后清掉不会再用到的旧结果 |
 | [park.md](plus/park.md) | 主干编译失败时停下整次落地，修好后放回 |

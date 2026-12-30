@@ -24,7 +24,7 @@
 （按检查范围记失败集合，复杂参数与执行环境只留指纹）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
 在全部失败范围通过、后续落地、改动关闭或回到与主干一致时清零。按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
 
-`landing.local_starts` 按工具记本地检查开始时的回执编号，和 `check_starts` 一起在最后一个会话结束、关闭改动或单会话确认空闲时清除。工作目录的上次实际执行结果保存在 git 私有目录下的 `aigit-test-local.json`。
+`landing.local_starts` 按工具记本地检查开始时的回执编号，和 `check_starts` 一起在最后一个会话结束、关闭改动或单会话确认空闲时清除。工作目录的上次实际执行结果保存在 git 私有目录下的 `aigit-test-local.json`。`landing.exec_starts` 同样对应 `aigit-test-exec.json`，里面是[缩小范围](../test-narrow.md)后实际跑的命令。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完和支撑警报的条目另外保留）；`agents` 限 512；`opened` 限 64。

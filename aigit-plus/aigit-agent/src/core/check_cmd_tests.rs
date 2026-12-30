@@ -138,6 +138,10 @@ fn check_scopes_respect_args_locations_and_exec() {
     let a = scopes("cargo test -p a");
     assert_eq!(a, scopes("aigit test exec -- cargo test --package a"));
     assert_eq!(a, scopes("aigit --json test exec -- cargo test -p a"));
+    assert_eq!(
+        a,
+        scopes("aigit test exec --full 'why not' -- cargo test -p a")
+    );
     for cmd in [
         "cargo test -p b",
         "cargo test --features x -p a",
@@ -426,4 +430,39 @@ fn public_test_reports_cannot_be_configured_as_foreground_verification() {
         assert!(is_public_check(command));
         assert!(analyze_lazy(command, || &extra).is_none());
     }
+}
+
+#[test]
+fn a_narrowed_command_takes_the_place_of_the_one_asked_for() {
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
+    let asked = words("cargo test --workspace");
+    let ran = words("cargo test -p a -- x*");
+    for (command, expected) in [
+        (
+            "A=1 aigit test exec -- cargo test --workspace 2>&1",
+            Some("A=1 aigit test exec -- cargo test -p a -- 'x*' 2>&1"),
+        ),
+        (
+            "cd . && cargo test '--workspace'; pwd",
+            Some("cd . && cargo test -p a -- 'x*'; pwd"),
+        ),
+        ("aigit test exec -- cargo test --workspace -q", None),
+        ("cargo test --workspace && cargo test --workspace", None),
+    ] {
+        assert_eq!(
+            with_words_replaced(command, &asked, &ran).as_deref(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_run_of_more_packages_answers_for_each_of_them() {
+    let scopes = |command: &str| analyze_lazy(command, || &[]).unwrap().scopes;
+    let one = scopes("cargo test -p a --offline");
+    let both = scopes("cargo test -p a -p b --offline");
+    assert_eq!((one.len(), both.len()), (1, 2));
+    assert!(both.contains(&one[0]));
+    assert!(!scopes("cargo test -p a").contains(&one[0]));
+    assert!(!covers("cargo test --workspace", &one[0]));
 }

@@ -2,7 +2,7 @@
 //! worktree-specific receipt for aigit-agent, separate from trunk results.
 
 mod selection;
-mod workspace;
+pub(crate) mod workspace;
 
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, short_id};

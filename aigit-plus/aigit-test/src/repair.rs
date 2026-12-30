@@ -100,6 +100,13 @@ fn load(repo: &Repo) -> Result<Repairs> {
     }
 }
 
+/// Whether this task card is mending a failure of the trunk.
+pub(crate) fn works_on(repo: &Repo, card: &str) -> Result<bool> {
+    Ok(load(repo)?
+        .values()
+        .any(|job| !job.resolved && !job.abandoned && job.card.as_deref() == Some(card)))
+}
+
 fn save(repo: &Repo, repairs: &Repairs) -> Result<()> {
     fsutil::write_private_atomic(
         &directory(repo).join("repairs.json"),

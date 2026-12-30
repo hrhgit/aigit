@@ -66,6 +66,9 @@ pub(in crate::core) struct LandingTrack {
     /// directory have no unambiguous result and therefore cannot clear checks.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) local_starts: BTreeMap<String, Option<String>>,
+    /// Last narrowed `aigit test exec` seen before the call.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) exec_starts: BTreeMap<String, String>,
     /// Snapshot of `HEAD` captured when a tool entered `BeforeTool`, keyed by
     /// `hold::tool_key(agent, tool_id)`, so backgrounded commands whose `AfterTool`
     /// arrives after an intervening `BeforeModel` still detect commits they made.
@@ -158,6 +161,7 @@ impl LandingTrack {
         self.check_starts.clear();
         self.review_starts.clear();
         self.local_starts.clear();
+        self.exec_starts.clear();
         self.tool_heads.clear();
         self.last_commit_head = None;
     }
@@ -264,7 +268,7 @@ pub(super) fn clear_progress(dir: &mut DirState) {
     outcome::withdraw_landing_notes(dir);
 }
 
-fn insert_bounded<T>(map: &mut BTreeMap<String, T>, key: String, val: T) {
+pub(super) fn insert_bounded<T>(map: &mut BTreeMap<String, T>, key: String, val: T) {
     if !map.contains_key(&key)
         && map.len() >= MAX_CHECK_STARTS
         && let Some(first) = map.keys().next().cloned()

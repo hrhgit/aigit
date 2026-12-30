@@ -54,6 +54,12 @@ pub fn all() -> Vec<Setting> {
             "记下每次 exec 的输入指纹和结果，用来核对能省多少重复测试",
         )
         .default("false"),
+        repo(
+            Kind::Switch,
+            "narrow",
+            "exec 要测的范围写大了，就只测改到的包",
+        )
+        .default("true"),
         repo(Kind::Switch, "autoBlocks", "自动挑受影响的测试块").default("false"),
         repo(Kind::Switch, "graphCheck", "按依赖关系核对测试块").default("true"),
         repo(Kind::Number, "alarmAfter", "连续几次失败才报警")

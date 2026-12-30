@@ -4,6 +4,7 @@ mod exec_args;
 
 use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
+use aigit_test::narrow::Plan;
 use aigit_test::{REGISTER_POINTS, Result, remote, status, worker};
 use clap::{Parser, Subcommand};
 
@@ -188,6 +189,21 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     use aigit_test::schedule::{self, Admission};
     let start = cli.global.start()?;
     let discover = || Repo::discover(&start);
+    // Settled before queueing, so that the queue knows the real command.
+    let plan = match &cli.cmd {
+        Cmd::Exec(args) => args.plan(&start)?,
+        _ => Plan::AsAsked,
+    };
+    match &plan {
+        Plan::AsAsked => {}
+        Plan::Instead(_, cut) => eprintln!("{}", cut.before()),
+        Plan::Nothing(cut) => {
+            let said =
+                serde_json::json!({"ok": true, "passed": null, "exit_code": null, "narrowed": cut});
+            cli.global.say(said, cut.before());
+            return Ok(0);
+        }
+    }
     let job = match &cli.cmd {
         Cmd::Exec(_) => Some(("exec", None)),
         Cmd::Local { plan: false, .. } => Some(("local", None)),
@@ -227,7 +243,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             _ => None,
         };
         let command = match &cli.cmd {
-            Cmd::Exec(args) => Some(args.command.as_slice()),
+            Cmd::Exec(args) => Some(args.command(&plan)),
             _ => options.as_deref(),
         };
         match schedule::enter_command(&start, source, commit, command)? {
@@ -283,7 +299,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             json["dry_run"] = (*dry_run).into();
             (json.to_string(), done.to_string(), 0)
         }
-        Cmd::Exec(args) => return args.run(&start, cli.global.json),
+        Cmd::Exec(args) => return args.run(&start, cli.global.json, &plan),
         Cmd::Repair => {
             aigit_test::repair::run(&discover()?)?;
             return Ok(0);

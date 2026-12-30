@@ -87,6 +87,57 @@ pub(in crate::core) fn queued_command(source: &str) -> Option<String> {
     Some(format!("{prefix}aigit test exec -- {command}"))
 }
 
+/// `source` with the one simple command `from` turned into `to`, or `None` when
+/// it is not there, or there more than once. The rest keeps its shell bytes.
+pub(in crate::core) fn with_words_replaced(
+    source: &str,
+    from: &[String],
+    to: &[String],
+) -> Option<String> {
+    let mut scanner = Scanner {
+        src: source,
+        b: source.as_bytes(),
+        i: 0,
+    };
+    let mut found = None;
+    let mut words: Vec<(String, usize)> = Vec::new();
+    let mut end = 0;
+    let mut close = |words: &mut Vec<(String, usize)>, end: usize| {
+        if let Some(at) = words.len().checked_sub(from.len())
+            && words[at..].iter().map(|(word, _)| word).eq(from)
+        {
+            found
+                .replace(words.get(at)?.1..end)
+                .is_none()
+                .then_some(())?;
+        }
+        words.clear();
+        Some(())
+    };
+    while scanner.skip_ws(true) {
+        let start = scanner.i;
+        if let Tok::Word(word) = scanner.next_token()? {
+            words.push((word.text, start));
+            end = scanner.i;
+        } else {
+            close(&mut words, end)?;
+        }
+    }
+    close(&mut words, end)?;
+    let place = found?;
+    let to: Vec<_> = to.iter().map(|word| quoted(word)).collect();
+    let (before, after) = (&source[..place.start], &source[place.end..]);
+    Some(format!("{before}{}{after}", to.join(" ")))
+}
+
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@+,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 // Don't change which queue/repository is addressed, or forward assignments
 // that exec would remove or override when preparing its child.
 fn changes_execution(name: &str) -> bool {

@@ -4,7 +4,7 @@
 mod hold;
 
 use self::hold::ExecHold;
-use crate::{Error, Result, compare, platform, schedule, shadow};
+use crate::{Error, Result, compare, narrow, platform, schedule, shadow};
 use aigit_plugin_kit::hash::sha256_hex;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsString;
@@ -212,6 +212,7 @@ pub fn exec(
     argv: &[OsString],
     json: bool,
     options: Option<compare::Options<'_>>,
+    cut: Option<&narrow::Cut>,
 ) -> Result<i32> {
     let (program, args) = argv
         .split_first()
@@ -257,9 +258,15 @@ pub fn exec(
         if let Some(observation) = observation {
             reply["comparison"] = serde_json::to_value(observation.report)?;
         }
+        if let Some(cut) = cut {
+            reply["narrowed"] = serde_json::to_value(cut)?;
+        }
         aigit_plugin_kit::out::line(reply);
     } else if let Some(observation) = observation {
         observation.report.show();
+    }
+    if let Some(cut) = cut {
+        eprintln!("{}", cut.after(code == 0));
     }
     Ok(code)
 }

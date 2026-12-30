@@ -24,6 +24,7 @@ pub mod judge;
 pub mod junit;
 pub mod local;
 pub mod merge;
+pub mod narrow;
 pub mod notify;
 pub mod owned;
 mod packages;

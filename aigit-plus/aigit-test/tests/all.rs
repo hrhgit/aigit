@@ -20,6 +20,8 @@ mod local;
 mod main_words;
 mod merge_trunk;
 mod owned_commands;
+#[cfg(unix)]
+mod narrow;
 mod per_item;
 mod per_item_deliver;
 mod per_item_flow;

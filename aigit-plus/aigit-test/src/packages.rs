@@ -68,11 +68,14 @@ impl Affected {
 #[derive(Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
+    /// Ids of what a command at the root selects by itself.
+    workspace_default_members: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct Package {
     name: String,
+    id: String,
     manifest_path: PathBuf,
     dependencies: Vec<Dependency>,
     targets: Vec<Target>,
@@ -86,9 +89,9 @@ struct Dependency {
 }
 
 #[derive(Deserialize)]
-struct Target {
-    name: String,
-    kind: Vec<String>,
+pub(crate) struct Target {
+    pub name: String,
+    pub kind: Vec<String>,
 }
 
 /// A package as the rules below need it.
@@ -96,6 +99,7 @@ struct Target {
 struct Node {
     /// From the repository root, `/` between names.
     dir: String,
+    targets: Vec<Target>,
     programs: BTreeSet<String>,
     links: BTreeSet<String>,
     test_links: BTreeSet<String>,
@@ -107,50 +111,105 @@ struct Node {
 
 type Nodes = BTreeMap<String, Node>;
 
-/// `None` when `root` is not a Cargo workspace or package.
-pub(crate) fn scope(root: &Path, paths: &[String]) -> Result<Option<Scope>> {
-    if !root.join("Cargo.toml").is_file() {
-        return Ok(None);
-    }
-    let out = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--offline",
-            "--format-version",
-            "1",
-        ])
-        .current_dir(root)
-        .output()?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return err("cargo_metadata", format!("读不到包之间的关系：{why}"));
-    }
-    let metadata: Metadata = serde_json::from_slice(&out.stdout)?;
-    let mut nodes = nodes(root, metadata)?;
-    name(root, &mut nodes, paths)?;
-    Ok(Some(decide(&nodes, paths)))
+pub(crate) struct Workspace {
+    root: PathBuf,
+    nodes: Nodes,
+    default: Vec<String>,
 }
 
-fn nodes(root: &Path, metadata: Metadata) -> Result<Nodes> {
+/// `None` when `root` is not a Cargo workspace or package.
+pub(crate) fn scope(root: &Path, paths: &[String]) -> Result<Option<Scope>> {
+    Workspace::load(root)?
+        .map(|mut workspace| workspace.scope(paths))
+        .transpose()
+}
+
+impl Workspace {
+    /// `None` when `root` is not a Cargo workspace or package.
+    pub(crate) fn load(root: &Path) -> Result<Option<Self>> {
+        if !root.join("Cargo.toml").is_file() {
+            return Ok(None);
+        }
+        let out = Command::new("cargo")
+            .args([
+                "metadata",
+                "--no-deps",
+                "--offline",
+                "--format-version",
+                "1",
+            ])
+            .current_dir(root)
+            .output()?;
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return err("cargo_metadata", format!("读不到包之间的关系：{why}"));
+        }
+        let metadata: Metadata = serde_json::from_slice(&out.stdout)?;
+        let default = metadata
+            .packages
+            .iter()
+            .filter(|package| metadata.workspace_default_members.contains(&package.id))
+            .map(|package| package.name.clone())
+            .collect();
+        Ok(Some(Self {
+            root: root.to_owned(),
+            nodes: nodes(root, metadata.packages)?,
+            default,
+        }))
+    }
+
+    pub(crate) fn scope(&mut self, paths: &[String]) -> Result<Scope> {
+        name(&self.root, &mut self.nodes, paths)?;
+        Ok(decide(&self.nodes, paths))
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.nodes.keys().map(String::as_str)
+    }
+
+    pub(crate) fn targets(&self, package: &str) -> &[Target] {
+        self.nodes.get(package).map_or(&[], |node| &node.targets)
+    }
+
+    /// What a Cargo command in `dir` selects when it names no package.
+    pub(crate) fn selected_in(&self, dir: &Path) -> Option<Vec<String>> {
+        let (root, dir) = (self.root.canonicalize().ok()?, dir.canonicalize().ok()?);
+        let at = dir.ancestors().find(|d| d.join("Cargo.toml").is_file())?;
+        if at == root {
+            return Some(self.default.clone());
+        }
+        let at = relative(at.strip_prefix(&root).ok()?);
+        let mut nodes = self.nodes.iter();
+        nodes
+            .find(|(_, node)| node.dir == at)
+            .map(|(name, _)| vec![name.clone()])
+    }
+}
+
+fn relative(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
+fn nodes(root: &Path, packages: Vec<Package>) -> Result<Nodes> {
     let real = root.canonicalize()?;
     let mut nodes = Nodes::new();
-    for package in metadata.packages {
+    for package in packages {
         let dir = package.manifest_path.parent().unwrap_or(root);
         let dir = dir.canonicalize()?;
         let Ok(dir) = dir.strip_prefix(&real) else {
             continue;
         };
-        let parts: Vec<_> = dir.iter().map(|part| part.to_string_lossy()).collect();
         let mut node = Node {
-            dir: parts.join("/"),
+            dir: relative(dir),
             ..Node::default()
         };
-        for target in package.targets {
+        for target in &package.targets {
             if target.kind.iter().any(|kind| kind == "bin") {
-                node.programs.insert(target.name);
+                node.programs.insert(target.name.clone());
             }
         }
+        node.targets = package.targets;
         for dependency in package.dependencies {
             if dependency.path.is_some() {
                 match dependency.kind.as_deref() {

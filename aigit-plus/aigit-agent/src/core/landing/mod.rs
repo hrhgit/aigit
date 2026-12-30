@@ -9,6 +9,7 @@ mod compiler_hint;
 mod decide;
 mod inherited;
 mod local;
+mod narrowed;
 mod outcome;
 mod report;
 mod request;
@@ -48,6 +49,7 @@ pub(in crate::core) fn on_change_closed(dir: &mut DirState) {
     dir.landing.check_starts.clear();
     dir.landing.review_starts.clear();
     dir.landing.local_starts.clear();
+    dir.landing.exec_starts.clear();
     dir.landing.reported_env_entry = None;
     outcome::withdraw_queue_alarms(dir);
 }
@@ -57,6 +59,7 @@ pub(in crate::core) fn on_confirmed_idle(dir: &mut DirState) {
     dir.landing.check_starts.clear();
     dir.landing.review_starts.clear();
     dir.landing.local_starts.clear();
+    dir.landing.exec_starts.clear();
 }
 
 /// Record `HEAD` observed when a local tool enters `BeforeTool`.
@@ -80,6 +83,7 @@ pub(in crate::core) fn on_check_start(
 ) {
     let key = hold::tool_key(agent, tool.id.as_deref());
     local::start(&mut dir.landing, place, tool, &key);
+    narrowed::start(&mut dir.landing, place, tool, &key);
     let ver = dir.repo.version.clone().unwrap_or_default();
     if !ver.is_empty()
         && super::place::same_dir(&place.root, &place.cwd)

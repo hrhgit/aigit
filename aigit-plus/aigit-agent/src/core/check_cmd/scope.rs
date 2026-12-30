@@ -47,7 +47,11 @@ pub(super) fn is_exec(words: &[&str]) -> bool {
 pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
     let (tail, mut dir) = test_command(words)?;
     let options = tail.strip_prefix(&["exec"])?;
-    let args = skip_options(options, &mut dir).strip_prefix(&["--"])?;
+    let mut options = skip_options(options, &mut dir);
+    if let ["--full", _reason, rest @ ..] = options {
+        options = skip_options(rest, &mut dir);
+    }
+    let args = options.strip_prefix(&["--"])?;
     (!args.is_empty()).then_some((args, dir))
 }
 
@@ -95,13 +99,17 @@ pub(in crate::core) fn local_scope(block: &str, cmd: &str) -> String {
 
 const CARGO: &[&str] = &["cargo test", "cargo check", "cargo build", "cargo clippy"];
 
-fn package_args(args: &[&str]) -> Option<Vec<String>> {
+/// The packages named first, and the arguments that follow.
+fn package_args<'a>(args: &'a [&'a str]) -> Option<(Vec<String>, &'a [&'a str])> {
     let mut names = Vec::new();
     let mut remaining = args;
     while let [option, tail @ ..] = remaining {
         let (name, rest) = match (*option, tail) {
             ("-p" | "--package", [name, rest @ ..]) => (*name, rest),
-            (word, _) => (word.strip_prefix("--package=")?, tail),
+            (word, _) => match word.strip_prefix("--package=") {
+                Some(name) => (name, tail),
+                None => break,
+            },
         };
         if name.is_empty()
             || !name
@@ -113,7 +121,7 @@ fn package_args(args: &[&str]) -> Option<Vec<String>> {
         names.push(name.to_owned());
         remaining = rest;
     }
-    Some(names)
+    (!names.is_empty()).then_some((names, remaining))
 }
 
 pub(super) fn extend(scopes: &mut Vec<String>, kind: &str, words: &[&str], options: &[String]) {
@@ -128,21 +136,32 @@ pub(super) fn extend(scopes: &mut Vec<String>, kind: &str, words: &[&str], optio
             add(kind.to_string());
             return;
         }
-        if CARGO.contains(&kind) {
-            if args == ["--workspace"] {
-                add(format!("{kind} --workspace"));
-                return;
-            }
-            if let Some(names) = package_args(args) {
-                for name in names {
-                    add(format!("{kind} -p {name}"));
-                }
-                return;
-            }
+        if CARGO.contains(&kind) && args == ["--workspace"] {
+            add(format!("{kind} --workspace"));
+            return;
         }
     }
-    let bytes = serde_json::to_vec(&(options, args)).expect("string lists serialize");
-    add(format!("{kind} #{:016x}", fnv1a64(&bytes)));
+    let digest = |args: &[&str]| {
+        let bytes = serde_json::to_vec(&(options, args)).expect("string lists serialize");
+        format!("#{:016x}", fnv1a64(&bytes))
+    };
+    // One key for each package, so that a later run which adds a package still
+    // answers for the others.
+    if CARGO.contains(&kind)
+        && let Some((names, rest)) = package_args(args)
+    {
+        let plain = options.is_empty() && rest.is_empty();
+        for name in names {
+            let key = format!("{kind} -p {name}");
+            add(if plain {
+                key
+            } else {
+                format!("{key} {}", digest(rest))
+            });
+        }
+        return;
+    }
+    add(format!("{kind} {}", digest(args)));
 }
 
 pub(in crate::core) fn covers(passed: &str, failed: &str) -> bool {

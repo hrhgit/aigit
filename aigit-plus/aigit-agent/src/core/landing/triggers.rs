@@ -12,6 +12,7 @@
 use super::CompilerHint;
 use super::decide::{Ask, Landing, land_version, land_with_subject};
 use super::inherited::Failure;
+use super::narrowed::Ran;
 use super::outcome;
 use super::request;
 use super::state as landing_state;
@@ -138,7 +139,17 @@ pub(in crate::core) fn after_tool<'a>(
             .command
             .as_deref()
             .is_some_and(check_cmd::is_public_check);
-    let completed = completed_check(call, state, tool, &tool_key, step, || &config().checks);
+    let ran = super::narrowed::result(state, &call.place, tool, &tool_key);
+    // What a narrowed command proves is up to what it ran.
+    let ran_tool = match &ran {
+        Ran::Instead(ran) => ran,
+        Ran::AsAsked | Ran::Unclear => tool,
+    };
+    let completed = if matches!(ran, Ran::Unclear) {
+        None
+    } else {
+        completed_check(call, state, ran_tool, &tool_key, step, || &config().checks)
+    };
     let check = completed.as_ref().map(|(run, _)| run);
     let compiler_hint = completed.as_ref().and_then(|(run, unit)| {
         if tool.ok != Some(false) || !run.failure_proven {
@@ -146,7 +157,7 @@ pub(in crate::core) fn after_tool<'a>(
         }
         CompilerHint::capture(
             call,
-            tool,
+            ran_tool,
             step,
             unit.as_ref(),
             start_ver.as_deref(),
@@ -163,7 +174,7 @@ pub(in crate::core) fn after_tool<'a>(
         {
             return None;
         }
-        Failure::capture(call, tool, current, unit.as_ref(), review_start?)
+        Failure::capture(call, ran_tool, current, unit.as_ref(), review_start?)
     })();
     let failed_check = update_check_outcome(
         state,

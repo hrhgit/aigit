@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-pub(super) struct Changes {
+pub(crate) struct Changes {
     pub root: PathBuf,
     pub git_dir: PathBuf,
     pub base: String,
@@ -24,7 +24,7 @@ impl Changes {
         let root = dirs
             .worktree
             .as_deref()
-            .ok_or_else(|| Error::new("workdir", "请在工作目录中运行 aigit test local"))?;
+            .ok_or_else(|| Error::new("workdir", "请在工作目录中运行"))?;
         let status = center::Client::new(root).status()?;
         let Some(base) = status["base"].as_str() else {
             return err("workdir", "无法取得本工作目录的基线");

@@ -27,7 +27,7 @@ const KEYWORDS: &[&str] = &[
 
 mod queue;
 mod scope;
-pub(super) use queue::{queued_command, runs_test_exec};
+pub(super) use queue::{queued_command, runs_test_exec, with_words_replaced};
 pub(super) use scope::{covers, is_local, is_public_check, local_scope};
 
 /// Target scopes proved by a passing check. If the whole command failed,
