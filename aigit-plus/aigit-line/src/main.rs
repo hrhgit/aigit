@@ -103,7 +103,11 @@ fn run(cli: &Cli) -> Result<()> {
         cli.global.say(settings::answer(&all), settings::text(&all));
         return Ok(());
     }
-    let repo = Repo::open(&cli.global.start()?)?;
+    let start = cli.global.start()?;
+    let repo = match cli.action {
+        Some(Action::Install | Action::Uninstall | Action::Status) => Repo::open_center(&start)?,
+        _ => Repo::open(&start)?,
+    };
     match &cli.action {
         None => Ok(history::run(
             &repo,

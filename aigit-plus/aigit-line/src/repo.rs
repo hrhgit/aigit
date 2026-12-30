@@ -11,12 +11,24 @@ pub struct Repo {
 }
 
 impl Repo {
+    /// 看和改文件都要在工作目录里。
     pub fn open(start: &Path) -> Result<Self> {
         let dirs = git::discover_dirs(start, false)?;
         let root = dirs
             .worktree
             .clone()
             .ok_or_else(|| Error::new("not_a_worktree", "请在 Git 工作目录中运行 aigit line"))?;
+        Self::at(start, dirs, root)
+    }
+
+    /// 登记和状态归整个仓库，在 `.git` 里也能运行，后台就是从那里叫的。
+    pub fn open_center(start: &Path) -> Result<Self> {
+        let dirs = git::discover_dirs(start, false)?;
+        let root = dirs.worktree.clone().unwrap_or(dirs.common_dir.clone());
+        Self::at(start, dirs, root)
+    }
+
+    fn at(start: &Path, dirs: RepoDirs, root: PathBuf) -> Result<Self> {
         let git = Git {
             data_dir: dirs.data_dir(),
             common_dir: dirs.common_dir.clone(),

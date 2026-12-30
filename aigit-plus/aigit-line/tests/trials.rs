@@ -170,3 +170,16 @@ fn stale_warning_is_reported_once_per_saved_version() {
     );
     trial(&lab, &work, &["end", "--none"]);
 }
+
+/// 后台从 `.git` 目录叫登记和状态，不能要求工作目录。
+#[test]
+fn registration_and_status_work_from_the_git_directory() {
+    let lab = setup("center");
+    let center = lab.repo.join(".git");
+    let on = lab.aigit(&center, &["line", "install"]);
+    assert_eq!(on["changed"], true, "{on}");
+    assert_eq!(lab.aigit(&center, &["line", "status"])["installed"], true);
+    let denied = lab.aigit_raw(&center, &["line"], &[], None);
+    assert_eq!(denied.json["error"], "not_a_worktree", "{}", denied.out);
+    assert_eq!(lab.aigit(&center, &["line", "uninstall"])["changed"], true);
+}
