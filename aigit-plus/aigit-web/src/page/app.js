@@ -4,6 +4,7 @@
 let state = null;
 let lastSeq = null;
 let source = null;
+let retry = 0;
 const events = [];
 const MAX_EVENTS = 200;
 
@@ -348,7 +349,11 @@ function live(on, text) {
   el.textContent = text;
 }
 
+// 页面藏到后台就断开，服务没人看时不再盯着变化。切回来从最后的序号接上。
 function connect() {
+  clearTimeout(retry);
+  source?.close();
+  if (document.hidden) return;
   const url = lastSeq === null ? "/api/stream" : `/api/stream?since=${lastSeq}`;
   source = new EventSource(url);
   source.addEventListener("hello", (m) => { lastSeq = JSON.parse(m.data).seq; live(true, ""); });
@@ -375,9 +380,10 @@ function connect() {
   source.onerror = () => {
     live(false, "断了，重连中…");
     // 浏览器自己会重连（带上最后的序号）；它放弃了就自己再连。
-    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+    if (source.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000);
   };
 }
+document.addEventListener("visibilitychange", connect);
 
 setInterval(() => { if (state) { $("who").innerHTML = renderWho(); } }, 30000); // 只刷新“几分钟前”，不拿数据
 connect();

@@ -2,7 +2,7 @@
 
 mod snapshot;
 
-use crate::common::{Lab, get_json};
+use crate::common::{Lab, Sse, get_json};
 use serde_json::{Value, json};
 
 fn wait_landed(lab: &Lab, entry_id: i64) -> Value {
@@ -238,7 +238,9 @@ fn watch_events_kick_queue_run_uses_plugin_path() {
     lab.write(&a, "watched.txt", "hello from watch\n");
     lab.publish(&a);
 
-    let _addr = lab.start();
+    let addr = lab.start();
+    // 有页面连着才监听。
+    let _page = Sse::open(addr, None);
     // 等 watch 线程进入 `aigit events --wait 30` 之后再写 `aigit.pluginPath`。
     std::thread::sleep(std::time::Duration::from_millis(200));
     lab.git(

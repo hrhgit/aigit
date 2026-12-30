@@ -1,5 +1,6 @@
 //! 后台事件监听：直接跑内核的 `aigit events --since N --wait 30 --json`，
 //! 有新事件就叫醒 `Hub`，停服时立即终止在等的子进程，不登记 `aigit.onEvent`。
+//! 没有页面连着时不监听；页面连上来就从看到的最后一个事件接着等，中间的由中心补上。
 
 use crate::fetch::{Source, aigit_command};
 use crate::hub::Hub;
@@ -41,10 +42,10 @@ impl Watcher {
         self.wake.notify_all();
     }
 
-    /// 一直监听本机中心的新事件，直到 `stop()` 被调用。
+    /// 有页面连着时监听本机中心的新事件，直到 `stop()` 被调用。
     pub fn run(&self, hub: &Arc<Hub>) {
         let mut at = hub.health().0;
-        while !self.stop.load(Ordering::SeqCst) {
+        while hub.wait_for_viewer() && !self.stop.load(Ordering::SeqCst) {
             let since = at.max(hub.health().0);
             match self.wait_once(hub.source(), since) {
                 Some(v) if v["ok"] != false => {

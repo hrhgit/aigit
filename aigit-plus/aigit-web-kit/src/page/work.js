@@ -734,12 +734,18 @@ async function refresh() {
   busy = false; if (again) { again = false; refresh(); }
 }
 function live(on, text) { $("live").textContent = text; $("live").className = on ? "" : "off"; }
+// 页面藏到后台就断开，切回来重新连上，顺带取最新的。
+let es = null, retry = 0;
 function connect() {
-  const es = new EventSource("/api/stream");
+  clearTimeout(retry);
+  es?.close();
+  if (document.hidden) return;
+  es = new EventSource("/api/stream");
   es.addEventListener("hello", () => live(true, ""));
   es.addEventListener("work", refresh);
-  es.onerror = () => { live(false, "· 和服务断开了，正在重连"); if (es.readyState === EventSource.CLOSED) setTimeout(connect, 3000); };
+  es.onerror = () => { live(false, "· 和服务断开了，正在重连"); if (es.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000); };
 }
+document.addEventListener("visibilitychange", connect);
 setInterval(() => { if (D && !document.hidden) { const was = D.time; NOW = Math.floor(Date.now() / 1000); if (NOW - was > 20) { load({ ...D, time: NOW }); draw(); } } }, 30000);
 refresh();
 connect();

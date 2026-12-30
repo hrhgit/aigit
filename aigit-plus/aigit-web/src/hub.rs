@@ -1,7 +1,7 @@
 //! 服务的中间：记着看到第几个事件、现在的总览，把变化推给连着的页面。
 //!
 //! 一个线程负责拿数据：被事件监听线程（`aigit events --wait`）叫醒或到了 `aigit-web.refresh` 秒，
-//! 就按序号读新事件，再重新整理总览。页面连着时，每秒还检查插件快照。页面用 SSE 连着：事件带 `id`（aigit
+//! 就按序号读新事件，再重新整理总览。没有页面连着时两样都停。页面连着时，每秒还检查插件快照。页面用 SSE 连着：事件带 `id`（aigit
 //! 的事件序号），断线重连时浏览器带上最后一个，服务从中心补上中间的事件，不丢不重；
 //! 服务重启过也一样，因为事件存在中心里，不在服务里。
 
@@ -122,11 +122,11 @@ impl Hub {
 
     /// 页面先读上次的结果。需要重看时叫醒后台线程。
     fn request_refresh(&self, inner: &mut Inner) {
+        // 没有页面连着时不监听事件，也就不知道有没有变：隔了一会儿再来读就重看一次。
+        let fresh_for = self.refresh.unwrap_or(SNAPSHOT_POLL).min(SNAPSHOT_POLL);
         let expired = !inner.refreshing
             && inner.clients.is_empty()
-            && self
-                .refresh
-                .is_some_and(|d| inner.refreshed_at.elapsed() >= d);
+            && inner.refreshed_at.elapsed() >= fresh_for;
         if !inner.stopped && (inner.dirty || expired) {
             inner.demand = true;
             self.wake.notify_all();
@@ -160,6 +160,15 @@ impl Hub {
     pub fn health(&self) -> (i64, usize) {
         let inner = self.lock();
         (inner.seq, inner.clients.len())
+    }
+
+    /// 等到有页面连着。服务被叫停时返回 false。
+    pub fn wait_for_viewer(&self) -> bool {
+        let mut inner = self.lock();
+        while !inner.stopped && inner.clients.is_empty() {
+            inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        !inner.stopped
     }
 
     /// 有新事件了（`on-event` 敲门）：统一记脏；有页面连着就叫醒拿数据的线程，0 个页面连着时

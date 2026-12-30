@@ -1,6 +1,7 @@
 //! 服务生命周期与缓存边界：重启窗口旧 `server.json`（#24）与 `Cache.shows` 陈旧刷新。
 
-use crate::common::{self, Lab, get_json};
+use crate::common::{self, Lab, Sse, get_json};
+use aigit_test_kit::wait_for;
 use serde_json::{Value, json};
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
@@ -341,11 +342,54 @@ fn deleted_worktree_refreshes_stale_show_cache_and_emits_dir_gone_decision() {
     assert_eq!(gone_dir.unwrap()["gone"], true, "{after}");
 }
 
+/// 本机有没有替这个服务等新事件的进程。
+#[cfg(unix)]
+fn listening(lab: &Lab) -> bool {
+    let pid = lab.web(&["status"])["pid"].as_u64().unwrap();
+    let out = Command::new("ps")
+        .args(["-A", "-o", "ppid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with(&format!("{pid} ")) && line.contains("events") && line.contains("--wait")
+    })
+}
+
+/// 没有页面连着时不监听事件。页面连上来先补齐错过的，再接着收新的。
+#[cfg(unix)]
+#[test]
+fn listens_only_while_a_page_is_open() {
+    let lab = Lab::new("idle-listen");
+    let repo = lab.repo();
+    // 关掉定时重看，新事件只能靠监听得知。
+    lab.git(&repo, &["config", "aigit-web.refresh", "0"]);
+    let addr = lab.start();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!listening(&lab), "没人看时不该监听");
+
+    let a = lab.connect("a");
+    lab.write(&a, "missed.txt", "没人看时的改动\n");
+    lab.publish(&a);
+    let mut page = Sse::open(addr, Some(0));
+    let within = Duration::from_secs(30);
+    let (seen, found) = page.until(within, |p| p.data.to_string().contains("missed.txt"));
+    assert!(found.is_some(), "没补上没人看时的改动：{seen:?}");
+    wait_for("开始监听", || listening(&lab));
+    lab.write(&a, "live.txt", "有人看时的改动\n");
+    lab.publish(&a);
+    let (seen, found) = page.until(within, |p| p.data.to_string().contains("live.txt"));
+    assert!(found.is_some(), "没收到新的改动：{seen:?}");
+}
+
 /// #25：`stop` 立刻终止 `aigit events --wait 30` 而不是干等 30 秒。
 #[test]
 fn stop_exits_promptly_without_waiting_on_events() {
     let lab = Lab::new("events-wait");
-    let _addr = lab.start();
+    let addr = lab.start();
+    let _page = Sse::open(addr, None);
+    #[cfg(unix)]
+    wait_for("有页面连着，开始监听", || listening(&lab));
 
     let t0 = Instant::now();
     let stopped = lab.web(&["stop"]);
