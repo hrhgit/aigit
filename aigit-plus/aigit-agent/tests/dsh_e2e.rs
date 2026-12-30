@@ -205,7 +205,7 @@ fn e2e_aigit_agent_binary_logs_event_and_renders_reply() {
     })
     .unwrap();
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = aigit_plugin_kit::testing::test_command(exe);
     sandbox.apply_isolated_env(&mut cmd);
     let mut child = cmd
         .args(["hook", "tools/pre-execute"])

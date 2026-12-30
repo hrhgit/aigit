@@ -154,7 +154,7 @@ pub fn replay_hook(
     payload: &Value,
     reply: &Reply,
 ) -> Output {
-    let mut child = Command::new(program)
+    let mut child = aigit_plugin_kit::testing::test_command(program)
         .arg("hook")
         .args(event)
         .env("AIGIT_AGENT_LOG", log_path)

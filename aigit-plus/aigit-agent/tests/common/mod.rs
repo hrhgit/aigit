@@ -102,6 +102,7 @@ impl Scene {
 
     /// The scene's environment for any program a test starts in it.
     pub fn env(&self, cmd: &mut Command) {
+        aigit_plugin_kit::testing::test_cwd(cmd, &self.root);
         aigit_plugin_kit::aigit::clear_detached_env(cmd);
         cmd.env("PATH", test_path([bin_dir()]))
             .env("HOME", &self.home)

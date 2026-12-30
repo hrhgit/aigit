@@ -4,6 +4,32 @@ mod common;
 
 use common::{Scratch, fuse_or_skip, readfs, run_in, set};
 
+#[test]
+fn only_an_explicit_repository_receives_the_error() {
+    let repo = common::TestRepo::new("readfs", "log", env!("CARGO_BIN_EXE_aigit-readfs"));
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "init"]);
+    repo.init_aigit();
+    let fail = |mut cmd: std::process::Command| {
+        let out = cmd
+            .args(["run", "--dir", "missing", "--", "true"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    };
+    let test = readfs();
+    assert!(test.get_current_dir().is_some());
+    fail(test);
+    let dir = repo.data_dir().join("log");
+    assert!(!dir.exists());
+    fail(repo.command(env!("CARGO_BIN_EXE_aigit-readfs"), &repo.repo));
+    let rows = aigit_plugin_kit::log::read(&repo.repo.join(".git"));
+    assert!(
+        rows.iter()
+            .any(|r| r.program == "aigit-readfs" && r.level == aigit_plugin_kit::log::Level::Error),
+        "{rows:?}"
+    );
+}
+
 /// 挂不上时退出码是 125，JSON 说清楚为什么；不用 FUSE 也能测。
 #[test]
 fn cannot_mount_is_its_own_exit_code() {

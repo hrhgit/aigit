@@ -97,7 +97,7 @@ fn noop_output_keeps_agy_hooks_valid_on_bad_or_unused_input() {
             json!({}),
         ),
     ] {
-        let mut child = Command::new(bin)
+        let mut child = aigit_plugin_kit::testing::test_command(bin)
             .args(["hook", hook])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
