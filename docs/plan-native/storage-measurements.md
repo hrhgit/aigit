@@ -71,6 +71,23 @@
 
 移除模板只释放约 1.6 MiB。单独改第二份的标记并重编，三个程序都返回各自预期的标记和路径。在第三份运行 `cargo test --locked --offline -p aigit-disk --lib`，37 项通过。样本只覆盖一个插件，完整工作区、并发首次构建、其他编译选项和自动清理同时发生时的成本及正确性待测。
 
+## Mac 复用工作区里的库和程序
+
+2026-12-30，macOS arm64、APFS、Cargo 和 rustc 1.100.1。导出 `bc35a287` 到临时目录，用 `aigit test exec --` 逐次排队，Cargo 使用 `--locked --offline`。先编好 `cargo test -p aigit --bin aigit --no-run`，再只改主程序的测试代码。临时增加的用例核对当前包目录，通过 `aigit_core::Store::init` 初始化临时 Git 仓库的中心，再用 `aigit_store::Database::open` 打开刚写出的数据库。和两条已有版本测试一起运行。
+
+同一目录只重编了主程序测试，内核、存储库及插件共用库都复用了。换目录时先克隆缓存，用 `cargo clean -p` 从副本移除需要重编的包，再移走原目录。两组分别用三个新目录，交替先后顺序。下表只计 Cargo 报告的编译用时，另有复制和筛选成本。
+
+| 新目录保留的产物 | 本次重编的工作区包 | 三次编译（秒） | 中位数（秒） |
+| --- | --- | --- | ---: |
+| 仅第三方依赖 | `aigit-store`、`aigit-core`、`aigit-plugin-kit`、`aigit` | 8.33、8.37、8.55 | 8.37 |
+| 第三方依赖及 `aigit-store`、`aigit-core` | `aigit-plugin-kit`、`aigit` | 7.50、7.58、7.44 | 7.50 |
+
+六次各三条测试均通过。Cargo 逐项报告了复用情况，抽查复用组第一份的两库源码和编译结果与原件一致。库文件中还留有原路径，本次覆盖的操作在原目录移走后可用。随后只在一份里改 `aigit-store` 的打开逻辑，Cargo 重编了存储库、内核和主程序测试，保留 `aigit-plugin-kit`。运行时看到了新逻辑的标记。原样再跑，编译阶段用 0.12 秒，三条测试再次执行并通过。
+
+另用 `cargo build -p aigit --bin aigit` 编出普通主程序。这次 Cargo 复用存储库，重新编译内核。将主程序单独克隆到另一目录，移走来源目录。在两个目录各跑一次磁盘插件的 `install_status::install_uninstall_idempotent_and_subscribes_events`，均通过。临时断言核对了测试选用本目录的程序，文件内容和修改时间与刚编好的主程序一致。[测试程序的查找规则](../../aigit-plus/aigit-plugin-kit/src/testing/build.rs)
+
+这次手动选择可复用项，保留导出时的源码时间。导出目录没有 Git 版本信息。真实工作目录的检出时间、提交号、编译路径和不同测试选项都会影响复用，自动选择及全仓收益待验证。
+
 ## 高频保存时，记录本身有多大
 
 用 [index_cost.rs](examples/index_cost.rs) 在临时目录调用当前 aigit-store。初始 1,000 个文件，轮流修改其中 10 个，共 100,000 次，每版 32 字节且内容各异，合计 3.05 MiB。全部保留。结束时统一同步到盘，关库重开，逐笔核对前后内容和次序。每笔同步落盘时的延迟另测。
