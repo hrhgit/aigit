@@ -6,3 +6,4 @@
 - `cases.json`：输入和预期写在一起。
 - `points.json`：插件点、登记状态、设置声明和事件输入。
 - `log/`：一个仓库数据目录里的日志，合起来应当是 `log.expected.json`。
+- `operations.json`：仓库相对路径、候选号用的散列、提交末段的说明行。

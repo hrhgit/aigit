@@ -60,8 +60,8 @@ func openLock(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o666)
 }
 
-// writeAtomic 先写旁边的临时文件再换上去，别人读不到写了一半的内容。不等落盘。
-func writeAtomic(path string, data []byte) error {
+// WriteAtomic 先写旁边的临时文件再换上去，别人读不到写了一半的内容。不等落盘。
+func WriteAtomic(path string, data []byte) error {
 	temp := fmt.Sprintf("%s.%d.%x.tmp", path, os.Getpid(), rand.Uint64())
 	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {

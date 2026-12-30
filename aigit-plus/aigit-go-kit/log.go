@@ -205,7 +205,7 @@ func appendLog(dir string, row Row) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(repeatsPath, data)
+	return WriteAtomic(repeatsPath, data)
 }
 
 // writeRows 一次写完，和别的进程的行不会交错。

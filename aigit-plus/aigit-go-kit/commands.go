@@ -27,7 +27,7 @@ func (a *App) Command(commands map[string]string, hidden ...string) (string, []s
 	a.Flags.Usage = func() {
 		for _, arg := range os.Args[1:] {
 			if about, ok := commands[arg]; ok {
-				Line(about + "\n\n用法：" + a.Name + " " + arg + " [OPTIONS]\n\n选项：\n" + a.options())
+				Line(about + "\n\n用法：" + a.Name + " " + arg + " [OPTIONS]\n\n选项：\n" + a.OptionsText())
 				return
 			}
 		}
@@ -51,7 +51,7 @@ func (a *App) Command(commands map[string]string, hidden ...string) (string, []s
 		}
 		args = args[1:]
 		if about, ok := commands[args[0]]; ok {
-			Line(about + "\n\n用法：" + a.Name + " " + args[0] + " [OPTIONS]\n\n选项：\n" + a.options())
+			Line(about + "\n\n用法：" + a.Name + " " + args[0] + " [OPTIONS]\n\n选项：\n" + a.OptionsText())
 			os.Exit(0)
 		}
 	}
@@ -123,6 +123,8 @@ func (a *App) checkOptions(hidden []string) {
 			if cmd == "" {
 				cmd = arg
 				used = ""
+				delete(seen, "json")
+				delete(seen, "C")
 			}
 			continue
 		}
@@ -142,6 +144,11 @@ func (a *App) checkOptions(hidden []string) {
 		}
 		if flag == nil || flag.Hidden && !slices.Contains(hidden, cmd) || assigned && flag.NoOptDefVal != "" {
 			a.JSON = wantsJSON(args)
+			if suggested := a.suggestion(arg); suggested != "" {
+				label, _, _ := strings.Cut(suggested, " ")
+				usage := a.Name + " " + cmd + " " + strings.Replace(a.UsageTail, "[OPTIONS]", suggested, 1)
+				a.UsageError("unexpected argument '"+arg+"' found\n\n  tip: a similar argument exists: '"+label+"'", usage)
+			}
 			a.UsageError("unexpected argument '"+arg+"' found", usage)
 		}
 		label := key
@@ -159,11 +166,86 @@ func (a *App) checkOptions(hidden []string) {
 				}
 			}
 		}
-		if seen[name] && name != "json" && name != "C" {
+		if seen[name] && (a.StrictOptions || name != "json" && name != "C") {
 			a.JSON = wantsJSON(args)
-			a.UsageError("the argument '"+label+"' cannot be used multiple times", strings.TrimSpace(a.Name+" "+cmd+" [OPTIONS]"))
+			usage := strings.TrimSpace(a.Name + " " + cmd + " [OPTIONS]")
+			if a.UsageTail != "" {
+				usage += " " + strings.Replace(a.UsageTail, "[OPTIONS] ", "", 1)
+			}
+			a.UsageError("the argument '"+label+"' cannot be used multiple times", usage)
 		}
 		seen[name] = true
 		used += " " + label
 	}
+}
+
+// FirstCommand 找出子命令，用它来声明该命令的选项。
+func FirstCommand(skip ...string) string {
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "-C" || slices.Contains(skip, arg) {
+			i++
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return arg
+		}
+	}
+	return ""
+}
+
+// WantsJSON 判断参数错误是否也要按 JSON 输出。
+func WantsJSON() bool { return wantsJSON(os.Args[1:]) }
+
+// HelpCommand 找出 help 后面要看的命令。
+func HelpCommand() string {
+	args := os.Args[1:]
+	for i, arg := range args {
+		if arg == "help" && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// suggestion 只给出相近的选项名，实际解析仍只接受声明的名字。
+func (a *App) suggestion(arg string) string {
+	if !a.StrictOptions || !strings.HasPrefix(arg, "--") {
+		return ""
+	}
+	name := strings.TrimPrefix(arg, "--")
+	var best string
+	score := 0
+	a.Flags.VisitAll(func(f *pflag.Flag) {
+		if f.Hidden || f.Name == "C" || f.Name == "json" {
+			return
+		}
+		common := 0
+		for i := range min(len(name), len(f.Name)) {
+			if name[i] != f.Name[i] {
+				break
+			}
+			common++
+		}
+		if common == 1 && len(name) >= 3 && len(f.Name) >= 3 && name[1] == f.Name[2] {
+			common++
+		}
+		if common < 2 && !(len(name) >= 3 && len(f.Name) >= 3 && strings.HasSuffix(f.Name, name[1:])) {
+			return
+		}
+		if common+1 <= score {
+			return
+		}
+		score = common + 1
+		best = "--" + f.Name
+		if f.NoOptDefVal == "" {
+			label, _ := pflag.UnquoteUsage(f)
+			best += " <" + label + ">"
+		}
+	})
+	return best
 }

@@ -19,3 +19,19 @@ path = "../aigit-files/tests/all.rs"
 [[test]]
 name = "platform"
 path = "../aigit-platform/tests/command.rs"
+
+[[test]]
+name = "issue"
+path = "../aigit-issue/tests/issue.rs"
+
+[[test]]
+name = "history"
+path = "../aigit-line/tests/history.rs"
+
+[[test]]
+name = "undo"
+path = "../aigit-line/tests/undo.rs"
+
+[[test]]
+name = "trials"
+path = "../aigit-line/tests/trials.rs"

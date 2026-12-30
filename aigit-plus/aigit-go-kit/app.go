@@ -20,10 +20,12 @@ var (
 
 // App 是一个插件程序：名字、命令行，以及每个插件命令都有的 -C 和 --json。
 type App struct {
-	Name  string
-	Flags *pflag.FlagSet
-	JSON  bool
-	dir   string
+	StrictOptions bool
+	UsageTail     string
+	Name          string
+	Flags         *pflag.FlagSet
+	JSON          bool
+	dir           string
 }
 
 // Start 写在 main 的第一行：命令行在问版本就答完退出，否则接上日志。
@@ -44,12 +46,12 @@ func Start(name, usage, about string) *App {
 	app.Flags.SortFlags = false
 	app.Flags.StringVarP(&app.dir, "C", "C", "", "在这个`目录`里运行")
 	app.Flags.BoolVar(&app.JSON, "json", false, "输出 JSON")
-	app.Flags.Usage = func() { Line(about + "\n\n用法：" + usage + "\n\n选项：\n" + app.options()) }
+	app.Flags.Usage = func() { Line(about + "\n\n用法：" + usage + "\n\n选项：\n" + app.OptionsText()) }
 	return app
 }
 
-// options 一行说明一个选项。pflag 自带的排版没有算中文占两格。
-func (a *App) options() string {
+// OptionsText 一行说明一个选项。pflag 自带的排版没有算中文占两格。
+func (a *App) OptionsText() string {
 	type option struct{ left, about string }
 	var all []option
 	widest := 0
@@ -58,6 +60,9 @@ func (a *App) options() string {
 		widest = max(widest, width(left))
 	}
 	a.Flags.VisitAll(func(f *pflag.Flag) {
+		if f.Hidden {
+			return
+		}
 		left := "    --" + f.Name
 		if f.Shorthand == f.Name {
 			left = "-" + f.Name

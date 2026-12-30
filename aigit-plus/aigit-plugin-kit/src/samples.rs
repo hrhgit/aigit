@@ -144,3 +144,20 @@ fn points_and_settings_match_the_samples() {
         all["settings"]
     );
 }
+
+#[test]
+fn paths_hashes_and_trailers_match_the_samples() {
+    let all = json_in("operations.json");
+    for row in list(&all["paths"]) {
+        let path = crate::util::normalize_rel_path(text(&row[0]));
+        assert_eq!(path.as_deref().unwrap_or(""), text(&row[1]));
+    }
+    for row in list(&all["hashes"]) {
+        let hash = crate::util::fnv1a64(text(&row[0]).as_bytes());
+        assert_eq!(format!("{hash:016x}"), text(&row[1]));
+    }
+    for row in list(&all["trailers"]) {
+        let values = crate::git::trailers(text(&row[0]), "Aigit-Change");
+        assert_eq!(serde_json::json!(values), row[1]);
+    }
+}

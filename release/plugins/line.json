@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "line",
   "entrypoints": ["aigit-line"],
+  "go": {"aigit-line": "aigit-plus/aigit-line"},
   "interfaces": {"kernel_request": 2},
   "capabilities": {"commands": ["line"], "points": ["status"]}
 }

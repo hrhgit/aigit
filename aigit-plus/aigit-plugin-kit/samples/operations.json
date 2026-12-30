@@ -1,0 +1,12 @@
+{
+  "paths": [
+    ["./src/a.rs", "src/a.rs"], ["a\\b/../c", "a/c"], ["a/../../x", ""],
+    ["C:\\a", ""], ["//a", ""], ["./.", ""], ["  a/./b/  ", "a/b"]
+  ],
+  "hashes": [["", "cbf29ce484222325"], ["foobar", "85944171f73967e8"]],
+  "trailers": [
+    ["Aigit-Change: old\n\nAigit-Change: first\n Aigit-Change: no\nAigit-Change: second  \n", ["first", "second"]],
+    ["Aigit-Change: old\n\n正文\n", []],
+    ["aigit-change: x\nAigit-Change:y\n", []]
+  ]
+}

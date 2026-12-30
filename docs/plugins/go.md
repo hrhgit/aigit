@@ -14,7 +14,7 @@
 
 负责人 2026-12-30 点名迁移的插件中，files、platform、issue、line、github、daemon、dispatch、card、versions、server、multi、board、message 迁 Go，web、site 迁 TypeScript。其余已有插件不动。
 
-已迁完的有 `aigit-files` 和 `aigit-platform`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
+已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue` 和 `aigit-line`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
 
 ## 放在哪
 
@@ -54,7 +54,7 @@ func main() {
 ## 编译、测试、检查
 
 ```sh
-aigit test exec -- cargo test -p aigit-test-kit --test files --test platform
+aigit test exec -- cargo test -p aigit-test-kit --test files --test platform --test issue --test history --test undo --test trials
 aigit test exec -- go test ./...                      # 全部 Go 测试，会先编出要用的 Rust 程序
 aigit test exec -- go test ./aigit-plus/aigit-logs    # 只测一个插件
 go vet ./... && go tool errcheck ./... && go tool exhaustive ./...

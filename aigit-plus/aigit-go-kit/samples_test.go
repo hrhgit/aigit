@@ -2,7 +2,9 @@ package kit
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -215,5 +217,31 @@ func TestMissingEventAndPointFieldsAreUnknown(t *testing.T) {
 	var result PointChange
 	if err := Decode([]byte(`{"ok":true,"installed":true}`), &result); !IsCode(err, "json") {
 		t.Fatal(err)
+	}
+}
+
+func TestPathsHashesAndTrailersMatchTheSamples(t *testing.T) {
+	var all struct {
+		Paths    [][2]string         `json:"paths"`
+		Hashes   [][2]string         `json:"hashes"`
+		Trailers [][2]jsontext.Value `json:"trailers"`
+	}
+	readSample(t, "operations.json", &all)
+	for _, row := range all.Paths {
+		equal(t, NormalizeRelPath(row[0]), row[1])
+	}
+	for _, row := range all.Hashes {
+		equal(t, fmt.Sprintf("%016x", FNV1a64(row[0])), row[1])
+	}
+	for _, row := range all.Trailers {
+		var message string
+		var expected []string
+		if err := Decode(row[0], &message); err != nil {
+			t.Fatal(err)
+		}
+		if err := Decode(row[1], &expected); err != nil {
+			t.Fatal(err)
+		}
+		equal(t, plain(t, Trailers(message, "Aigit-Change")), plain(t, expected))
 	}
 }
