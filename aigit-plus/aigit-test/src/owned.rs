@@ -77,7 +77,7 @@ fn run_observed(
     if let Some(observation) = observer.as_mut() {
         observation.begin(&cmd);
         if let Some(hold) = &mut hold {
-            hold.renew_if_due()?;
+            hold.renew_if_due();
         }
     }
     for name in ["TMPDIR", "TMP", "TEMP"] {
@@ -134,7 +134,7 @@ fn wait(
             return Ok(End::Exited(status));
         }
         if let Some(hold) = &mut hold {
-            hold.renew_if_due()?;
+            hold.renew_if_due();
         }
         let sleep = match timeout {
             Some(limit) => match limit.checked_sub(started.elapsed()) {

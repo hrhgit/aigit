@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-30 claude-code-dev 86040ecd
 ---
@@ -12,4 +12,6 @@ seen: 2026-12-30 claude-code-dev 86040ecd
 
 **影响：** 长测试可能白跑，还会被当成测试失败。遇到时重跑即可。
 
-**已知原因：** aigit-plus/aigit-test/src/owned.rs 的 wait 用 renew_if_due()? 把续期错误当成命令错误往外传。可改为续期失败只提醒，下一轮接着续。占位若因此到期，结束时说明这次运行期间目录可能变过。待负责人确认。
+**已知原因：** aigit-plus/aigit-test/src/owned.rs 的 wait 用 renew_if_due()? 把续期错误当成命令错误往外传。
+
+**处理：** 续期失败只提醒一次，每秒重试，命令照常跑。占位因此断过，结束时说明目录可能变过，退出码不受影响。

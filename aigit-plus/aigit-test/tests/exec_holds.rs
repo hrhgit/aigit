@@ -78,9 +78,13 @@ fn background_exec_keeps_the_running_tree_stable_and_leaves_the_session_free() {
 }
 
 fn running_exec(lab: &Lab, dir: &Path, marker: &str) -> Child {
+    running_exec_with(lab, dir, marker, crate::common::aigit_bin())
+}
+
+fn running_exec_with(lab: &Lab, dir: &Path, marker: &str, aigit: &Path) -> Child {
     let mut child = lab
         .command(AIGIT_TEST, &lab.repo())
-        .env("AIGIT_EXE", crate::common::aigit_bin())
+        .env("AIGIT_EXE", aigit)
         .arg("-C")
         .arg(dir)
         .args([
@@ -176,6 +180,49 @@ fn concurrent_exec_renews_and_cancellation_only_frees_its_own_hold() {
     fs::remove_file(lab.root.join("first")).unwrap();
     assert!(first.wait().unwrap().success());
     assert_eq!(holds(), json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_renewals_leave_the_command_running_and_are_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new("exec-renewal");
+    let dir = lab.connect("work");
+    let flaky = lab.root.join("flaky-aigit");
+    fs::write(
+        &flaky,
+        format!(
+            r#"#!/bin/sh
+if test -f "$HOME/refuse"; then
+  case "$*" in *--for*) echo x >> "$HOME/refused"
+    echo '{{"ok":false,"error":"busy","message":"test"}}'; exit 1;; esac
+fi
+exec "{}" "$@"
+"#,
+            crate::common::aigit_bin().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&flaky, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = running_exec_with(&lab, &dir, "running", &flaky);
+    let until = || lab.aigit_ok(&dir, &["hold"])["holds"][0]["until"].as_i64();
+    let first = until().unwrap();
+    fs::write(lab.root.join("refuse"), "").unwrap();
+    lab.wait_until("two refused renewals", || {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the command was stopped"
+        );
+        fs::read_to_string(lab.root.join("refused")).is_ok_and(|log| log.lines().count() >= 2)
+    });
+    fs::remove_file(lab.root.join("refuse")).unwrap();
+    lab.wait_until("hold renewed again", || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        until().is_some_and(|now| now > first)
+    });
+    fs::remove_file(lab.root.join("running")).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(lab.aigit_ok(&dir, &["hold"])["held"], false);
 }
 
 #[test]
