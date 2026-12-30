@@ -9,8 +9,8 @@
 use crate::common;
 
 use common::{
-    Scene, WAIT_LIMIT, base, hold_keys, kernel_holds as held, post_tool, wait_center_idle,
-    wait_for_ok, write_exec,
+    Scene, WAIT_LIMIT, assert_idle_unconfirmed, base, hold_keys, kernel_holds as held, post_tool,
+    wait_center_idle, wait_for_ok, write_exec,
 };
 use serde_json::json;
 use std::fs;
@@ -141,7 +141,7 @@ fn turn_end_with_running_background_lands_and_keeps_hold_until_it_ends() {
         "the turn end lands although the background task is open"
     );
     assert!(held(&scene, "a"), "background hold must remain active");
-    assert!(scene.agent_status("a")["idle"].is_null());
+    assert_idle_unconfirmed(&scene, "a");
 
     let mut stop_done = base(&scene.dir("a"), "sa", "Stop");
     stop_done["stop_hook_active"] = json!(false);

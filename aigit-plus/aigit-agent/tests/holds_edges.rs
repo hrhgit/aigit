@@ -423,8 +423,8 @@ fn background_survives_new_session_until_hold_timeout() {
     assert!(scene.stop("a", "c2", Some(0), false).is_null());
 }
 
-/// Codex `Stop(host_bg=None)` preserves confirmed bg hold until explicitly
-/// cleared; denied `PreToolUse(run_in_background)` clears on `PostToolBatch`.
+/// Codex `Stop(host_bg=None)` hands over the todo at once and preserves the
+/// confirmed bg hold until explicitly cleared; denied `PreToolUse(run_in_background)` clears on `PostToolBatch`.
 #[test]
 fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
     let scene = Scene::new("m04-codex-bg", &["a"]);
@@ -463,11 +463,11 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
         "cwd": dir,
         "stop_hook_active": false
     });
+    let out_stop = scene.host_hook("codex", "Stop", &codex_stop);
+    assert!(out_stop.status.success(), "{out_stop:?}");
     assert!(
-        scene
-            .host_hook("codex", "Stop", &codex_stop)
-            .status
-            .success()
+        String::from_utf8_lossy(&out_stop.stdout).contains("fix me"),
+        "the model has stopped, so it takes the todo now: {out_stop:?}"
     );
     assert!(held(&scene, "a"));
 
@@ -481,7 +481,10 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
     let out_clear = scene.host_hook("codex", "Stop", &codex_clear);
     assert!(out_clear.status.success(), "{out_clear:?}");
     assert!(!held(&scene, "a"));
-    assert!(String::from_utf8_lossy(&out_clear.stdout).contains("fix me"));
+    assert!(
+        !String::from_utf8_lossy(&out_clear.stdout).contains("fix me"),
+        "handed over once: {out_clear:?}"
+    );
 
     scene.session_start("a", "claude-batch");
     let mut pre_bg = base(&dir, "claude-batch", "PreToolUse");

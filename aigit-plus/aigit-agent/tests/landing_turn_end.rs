@@ -5,7 +5,10 @@
 use crate::common;
 
 use common::wake::{agy_edit, agy_hook, agy_session_start};
-use common::{Scene, Sub, base, kernel_holds as held, main_subject, post_tool, wait_caught_up};
+use common::{
+    Scene, Sub, assert_idle_unconfirmed, base, kernel_holds as held, main_subject, post_tool,
+    wait_caught_up,
+};
 use serde_json::{Value, json};
 
 fn newest(scene: &Scene) -> Option<(String, String)> {
@@ -51,7 +54,8 @@ fn turn_end_lands_when_unknown_and_every_time_while_bg_running() {
     scene.settle();
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
     // A dev server keeps running over several turns: each turn end lands the
-    // uncommitted edits, keeps the hold and stays busy, also after others landed.
+    // uncommitted edits, keeps the hold and leaves the session idle, unconfirmed,
+    // also after others landed.
     for n in 4..7 {
         let text = format!("pub fn x() {{ {n}; }}\n");
         scene.edit("a", "s1", "src/lib.rs", &text);
@@ -59,7 +63,7 @@ fn turn_end_lands_when_unknown_and_every_time_while_bg_running() {
         scene.settle();
         assert_eq!(scene.on_main("src/lib.rs").unwrap(), text);
         assert!(held(&scene, "a"));
-        assert!(scene.agent_status("a")["idle"].is_null());
+        assert_idle_unconfirmed(&scene, "a");
         if n == 5 {
             scene.edit("b", "s2", "g.txt", "from b\n");
             assert!(scene.stop("b", "s2", Some(0), false).is_null());

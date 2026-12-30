@@ -1,7 +1,7 @@
 //! Integration tests for W16, W17, W18, W19, W20, and W21.
 use crate::common;
 
-use common::{Scene, base, wait_for};
+use common::{Scene, base, kernel_holds as held, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ fn state_file(scene: &Scene) -> PathBuf {
 }
 
 #[test]
-fn w16_unverified_stop_with_confirmed_bg_hold_waits_before_delivering_reverted() {
+fn w16_unverified_stop_with_confirmed_bg_hold_delivers_reverted_once_and_keeps_hold() {
     let scene = Scene::new("w16-bg-hold", &["a"]);
     scene.config("aigit-agent.wake", "false");
     scene.agent(&scene.repo, &["install", "--json"]);
@@ -57,16 +57,18 @@ fn w16_unverified_stop_with_confirmed_bg_hold_waits_before_delivering_reverted()
     let mut stop = base(&a, "s1", "Stop");
     stop["stop_hook_active"] = json!(false);
     let stop_out = scene.hook(&stop);
+    assert_eq!(stop_out["decision"], "block", "{stop_out}");
     assert!(
-        stop_out.is_null(),
-        "Stop with bg hold stays silent: {stop_out}"
+        stop_out["reason"].as_str().unwrap().contains(&l1),
+        "the model has stopped, so it takes the notice now: {stop_out}"
     );
+    assert!(held(&scene, "a"), "the open task keeps its hold");
 
-    // Next UserPromptSubmit while bg hold is still alive must stay silent (not due_next_turn).
+    // Next UserPromptSubmit while bg hold is still alive must not repeat it.
     let prompt_out = scene.prompt("a", "s1");
     assert!(
         Scene::said(&prompt_out).is_empty(),
-        "must not deliver while bg hold is alive: {prompt_out}"
+        "must not deliver twice: {prompt_out}"
     );
 }
 

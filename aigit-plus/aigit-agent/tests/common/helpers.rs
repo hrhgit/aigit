@@ -13,6 +13,13 @@ pub fn kernel_holds(scene: &Scene, dir: &str) -> bool {
     scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
 }
 
+/// The model has stopped while background work may still run: idle, but unconfirmed.
+pub fn assert_idle_unconfirmed(scene: &Scene, dir: &str) {
+    let st = scene.agent_status(dir);
+    assert!(st["idle"].is_u64(), "the model has stopped: {st}");
+    assert_eq!(st["idle_confirmed"], false, "{st}");
+}
+
 /// Active hold keys recorded by the kernel for `dir`.
 pub fn hold_keys(scene: &Scene, dir: &str) -> Vec<String> {
     scene.aigit(&scene.dir(dir), &["hold", "--list"])["holds"]

@@ -4,7 +4,9 @@
 
 use crate::common;
 
-use common::{Scene, WAIT_LIMIT, base, post_tool, wait_center_idle, wait_for};
+use common::{
+    Scene, WAIT_LIMIT, assert_idle_unconfirmed, base, post_tool, wait_center_idle, wait_for,
+};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -37,8 +39,8 @@ fn run_plugins(scene: &Scene) {
 }
 
 /// Background-running TurnEnd lands, keeps the background hold intact, blocks
-/// main from catching up into the directory, and leaves the session busy
-/// without continuing.
+/// main from catching up into the directory, and leaves the session idle,
+/// unconfirmed, without continuing.
 #[test]
 fn background_turn_end_lands_keeps_hold_and_blocks_catch_up() {
     let scene = Scene::new("bg-turn-end-land", &["a", "b", "c"]);
@@ -73,10 +75,7 @@ fn background_turn_end_lands_keeps_hold_and_blocks_catch_up() {
         "background TurnEnd lands although the task is open"
     );
     assert!(held(&scene, "a"), "background hold must stay active");
-    assert!(
-        scene.agent_status("a")["idle"].is_null(),
-        "background TurnEnd must keep session busy"
-    );
+    assert_idle_unconfirmed(&scene, "a");
 
     // Another directory lands g.txt; `c` catches up, but `a` stays untouched while held.
     scene.edit("b", "sb", "g.txt", "from b while a holds\n");

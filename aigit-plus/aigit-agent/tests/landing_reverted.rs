@@ -445,9 +445,9 @@ fn v10_v14_missed_landing_peer_commit_updates_head_and_publish_failed_todo() {
     );
 }
 
-#[test]
-fn v15_v27_no_last_files_interrupt_waiting_bg_and_todo_alarm_consistent() {
-    let scene = Scene::new("v15-v27", &["a"]);
+/// Session `s1` landed line 2 of `f.txt`, then edited line 10 without landing it,
+/// and the landing was reverted. Returns the reverted commit.
+fn reverted_with_unlanded_edit(scene: &Scene) -> String {
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.session_start("a", "s1");
     let ten = |l2: &str, l10: &str| format!("1\n{l2}\n3\n4\n5\n6\n7\n8\n9\n{l10}\n");
@@ -456,31 +456,47 @@ fn v15_v27_no_last_files_interrupt_waiting_bg_and_todo_alarm_consistent() {
     scene.aigit_quiet(&scene.dir("a"), &["sync"]);
     scene.edit("a", "s1", "f.txt", &ten("l1-v15", "10"));
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
-    wait_dir_caught_up(&scene, "a");
+    wait_dir_caught_up(scene, "a");
     let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
 
-    // V15 (last_files): edit non-adjacent line 10 of f.txt so last_files=["f.txt"], then revert L1
-    // -> unrelated Read g.txt must stay silent (no interrupt).
+    // Non-adjacent line 10, so last_files=["f.txt"] and the revert applies cleanly.
     scene.prompt("a", "s1");
     scene.edit("a", "s1", "f.txt", &ten("l1-v15", "10-edit"));
-    revert_and_deliver(&scene, &l1, "undo-v15");
+    revert_and_deliver(scene, &l1, "undo-v15");
+    l1
+}
+
+#[test]
+fn v15_no_last_files_interrupt_and_stop_with_background_delivers_once() {
+    let scene = Scene::new("v15-bg", &["a"]);
+    let l1 = reverted_with_unlanded_edit(&scene);
+
+    // V15 (last_files): unrelated Read g.txt must stay silent (no interrupt).
     let read_g = scene.read_file("a", "s1", "g.txt");
     assert!(
         Scene::said(&read_g).is_empty(),
         "must not interrupt unrelated read: {read_g}"
     );
 
-    // V15 (WaitingBackground): Stop with background task stays silent and does not deliver on next prompt.
+    // V15 (WaitingBackground): the model has stopped, so Stop hands the notice over
+    // although a background task still runs; the next prompt does not repeat it.
     let stop_bg = scene.stop("a", "s1", Some(1), false);
+    assert_eq!(stop_bg["decision"], "block", "{stop_bg}");
     assert!(
-        Scene::said(&stop_bg).is_empty(),
-        "must wait while bg task runs: {stop_bg}"
+        stop_bg["reason"].as_str().unwrap().contains(&l1),
+        "{stop_bg}"
     );
     let prompt_while_bg = scene.prompt("a", "s1");
     assert!(
         Scene::said(&prompt_while_bg).is_empty(),
         "{prompt_while_bg}"
     );
+}
+
+#[test]
+fn w19_reverted_notice_alone_never_alarms_after_session_end() {
+    let scene = Scene::new("w19-notice", &["a"]);
+    let l1 = reverted_with_unlanded_edit(&scene);
 
     // W19: once unlanded edits are discarded (`abandon`), a remaining reverted notice
     // alone never triggers `session_ended` alarm and can be cleared with `tell --clear`.

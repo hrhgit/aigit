@@ -5,7 +5,7 @@
 
 use crate::common;
 
-use common::{Scene, hold_keys, kernel_holds as held, wait_for_ok};
+use common::{Scene, assert_idle_unconfirmed, hold_keys, kernel_holds as held, wait_for_ok};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -132,7 +132,7 @@ fn codex_sample_cross_turn_keeps_call_f1_across_stop_and_protects_call_f2() {
                 stop_count += 1;
                 assert_eq!(hold_tool_ids(&scene, "a"), vec!["call_f1"]);
                 assert_eq!(hold_keys(&scene, "a").len(), 1);
-                assert!(scene.agent_status("a")["idle"].is_null());
+                assert_idle_unconfirmed(&scene, "a");
                 assert_eq!(
                     scene.on_main("src/lib.rs").as_deref(),
                     Some("pub fn cross_turn() {}\n"),
@@ -209,7 +209,7 @@ fn codex_sample_unfinished_and_declined_keep_hold_across_stop_and_release_explic
                     "{scenario}: Stop without idle inventory cannot prove {call_id} ended"
                 );
                 assert!(held(&scene, "a"));
-                assert!(scene.agent_status("a")["idle"].is_null());
+                assert_idle_unconfirmed(&scene, "a");
             }
             if event == "SessionEnd" {
                 assert!(!held(&scene, "a"), "{scenario}: SessionEnd must release");

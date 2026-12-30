@@ -295,7 +295,8 @@ fn failed_subagent_keeps_addressed_todo_without_handing_up_to_superior() {
 }
 
 /// Subagent with active background work stays open across dsh (`active_jobs: 1`)
-/// and Claude (`background_tasks` non-empty).
+/// and Claude (`background_tasks` non-empty). Its model has stopped, so like a
+/// main session it takes its own todo at that stop, once.
 #[test]
 fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
     let dsh_bg = Dsh
@@ -343,6 +344,12 @@ fn subagent_with_active_background_work_stays_open_across_dsh_and_claude() {
     bg_sub_stop["stop_hook_active"] = json!(false);
     bg_sub_stop["background_tasks"] = json!([{"id": "task-1"}]);
     let bg_sub_stop = scene.sent_by(bg_sub_stop, sub_b);
-    assert!(scene.hook(&bg_sub_stop).is_null());
-    assert_eq!(undelivered(&scene, "b")[0]["to"]["ids"], json!([sub_b.id]));
+    let handed = scene.hook(&bg_sub_stop);
+    assert_eq!(handed["decision"], "block", "{handed}");
+    assert!(handed["reason"].as_str().unwrap().contains("bg 待办"));
+    assert_eq!(undelivered(&scene, "b"), Vec::<Value>::new());
+    assert!(scene.hook(&bg_sub_stop).is_null(), "handed over once");
+    let entry = &scene.state("b")["session"]["agents"][sub_b.id];
+    assert!(entry.is_object(), "{entry}");
+    assert!(entry["ended"].is_null(), "stays open: {entry}");
 }

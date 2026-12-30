@@ -113,7 +113,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `{"kind":"context","text":"..."}` | 本次 hook 注入上下文 | 请求 `replies.context:true` |
 | `{"kind":"deny","reason":"..."}` | `before_tool` 阻止整文件覆写或提示重跑命令 | 请求 `replies.deny:true` |
 | `{"kind":"rewrite","command":"..."}` | `before_tool` 只替换命令原文，沿用宿主权限判断 | 请求 `replies.shell:"rewrite"` |
-| `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/非续行（主会话有后台任务也可以，子 agent 有后台时不续行） |
+| `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/非续行（主会话和子 agent 有后台任务时都可以） |
 
 ## 3. 最小可执行例子
 
