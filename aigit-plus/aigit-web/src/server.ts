@@ -452,8 +452,10 @@ export async function statusAsync(git: Git): Promise<JsonObject> {
     installed: reg.complete,
     registration: {
       complete: reg.complete,
+      any: reg.any,
+      present: reg.present,
       missing: reg.missing,
-      ...(reg.fix !== null ? { fix: reg.fix } : {}),
+      fix: reg.fix,
     },
     running: false,
     starting: false,
