@@ -282,11 +282,13 @@ pub fn notify(git: &Git, card: &Card) {
     }
 }
 
+pub fn delivery_lock(root: &Path, id: &str) -> std::path::PathBuf {
+    root.join(format!("edit-{id}.lock"))
+}
+
 fn deliver(git: &Git, observed: &Card) -> Result<()> {
     let root = git.data_dir.join("card");
-    let Some(_delivery) =
-        fsutil::try_lock_exclusive(&root.join(format!("edit-{}.lock", observed.id)))?
-    else {
+    let Some(_delivery) = fsutil::try_lock_exclusive(&delivery_lock(&root, &observed.id))? else {
         return Ok(());
     };
     // 两次同时改卡时，只把当前内容交给会话。先前的一次不能后送覆盖。

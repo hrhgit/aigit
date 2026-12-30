@@ -138,6 +138,9 @@ enum Action {
     /// 看一张卡的全部内容，包括实际改的文件和落地提交
     Show {
         id: String,
+        /// 发卡会话读取并签收本次暂停或结束的结果，撤掉还没送出的回报
+        #[arg(long)]
+        ack: bool,
         /// 带上做这张卡的会话最近的几句话和几次工具调用，不写条数是各 5 条
         #[arg(long, num_args = 0..=1, default_missing_value = "5")]
         recent: Option<usize>,
@@ -361,7 +364,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             | Action::End { .. }
     );
     // 公共 git 目录只供查仓库，不能用继承的 AIGIT_AGENT 认领当前会话。
-    let agent = if writing {
+    let agent = if writing || matches!(action, Action::Show { ack: true, .. }) {
         dirs.worktree
             .as_deref()
             .and_then(|dir| aigit_plugin_kit::aigit::identity::current_agent(dir, None))
@@ -551,6 +554,14 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             lines.push(note.into());
         }
         answer["told"] = json!(told);
+        if created && card.report_target().is_some() {
+            let hint = format!(
+                "暂停或结束时会自动回报，无需另开后台等待。主动取结果用 aigit card show {id} --ack。"
+            );
+            answer["auto_report"] = json!(true);
+            answer["report_hint"] = json!(hint);
+            lines.push(hint);
+        }
         let notes: Vec<_> = [write_note.or(vetted), goal_hint]
             .into_iter()
             .flatten()
@@ -575,6 +586,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         match action {
             Action::Show {
                 id,
+                ack,
                 recent,
                 full,
                 log,
@@ -594,6 +606,13 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
                     relay::Operation::Read { full, log, recent },
                     &mut answer["card"],
                 )?;
+                if ack {
+                    let acknowledged = assign::acknowledge(&root, card, agent.as_deref())?;
+                    answer["acknowledged"] = json!(acknowledged);
+                    if acknowledged {
+                        answer["card"]["report_pending"] = json!(false);
+                    }
+                }
                 lines.push(serde_json::to_string_pretty(&answer["card"])?);
             }
             Action::Ls {

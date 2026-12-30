@@ -61,6 +61,75 @@ fn queue_only(lab: &Lab) {
     lab.repo.config("aigit-card.ready.save", "v1");
 }
 
+fn other_session(lab: &Lab, args: &[&str]) -> super::RunOut {
+    lab.repo
+        .aigit_raw(&lab.repo.repo, args, &[("AIGIT_AGENT", "demo/boss")], None)
+}
+
+#[test]
+fn only_the_sender_collecting_a_result_consumes_its_notification() {
+    let lab = Lab::new("collect-result");
+    queue_only(&lab);
+    let new = lab.card(&[
+        "new", "--goal", "test", "--to", "demo", "--model", "quiet", "--effort", "high",
+    ]);
+    assert_eq!(new.json["auto_report"], true, "{new:?}");
+    let id = new.json["card"]["id"].as_str().unwrap();
+    let collect = || lab.card(&["show", id, "--ack"]);
+    let waiting = || {
+        let status = lab
+            .repo
+            .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
+        status["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["key"] == format!("card-{id}"))
+    };
+    assert_eq!(collect().json["acknowledged"], false);
+    assert_eq!(other_session(&lab, &["card", "stop", id]).code, 0);
+    assert_eq!(lab.show(id)["state"], "paused");
+    let other = other_session(&lab, &["card", "show", id, "--ack"]);
+    assert_eq!(other.json["error"], "not_sender", "{other:?}");
+    assert!(waiting());
+    assert_eq!(collect().json["acknowledged"], true);
+    assert_eq!(collect().json["acknowledged"], true);
+    assert_eq!(lab.card(&["_tick"]).code, 0);
+    assert!(!waiting());
+    assert_eq!(lab.card(&["continue", id]).code, 0);
+    assert_eq!(other_session(&lab, &["card", "stop", id]).code, 0);
+    assert!(waiting());
+    assert_eq!(
+        other_session(&lab, &["card", "drop", id, "--result", "交回工作"]).code,
+        0
+    );
+    let final_read = collect();
+    assert_eq!(final_read.json["card"]["result"], "交回工作");
+    assert_eq!(final_read.json["acknowledged"], true);
+    assert!(!waiting());
+}
+
+#[test]
+fn collecting_before_retry_prevents_a_late_report() {
+    let lab = Lab::new("collect-before-retry");
+    queue_only(&lab);
+    let id = lab.send("quiet", &[]);
+    let agent = lab.repo.bin_dir.join("aigit-agent");
+    let real = lab.repo.bin_dir.join("real-agent");
+    fs::rename(&agent, &real).unwrap();
+    assert_eq!(other_session(&lab, &["card", "drop", &id]).code, 0);
+    assert_eq!(lab.show(&id)["report_pending"], true);
+    fs::rename(real, agent).unwrap();
+    let read = lab.card(&["show", &id, "--ack"]);
+    assert_eq!(read.json["acknowledged"], true, "{read:?}");
+    assert_eq!(lab.show(&id)["report_pending"], false);
+    assert_eq!(lab.card(&["_tick"]).code, 0);
+    let status = lab
+        .repo
+        .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
+    assert_eq!(status["held"], json!([]), "{status}");
+}
+
 #[test]
 fn simultaneous_starts_share_one_lookup_and_skip_occupied_directories() {
     let lab = Lab::new("batch-lookup");

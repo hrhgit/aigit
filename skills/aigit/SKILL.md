@@ -70,6 +70,7 @@ aigit -C backend test exec -- pytest -k 'create or update'
 | 自动派工 | `aigit card watch new --every 30m --goal <目标> --plan <提示词> --to <宿主> --model <模型> --effort <强度>`。条件也可用 `--at <带时区的时间>`、`--test-failed <测试块或用例>`、`--completed <卡号>`、`--overdue <卡号> --estimate 45m`。卡号或测试名写 `'*'` 表示全部。用 `--append <派工卡号>` 代替派工配置可沿用会话。`aigit card watch ls` 查规则，`stop`、`continue`、`drop` 加规则号管理。自动检查需本仓库启用 `aigit daemon install` |
 | 给原会话排下一件事 | `aigit card new --append <派工卡号> --goal <新目标> [--plan <步骤>] [--done-when <怎样算做完>]`。可提前排或做完再加，前卡做完并落地后自动在原会话执行，新卡单独记录结果 |
 | 在任一台机器跟进派出去的卡 | `aigit card show <卡号> --recent` 看进展，`aigit card say <卡号> --text …` 补话，`aigit card stop <卡号>` 停下，`aigit card continue <卡号> [--say …]` 继续，`aigit card move <卡号> --on <机器>` 交接 |
+| 接收派工结果 | 发卡时提示自动回报（`auto_report: true`），就让系统在暂停或结束时通知，别另开后台等待或轮询。需要当场取结果时，用发卡会话执行 `aigit card show <卡号> --ack`，签收这次结果。普通 `show` 只查进度，保留回报 |
 | 记下这次不修的问题（详见 `aigit-issue` skill） | `aigit issue list` / `aigit issue new <英文短名> --area … --title … --what …` |
 | 查任务卡 | `aigit card ls` / `aigit card ls --related <卡号>` / `aigit card show <卡号>` |
 | 建/接工作目录 | `aigit connect <路径> [--name <名字>]` |

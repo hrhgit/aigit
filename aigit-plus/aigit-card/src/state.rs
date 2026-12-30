@@ -115,10 +115,13 @@ impl Card {
         value
     }
 
+    pub fn report_target(&self) -> Option<(&str, &str)> {
+        let (_, session) = self.by.as_deref()?.split_once('/')?;
+        Some((self.by_dir.as_deref()?, session))
+    }
+
     pub fn mark_report(&mut self) {
-        self.report_pending = (self.paused() || self.closed())
-            && self.by_dir.is_some()
-            && self.by.as_deref().is_some_and(|by| by.contains('/'));
+        self.report_pending = (self.paused() || self.closed()) && self.report_target().is_some();
     }
 
     pub fn finish(

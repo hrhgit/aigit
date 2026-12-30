@@ -375,23 +375,65 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
     Ok(changed)
 }
 
-/// 送话期间不持写锁。发卡人若也是派出去的，程序已经退出时走同一条后续消息路径。
+fn same_report(a: &Card, b: &Card) -> bool {
+    a.generation == b.generation
+        && a.state == b.state
+        && a.ordered_at() == b.ordered_at()
+        && a.result == b.result
+        && a.left == b.left
+        && a.by == b.by
+        && a.by_dir == b.by_dir
+}
+
+/// 送话和签收共用单卡投递锁。调 agent 时释放仓库写锁，允许它回调开卡。
 fn report(git: &Git, sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<()> {
     let root = git.data_dir.join("card");
-    send_result(sessions, cards, card)?;
+    let _delivery = fsutil::lock_exclusive(&crate::changes::delivery_lock(&root, &card.id))?;
+    let current = crate::card::read(&root.join(format!("{}.json", card.id)))?;
+    if !current.report_pending || !same_report(&current, card) {
+        return Ok(());
+    }
+    send_result(sessions, cards, &current)?;
+    settle_report(&root, &current)
+}
+
+fn settle_report(root: &Path, card: &Card) -> Result<()> {
     let _lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
-    let mut cards = Cards::load(&root)?;
-    let index = cards.find(&card.id)?;
-    let current = &mut cards.items[index];
-    if current.report_pending
-        && current.state == card.state
-        && current.ordered_at() == card.ordered_at()
-        && current.result == card.result
-    {
+    let mut current = crate::card::read(&root.join(format!("{}.json", card.id)))?;
+    if current.report_pending && same_report(&current, card) {
         current.report_pending = false;
-        current.save(&root)?;
+        current.save(root)?;
     }
     Ok(())
+}
+
+fn report_key(card: &Card) -> String {
+    format!("card-{}", card.id)
+}
+
+pub fn acknowledge(root: &Path, card: &Card, agent: Option<&str>) -> Result<bool> {
+    let Some((dir, _)) = card.report_target() else {
+        return err("not_sender", "请在发卡机器上用发卡会话签收结果");
+    };
+    if card.machine.is_some() || agent != card.by.as_deref() {
+        return err("not_sender", "只有发卡会话可以签收结果");
+    }
+    if !card.paused() && !card.closed() {
+        return Ok(false);
+    }
+    let _delivery = fsutil::lock_exclusive(&crate::changes::delivery_lock(root, &card.id))?;
+    let current = crate::card::read(&root.join(format!("{}.json", card.id)))?;
+    if !same_report(&current, card) {
+        return err("changed", "任务卡结果已经变化，请重新读取");
+    }
+    center::command_json(
+        Path::new(dir),
+        &["agent", "tell", "--key", &report_key(card), "--clear"],
+    )?;
+    if current.report_pending {
+        settle_report(root, &current)?;
+    }
+    Ok(true)
 }
 
 fn send_result(sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<()> {
@@ -413,10 +455,7 @@ fn send_result(sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<(
         State::Paused(Pause::Stopped) => ("被停下了", again),
         _ => return Ok(()),
     };
-    let (Some((_, session)), Some(dir)) = (
-        card.by.as_deref().and_then(|by| by.split_once('/')),
-        card.by_dir.as_deref(),
-    ) else {
+    let Some((dir, session)) = card.report_target() else {
         return Ok(());
     };
     let status = sessions.as_ref().map_err(Clone::clone)?;
@@ -454,7 +493,7 @@ fn send_result(sessions: &Result<Value>, cards: &Cards, card: &Card) -> Result<(
         id = card.id,
         goal = card.plan.headline().unwrap_or_default(),
     );
-    let key = format!("card-{}", card.id);
+    let key = report_key(card);
     let args = [
         "agent", "tell", "--key", &key, "--to", session, "--todo", "--text", &text,
     ];

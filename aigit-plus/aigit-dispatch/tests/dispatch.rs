@@ -684,6 +684,14 @@ fn the_sender_can_look_in_and_is_told_the_result() {
         note["text"].as_str().unwrap().contains("没有额度了"),
         "{note}"
     );
+
+    // 主动取走已经做完的那张，另一张的暂停提醒仍要送。
+    let read = lab.card(&["show", &watched, "--ack"]);
+    assert_eq!(read.json["card"]["result"], "做完了", "{read:?}");
+    assert_eq!(read.json["acknowledged"], true, "{read:?}");
+    let remaining = told();
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0]["key"], format!("card-{id}"));
 }
 
 /// 派出去的 agent 自己又发了卡就退出。那张卡有结果时，它的会话接着做，不用谁守着。
