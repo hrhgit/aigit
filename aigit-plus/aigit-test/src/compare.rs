@@ -5,7 +5,7 @@ mod inputs;
 
 use crate::junit::{CaseStatus, TestCase, xml::parse_junit_xml};
 use crate::{Error, Result};
-use inputs::Inputs;
+use inputs::{Inputs, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const FORMAT: &str = "aigit-test-exec-compare-v1";
+const FORMAT: &str = "aigit-test-exec-compare-v2";
 
 pub struct Options<'a> {
     pub baseline: &'a Path,
@@ -36,7 +36,7 @@ pub(crate) struct Observation<'a> {
     options: Options<'a>,
     dir: &'a Path,
     argv: &'a [OsString],
-    before: Option<(Inputs, Option<Baseline>)>,
+    before: Option<(Scope, Inputs, Option<Baseline>)>,
     pub(crate) report: Report,
 }
 
@@ -86,7 +86,7 @@ impl<'a> Observation<'a> {
     pub(crate) fn begin(&mut self, cmd: &Command) {
         let started = Instant::now();
         match self.prepare(cmd) {
-            Ok((inputs, old)) => {
+            Ok((scope, inputs, old)) => {
                 self.report.status = match old.as_ref() {
                     None => "no_baseline",
                     Some(old) if old.inputs != inputs => "inputs_changed",
@@ -101,14 +101,14 @@ impl<'a> Observation<'a> {
                         }
                     }
                 };
-                self.before = Some((inputs, old));
+                self.before = Some((scope, inputs, old));
             }
             Err(e) => self.report.reason = Some(e.message),
         }
         self.report.observe_ms = millis(started.elapsed());
     }
 
-    fn prepare(&self, cmd: &Command) -> Result<(Inputs, Option<Baseline>)> {
+    fn prepare(&self, cmd: &Command) -> Result<(Scope, Inputs, Option<Baseline>)> {
         if let Some(path) = self.options.report {
             match self.dir.join(path).symlink_metadata() {
                 Ok(_) => {
@@ -129,14 +129,16 @@ impl<'a> Observation<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        Ok((Inputs::read(self.dir, self.argv, cmd, &self.options)?, old))
+        let scope = Scope::new(self.dir, self.argv, cmd, &self.options)?;
+        let inputs = scope.read()?;
+        Ok((scope, inputs, old))
     }
 
-    pub(crate) fn finish(&mut self, cmd: &Command, code: i32, elapsed: Duration) {
+    pub(crate) fn finish(&mut self, code: i32, elapsed: Duration) {
         let started = Instant::now();
         self.report.run_ms = Some(millis(elapsed));
-        if let Some((inputs, old)) = self.before.take()
-            && let Err(e) = self.complete(cmd, code, inputs, old)
+        if let Some((scope, inputs, old)) = self.before.take()
+            && let Err(e) = self.complete(&scope, code, inputs, old)
         {
             self.report.reason = Some(e.message);
         }
@@ -145,12 +147,12 @@ impl<'a> Observation<'a> {
 
     fn complete(
         &mut self,
-        cmd: &Command,
+        scope: &Scope,
         code: i32,
         inputs: Inputs,
         old: Option<Baseline>,
     ) -> Result<()> {
-        if Inputs::read(self.dir, self.argv, cmd, &self.options)? != inputs {
+        if scope.read()? != inputs {
             self.report.status = "inputs_moved";
             return Ok(());
         }

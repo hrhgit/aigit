@@ -28,6 +28,48 @@ pub(crate) fn file_mode(permissions: &std::fs::Permissions) -> u32 {
     }
 }
 
+/// Everything the file system changes when a file's content may have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Stamp {
+    pub device: u64,
+    pub file: u64,
+    pub len: u64,
+    /// Nanoseconds since 1970.
+    pub modified: i128,
+    /// Unlike the modification time, programs cannot set this one.
+    pub changed: i128,
+}
+
+/// What one look at a path tells without reading the file it leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Look {
+    pub stamp: Stamp,
+    pub mode: u32,
+    pub is_file: bool,
+    pub is_link: bool,
+}
+
+/// `None` if there is nothing at `path`.
+pub(crate) fn look(path: &Path) -> io::Result<Option<Look>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let is_link = meta.is_symlink();
+    let meta = if is_link {
+        std::fs::metadata(path)?
+    } else {
+        meta
+    };
+    Ok(Some(Look {
+        stamp: imp::stamp(path, &meta)?,
+        mode: file_mode(&meta.permissions()),
+        is_file: meta.is_file(),
+        is_link,
+    }))
+}
+
 pub use aigit_plugin_kit::platform::{is_process_alive, kill_pid, shell_program as shell};
 pub use imp::{
     Interrupts, alternates_path, children_cpu, exit_code, lower_group, nice, prepare, spawn,
@@ -165,6 +207,18 @@ mod imp {
     use super::*;
     use std::sync::atomic::{AtomicI32, Ordering};
 
+    pub(super) fn stamp(_path: &Path, meta: &std::fs::Metadata) -> io::Result<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        let nanos = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+        Ok(Stamp {
+            device: meta.dev(),
+            file: meta.ino(),
+            len: meta.len(),
+            modified: nanos(meta.mtime(), meta.mtime_nsec()),
+            changed: nanos(meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
     pub fn exit_code(status: std::process::ExitStatus) -> i32 {
         use std::os::unix::process::ExitStatusExt;
         status
@@ -269,6 +323,25 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
+
+    // Without a status-change time a write that puts the old modification time
+    // back goes unseen. The path stands in for the file number.
+    pub(super) fn stamp(path: &Path, meta: &std::fs::Metadata) -> io::Result<Stamp> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let nanos = |time: std::time::SystemTime| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as i128)
+        };
+        let mut name = DefaultHasher::new();
+        path.hash(&mut name);
+        Ok(Stamp {
+            device: 0,
+            file: name.finish(),
+            len: meta.len(),
+            modified: nanos(meta.modified()?),
+            changed: nanos(meta.created()?),
+        })
+    }
 
     pub fn exit_code(status: std::process::ExitStatus) -> i32 {
         status.code().unwrap_or(1)

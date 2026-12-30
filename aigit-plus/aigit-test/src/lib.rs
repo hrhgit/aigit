@@ -13,6 +13,7 @@ pub mod deliver;
 pub mod engine;
 pub mod evidence;
 mod failed;
+mod fingerprint;
 pub mod fast;
 pub mod git;
 pub mod glob;

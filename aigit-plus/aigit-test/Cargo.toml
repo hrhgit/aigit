@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 aigit-diagnostics-kit = { path = "../aigit-diagnostics-kit" }
+blake3 = "1"
 tempfile = "3"
 clap.workspace = true
 rusqlite.workspace = true

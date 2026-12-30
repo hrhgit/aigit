@@ -167,6 +167,17 @@ impl Config {
 
     /// Load `aigit-test.*` configuration strictly from git config (never from checked-out files).
     pub fn load(repo: &Repo) -> Result<Self> {
+        Self::read(repo, true)
+    }
+
+    /// Like `load`, but `runner` may still name this machine by its number.
+    /// Only the kernel knows that number, and what a block consists of does
+    /// not depend on it.
+    pub(crate) fn load_blocks(repo: &Repo) -> Result<Self> {
+        Self::read(repo, false)
+    }
+
+    fn read(repo: &Repo, need_runner: bool) -> Result<Self> {
         let fields = repo.config_regexp(r"^aigit-test\.")?;
         let mut config = Config {
             global_fast_blocks: BTreeSet::new(),
@@ -299,7 +310,9 @@ impl Config {
                 _ => {}
             }
         }
-        if let Some(runner) = config.runner.take() {
+        if !need_runner && let Some(id) = config.runner.as_ref().filter(|r| *r != "self") {
+            config.environment.clone_from(id);
+        } else if let Some(runner) = config.runner.take() {
             let me = crate::shared::own_machine(repo)?;
             // 没写环境时用运行机的机器号，各机算出来的都一样。
             let (runner, id) = match runner == "self" || runner == me {

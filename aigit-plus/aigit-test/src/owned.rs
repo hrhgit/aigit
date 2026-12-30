@@ -87,7 +87,7 @@ fn run_observed(
     let mut child = platform::spawn(&mut cmd)
         .map_err(|e| Error::new("exec", format!("无法启动测试命令：{e}")))?;
     let started = Instant::now();
-    let observed_cmd = observer.as_ref().map(|_| cmd);
+    drop(cmd);
     let result = record(Some(child.id()))
         .and_then(|()| activity.start(&directory, description, commit, child.id()))
         .and_then(|()| wait(&mut child, timeout, &interrupts, hold.as_mut()));
@@ -106,10 +106,8 @@ fn run_observed(
     {
         activity.completed(elapsed);
     }
-    if let (Some(observation), Some(cmd), Ok(End::Exited(status))) =
-        (observer, observed_cmd, &result)
-    {
-        observation.finish(&cmd, platform::exit_code(*status), elapsed);
+    if let (Some(observation), Ok(End::Exited(status))) = (observer, &result) {
+        observation.finish(platform::exit_code(*status), elapsed);
     }
     drop(hold);
     result
