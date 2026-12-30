@@ -17,6 +17,7 @@ use std::path::Path;
 
 pub fn say(
     global: &Global,
+    git: &Git,
     work: &Path,
     cards: &Cards,
     history: &History,
@@ -30,7 +31,7 @@ pub fn say(
     } else {
         worker.agent.clone()
     };
-    let Some((_, session)) = agent.as_deref().and_then(|a| a.split_once('/')) else {
+    let Some((host, session)) = agent.as_deref().and_then(|a| a.split_once('/')) else {
         return err("no_session", "还没有查到做这张卡的会话");
     };
     let response = if let Some(machine) = &worker.machine {
@@ -45,7 +46,9 @@ pub fn say(
                 agent.as_deref().unwrap(),
             ],
         )?
-    } else {
+    } else if worker.here() && worker.active() {
+        crate::steer::interrupt(git, work, worker, agent.as_deref().unwrap(), text, None)?
+    } else if worker.here() {
         let key = format!(
             "card-{}-{:016x}",
             worker.id,
@@ -56,6 +59,11 @@ pub fn say(
             &[
                 "agent", "tell", "--to", session, "--text", text, "--todo", "--key", &key,
             ],
+        )?
+    } else {
+        center::command_json(
+            Path::new(&worker.dir),
+            &["agent", "steer", host, session, "--text", text, "--json"],
         )?
     };
     let answer = json!({"ok":true,"card":worker.id,"machine":worker.machine,"agent":agent,"delivery":response});

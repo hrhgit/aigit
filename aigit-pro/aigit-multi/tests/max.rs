@@ -40,19 +40,34 @@ fn app_server(listener: TcpListener, session: &str, body: &str) -> JoinHandle<()
                 .to_string(),
             ))
             .unwrap();
-        let steer = request(&mut socket);
-        assert_eq!(steer["method"], "turn/steer");
-        assert_eq!(steer["params"]["threadId"], session);
-        assert_eq!(steer["params"]["expectedTurnId"], "current-turn");
-        assert_eq!(steer["params"]["input"][0]["text"], body);
+        let stop = request(&mut socket);
+        assert_eq!(stop["method"], "turn/interrupt");
+        assert_eq!(
+            stop["params"],
+            serde_json::json!({"threadId":session,"turnId":"current-turn"})
+        );
         socket
             .send(Message::text(
-                serde_json::json!({
-                    "id":steer["id"],"result":{"turnId":"current-turn"}
-                })
-                .to_string(),
+                serde_json::json!({"id":stop["id"],"result":{}}).to_string(),
             ))
             .unwrap();
+        let check = request(&mut socket);
+        assert_eq!(check["method"], "thread/turns/list");
+        assert_eq!(check["params"], turns["params"]);
+        socket.send(Message::text(serde_json::json!({"id":check["id"],"result":{"data":[{"id":"current-turn","status":"interrupted"}]}}).to_string())).unwrap();
+        let terminals = request(&mut socket);
+        assert_eq!(terminals["method"], "thread/backgroundTerminals/list");
+        assert_eq!(terminals["params"]["threadId"], session);
+        socket
+            .send(Message::text(
+                serde_json::json!({"id":terminals["id"],"result":{"data":[]}}).to_string(),
+            ))
+            .unwrap();
+        let start = request(&mut socket);
+        assert_eq!(start["method"], "turn/start");
+        assert_eq!(start["params"]["threadId"], session);
+        assert_eq!(start["params"]["input"][0]["text"], body);
+        socket.send(Message::text(serde_json::json!({"id":start["id"],"result":{"turn":{"id":"new-turn","status":"inProgress"}}}).to_string())).unwrap();
     })
 }
 
@@ -509,7 +524,7 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
 }
 
 #[test]
-fn busy_session_without_control_gets_the_message_at_one_tool_only() {
+fn busy_session_without_control_reports_failure_instead_of_deferring() {
     let mut cluster = Cluster::new("max-busy-hook", &["sender", "receiver"]);
     let [sender, receiver] = cluster.machines.as_mut_slice() else {
         unreachable!()
@@ -555,8 +570,8 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
     };
     hook("UserPromptSubmit");
     let dest = receiver.machine_id();
-    let text = "同一轮里补充细节";
-    let sent = assert_ok(&run(
+    let text = "立即补充细节";
+    assert_ok(&run(
         sender,
         "message",
         &[
@@ -573,17 +588,13 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
     let check = || {
         let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
         let attempt = &inbox["deliveries"][0]["attempts"][0];
-        assert_eq!(attempt["outcome"]["status"], "hook_accepted", "{attempt}");
-        assert_eq!(attempt["steer_error"], "server_unavailable");
+        assert_eq!(attempt["outcome"]["status"], "failed", "{attempt}");
+        assert_eq!(attempt["outcome"]["code"], "server_unavailable");
         assert_eq!(attempt["dir"], serde_json::json!(dir));
     };
     check();
-    let first = hook("PostToolUse");
-    let expected = format!("aigit 转交：{}", message_text(sender, &sent, text));
-    assert_eq!(
-        first["hookSpecificOutput"]["additionalContext"], expected,
-        "{first}"
-    );
+    assert!(hook("PostToolUse").is_null());
+    hook("Stop");
     receiver.run_once_ok();
     check();
     assert!(hook("PostToolUse").is_null());
@@ -593,7 +604,7 @@ fn busy_session_without_control_gets_the_message_at_one_tool_only() {
 }
 
 #[test]
-fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
+fn direct_messages_interrupt_then_restart_during_sync_once_each_way() {
     let mut cluster = Cluster::new("max-direct-steer", &["first", "second"]);
     let ids = [
         "019f05d4-7bd4-7612-8e27-487bd87f0e41",
@@ -642,7 +653,7 @@ fn direct_messages_steer_the_current_turn_during_sync_once_each_way() {
         );
         assert_eq!(
             inbox["deliveries"][0]["attempts"][0]["answer"]["turn"],
-            "current-turn"
+            "new-turn"
         );
     }
     cluster.stop_and_assert_clean();

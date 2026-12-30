@@ -2,7 +2,8 @@
 
 use crate::contract::CONTRACT_VERSION;
 use crate::extension::{Delivery, SessionMessage};
-use serde_json::json;
+use aigit_plugin_kit::{card, git::Git};
+use serde_json::{Value, json};
 
 pub(super) fn command(name: &str, args: &[String], leading_json: bool) -> i32 {
     let delivery = if name == "steer" {
@@ -20,13 +21,41 @@ pub(super) fn command(name: &str, args: &[String], leading_json: bool) -> i32 {
         }
         return 2;
     };
-    super::finish(&request.send(delivery), json_mode, |reply| match delivery {
+    let reply = match dispatch(&request, delivery) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => request.send(delivery),
+        Err(error) => error.to_json(),
+    };
+    super::finish(&reply, json_mode, |reply| match delivery {
         Delivery::Queue => "消息已排入会话，下一轮处理".to_owned(),
+        Delivery::Steer if reply["dispatched"] == true => format!(
+            "任务卡 {} 已停下原步骤，派工已接下原会话的续做请求",
+            reply["card"].as_str().unwrap_or_default()
+        ),
         Delivery::Steer => format!(
-            "消息已送入当前回合 {}",
+            "已停下原回合，消息已送入同一会话的新回合 {}",
             reply["turn"].as_str().unwrap_or_default()
         ),
     })
+}
+
+// --turn 指定的是宿主回合号，只有宿主自己能核实。
+fn dispatch(
+    request: &SessionMessage,
+    delivery: Delivery,
+) -> aigit_plugin_kit::Result<Option<Value>> {
+    if delivery != Delivery::Steer || request.turn.is_some() {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir()?;
+    let Ok(git) = Git::discover(&cwd, false) else {
+        return Ok(None);
+    };
+    if !card::dispatch_enabled(&git)? {
+        return Ok(None);
+    }
+    let address = format!("{}/{}", request.id, request.session);
+    card::steer(&cwd, &address, None, &request.text)
 }
 
 fn parse(delivery: Delivery, args: &[String], json_mode: &mut bool) -> Option<SessionMessage> {

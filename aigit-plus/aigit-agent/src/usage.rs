@@ -20,7 +20,7 @@ fn program_help() -> String {
   uninstall   从 {keys} 撤掉登记
   status      查看各目录没送的话、警报、读过和改过的路径
   settings    列出可以设置的项（供 aigit settings 调用）
-  steer       给指定会话正在进行的这一轮插话
+  steer       停下指定会话正在做的一步，带着消息在原会话继续
   queue       给指定会话排一条下一轮处理的消息
   note        给工作目录里的 agent 挂话、确认前提或撤回（也可用 tell）
   context     读写同一中心各 agent 共用的上下文
@@ -71,7 +71,7 @@ pub fn text(command: Option<&str>) -> String {
             "aigit-agent hosts [--emit-matchers] [--json]：列出随包宿主或输出其工具匹配表"
                 .into()
         }
-        Some("steer") => "用法：aigit agent steer <宿主名> <会话号> --text <正文> [--turn <预期回合号>] [--json]\n把消息送入正在进行的回合。会话空闲或回合号已变化时停止。".into(),
+        Some("steer") => "用法：aigit agent steer <宿主名> <会话号> --text <正文> [--turn <预期回合号>] [--json]\n先停下当前回合，再用这条消息在原会话开始新回合。--turn 指定要停下的宿主回合号。无法停下时报告原因。要等对方做完请用 queue。".into(),
         Some("queue") => "用法：aigit agent queue <宿主名> <会话号> --text <正文> [--json]\n给指定会话排一条下一轮处理的消息。".into(),
         Some("note") => crate::core::TELL_USAGE.replace("agent tell", "agent note"),
         Some("tell") => crate::core::TELL_USAGE.into(),

@@ -12,9 +12,8 @@ fn send(socket: &mut WebSocket<TcpStream>, response: Value) {
     socket.send(Message::text(response.to_string())).unwrap();
 }
 
-/// None means even one steer request would be incorrect. A null reply
-/// simulates losing the connection after delivery.
-fn exchange(status: &str, expected: Option<&str>, reply: Option<Value>) -> SteerOutcome {
+/// None means the old turn must be left alone.
+fn exchange(status: &str, expected: Option<&str>, reply: Option<(&str, Value)>) -> SteerOutcome {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::scope(|scope| {
@@ -22,6 +21,7 @@ fn exchange(status: &str, expected: Option<&str>, reply: Option<Value>) -> Steer
             let (stream, _) = listener.accept().unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             let init = receive(&mut socket, "initialize");
+            assert_eq!(init["params"]["capabilities"]["experimentalApi"], true);
             send(&mut socket, json!({"id":init["id"], "result":{}}));
             receive(&mut socket, "initialized");
             let list = receive(&mut socket, "thread/turns/list");
@@ -34,18 +34,59 @@ fn exchange(status: &str, expected: Option<&str>, reply: Option<Value>) -> Steer
                 &mut socket,
                 json!({"id":list["id"], "result":{"data":[{"id":"current", "status":status}]}}),
             );
-            let Some(mut answer) = reply else {
+            let Some((after, mut answer)) = reply else {
                 assert!(
                     socket.read().is_err(),
                     "idle or changed turn received a request"
                 );
                 return;
             };
-            let steer = receive(&mut socket, "turn/steer");
+            let stop = receive(&mut socket, "turn/interrupt");
+            assert_eq!(stop["params"], json!({"threadId":"s","turnId":"current"}));
+            if after == "refused" {
+                send(&mut socket, json!({"id":stop["id"],"error":{"code":-1}}));
+                assert!(socket.read().is_err());
+                return;
+            }
+            send(&mut socket, json!({"id":stop["id"],"result":{}}));
+            let check = receive(&mut socket, "thread/turns/list");
+            assert_eq!(check["params"], list["params"]);
+            send(
+                &mut socket,
+                json!({"id":check["id"],"result":{"data":[{"id":"current","status":after}]}}),
+            );
+            if after != "interrupted" {
+                assert!(socket.read().is_err(), "sent text before interruption");
+                return;
+            }
+            let list = receive(&mut socket, "thread/backgroundTerminals/list");
+            assert_eq!(list["params"]["threadId"], "s");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rollout.jsonl");
+            std::fs::write(&path, [
+                r#"{"type":"response_item","payload":{"type":"function_call","call_id":"previous"}}"#,
+                r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"current"}}"#,
+                r#"{"type":"response_item","payload":{"type":"function_call","call_id":"running"}}"#,
+            ].join("\n")).unwrap();
+            send(&mut socket, json!({"id":list["id"],"result":{"data":[
+                {"itemId":"previous","processId":"1"}, {"itemId":"running","processId":"2"}
+            ]}}));
+            let read = receive(&mut socket, "thread/read");
+            assert_eq!(read["params"]["threadId"], "s");
+            send(&mut socket, json!({"id":read["id"],"result":{"thread":{"id":"s","path":path}}}));
+            let terminate = receive(&mut socket, "thread/backgroundTerminals/terminate");
+            assert_eq!(terminate["params"], json!({"threadId":"s","processId":"2"}));
+            let terminated = answer.get("terminated") != Some(&Value::Bool(false));
+            send(&mut socket, json!({"id":terminate["id"],"result":{"terminated":terminated}}));
+            if !terminated {
+                assert!(socket.read().is_err());
+                return;
+            }
+            let steer = receive(&mut socket, "turn/start");
             assert_eq!(
                 steer["params"],
                 json!({
-                    "threadId":"s", "expectedTurnId":"current",
+                    "threadId":"s",
                     "input":[{"type":"text","text":"改一下\n第二行"}]
                 })
             );
@@ -71,23 +112,38 @@ fn exchange(status: &str, expected: Option<&str>, reply: Option<Value>) -> Steer
 
 #[test]
 fn targets_only_the_current_turn_and_checks_the_receipt() {
-    let success = json!({"result":{"turnId":"current"}});
+    let success = json!({"result":{"turn":{"id":"next","status":"inProgress"}}});
     assert_eq!(
-        exchange("inProgress", None, Some(success)),
+        exchange("inProgress", None, Some(("interrupted", success))),
         SteerOutcome::Delivered {
-            turn: "current".into()
+            interrupted: "current".into(),
+            turn: "next".into()
         }
     );
-    for reply in [Value::Null, json!({"result":{"turnId":"other"}})] {
+    for reply in [Value::Null, json!({"result":{"turn":{"id":"current"}}})] {
         assert!(matches!(
-            exchange("inProgress", Some("current"), Some(reply)),
-            SteerOutcome::Uncertain { turn: Some(turn), .. } if turn == "current"
+            exchange("inProgress", Some("current"), Some(("interrupted", reply))),
+            SteerOutcome::Uncertain { turn: None, .. }
         ));
     }
     let rejected = json!({"error":{"code":-1,"message":"changed"}});
     assert!(
-        matches!(exchange("inProgress", None, Some(rejected)), SteerOutcome::Failed {error, ..} if error == "steer_rejected")
+        matches!(exchange("inProgress", None, Some(("interrupted",rejected))), SteerOutcome::Failed {error, ..} if error == "start_rejected")
     );
+}
+
+#[test]
+fn never_starts_a_turn_when_stop_failed_or_is_unconfirmed() {
+    assert!(matches!(
+        exchange("inProgress", None, Some(("interrupted", json!({"terminated":false})))),
+        SteerOutcome::Failed { error, .. } if error == "interrupt_failed"
+    ));
+    for status in ["refused", "inProgress", "completed"] {
+        assert!(matches!(
+            exchange("inProgress", None, Some((status, Value::Null))),
+            SteerOutcome::Failed { .. }
+        ));
+    }
 }
 
 #[test]

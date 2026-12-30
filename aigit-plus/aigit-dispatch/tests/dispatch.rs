@@ -5,8 +5,12 @@
 mod append;
 #[path = "dispatch/batch.rs"]
 mod batch;
+#[path = "dispatch/peer.rs"]
+mod peer;
 #[path = "dispatch/quota.rs"]
 mod quota;
+#[path = "dispatch/steer.rs"]
+mod steer;
 #[path = "dispatch/switch.rs"]
 mod switch;
 #[path = "dispatch/trigger.rs"]
@@ -98,6 +102,16 @@ native)
     if [ -z "$3" ]; then echo mine > left.txt; aigit card done "$4" --result 第一轮
     else aigit land -m next; echo 第二轮未写结果; fi ;;
   stubborn) begin "$3"; echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
+  interrupt) begin "$3"
+    if [ -z "$3" ]; then
+      echo "s$$" > kept.txt
+      echo $$ > "$0.up"
+      while [ ! -e "$0.go" ]; do sleep 1; done
+      exit 1
+    fi
+    [ "$(cat kept.txt)" = "$3" ] || exit 1
+    if kill -0 "$(cat "$0.up")" 2>/dev/null; then exit 1; fi
+    aigit land -m kept && aigit card done "$4" --result 收到 ;;
   killed) begin "$3"
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done
     else aigit card done "$4" --result 续上了; fi ;;

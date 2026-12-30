@@ -18,6 +18,7 @@ mod related;
 mod relay;
 mod shared;
 mod state;
+mod steer;
 mod target;
 mod wait;
 mod watch;
@@ -151,7 +152,7 @@ enum Action {
         #[arg(long)]
         log: bool,
     },
-    /// 给做这张卡的会话补话
+    /// 给做这张卡的会话插话，先停下当前一步，再带着补充在原会话继续
     Say {
         id: String,
         #[arg(long)]
@@ -206,9 +207,11 @@ enum Action {
         #[arg(long)]
         agent: String,
         #[arg(long)]
-        key: String,
-        #[arg(long)]
+        key: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
+        #[arg(long)]
+        steer: bool,
     },
     Install,
     /// 列出可以设置的项（供 `aigit settings` 调用）
@@ -280,8 +283,14 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     if let Action::DispatchState { ids } = action {
         return dispatch::state(global, &git, &root, &start, &ids);
     }
-    if let Action::FollowUp { agent, key, text } = action {
-        let answer = assign::follow_up(&git, &start, &root, &agent, &key, &text)?;
+    if let Action::FollowUp {
+        agent,
+        key,
+        text,
+        steer,
+    } = action
+    {
+        let answer = assign::follow_up(&git, &start, &root, &agent, key.as_deref(), &text, steer)?;
         global.say(&answer, &answer);
         return Ok(());
     }
@@ -412,7 +421,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     };
     facts::load(&root, &mut cards)?;
     if let Action::Say { id, text } = &action {
-        return actions::say(global, work, &cards, &history, id, text);
+        return actions::say(global, &git, work, &cards, &history, id, text);
     }
     if let Action::Stop {
         id: Some(id),

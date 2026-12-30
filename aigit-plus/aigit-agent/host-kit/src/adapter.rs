@@ -169,6 +169,7 @@ fn deliver(host: &dyn Host, op: &str) -> Result<i32, String> {
 fn add_steer_capability(host: &dyn Host, reply: &mut Value) {
     if host.can_steer() {
         reply["session_steer"] = json!(true);
+        reply["session_interrupt"] = json!(true);
     }
 }
 

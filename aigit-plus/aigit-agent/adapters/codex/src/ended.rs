@@ -65,7 +65,7 @@ fn completed_item(line: &[u8]) -> Option<Payload> {
 
 /// Visit the lines of a regular file from the last to the first until `visit`
 /// returns false. The chunk doubles while one line is longer than it.
-fn lines_from_end(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
+pub(super) fn lines_from_end(path: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
     // Opening a FIFO or socket can block.
     if !fs::metadata(path)?.is_file() {
         return Ok(());

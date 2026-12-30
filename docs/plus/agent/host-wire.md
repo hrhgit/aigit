@@ -194,13 +194,13 @@ PY
 
 ### 给当前回合插话
 
-适配器在 `metadata` 和 `sessions` 顶层声明 `"session_steer":true`。`aigit-agent` 把该能力列在各条会话记录中。插件通过 `aigit agent host steer` 标准输入发送 `{"version":1,"id":"demo","session":"s1","text":"先检查日志"}`。可加 `"turn":"t1"` 要求只送给指定回合。
+能停下旧回合并在同一会话启动新回合的适配器在 `metadata` 和 `sessions` 顶层同时声明 `"session_steer":true` 和 `"session_interrupt":true`。`aigit-agent` 把该能力列在各条会话记录中。插件通过 `aigit agent host steer` 标准输入发送 `{"version":1,"id":"demo","session":"s1","text":"先检查日志"}`。可加 `"turn":"t1"` 指定要停下的回合。
 
-`aigit-agent` 核对 `metadata` 后调用 `<program> steer`，补上调用目录 `dir` 和 `address:null`。适配器查当前回合，核对可选的 `turn`，投递时由宿主再次核对目标回合。响应均带 `version:1` 和 `id`。
+`aigit-agent` 核对 `metadata` 后调用 `<program> steer`，补上调用目录 `dir` 和 `address:null`。适配器查当前回合，核对可选的 `turn`，确认指定回合已停下，再把正文作为新回合的输入。响应均带 `version:1` 和 `id`。
 
-- `{"outcome":"delivered","turn":"t1"}` 表示宿主已确认接收，`aigit-agent` 返回 `{"ok":true,"steered":true,"turn":"t1"}`。
+- `{"outcome":"delivered","interrupted":"t1","turn":"t2"}` 表示宿主已停下 `t1` 并确认 `t2` 接收消息。`aigit-agent` 返回 `{"ok":true,"steered":true,"interrupted":"t1","turn":"t2"}`。两轮编号必须不同。
 - `{"outcome":"failed","error":"no_active_turn","message":"..."}` 表示明确失败。回合不符用 `turn_changed`，适配器未声明能力时 `aigit-agent` 返回 `steer_unsupported`。
-- `{"outcome":"uncertain","message":"...","turn":"t1"}` 表示投递后缺少可靠回执。知道目标回合时可带 `turn`，供后续核对会话记录。失败和未确认均返回 `ok:false`、`error` 和 `message`，未确认时也会透传已有的 `turn`。
+- `{"outcome":"uncertain","message":"...","turn":"t2"}` 表示投递后缺少可靠回执。知道新回合号时可带 `turn`，供后续核对会话记录。失败和未确认均返回 `ok:false`、`error` 和 `message`，未确认时也会透传已有的 `turn`。
 
 ## 7. 前台启动与续开
 

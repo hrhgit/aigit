@@ -73,7 +73,7 @@ esac
         state["messages"]["a:1"]["to_agent"] = json!("demo");
         state["messages"]["a:1"]["to_session"] = json!("s1");
         let host = Self { repo, state };
-        host.live(None, true, false);
+        host.live(Some(now()), true, false);
         host.write("transcript", "");
         host.write("interrupt", "");
         host
@@ -149,7 +149,8 @@ fn accepted_before_reply_was_lost_is_confirmed_from_history_without_sending_agai
     let host = Host::new("accept-drop");
     host.write("accept", "");
     host.start();
-    // The original session is still busy. Its saved input already proves receipt.
+    host.live(None, true, false);
+    // The original session is busy. Its saved input already proves receipt.
     for _ in 0..2 {
         let reply = host.refresh("b");
         let outcome = &attempt(&reply)["outcome"];
@@ -170,6 +171,7 @@ fn accepted_before_reply_was_lost_is_confirmed_from_history_without_sending_agai
 fn missed_delivery_waits_until_the_recipient_finishes_then_retries_once() {
     let host = Host::new("miss-drop");
     host.start();
+    host.live(None, true, false);
     let later = now() + 10;
     assert_eq!(host.refresh("a")["result"]["deliveries"], json!([]));
     let assert_waiting = || {
@@ -256,6 +258,7 @@ fn native_routes_keep_the_queue_uncertain_and_scope_the_steer_lookup_to_its_turn
     for (steer, queue) in [(false, true), (true, false)] {
         let host = Host::new("native-drop");
         host.native(steer, queue);
+        host.live(if steer { None } else { Some(now() - 10) }, true, false);
         let initial = host.start();
         let request: Value =
             serde_json::from_str(&host.repo.read(&host.repo.repo, "native-request.json")).unwrap();
@@ -281,5 +284,33 @@ fn native_routes_keep_the_queue_uncertain_and_scope_the_steer_lookup_to_its_turn
             assert_eq!(attempt(&reply)["outcome"]["status"], expected, "{reply}");
             assert_eq!(host.calls(), if steer { 2 } else { 1 });
         }
+    }
+}
+
+#[test]
+fn busy_queue_only_host_cannot_accept_an_interruption() {
+    let host = Host::new("busy-queue-only");
+    host.live(None, true, false);
+    host.native(false, true);
+    let result = host.receive();
+    let receipt = attempt(&result.json);
+    assert_eq!(receipt["outcome"]["status"], "failed", "{result:?}");
+    assert_eq!(receipt["outcome"]["code"], "steer_unsupported");
+    host.live(Some(now() + 10), true, false);
+    assert_eq!(attempt(&host.refresh("b")), receipt);
+    assert!(!host.repo.repo.join("calls").exists());
+}
+
+#[test]
+fn a_running_session_without_hooks_also_requires_interrupt_support() {
+    for queue in [true, false] {
+        let host = Host::new("running-without-hooks");
+        host.write("status.json", r#"{"ok":true,"dirs":[]}"#);
+        host.native(false, queue);
+        let result = host.receive();
+        let receipt = attempt(&result.json);
+        assert_eq!(receipt["outcome"]["status"], "failed", "{result:?}");
+        assert_eq!(receipt["outcome"]["code"], "steer_unsupported");
+        assert!(!host.repo.repo.join("calls").exists());
     }
 }

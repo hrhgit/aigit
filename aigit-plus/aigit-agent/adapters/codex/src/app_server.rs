@@ -1,4 +1,4 @@
-//! Send text to a running turn on the Codex app-server that owns the thread.
+//! Interrupt the active turn, then start a new turn on the same Codex thread.
 
 use aigit_host_kit::contract::{SteerOutcome, WakeCall};
 use aigit_plugin_kit::platform;
@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use tungstenite::{Message, WebSocket};
 
+mod terminals;
 #[cfg(test)]
 mod tests;
 
@@ -73,42 +74,91 @@ fn steer_over(
     if expected.is_some_and(|id| id != turn) {
         return SteerOutcome::failed("turn_changed", "当前回合与指定的回合号不符");
     }
-    // Codex checks expectedTurnId atomically, including when the turn changes
-    // between the lookup and the write.
+    let stop = json!({"threadId":call.session, "turnId":turn});
+    if let Err(error) = rpc(&mut socket, 3, "turn/interrupt", stop) {
+        return SteerOutcome::failed(
+            "interrupt_failed",
+            format!("无法确认 Codex 已停下，消息未发送：{error}"),
+        );
+    }
+    let stopped = match latest_turn(&mut socket, 4, call.session) {
+        Ok(value) => value,
+        Err(error) => {
+            return SteerOutcome::failed(
+                "interrupt_failed",
+                format!("无法核对 Codex 是否停下，消息未发送：{error}"),
+            );
+        }
+    };
+    if stopped["id"] != turn || stopped["status"] != "interrupted" {
+        return SteerOutcome::failed("interrupt_failed", "Codex 未确认指定回合已中断，消息未发送");
+    }
+    if let Err(error) = terminals::stop(&mut socket, call.session, &turn) {
+        return SteerOutcome::failed(
+            "interrupt_failed",
+            format!("旧回合已中断，无法确认本轮命令已停下，消息未发送：{error}"),
+        );
+    }
     let params = json!({
-        "threadId":call.session, "expectedTurnId":turn,
+        "threadId":call.session,
         "input":[{"type":"text","text":call.text}]
     });
-    match rpc(&mut socket, 3, "turn/steer", params) {
-        Ok(result) if result["turnId"] == turn => SteerOutcome::Delivered { turn },
-        Ok(_) => SteerOutcome::Uncertain {
-            message: "Codex 没有确认目标回合".into(),
-            turn: Some(turn),
+    match rpc(&mut socket, 5, "turn/start", params) {
+        Ok(result) => match result["turn"]["id"].as_str() {
+            Some(id)
+                if !id.trim().is_empty()
+                    && id != turn
+                    && result["turn"]["status"] == "inProgress" =>
+            {
+                SteerOutcome::Delivered {
+                    interrupted: turn,
+                    turn: id.to_owned(),
+                }
+            }
+            _ => SteerOutcome::Uncertain {
+                message: "旧回合已停下，Codex 没有确认接收消息的新回合".into(),
+                turn: None,
+            },
         },
-        Err(RpcError::Rejected(why)) => SteerOutcome::failed("steer_rejected", why),
+        Err(RpcError::Rejected(why)) => SteerOutcome::failed(
+            "start_rejected",
+            format!("旧回合已停下，新回合启动失败：{why}"),
+        ),
         Err(RpcError::Transport(message)) => SteerOutcome::Uncertain {
-            message,
-            turn: Some(turn),
+            message: format!("旧回合已停下，无法确认新回合是否收到：{message}"),
+            turn: None,
         },
     }
+}
+
+fn latest_turn(
+    socket: &mut WebSocket<impl Read + Write>,
+    id: u64,
+    session: &str,
+) -> Result<Value, RpcError> {
+    let params =
+        json!({"threadId":session, "limit":1, "sortDirection":"desc", "itemsView":"notLoaded"});
+    let result = rpc(socket, id, "thread/turns/list", params)?;
+    let data = result["data"]
+        .as_array()
+        .ok_or_else(|| RpcError::Rejected("Codex 没有返回回合列表".into()))?;
+    Ok(data.first().cloned().unwrap_or_default())
 }
 
 fn active_turn(
     socket: &mut WebSocket<impl Read + Write>,
     session: &str,
 ) -> Result<String, SteerOutcome> {
-    let init = json!({"clientInfo":{"name":"aigit-agent","version":env!("CARGO_PKG_VERSION")}});
+    let init = json!({
+        "clientInfo":{"name":"aigit-agent","version":env!("CARGO_PKG_VERSION")},
+        "capabilities":{"experimentalApi":true}
+    });
     rpc(socket, 1, "initialize", init).map_err(RpcError::before_send)?;
     socket
         .send(Message::text(json!({"method":"initialized"}).to_string()))
         .map_err(unavailable)?;
-    let params =
-        json!({"threadId":session, "limit":1, "sortDirection":"desc", "itemsView":"notLoaded"});
-    let result = rpc(socket, 2, "thread/turns/list", params).map_err(RpcError::before_send)?;
-    let Some(data) = result["data"].as_array() else {
-        return Err(SteerOutcome::failed("protocol", "Codex 没有返回回合列表"));
-    };
-    let Some(turn) = data.first().filter(|turn| turn["status"] == "inProgress") else {
+    let turn = latest_turn(socket, 2, session).map_err(RpcError::before_send)?;
+    if turn["status"] != "inProgress" {
         return Err(SteerOutcome::failed(
             "no_active_turn",
             "这个 Codex 会话当前没有正在进行的回合",
@@ -124,6 +174,14 @@ fn active_turn(
 enum RpcError {
     Rejected(String),
     Transport(String),
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(why) | Self::Transport(why) => f.write_str(why),
+        }
+    }
 }
 
 impl RpcError {

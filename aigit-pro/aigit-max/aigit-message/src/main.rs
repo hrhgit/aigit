@@ -37,9 +37,9 @@ enum Command {
         #[arg(long, conflicts_with = "dry_run")]
         remove: bool,
     },
-    /// 给机器发消息，默认新开会话。指定已有会话时优先插话。
+    /// 给机器发消息，默认新开会话。指定忙碌会话时，先停下当前一步，再把消息送进原会话。
     Send(SendArgs),
-    /// 回复收到的消息，自动送回发件会话。
+    /// 回复发件会话。对方忙时先停下当前一步，再在原会话接收回复。
     Reply(reply::Args),
     /// 从已收到的记录中查看消息与投递结果
     Inbox {
@@ -97,7 +97,7 @@ struct SendArgs {
     /// 交给目标会话下次处理这些仓库文件时再提醒。可以重复。
     #[arg(long = "path")]
     paths: Vec<String>,
-    /// 交给会话作为待办。
+    /// 交给会话作为待办，等对方做完再说。
     #[arg(long)]
     todo: bool,
     /// 等待本机执行同步。

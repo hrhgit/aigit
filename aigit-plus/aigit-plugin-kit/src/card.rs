@@ -21,6 +21,22 @@ pub fn follow_up(cwd: &Path, address: &str, key: &str, text: &str) -> Result<Opt
     Ok(answer["card"].as_str().map(str::to_owned))
 }
 
+/// 纯对话先交给当前正在做事的派工会话。有消息号时也可接续已完成的卡。
+pub fn steer(
+    cwd: &Path,
+    address: &str,
+    key: Option<&str>,
+    text: &str,
+) -> Result<Option<serde_json::Value>> {
+    let mut args = vec!["card", "follow-up", "--agent", address];
+    if let Some(key) = key {
+        args.extend(["--key", key]);
+    }
+    args.extend(["--text", text, "--steer", "--json"]);
+    let answer = crate::center::command_json(cwd, &args)?;
+    Ok(answer["card"].is_string().then_some(answer))
+}
+
 pub fn dispatch_enabled(git: &Git) -> Result<bool> {
     Ok(git.config_local("aigit-card.ready.dispatch")?.as_deref() == Some("v1"))
 }

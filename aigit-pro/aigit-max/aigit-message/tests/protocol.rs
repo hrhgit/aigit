@@ -67,7 +67,7 @@ fn a_dispatched_session_gets_one_follow_up_even_after_repeated_sync() {
     repo.write_exec(
         repo.bin_dir.join("aigit-card"),
         r#"#!/bin/sh
-test "$1" = follow-up && test "$3" = demo/s1 && test "$5" = a:1 || exit 1
+test "$1" = follow-up && test "$3" = demo/s1 && test "$5" = a:1 && test "$8" = --steer || exit 1
 echo sent >> calls
 echo '{"ok":true,"card":"a1b2c3d4"}'
 "#,

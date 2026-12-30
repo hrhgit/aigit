@@ -42,11 +42,12 @@ pub enum WakeOutcome {
     Unconfirmed(String),
 }
 
-/// Delivery to an active turn requires confirmation of the actual turn id.
+/// Confirm both the interrupted turn and the new turn receiving the text.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SteerOutcome {
     Delivered {
+        interrupted: String,
         turn: String,
     },
     Failed {

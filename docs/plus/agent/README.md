@@ -22,7 +22,7 @@ aigit agent queue codex <会话号> --text "这轮结束后再跑一次测试"
 aigit agent note --key windows --path src/lib.rs --text "改到这个文件时留意 Windows 路径"
 ```
 
-`steer` 把话送入当前回合，可加 `--turn <回合号>` 限定目标。会话空闲或已换轮时停止。`queue` 把消息排到下一轮。`note` 与 `tell` 共用挂话、替换、撤回规则。自动提醒仍按文件和轮末时机交付。
+`steer` 先停下当前回合，再在原会话用这句话开始新回合。派工会话由派工程序停下并续做。加 `--turn <回合号>` 时由宿主核对要停下的回合。会话空闲、已换轮或宿主无法停下时，命令会报告原因。`queue` 把消息排到下一轮。`note` 与 `tell` 共用挂话、替换、撤回规则。自动提醒仍按文件和轮末时机交付。
 
 用 [`aigit agent whoami`](identity.md) 查看本机、当前会话和识别来源。发消息和任务卡共用这套判断。
 

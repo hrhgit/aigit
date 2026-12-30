@@ -76,7 +76,9 @@ impl SessionMessage {
                 }
             },
             Delivery::Steer => match self.steer(&call) {
-                SteerOutcome::Delivered { turn } => json!({"ok":true,"steered":true,"turn":turn}),
+                SteerOutcome::Delivered { interrupted, turn } => {
+                    json!({"ok":true,"steered":true,"interrupted":interrupted,"turn":turn})
+                }
                 SteerOutcome::Failed { error, message } => {
                     json!({"ok":false,"error":error,"message":message})
                 }
@@ -103,10 +105,10 @@ impl SessionMessage {
         if metadata["version"] != CONTRACT_VERSION || metadata["id"] != self.id {
             return SteerOutcome::failed("protocol", "宿主声明的版本或宿主名不匹配");
         }
-        if metadata["session_steer"] != true {
+        if metadata["session_steer"] != true || metadata["session_interrupt"] != true {
             return SteerOutcome::failed(
                 "steer_unsupported",
-                format!("宿主 {} 未声明当前回合插话能力", self.id),
+                format!("宿主 {} 不支持停下当前回合后在原会话插话", self.id),
             );
         }
         let mut frame = WakeRequest::new(&self.id, call);
@@ -116,7 +118,7 @@ impl SessionMessage {
             Err(CallError::NotSent(why)) => SteerOutcome::failed("not_sent", why),
             Err(CallError::Started(message)) => SteerOutcome::Uncertain {
                 message,
-                turn: self.turn.clone(),
+                turn: None,
             },
         }
     }
@@ -128,12 +130,17 @@ impl SessionMessage {
                 turn: None,
             };
         }
-        if let SteerOutcome::Delivered { turn } = &reply.result
+        if let SteerOutcome::Delivered { interrupted, turn } = &reply.result
             && (turn.trim().is_empty()
-                || self.turn.as_ref().is_some_and(|expected| turn != expected))
+                || interrupted.trim().is_empty()
+                || interrupted == turn
+                || self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|expected| interrupted != expected))
         {
             return SteerOutcome::Uncertain {
-                message: "宿主没有确认目标回合".into(),
+                message: "宿主没有确认停下的回合和接收消息的新回合".into(),
                 turn: None,
             };
         }

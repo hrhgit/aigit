@@ -7,15 +7,15 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDelivery {
     Steer,
-    Queue,
-    SteerOrQueue,
+    Queue { idle: bool },
+    SteerOrQueue { idle: bool },
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SessionOutcome {
     Steered,
-    HookAccepted,
     Queued,
     Failed,
     Uncertain,
@@ -69,86 +69,75 @@ impl SessionDelivery {
         if entry["archived"] == true {
             return None;
         }
+        let idle = entry["ended_at"].is_i64() || entry["idle_since"].is_i64();
         match (
             entry["session_steer"] == true,
             entry["session_queue"] == true,
         ) {
-            (true, true) => Some(Self::SteerOrQueue),
+            (true, true) => Some(Self::SteerOrQueue { idle }),
             (true, false) => Some(Self::Steer),
-            (false, true) => Some(Self::Queue),
+            (false, true) => Some(Self::Queue { idle }),
+            (false, false) if !idle => Some(Self::Unsupported),
             (false, false) => None,
         }
     }
 
-    pub fn send(self, cwd: &Path, agent: &str, session: &str, text: &str) -> SessionReport {
-        self.send_with_hook(cwd, agent, session, text, None)
-    }
-
-    /// Only offer an active-session hook after a definite connection failure.
-    pub fn send_with_hook(
-        self,
-        cwd: &Path,
-        agent: &str,
-        session: &str,
-        text: &str,
-        hook: Option<&crate::tell::TellReq<'_>>,
-    ) -> SessionReport {
-        let input = json!({"version":1,"id":agent,"session":session,"text":text}).to_string();
-        self.send_with(
-            || hook.map(|req| crate::tell::send_tell(cwd, req).answer),
-            |operation| {
-                super::run(
-                    cwd,
-                    &["agent", "host", operation, "--json"],
-                    Some(input.as_bytes()),
-                )
-                .and_then(|out| serde_json::from_slice(&out.stdout).ok())
-                .unwrap_or(Value::Null)
-            },
-        )
-    }
-
-    fn send_with(
-        self,
-        offer_hook: impl FnOnce() -> Option<Value>,
-        mut invoke: impl FnMut(&str) -> Value,
-    ) -> SessionReport {
-        let mut steer_error = None;
-        if self != Self::Queue {
-            let answer = invoke("steer");
-            // Only a definite miss allows a second operation. A lost reply may
-            // mean that the active turn already received this exact message.
-            match (self, answer["ok"].as_bool(), answer["error"].as_str()) {
-                (
-                    Self::SteerOrQueue,
-                    Some(false),
-                    Some(code @ ("no_active_turn" | "turn_changed" | "server_unavailable")),
-                ) => {
-                    steer_error = Some(code.to_owned());
-                }
-                _ => {
-                    let confirmed = answer["steered"] == true
-                        && answer["turn"]
-                            .as_str()
-                            .is_some_and(|turn| !turn.trim().is_empty());
-                    return report(answer, confirmed, SessionRoute::Steer, None);
-                }
-            }
+    /// A live directory takes precedence over a saved, possibly ended session.
+    pub fn for_live(saved: Option<Self>, busy: bool) -> Option<Self> {
+        match (saved, busy) {
+            (Some(Self::SteerOrQueue { .. } | Self::Steer), true) => Some(Self::Steer),
+            (_, true) => Some(Self::Unsupported),
+            (Some(Self::SteerOrQueue { .. }), false) => Some(Self::SteerOrQueue { idle: true }),
+            (Some(Self::Queue { .. }), false) => Some(Self::Queue { idle: true }),
+            (Some(Self::Unsupported), false) => None,
+            (saved, false) => saved,
         }
-        if steer_error.as_deref() == Some("server_unavailable")
-            && let Some(answer) = offer_hook()
-        {
-            // A missing reply could mean the note is already stored. Only an
-            // explicit refusal before acceptance permits a second delivery.
-            let declined = answer["ok"] == false
-                && matches!(
-                    answer["error"].as_str(),
-                    Some("not_active" | "usage" | "not_aigit")
-                );
-            if !declined {
-                let accepted = answer["next_tool"] == true;
-                return report(answer, accepted, SessionRoute::NextTool, steer_error);
+    }
+
+    pub fn send(self, cwd: &Path, agent: &str, session: &str, text: &str) -> SessionReport {
+        let input = json!({"version":1,"id":agent,"session":session,"text":text}).to_string();
+        self.send_with(|operation| {
+            super::run(
+                cwd,
+                &["agent", "host", operation, "--json"],
+                Some(input.as_bytes()),
+            )
+            .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+            .unwrap_or(Value::Null)
+        })
+    }
+
+    fn send_with(self, mut invoke: impl FnMut(&str) -> Value) -> SessionReport {
+        if matches!(self, Self::Unsupported | Self::Queue { idle: false }) {
+            return report(
+                json!({"ok":false,"error":"steer_unsupported","message":"宿主不支持停下当前回合，插话失败"}),
+                false,
+                SessionRoute::Steer,
+                None,
+            );
+        }
+        let mut steer_error = None;
+        if !matches!(self, Self::Queue { .. }) {
+            let answer = invoke("steer");
+            let error = answer["error"].as_str();
+            let can_queue = match self {
+                Self::SteerOrQueue { idle } => {
+                    error == Some("no_active_turn") || idle && error == Some("server_unavailable")
+                }
+                _ => false,
+            };
+            if answer["ok"] != false || !can_queue {
+                let confirmed = answer["steered"] == true
+                    && answer["interrupted"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+                    && answer["turn"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty())
+                    && answer["turn"] != answer["interrupted"];
+                return report(answer, confirmed, SessionRoute::Steer, None);
             }
+            steer_error = error.map(str::to_owned);
         }
         let answer = invoke("queue");
         let confirmed = answer["queued"] == true;
@@ -165,12 +154,9 @@ fn report(
     let outcome = match (answer["ok"].as_bool(), answer["error"].as_str()) {
         (Some(true), _) if confirmed => match route {
             SessionRoute::Steer => SessionOutcome::Steered,
-            SessionRoute::NextTool | SessionRoute::Tell => SessionOutcome::HookAccepted,
+            SessionRoute::NextTool | SessionRoute::Tell => unreachable!(),
             SessionRoute::Queue => SessionOutcome::Queued,
         },
-        (Some(false), Some("state")) if route == SessionRoute::NextTool => {
-            SessionOutcome::Uncertain
-        }
         (Some(false), Some(code)) if !code.is_empty() && code != "uncertain" => {
             SessionOutcome::Failed
         }
@@ -189,17 +175,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_session_capabilities_are_independent_of_idle_time_and_directory() {
+    fn saved_session_capabilities_and_live_status() {
         for (steer, queue, expected) in [
-            (true, true, Some(SessionDelivery::SteerOrQueue)),
+            (
+                true,
+                true,
+                Some(SessionDelivery::SteerOrQueue { idle: false }),
+            ),
             (true, false, Some(SessionDelivery::Steer)),
-            (false, true, Some(SessionDelivery::Queue)),
-            (false, false, None),
+            (false, true, Some(SessionDelivery::Queue { idle: false })),
+            (false, false, Some(SessionDelivery::Unsupported)),
         ] {
             let mut row = json!({"session_steer":steer,"session_queue":queue});
             assert_eq!(SessionDelivery::from_session(&row), expected);
-            row["idle_since"] = json!(123);
-            assert_eq!(SessionDelivery::from_session(&row), expected);
+            let idle = SessionDelivery::for_live(expected, false);
+            row["ended_at"] = json!(123);
+            let saved = SessionDelivery::from_session(&row);
+            assert_eq!(idle, saved);
+            if steer && queue {
+                assert_eq!(saved, Some(SessionDelivery::SteerOrQueue { idle: true }));
+            }
+            let busy = SessionDelivery::for_live(saved, true);
+            assert_eq!(
+                busy,
+                Some(if steer {
+                    SessionDelivery::Steer
+                } else {
+                    SessionDelivery::Unsupported
+                })
+            );
             row["archived"] = json!(true);
             assert_eq!(SessionDelivery::from_session(&row), None);
         }
@@ -209,11 +213,15 @@ mod tests {
     fn confirmed_steer_refusal_and_missing_reply_never_enqueue() {
         for (answer, expected) in [
             (
-                json!({"ok":true,"steered":true,"turn":"t"}),
+                json!({"ok":true,"steered":true,"interrupted":"t1","turn":"t2"}),
                 SessionOutcome::Steered,
             ),
             (
-                json!({"ok":false,"error":"steer_rejected"}),
+                json!({"ok":false,"error":"interrupt_rejected"}),
+                SessionOutcome::Failed,
+            ),
+            (
+                json!({"ok":false,"error":"turn_changed"}),
                 SessionOutcome::Failed,
             ),
             (
@@ -221,19 +229,23 @@ mod tests {
                 SessionOutcome::Failed,
             ),
             (
+                json!({"ok":false,"error":"server_unavailable"}),
+                SessionOutcome::Failed,
+            ),
+            (
                 json!({"ok":false,"error":"uncertain"}),
                 SessionOutcome::Uncertain,
             ),
-            (json!({"ok":true,"steered":true}), SessionOutcome::Uncertain),
+            (
+                json!({"ok":true,"steered":true,"turn":"t1"}),
+                SessionOutcome::Uncertain,
+            ),
             (Value::Null, SessionOutcome::Uncertain),
         ] {
-            let result = SessionDelivery::SteerOrQueue.send_with(
-                || panic!("unexpected hook"),
-                |op| {
-                    assert_eq!(op, "steer");
-                    answer.clone()
-                },
-            );
+            let result = SessionDelivery::SteerOrQueue { idle: false }.send_with(|op| {
+                assert_eq!(op, "steer");
+                answer.clone()
+            });
             assert_eq!(result.outcome, expected);
             assert_eq!(result.answer, answer);
             assert!(result.steer_error.is_none());
@@ -241,8 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn a_definite_miss_queues_once_and_preserves_both_results() {
-        for code in ["no_active_turn", "turn_changed", "server_unavailable"] {
+    fn only_idle_sessions_can_queue_after_a_definite_miss() {
+        for (code, idle) in [("no_active_turn", false), ("server_unavailable", true)] {
             for (answer, expected) in [
                 (json!({"ok":true, "queued":true}), SessionOutcome::Queued),
                 (
@@ -256,20 +268,14 @@ mod tests {
                 (Value::Null, SessionOutcome::Uncertain),
             ] {
                 let mut ops = vec![];
-                let result = SessionDelivery::SteerOrQueue.send_with(
-                    || {
-                        assert_eq!(code, "server_unavailable");
-                        None
-                    },
-                    |op| {
-                        ops.push(op.to_owned());
-                        if op == "steer" {
-                            json!({"ok":false, "error":code})
-                        } else {
-                            answer.clone()
-                        }
-                    },
-                );
+                let result = SessionDelivery::SteerOrQueue { idle }.send_with(|op| {
+                    ops.push(op.to_owned());
+                    if op == "steer" {
+                        json!({"ok":false, "error":code})
+                    } else {
+                        answer.clone()
+                    }
+                });
                 assert_eq!(ops, ["steer", "queue"]);
                 assert_eq!(result.steer_error.as_deref(), Some(code));
                 assert_eq!(result.outcome, expected);
@@ -279,57 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn only_unreachable_control_can_offer_a_tool_delivery_before_queueing() {
-        for (reply, expected) in [
-            (
-                json!({"ok":true,"next_tool":true}),
-                SessionOutcome::HookAccepted,
-            ),
-            (
-                json!({"ok":false,"error":"not_active"}),
-                SessionOutcome::Queued,
-            ),
-            (json!({"ok":false,"error":"usage"}), SessionOutcome::Queued),
-            (Value::Null, SessionOutcome::Uncertain),
-        ] {
-            let mut ops = Vec::new();
-            let result = SessionDelivery::SteerOrQueue.send_with(
-                || Some(reply),
-                |op| {
-                    ops.push(op.to_owned());
-                    if op == "steer" {
-                        json!({"ok":false,"error":"server_unavailable"})
-                    } else {
-                        json!({"ok":true,"queued":true})
-                    }
-                },
-            );
-            assert_eq!(result.outcome, expected);
-            assert_eq!(result.steer_error.as_deref(), Some("server_unavailable"));
-            assert_eq!(
-                ops.iter().any(|op| op == "queue"),
-                expected == SessionOutcome::Queued
-            );
-        }
-    }
-
-    #[test]
     fn single_capability_hosts_use_only_the_declared_operation() {
-        let result = SessionDelivery::Queue.send_with(
-            || panic!("unexpected hook"),
-            |op| {
-                assert_eq!(op, "queue");
-                json!({"ok":true,"queued":true})
-            },
-        );
+        let result = SessionDelivery::Queue { idle: true }.send_with(|op| {
+            assert_eq!(op, "queue");
+            json!({"ok":true,"queued":true})
+        });
         assert_eq!(result.outcome, SessionOutcome::Queued);
-        let result = SessionDelivery::Steer.send_with(
-            || panic!("unexpected hook"),
-            |op| {
-                assert_eq!(op, "steer");
-                json!({"ok":false,"error":"no_active_turn"})
-            },
-        );
+        let result = SessionDelivery::Steer.send_with(|op| {
+            assert_eq!(op, "steer");
+            json!({"ok":false,"error":"no_active_turn"})
+        });
         assert_eq!(result.outcome, SessionOutcome::Failed);
     }
 }

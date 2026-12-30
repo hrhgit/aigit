@@ -71,13 +71,42 @@ pub fn follow_up(
     work: &Path,
     root: &Path,
     agent: &str,
-    key: &str,
+    key: Option<&str>,
     text: &str,
+    steer: bool,
 ) -> Result<Value> {
     fs::create_dir_all(root)?;
     let lock = fsutil::lock_exclusive(&root.join("write.lock"))?;
     let mut cards = Cards::load(root)?;
     let resume = agent.contains('/');
+    if steer && resume {
+        if let Some(key) = key
+            && let Some(card) = cards.items.iter().find(|c| {
+                c.agent.as_deref() == Some(agent)
+                    && (c.message.as_deref() == Some(key)
+                        || c.relay_results.contains_key(&crate::steer::receipt(key)))
+            })
+        {
+            return Ok(json!({"ok":true,"card":card.id}));
+        }
+        // 先找当前执行者，已结束的同会话旧卡不能抢走这句话。
+        let history = std::cell::LazyCell::new(|| History::read(git, work));
+        if let Some(card) = cards.items.iter().find(|c| {
+            c.here()
+                && c.active()
+                && (c.agent.as_deref() == Some(agent)
+                    || c.agent.is_none() && history.worker(c).as_deref() == Some(agent))
+        }) {
+            drop(lock);
+            return crate::steer::interrupt(git, work, card, agent, text, key);
+        }
+        if key.is_none() {
+            return Ok(json!({"ok":true,"card":null}));
+        }
+    }
+    let Some(key) = key else {
+        return err("usage", "追加消息需要 --key");
+    };
     let id = if let Some(card) = cards.items.iter().find(|c| {
         let recipient = if resume { &c.agent } else { &c.plan.to };
         c.message.as_deref() == Some(key) && recipient.as_deref() == Some(agent)
@@ -163,6 +192,10 @@ fn notify_ready(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Re
     if ids.is_empty() && stop.is_empty() {
         return Ok(vec![]);
     }
+    send_ready(git, work, &ids, &stop)
+}
+
+pub fn send_ready(git: &Git, work: &Path, ids: &[&str], stop: &[&String]) -> Result<Vec<Value>> {
     let input = json!({"protocol":1,"cards":ids,"stop":stop}).to_string();
     let mut told = vec![];
     for name in listeners(git)? {
@@ -179,7 +212,7 @@ fn notify_ready(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Re
         if !ok {
             aigit_plugin_kit::warn!("派工插件 {name} 没有接下任务卡：{}", answer["message"]);
         }
-        told.push(json!({"name":name,"ok":ok,"message":answer["message"]}));
+        told.push(json!({"name":name,"ok":ok,"error":answer["error"],"message":answer["message"]}));
     }
     Ok(told)
 }

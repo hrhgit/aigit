@@ -102,13 +102,13 @@
   没有确认过的后台占位或保留中的异步占位时回合结束照常落当前版本，且因 Codex 标明
   `wake_checks_idle`（`codex queue` 不打断进行中的回合），此时照常叫醒。
 
-### 向当前回合插话（`steer`）
+### 停下当前回合再插话（`steer`）
 
-`aigit agent steer codex <会话号> --text "先检查日志"` 需要连接到实际运行该会话的 Codex app-server。默认连接 `$CODEX_HOME/app-server-control/app-server-control.sock`。如果宿主通过本机 WebSocket 提供服务，可设置 `AIGIT_CODEX_APP_SERVER=ws://127.0.0.1:4500`，端口以宿主实际监听的端口为准。Windows 可用这种连接方式。
+`aigit agent steer codex <会话号> --text "先检查日志"` 对正在执行的派工卡使用[停下并续做](../../dispatch.md#补话和交接)。普通会话或显式指定 `--turn` 时，需要连接到实际运行该会话的 Codex app-server。默认连接 `$CODEX_HOME/app-server-control/app-server-control.sock`。如果宿主通过本机 WebSocket 提供服务，可设置 `AIGIT_CODEX_APP_SERVER=ws://127.0.0.1:4500`，端口以宿主实际监听的端口为准。Windows 可用这种连接方式。
 
-适配器调用 `thread/turns/list` 仅读取最近一轮的状态和编号，确认正在运行后，以该编号作为 `expectedTurnId` 调用 `turn/steer`。回执须确认同一个回合号。仅能查到历史记录的会话需要先有可连接的宿主服务才能插话。
+适配器用 `thread/turns/list` 查最近一轮，核对可选的 `--turn`，向同一会话发 `turn/interrupt`，再查这轮是否已变为 `interrupted`。此时长命令仍可能在运行，适配器还要用 `thread/backgroundTerminals/list` 查终端。如果有终端，就从 `thread/read` 给出的会话记录末尾倒查到这轮的 `task_started`，按调用号找出本轮启动的命令，逐个用 `thread/backgroundTerminals/terminate` 停下并核对结果。更早回合启动的命令继续运行。
 
-在桌面端随附的 Codex `0.180.0-alpha.5.1` 上用本地测试模型验证，已有回合运行时，`thread/queue/start` 返回 `-32600`，排队项仍在。此时向管理这一轮的进程发 `turn/steer` 可得到同一回合号。[跨机消息](../../multi/max.md) 在控制连接不可用时可经工具回调转交。实测 `PostToolUse` 的 `additionalContext` 在下一次模型请求里是一条独立的 `developer` 消息，工具结果另列。原生插话用 `user` 身份。
+确认停下后，适配器才用 `turn/start` 把正文作为原会话新一轮的用户输入。`interrupted` 和 `turn` 分别给出已停下的回合号和接收消息的新回合号。控制连接不可用、宿主缺少终端接口或无法核实停下时，命令直接报告原因。需要等对方忙完再处理时用 `aigit agent queue`。
 
 ## 4. 已知局限
 

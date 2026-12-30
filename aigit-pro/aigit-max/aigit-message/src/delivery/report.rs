@@ -89,10 +89,13 @@ pub fn describe(outcome: &Value) -> String {
         return "目标会话记录里已找到消息".to_owned();
     }
     match outcome["status"].as_str() {
-        Some("steered") => "已插入当前回合".to_owned(),
+        Some("steered") => "已停下原回合，消息已送入原会话的新回合".to_owned(),
         Some("queued") => "已排进会话队列".to_owned(),
         Some("hook_accepted") => "等待目标会话下次工具调用时转交".to_owned(),
-        Some("dispatched") => format!("已派卡 {}", outcome["card"].as_str().unwrap_or_default()),
+        Some("dispatched") => format!(
+            "派工已接下任务卡 {}",
+            outcome["card"].as_str().unwrap_or_default()
+        ),
         Some("delivered") => "已交给目标目录，等待会话记录确认".to_owned(),
         Some("uncertain") => "等待确认会话是否收到".to_owned(),
         Some(status) => format!(

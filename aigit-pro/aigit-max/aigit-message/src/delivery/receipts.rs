@@ -49,10 +49,21 @@ impl Receipts {
     /// Call only with the delivery lock held. Claims are durable before I/O.
     pub fn record(&mut self, id: &str, agent: &str, attempt: &Value) -> Result<()> {
         let recipients = self.by_message.entry(id.to_owned()).or_default();
-        if matches!(
-            attempt["outcome"]["status"].as_str(),
-            Some("steered" | "hook_accepted" | "queued" | "delivered" | "uncertain" | "dispatched")
-        ) {
+        // 插话只针对当时正在做的那一步。明确失败后不能在下次同步打断另一轮。
+        let failed_steer = attempt["route"] == "steer" && attempt["outcome"]["status"] == "failed";
+        if failed_steer
+            || matches!(
+                attempt["outcome"]["status"].as_str(),
+                Some(
+                    "steered"
+                        | "hook_accepted"
+                        | "queued"
+                        | "delivered"
+                        | "uncertain"
+                        | "dispatched"
+                )
+            )
+        {
             recipients.insert(agent.to_owned(), attempt.clone());
         } else {
             recipients.remove(agent);

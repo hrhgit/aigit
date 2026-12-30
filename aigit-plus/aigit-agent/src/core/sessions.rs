@@ -233,7 +233,8 @@ fn collect(cwd: &Path, wanted: Option<&BTreeSet<&str>>) -> Result<Value> {
             match session_entry(item, id, &roots, extra_roots) {
                 Ok(Some(mut entry)) => {
                     entry["session_queue"] = json!(reply["session_queue"] == true);
-                    entry["session_steer"] = json!(reply["session_steer"] == true);
+                    entry["session_steer"] =
+                        json!(reply["session_steer"] == true && reply["session_interrupt"] == true);
                     sessions.push(entry);
                 }
                 Ok(None) => {}

@@ -71,15 +71,7 @@ pub fn deliver(
             && let Some(session) = session.or_else(|| message.target_session())
             && filter.is_none_or(|(host, id)| host == agent && id.is_none_or(|id| id == session))
         {
-            let address = format!("{agent}/{session}");
-            if let Some(card) = aigit_plugin_kit::card::follow_up(
-                start,
-                &address,
-                &message.id,
-                &format_message(message),
-            )? {
-                let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
-                saved.record(&message.id, agent, &attempt)?;
+            if let Some(attempt) = steer_card(start, message, agent, session, &mut saved)? {
                 attempts.push(attempt);
             }
         }
@@ -88,7 +80,7 @@ pub fn deliver(
             for recipient in live.get_or_insert_with(|| sessions::live(start)).iter() {
                 targets.insert(
                     (&recipient.agent, &recipient.session),
-                    (recipient, None, recipient.idle_since.is_none()),
+                    (recipient, None, Some(recipient.idle_since.is_none())),
                 );
             }
             if directed && !note {
@@ -96,10 +88,10 @@ pub fn deliver(
                     .get_or_insert_with(|| sessions::direct(start))
                     .iter()
                 {
-                    // History supplies capabilities. Only the live directory owns the hook.
+                    // Live status takes precedence over saved session history.
                     let target = targets
                         .entry((&recipient.agent, &recipient.session))
-                        .or_insert((recipient, None, false));
+                        .or_insert((recipient, None, None));
                     target.1 = Some(*delivery);
                 }
             }
@@ -118,21 +110,20 @@ pub fn deliver(
                     && !note
                     && dispatch_enabled
                     && message.to_agent.is_none()
-                    && let Some(card) = aigit_plugin_kit::card::follow_up(
-                        start,
-                        &format!("{agent}/{session}"),
-                        &message.id,
-                        &format_message(message),
-                    )?
+                    && let Some(attempt) = steer_card(start, message, agent, session, &mut saved)?
                 {
-                    let attempt = json!({"agent":agent,"session":session,"outcome":{"status":"dispatched","card":card}});
-                    saved.record(&message.id, agent, &attempt)?;
                     attempts.push(attempt);
                     continue;
                 }
-                attempts.push(dispatch(
-                    start, message, recipient, delivery, busy, &mut saved,
-                )?);
+                let delivery = if directed
+                    && !note
+                    && let Some(busy) = busy
+                {
+                    SessionDelivery::for_live(delivery, busy)
+                } else {
+                    delivery
+                };
+                attempts.push(dispatch(start, message, recipient, delivery, &mut saved)?);
             }
         }
         results.push(json!({"id": message.id, "attempts": attempts}));
@@ -152,7 +143,10 @@ fn recover(
     for receipt in attempts {
         let uncertain = receipt["outcome"]["status"] == "uncertain";
         if receipt["outcome"]["evidence"] == "session_record"
-            || receipt["outcome"]["status"] == "dispatched"
+            || matches!(
+                receipt["outcome"]["status"].as_str(),
+                Some("dispatched" | "failed")
+            )
         {
             continue;
         }
@@ -169,12 +163,36 @@ fn recover(
             Recovery::Retry(recipient) if uncertain => {
                 // The addressed note waits for the next valid handoff, even
                 // if a new turn starts as the retry is submitted.
-                *receipt = dispatch(start, message, &recipient, None, false, saved)?;
+                *receipt = dispatch(start, message, &recipient, None, saved)?;
             }
             Recovery::Wait | Recovery::Retry(_) => {}
         }
     }
     Ok(())
+}
+
+fn steer_card(
+    start: &Path,
+    message: &Message,
+    agent: &str,
+    session: &str,
+    saved: &mut Receipts,
+) -> Result<Option<Value>> {
+    let address = format!("{agent}/{session}");
+    let outcome = match aigit_plugin_kit::card::steer(
+        start,
+        &address,
+        Some(&message.id),
+        &format_message(message),
+    ) {
+        Ok(None) => return Ok(None),
+        Ok(Some(reply)) => json!({"status":"dispatched","card":reply["card"]}),
+        Err(error) => json!({"status":"failed","code":error.code,"message":error.message}),
+    };
+    let attempt =
+        json!({"agent":agent,"session":session,"route":SessionRoute::Steer,"outcome":outcome});
+    saved.record(&message.id, agent, &attempt)?;
+    Ok(Some(attempt))
 }
 
 fn new_session(
@@ -221,7 +239,6 @@ fn dispatch(
     message: &Message,
     recipient: &AgentSession,
     delivery: Option<SessionDelivery>,
-    busy: bool,
     saved: &mut Receipts,
 ) -> Result<Value> {
     let AgentSession {
@@ -243,42 +260,40 @@ fn dispatch(
         saved.record(&message.id, agent, &attempt)?;
     }
     let text = format_message(message);
-    let key = format!("aigit-message:{}", message.id);
-    let note = message.note();
-    let paths = note
-        .and_then(|value| value.get("paths"))
-        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    let todo = note.is_none_or(|value| value["todo"] == true);
-    let request = |to| TellReq {
-        target: TellTarget::LocalDir(dir),
-        key: &key,
-        action: TellAction::Say {
-            to,
-            text: &text,
-            todo,
-            paths: &paths,
-            version: None,
-            main: None,
-        },
-    };
     if let Some(delivery) = delivery {
-        let hook = busy.then(|| {
-            request(TellRecipient::NextTool {
-                host: agent,
-                session,
-            })
-        });
-        let report = delivery.send_with_hook(start, agent, session, &text, hook.as_ref());
+        let report = delivery.send(start, agent, session, &text);
         attempt["route"] = json!(report.route);
         attempt["outcome"] = json!(report.outcome);
+        if report.outcome == aigit_plugin_kit::aigit::SessionOutcome::Failed {
+            attempt["outcome"]["code"] = report.answer["error"].clone();
+            attempt["outcome"]["message"] = report.answer["message"].clone();
+        }
         attempt["answer"] = report.answer;
         if let Some(code) = report.steer_error {
             attempt["steer_error"] = Value::String(code);
         }
     } else {
-        let result = send_tell(start, &request(TellRecipient::Id(session)));
+        let key = format!("aigit-message:{}", message.id);
+        let note = message.note();
+        let paths = note
+            .and_then(|value| value.get("paths"))
+            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        let todo = note.is_none_or(|value| value["todo"] == true);
+        let request = TellReq {
+            target: TellTarget::LocalDir(dir),
+            key: &key,
+            action: TellAction::Say {
+                to: TellRecipient::Id(session),
+                text: &text,
+                todo,
+                paths: &paths,
+                version: None,
+                main: None,
+            },
+        };
+        let result = send_tell(start, &request);
         attempt["outcome"] = tell_outcome(&result.outcome, &result.answer);
         attempt["answer"] = result.answer;
     }

@@ -403,7 +403,7 @@ pub trait Host {
     }
 
     /// Resolve the active turn, check the optional caller expectation, and
-    /// deliver only to that turn. Never enqueue or start a turn here.
+    /// confirm it stopped before starting a new turn in the same session.
     fn steer(&self, _call: &WakeCall, _expected_turn: Option<&str>) -> SteerOutcome {
         SteerOutcome::failed("steer_unsupported", "这个宿主不支持向当前回合插话")
     }
