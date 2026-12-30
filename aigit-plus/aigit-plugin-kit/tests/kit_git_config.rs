@@ -78,7 +78,19 @@ fn parse_bool_matches_git_config_type_bool() {
     for (label, line) in cases {
         fs::write(&cfg_path, format!("{base_cfg}\n[aigit]\n\t{line}\n")).unwrap();
 
-        let git_res = git.config_bool("aigit.follow", false);
+        let from_git = git
+            .run(&["config", "--type=bool", "--get", "aigit.follow"])
+            .unwrap();
+        let git_res = if from_git.code == 0 {
+            Ok(from_git.text() == "true")
+        } else {
+            Err(aigit_plugin_kit::Error::new(
+                "config",
+                format!("读配置 aigit.follow 失败：{}", from_git.stderr.trim()),
+            ))
+        };
+        let accelerated = git.config_bool("aigit.follow", false);
+        assert_eq!(accelerated, git_res, "[{label}]");
         let pairs = git.config_regexp_opt(r"^aigit\.follow$").unwrap();
         assert_eq!(pairs.len(), 1, "[{label}] regexp pairs={pairs:?}");
         let parsed = parse_bool("aigit.follow", pairs[0].1.as_deref());
@@ -331,4 +343,90 @@ fn git_ops_ancestry_commits_and_log_records() {
     let split: Vec<&str> = split_log_records("\n\rfirst\x1e\nsecond\x1e\n").collect();
     assert_eq!(split, vec!["first", "second"]);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_queries_match_git_for_values_origins_and_changes() {
+    const CHILD: &str = "AIGIT_KIT_COMPARE_CONFIG";
+    if let Some(path) = std::env::var_os(CHILD) {
+        #[cfg(feature = "git-lib")]
+        aigit_plugin_kit::git::enable_git_lib();
+        let path = PathBuf::from(path);
+        let git = Git::discover(&path, false).unwrap();
+        let dirs = aigit_plugin_kit::git::discover_dirs(&path, false).unwrap();
+        let entries = aigit_plugin_kit::git::config_list_with_origin_at(&dirs).unwrap();
+        let pairs = git.config_regexp_opt(r"^demo\.").unwrap();
+        let local = git.config_local_regexp(r"^demo\.").unwrap();
+        let all = git.config_all("Demo.Value").unwrap();
+        let enabled = git.config_bool("demo.flag", false).unwrap();
+        let disabled = git.config_bool("demo.empty", true).unwrap();
+        let mixed = git.config("DEMO.MixedCase.Key").unwrap();
+        assert_eq!(all, ["new", "next"]);
+        assert!(enabled && !disabled);
+        assert_eq!(mixed.as_deref(), Some("yes"));
+        assert!(pairs.contains(&("demo.flag".into(), None)));
+        assert!(pairs.contains(&("demo.empty".into(), Some(String::new()))));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.scope == "global" && e.key == "demo.value")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.scope == "local" && e.key == "demo.flag")
+        );
+        assert!(!local.iter().any(|(k, _)| k == "demo.global"));
+        git.set_local_config("demo.changed", "first").unwrap();
+        assert_eq!(
+            git.config("demo.changed").unwrap().as_deref(),
+            Some("first")
+        );
+        git.set_local_config("demo.changed", "second").unwrap();
+        assert_eq!(
+            git.config("demo.changed").unwrap().as_deref(),
+            Some("second")
+        );
+        git.unset_local_config("demo.changed").unwrap();
+        assert_eq!(git.config("demo.changed").unwrap(), None);
+        println!(
+            "result={:?}",
+            (pairs, local, all, enabled, disabled, mixed, entries)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    init_repo(&repo);
+    let global = root.path().join("global");
+    fs::write(&global, "[demo]\n global = yes\n value = old\n").unwrap();
+    let cfg = repo.join(".git/config");
+    let base = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{base}\n[demo]\n value =\n[demo]\n value = new\n value = next\n flag\n empty =\n text = a\\nb\n[demo \"MixedCase\"]\n key = yes\n")).unwrap();
+    let run = |no_lib: bool| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "kit_git_config::config_queries_match_git_for_values_origins_and_changes",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, &repo)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("AIGIT_NO_LIB");
+        if no_lib {
+            cmd.env("AIGIT_NO_LIB", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("result="))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(run(false), run(true));
 }

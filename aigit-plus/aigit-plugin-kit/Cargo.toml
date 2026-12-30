@@ -7,11 +7,14 @@ edition.workspace = true
 [features]
 default = ["clap"]
 clap = ["dep:clap"]
+git-lib = ["dep:gix"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
+gix = { workspace = true, optional = true }
+regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"

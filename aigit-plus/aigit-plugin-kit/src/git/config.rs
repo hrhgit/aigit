@@ -1,8 +1,10 @@
 //! 读 git 配置：多值与清空、布尔与整数的写法，都和 git 一致。
 
-use super::{Git, Out, command, output};
-use crate::{Result, err};
-use std::path::Path;
+use super::{ConfigOriginEntry, Git, Out, RepoDirs, command, output};
+use crate::{Result, err, platform};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn config_records_from(
     out: Out,
@@ -27,18 +29,6 @@ fn parse_config_pairs_opt(records: Vec<String>) -> Vec<(String, Option<String>)>
             None => (rec, None),
         })
         .collect()
-}
-
-fn parse_config_pairs(records: Vec<String>) -> Vec<(String, String)> {
-    parse_config_pairs_opt(records)
-        .into_iter()
-        .map(|(k, v)| (k, v.unwrap_or_default()))
-        .collect()
-}
-
-fn cleared_pairs(records: Vec<String>) -> Vec<(String, String)> {
-    let pairs = drop_cleared(parse_config_pairs_opt(records)).into_iter();
-    pairs.map(|(k, v)| (k, v.unwrap_or_default())).collect()
 }
 
 /// 照 git 的 `credential.helper`：空值（`键 =`）表示同一个键前面写的都不算，它自己也不算。
@@ -155,82 +145,344 @@ fn parse_git_int(raw: &str) -> Option<i32> {
     i32::try_from(signed).ok()
 }
 
-/// 在 `cwd` 里直接跑一次 `git config --null --get-regexp <regex>`（无需先 `Git::discover`）。
-/// 返回 `(键, 值)`（按配置顺序，支持多行值）；无匹配（退出码 1）返回空表；配置错误返回 `Err`。
-pub fn config_regexp_in(cwd: &Path, regex: &str) -> Result<Vec<(String, String)>> {
-    let mut cmd = command(cwd);
-    cmd.args(["config", "--null", "--get-regexp", regex]);
+/// 一次读取的结果。Git 用有无换行区分只写键和显式空值。
+pub(super) type Entries = Vec<(ConfigOriginEntry, bool)>;
+type ReadConfig = fn(&RepoDirs) -> Option<Entries>;
+pub(super) static IN_PROCESS: OnceLock<ReadConfig> = OnceLock::new();
+
+pub(super) struct Config {
+    pub entries: Entries,
+    local: PathBuf,
+    cwd: PathBuf,
+    files: Vec<(PathBuf, Option<platform::FileStamp>)>,
+}
+
+type Cache = HashMap<RepoDirs, Arc<Config>>;
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// 常驻程序每轮重新取配置。写配置后也清掉，包含可能引用该文件的其他仓库。
+pub fn clear_queries() {
+    cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn watched(dirs: &RepoDirs) -> Vec<PathBuf> {
+    let mut paths = super::watch::global_config_paths();
+    paths.extend([
+        dirs.common_dir.join("config"),
+        dirs.git_dir.join("config.worktree"),
+        dirs.git_dir.join("HEAD"),
+    ]);
+    if let Some(path) = std::env::var_os("GIT_CONFIG_SYSTEM")
+        .map(PathBuf::from)
+        .or_else(platform::system_git_config)
+    {
+        paths.push(path);
+    }
+    if let Some(path) = std::env::var_os("GIT_CONFIG") {
+        paths.push(PathBuf::from(path));
+    }
+    paths
+}
+
+impl Config {
+    fn current(&self) -> bool {
+        self.files
+            .iter()
+            .all(|(path, stamp)| platform::file_stamp(path) == *stamp)
+    }
+
+    fn origin(&self, entry: &ConfigOriginEntry) -> Option<PathBuf> {
+        entry.file_path().map(|path| self.cwd.join(path))
+    }
+
+    fn local(&self, entry: &ConfigOriginEntry) -> bool {
+        entry.scope == "local"
+            && self.origin(entry).is_some_and(|path| {
+                path == self.local || path.canonicalize().ok().as_ref() == Some(&self.local)
+            })
+    }
+
+    fn pairs(&self, local: bool) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.entries
+            .iter()
+            .filter(move |(entry, _)| !local || self.local(entry))
+            .map(|(entry, has_value)| {
+                (
+                    entry.key.as_str(),
+                    has_value.then_some(entry.value.as_str()),
+                )
+            })
+    }
+}
+
+pub(super) fn read(dirs: &RepoDirs) -> Result<Arc<Config>> {
+    read_for(dirs, None)
+}
+
+fn read_for(dirs: &RepoDirs, what: Option<&str>) -> Result<Arc<Config>> {
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let file_override = std::env::var_os("GIT_CONFIG").is_some();
+    if let Some(config) = cache.get(dirs).filter(|c| !file_override && c.current()) {
+        return Ok(config.clone());
+    }
+    let cwd = dirs.worktree.as_ref().unwrap_or(&dirs.git_dir).clone();
+    let local = cwd.join(dirs.common_dir.join("config"));
+    let mut files: Vec<_> = watched(dirs)
+        .into_iter()
+        .map(|path| cwd.join(path))
+        .map(|p| {
+            let stamp = platform::file_stamp(&p);
+            (p, stamp)
+        })
+        .collect();
+    let entries = IN_PROCESS.get().and_then(|read| read(dirs));
+    let entries = match entries {
+        Some(entries) => entries,
+        None => read_git(dirs, what)?,
+    };
+    for (entry, _) in &entries {
+        let Some(path) = entry.file_path().map(|p| cwd.join(p)) else {
+            continue;
+        };
+        if !files.iter().any(|(p, _)| *p == path) {
+            let stamp = platform::file_stamp(&path);
+            files.push((path, stamp));
+        }
+    }
+    let config = Arc::new(Config {
+        entries,
+        cwd,
+        local,
+        files,
+    });
+    if !file_override
+        && config.current()
+        && !config
+            .entries
+            .iter()
+            .any(|(entry, _)| entry.key == "include.path" || entry.key.starts_with("includeif."))
+    {
+        cache.insert(dirs.clone(), config.clone());
+    }
+    Ok(config)
+}
+
+fn read_git(dirs: &RepoDirs, what: Option<&str>) -> Result<Entries> {
+    let mut cmd = super::discover::command_for_config(dirs);
+    cmd.args([
+        "config",
+        "--null",
+        "--list",
+        "--show-scope",
+        "--show-origin",
+    ]);
+    // --list by itself uses Git's include defaults (off for GIT_CONFIG).
+    if what.is_none() {
+        cmd.arg("--includes");
+    }
     let out = output(&mut cmd, None)?;
-    let records = config_records_from(out, regex, Some("config"))?;
-    Ok(cleared_pairs(records))
+    if out.code != 0 {
+        let what = what.map(|name| format!(" {name} ")).unwrap_or_default();
+        return err("config", format!("读配置{what}失败：{}", out.stderr.trim()));
+    }
+    Ok(super::diff::parse_config_entries(&out.stdout))
+}
+
+fn normalize_key(key: &str) -> String {
+    let Some((section, rest)) = key.split_once('.') else {
+        return key.to_ascii_lowercase();
+    };
+    let section = section.to_ascii_lowercase();
+    match rest.rsplit_once('.') {
+        Some((sub, name)) => format!("{section}.{sub}.{}", name.to_ascii_lowercase()),
+        None => format!("{section}.{}", rest.to_ascii_lowercase()),
+    }
+}
+
+type Pairs = Vec<(String, Option<String>)>;
+
+fn matching(config: &Config, regex: &str, local: bool) -> Option<Pairs> {
+    // Git 用 POSIX ERE。插件的键名模式只用两者共有的写法，特殊表达式仍交给 Git。
+    if regex.contains("(?")
+        || regex.contains("[.")
+        || regex.contains("[=")
+        || regex
+            .as_bytes()
+            .windows(2)
+            .any(|p| p[0] == b'\\' && p[1].is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let pattern = regex_lite::RegexBuilder::new(regex)
+        .dot_matches_new_line(true)
+        .build()
+        .ok()?;
+    let mut pairs: Pairs = config
+        .pairs(local)
+        .filter(|(key, _)| pattern.is_match(key))
+        .map(|(k, v)| (k.to_owned(), v.map(str::to_owned)))
+        .collect();
+    // command() 末尾的 -c 不属于真实的配置来源。
+    if !local && std::env::var_os("GIT_CONFIG").is_none() && pattern.is_match("core.quotepath") {
+        pairs.push(("core.quotepath".into(), Some("false".into())));
+    }
+    Some(pairs)
+}
+
+fn values(pairs: Pairs) -> Vec<(String, String)> {
+    pairs
+        .into_iter()
+        .map(|(k, v)| (k, v.unwrap_or_default()))
+        .collect()
+}
+
+pub(crate) fn config_regexp_in_dirs(dirs: &RepoDirs, regex: &str) -> Result<Pairs> {
+    let config = read_for(dirs, Some(regex))?;
+    if let Some(pairs) = matching(&config, regex, false) {
+        return Ok(pairs);
+    }
+    let mut cmd = super::command_for(dirs);
+    let out = output(cmd.args(["config", "--null", "--get-regexp", regex]), None)?;
+    Ok(parse_config_pairs_opt(config_records_from(
+        out,
+        regex,
+        Some("config"),
+    )?))
+}
+
+/// 在工作目录查询，保留该工作树自己的配置和条件包含。
+pub fn config_regexp_in(cwd: &Path, regex: &str) -> Result<Vec<(String, String)>> {
+    if let Ok(dirs) = super::discover_dirs(cwd, false) {
+        return Ok(values(drop_cleared(config_regexp_in_dirs(&dirs, regex)?)));
+    }
+    let mut cmd = command(cwd);
+    let out = output(cmd.args(["config", "--null", "--get-regexp", regex]), None)?;
+    Ok(values(drop_cleared(parse_config_pairs_opt(
+        config_records_from(out, regex, Some("config"))?,
+    ))))
 }
 
 impl Git {
-    /// git 配置里的一些值（`--null` 分隔），没有就是空的。
-    fn config_records(&self, what: &str, args: &[&str]) -> Result<Vec<String>> {
-        let out = self.run(&[&["config", "--null"], args].concat())?;
-        config_records_from(out, what, self.config_error)
+    fn config_table(&self, what: &str, local: bool) -> Result<Option<Arc<Config>>> {
+        if local && std::env::var_os("GIT_CONFIG").is_some() {
+            return Ok(None);
+        }
+        let dirs = RepoDirs {
+            worktree: None,
+            git_dir: self.common_dir.clone(),
+            common_dir: self.common_dir.clone(),
+        };
+        match read_for(&dirs, Some(what)) {
+            Ok(config) => Ok(Some(config)),
+            // --local 不读全局文件和 include，全量读取失败时仍可单独读本地。
+            Err(_) if local => Ok(None),
+            Err(e) if e.code != "config" => Err(e),
+            Err(e) => match self.config_error {
+                Some(code) => err(code, e.message),
+                None => Ok(None),
+            },
+        }
     }
 
-    /// 一个配置项的所有值，没有就是空的。空值清掉它前面的（见 [`drop_cleared`]）。
+    fn query(&self, regex: &str, local: bool) -> Result<Pairs> {
+        if let Some(config) = self.config_table(regex, local)?
+            && let Some(pairs) = matching(&config, regex, local)
+        {
+            return Ok(pairs);
+        }
+        let mut args = vec!["config", "--null"];
+        if local {
+            args.push("--local");
+        }
+        args.extend(["--get-regexp", regex]);
+        Ok(parse_config_pairs_opt(config_records_from(
+            self.run(&args)?,
+            regex,
+            self.config_error,
+        )?))
+    }
+
+    fn all(&self, key: &str, local: bool) -> Result<Vec<String>> {
+        let name = normalize_key(key);
+        let mut all: Vec<String> = if let Some(config) = self.config_table(key, local)? {
+            config
+                .pairs(local)
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v.unwrap_or_default().to_string())
+                .collect()
+        } else if local {
+            let out = self.run(&["config", "--null", "--local", "--get-all", key])?;
+            config_records_from(out, key, self.config_error)?
+        } else {
+            Vec::new()
+        };
+        if !local && std::env::var_os("GIT_CONFIG").is_none() && name == "core.quotepath" {
+            all.push("false".into());
+        }
+        if !local
+            && let Some(last) = all
+                .iter()
+                .rposition(|v| v.as_bytes().trim_ascii().is_empty())
+        {
+            all.drain(..=last);
+        }
+        all.retain(|v| !v.is_empty());
+        Ok(all)
+    }
+
+    /// 与 --get-all 一致，空记录（含无值键）清掉之前的值。
     pub fn config_all(&self, key: &str) -> Result<Vec<String>> {
-        let out = self.run(&["config", "--null", "--get-all", key])?;
-        let last_empty = |raw: &[u8]| {
-            let raw = raw.strip_suffix(b"\0").unwrap_or(raw);
-            let all: Vec<_> = raw.split(|&b| b == 0).collect();
-            let after = all.iter().rposition(|v| v.trim_ascii().is_empty());
-            all[after.map_or(0, |at| at + 1)..].join(&0)
-        };
-        let out = Out {
-            stdout: last_empty(&out.stdout),
-            ..out
-        };
-        config_records_from(out, key, self.config_error)
+        self.all(key, false)
     }
 
-    /// 一个配置项的值（有几个取最后一个），没有就是 `None`。
     pub fn config(&self, key: &str) -> Result<Option<String>> {
         Ok(self.config_all(key)?.pop())
     }
 
-    /// 键合得上式子的配置项：键（小写）和值，按配置里的顺序。空值清掉同一个键前面的。
     pub fn config_regexp(&self, regex: &str) -> Result<Vec<(String, String)>> {
-        let records = self.config_records(regex, &["--get-regexp", regex])?;
-        Ok(cleared_pairs(records))
+        Ok(values(drop_cleared(self.query(regex, false)?)))
     }
 
-    /// 同 [`Self::config_regexp`]，保留无值键（`None`）与空值（`Some("")`）的区别，
-    /// 便于配合 [`parse_bool`] 在一次正则查询内解析布尔配置项。
-    pub fn config_regexp_opt(&self, regex: &str) -> Result<Vec<(String, Option<String>)>> {
-        let records = self.config_records(regex, &["--get-regexp", regex])?;
-        Ok(parse_config_pairs_opt(records))
+    pub fn config_regexp_opt(&self, regex: &str) -> Result<Pairs> {
+        self.query(regex, false)
     }
 
-    /// 仅本仓库（`--local`）一个配置项的所有值（NUL 分隔），不读全局/系统配置。
     pub fn config_local_all(&self, key: &str) -> Result<Vec<String>> {
-        self.config_records(key, &["--local", "--get-all", key])
+        self.all(key, true)
     }
 
-    /// 仅本仓库（`--local`）一个配置项的值（有几个取最后一个），没有就是 `None`。
     pub fn config_local(&self, key: &str) -> Result<Option<String>> {
         Ok(self.config_local_all(key)?.pop())
     }
 
-    /// 仅本仓库（`--local`）键合得上式子的配置项（NUL 分隔），不读全局/系统配置。
     pub fn config_local_regexp(&self, regex: &str) -> Result<Vec<(String, String)>> {
-        let records = self.config_records(regex, &["--local", "--get-regexp", regex])?;
-        Ok(parse_config_pairs(records))
+        Ok(values(self.query(regex, true)?))
     }
 
-    /// 一个是非的配置项，没有时是 `default`；值非法或配置文件损坏（退出码 2 以上）按 `config_error` 报错。
     pub fn config_bool(&self, key: &str, default: bool) -> Result<bool> {
-        let out = self.run(&["config", "--type=bool", "--get", key])?;
-        match (out.code, self.config_error) {
-            (0, _) => Ok(out.text() == "true"),
-            (_, Some(code)) if out.code != 1 => {
-                err(code, format!("读配置 {key} 失败：{}", out.stderr.trim()))
-            }
-            _ => Ok(default),
+        let Some(config) = self.config_table(key, false)? else {
+            return Ok(default);
+        };
+        let name = normalize_key(key);
+        if name == "core.quotepath" && std::env::var_os("GIT_CONFIG").is_none() {
+            return Ok(false);
         }
+        let mut value = default;
+        for (_, raw) in config.pairs(false).filter(|(k, _)| *k == name) {
+            match parse_bool(key, raw) {
+                Ok(v) => value = v,
+                Err(e) => {
+                    return match self.config_error {
+                        Some(code) => err(code, e.message),
+                        None => Ok(default),
+                    };
+                }
+            }
+        }
+        Ok(value)
     }
 }

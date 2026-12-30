@@ -77,6 +77,7 @@ pub(crate) fn fast_round<T>(
     fast.state_dir.push("fast");
     std::fs::create_dir_all(&fast.state_dir)?;
     let lock = WorkerLock::acquire_blocking(&fast.state_dir)?;
+    aigit_plugin_kit::git::clear_queries();
     let config = Config::load(&fast)?;
     let Some(main) = fast.main_commit()? else {
         return err("no_main", "主干不存在");
@@ -140,6 +141,7 @@ fn due_round(db: &StateDb, config: &Config, main: &str, retry: bool) -> Result<O
 }
 
 fn untested(repo: &Repo, retry: bool) -> Result<Option<(Config, String, StateDb, RunOpts)>> {
+    aigit_plugin_kit::git::clear_queries();
     let config = Config::load(repo)?;
     // 等锁或测上一轮时运行机可能换了：先切换再测，否则刚发布的结论会被切换撤掉。
     crate::shared::follow(repo, &config)?;
@@ -212,6 +214,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         let Some(lock) = WorkerLock::try_acquire(&repo.state_dir)? else {
             return Ok(());
         };
+        aigit_plugin_kit::git::clear_queries();
         let config = Config::load(repo)?;
         crate::shared::follow(repo, &config)?;
         if config.receives() {

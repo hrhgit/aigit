@@ -116,6 +116,7 @@ enum Cmd {
 }
 
 fn main() {
+    aigit_plugin_kit::git::enable_git_lib();
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli: Cli = aigit_plugin_kit::cli::parse(&["on-event"]);
     if let Err(e) = dispatch(&cli) {

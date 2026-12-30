@@ -340,7 +340,7 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
     let mut next = compute_next_action(&schedule);
 
     loop {
-        match check_config_reload(repo, ctx, |error, version| {
+        match check_config_reload(repo, ctx, false, |error, version| {
             set_config_error(repo, error, version);
         }) {
             ConfigCheck::Stop => return WaitEvent::ConfigStop,
@@ -409,6 +409,7 @@ enum ConfigCheck {
 fn check_config_reload(
     repo: &Repo,
     ctx: &mut DaemonCtx,
+    refresh: bool,
     save_error: impl FnOnce(Option<&str>, &str),
 ) -> ConfigCheck {
     if ctx.run_lock.as_mut().is_some_and(RunLockWatch::ended) || !repo.common_dir.is_dir() {
@@ -417,17 +418,24 @@ fn check_config_reload(
     let Ok((res, changed)) = ctx.cfg_watch.get_or_load_changed(|| {
         Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo))
     });
-    if !changed {
+    let res = if changed {
+        res.clone()
+    } else if refresh {
+        Config::load_with_installed(repo)
+    } else {
         return ConfigCheck::Unchanged;
-    }
-    match res.clone() {
+    };
+    match res {
         Ok((new_cfg, installed)) => {
             if ctx.config_error.take().is_some() {
                 save_error(None, &ctx.version);
             }
+            let connection_changed = changed || new_cfg != ctx.cfg;
             ctx.cfg = new_cfg;
             if !can_keep_running(installed, &ctx.cfg) {
                 ConfigCheck::Stop
+            } else if !connection_changed {
+                ConfigCheck::Unchanged
             } else {
                 ctx.notifications.close();
                 ctx.notifications =
@@ -506,12 +514,13 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
         }
     };
 
+    aigit_plugin_kit::git::clear_queries();
     // Install and uninstall write configuration while holding round.lock. The
     // daemon may have noticed an intermediate config before waiting for this
     // lock, so compare the config stamp again after acquiring it and use the
     // completed configuration for this round.
     if matches!(
-        check_config_reload(repo, ctx, |error, version| {
+        check_config_reload(repo, ctx, true, |error, version| {
             ensure_daemon_meta_unlocked(repo, version, Some(std::process::id()), error);
         }),
         ConfigCheck::Stop

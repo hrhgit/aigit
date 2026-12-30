@@ -214,6 +214,7 @@ fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
                 lock
             }
         };
+        aigit_plugin_kit::git::clear_queries();
         // Consume the marker before taking any measurements, so the resulting
         // plan starts after every event covered by the marker.
         let pending = pending::begin(repo)?;

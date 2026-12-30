@@ -302,7 +302,9 @@ pub fn set_points_with(
     let mut args = vec!["plugin", if on { "add" } else { "remove" }, name];
     args.extend_from_slice(points);
     args.push("--json");
-    let Some(out) = output(cmd.args(&args), None) else {
+    let out = output(cmd.args(&args), None);
+    crate::git::clear_queries();
+    let Some(out) = out else {
         return crate::err("aigit", "没能运行 aigit");
     };
     let value: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);

@@ -3,7 +3,7 @@
 
 use crate::Result;
 use crate::aigit::Point;
-use crate::git::{Git, RepoDirs, command_for, output};
+use crate::git::{Git, RepoDirs};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -247,19 +247,7 @@ pub fn check_points_in_dirs(
         Vec::new()
     } else {
         let regex = keys_regex(&keys);
-        let mut cmd = command_for(dirs);
-        cmd.args(["config", "--null", "--get-regexp", &regex]);
-        let out = output(&mut cmd, None)?;
-        if out.code != 0 && out.code != 1 {
-            return crate::err("config", format!("读配置失败：{}", out.stderr.trim()));
-        }
-        out.records()
-            .into_iter()
-            .map(|rec| match rec.split_once('\n') {
-                Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                None => (rec, None),
-            })
-            .collect()
+        crate::git::config_regexp_in_dirs(dirs, &regex)?
     };
     let spec = RegistrationSpec {
         plugin,

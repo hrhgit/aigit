@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// 发现得到的仓库路径。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepoDirs {
     /// 工作目录根目录；当起点位于 `.git` 目录内部或裸仓时为 `None`。
     pub worktree: Option<PathBuf>,

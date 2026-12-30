@@ -3,6 +3,7 @@ use aigit_plugin_kit::out::line;
 use serde_json::json;
 
 fn main() {
+    aigit_plugin_kit::git::enable_git_lib();
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut leading_json = false;

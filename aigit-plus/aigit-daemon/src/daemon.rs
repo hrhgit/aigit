@@ -76,6 +76,7 @@ pub fn run(home: &Path) -> Result<bool> {
     loop {
         let leaving = watch.as_ref().filter(|w| w.has_changed());
         if leaving.is_none() && Instant::now() >= next {
+            aigit_plugin_kit::git::clear_queries();
             next = Instant::now() + Duration::from_secs(repos::interval().unwrap_or(60));
             match repos::list() {
                 // 一个仓库慢，不耽误别的。上一次还没完的这次不再叫。

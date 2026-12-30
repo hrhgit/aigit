@@ -4,10 +4,13 @@ mod config;
 mod diff;
 mod discover;
 mod ignored;
+#[cfg(feature = "git-lib")]
+mod inside;
 mod ops;
 mod watch;
 
-pub use config::{config_regexp_in, drop_cleared, parse_bool};
+pub(crate) use config::config_regexp_in_dirs;
+pub use config::{clear_queries, config_regexp_in, drop_cleared, parse_bool};
 pub use diff::{
     ConfigOriginEntry, DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at, cat_file_batch_cmd,
     config_list_with_origin_at, diff_names, diff_names_at, diff_raw_hunks, diff_raw_hunks_at,
@@ -23,6 +26,12 @@ pub use watch::ConfigWatch;
 use crate::{Error, Result, err, platform};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// 让此程序编入进程内的 Git 查询。其他插件与它一起打包时仍能保持较小的程序。
+#[cfg(feature = "git-lib")]
+pub fn enable_git_lib() {
+    let _ = config::IN_PROCESS.set(inside::config);
+}
 
 /// 主干：中心自己的引用。
 pub const MAIN_REF: &str = "refs/aigit/main";
@@ -104,8 +113,25 @@ pub fn command(cwd: &Path) -> Command {
 
 /// 跑起来等它结束；`input` 写进它的标准输入（与 `aigit::output` 共用同一份写线程实现）。
 pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Out> {
-    let out = crate::util::spawn_with_input(cmd, input)
-        .map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
+    let writes_config = cmd.get_args().any(|arg| arg == "config")
+        && !cmd.get_args().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some(
+                    "--get"
+                        | "--get-all"
+                        | "--get-regexp"
+                        | "--list"
+                        | "--name-only"
+                        | "--get-urlmatch"
+                )
+            )
+        });
+    let result = crate::util::spawn_with_input(cmd, input);
+    if writes_config {
+        clear_queries();
+    }
+    let out = result.map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
     Ok(Out {
         code: out.status.code().unwrap_or(-1),
         stdout: out.stdout,

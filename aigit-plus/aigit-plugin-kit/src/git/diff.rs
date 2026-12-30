@@ -402,25 +402,24 @@ impl ConfigOriginEntry {
 /// `Err("config", …)`。不注入 `-c core.quotePath=false`，避免在 `--show-origin` 中混入伪
 /// `command line:` 条目。
 pub fn config_list_with_origin_at(dirs: &RepoDirs) -> Result<Vec<ConfigOriginEntry>> {
-    let mut cmd = super::discover::command_for_config(dirs);
-    cmd.args([
-        "config",
-        "--includes",
-        "--show-scope",
-        "--show-origin",
-        "--null",
-        "--list",
-    ]);
-    let out = output(&mut cmd, None)?;
-    if out.code != 0 {
-        return err("config", format!("读配置失败：{}", out.stderr.trim()));
-    }
-    parse_config_origin_records(&out.stdout)
+    Ok(super::config::read(dirs)?
+        .entries
+        .iter()
+        .map(|(entry, _)| entry.clone())
+        .collect())
 }
 
+#[cfg(test)]
 fn parse_config_origin_records(stdout: &[u8]) -> Result<Vec<ConfigOriginEntry>> {
+    Ok(parse_config_entries(stdout)
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+pub(super) fn parse_config_entries(stdout: &[u8]) -> Vec<(ConfigOriginEntry, bool)> {
     if stdout.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut parts = stdout.split(|&b| b == 0).peekable();
     let mut entries = Vec::new();
@@ -444,15 +443,18 @@ fn parse_config_origin_records(stdout: &[u8]) -> Result<Vec<ConfigOriginEntry>> 
             None => (String::from_utf8_lossy(kv_bytes).into_owned(), Vec::new()),
         };
         let value = String::from_utf8_lossy(&raw_value).into_owned();
-        entries.push(ConfigOriginEntry {
-            scope,
-            origin,
-            key,
-            value,
-            raw_value,
-        });
+        entries.push((
+            ConfigOriginEntry {
+                scope,
+                origin,
+                key,
+                value,
+                raw_value,
+            },
+            kv_bytes.contains(&b'\n'),
+        ));
     }
-    Ok(entries)
+    entries
 }
 
 #[cfg(test)]

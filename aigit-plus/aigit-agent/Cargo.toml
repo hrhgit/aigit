@@ -17,7 +17,7 @@ path = "src/who_main.rs"
 
 [dependencies]
 aigit-host-kit = { path = "host-kit" }
-aigit-plugin-kit = { path = "../aigit-plugin-kit", default-features = false }
+aigit-plugin-kit = { path = "../aigit-plugin-kit", default-features = false, features = ["git-lib"] }
 getrandom = "0.4"
 gix = { workspace = true }
 serde = { workspace = true }
