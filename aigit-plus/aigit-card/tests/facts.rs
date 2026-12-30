@@ -44,10 +44,13 @@ fn two_machines_exchange_only_their_own_cards_and_forget() {
     assert!(cards.iter().any(|c| c["machine"] == bid));
     assert_eq!(cards.len(), 2);
     let before = b.git(&b.repo, &["rev-parse", REF]);
-    let result = b.aigit_raw(&b.repo, &["card", "done", id, "--result", "错"], &[], None);
-    assert_eq!(result.json["error"], "remote", "{result:?}");
-    assert_eq!(b.git(&b.repo, &["rev-parse", REF]), before);
-    a.aigit(&a.repo, &["card", "done", id, "--result", "完成"]);
+    let result = b.aigit(&b.repo, &["card", "done", id, "--result", "完成"]);
+    assert_eq!(result["pending"], true, "{result}");
+    assert_eq!(result["machine"], aid);
+    assert_ne!(b.git(&b.repo, &["rev-parse", REF]), before);
+    assert!(!b.data_dir().join(format!("card/{id}.json")).exists());
+    sync(&b);
+    sync(&a);
     sync(&a);
     sync(&b);
     assert_eq!(

@@ -127,6 +127,13 @@ pub fn follow_up(
 /// 把该做的和该停的告诉登记的插件。每次给出全部，已经在做、已经停下的由对方跳过。
 /// `dropped` 是刚放弃的，还在做的话也要停。
 pub fn notify(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Result<Vec<Value>> {
+    for card in cards
+        .items
+        .iter()
+        .filter(|c| c.machine.is_none() && c.active() && c.edit_pending)
+    {
+        crate::changes::notify(git, card);
+    }
     let sessions = std::cell::LazyCell::new(|| {
         center::command_json(work, &["agent", "status", "--summary", "--json"])
     });
@@ -265,7 +272,7 @@ fn adopt(git: &Git, root: &Path, cards: &mut Cards, me: &str) -> Result<bool> {
                 continue;
             }
             card.by_dir = old.by_dir.clone();
-            card.move_results = std::mem::take(&mut old.move_results);
+            card.relay_results = std::mem::take(&mut old.relay_results);
             card.handoff_receipts = std::mem::take(&mut old.handoff_receipts);
             card.save(root)?;
             *old = card;
@@ -313,6 +320,8 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             && there.end == card.end
             && there.lessons == card.lessons
             && there.execution_results == card.execution_results
+            && there.revision == card.revision
+            && there.plan.to == card.plan.to
             && there.plan.model == card.plan.model
             && there.plan.effort == card.plan.effort
             && there.plan.speed == card.plan.speed
@@ -330,11 +339,9 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
         let (result, lessons) = (there.result.clone(), there.lessons.clone());
         let execution_results = there.execution_results.clone();
         let delivery = there.complete_delivery();
-        let settings = (
-            there.plan.model.clone(),
-            there.plan.effort.clone(),
-            there.plan.speed.clone(),
-        );
+        let mut plan = there.plan.clone();
+        plan.on = there.plan.on.clone().or_else(|| there.machine.clone());
+        let revision = there.revision;
         let launch = there.launch.clone();
         let card = &mut cards.items[i];
         if clear_handoff {
@@ -350,7 +357,8 @@ pub fn follow(root: &Path, cards: &mut Cards) -> Result<bool> {
             card.lessons = lessons;
             card.execution_results = execution_results;
             card.delivery = delivery;
-            (card.plan.model, card.plan.effort, card.plan.speed) = settings;
+            card.plan = plan;
+            card.revision = revision;
             card.launch = launch;
             if notify_change {
                 card.mark_report();

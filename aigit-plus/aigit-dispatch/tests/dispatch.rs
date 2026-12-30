@@ -754,13 +754,25 @@ fn a_stopped_card_stays_stopped_until_it_is_continued() {
     assert_eq!(lab.show(&after)["state"], "waiting");
     assert_eq!(lab.requests().len(), 1);
 
+    let edited = lab.card(&[
+        "edit",
+        &id,
+        "--goal",
+        "更新后的目标",
+        "--done-when",
+        "检查新的要求",
+    ]);
+    assert_eq!(edited.code, 0, "{edited:?}");
     let out = lab.card(&["continue", &id, "--say", "换个做法"]);
     assert_eq!(out.code, 0, "{out:?}");
     lab.wait(&id, "done");
     lab.wait(&after, "done");
     let again = &lab.requests()[1];
     assert!(again["session"].is_string(), "{again}");
-    assert!(again["prompt"].as_str().unwrap().contains("换个做法"));
+    let prompt = again["prompt"].as_str().unwrap();
+    for text in ["换个做法", "更新后的目标", "检查新的要求"] {
+        assert!(prompt.contains(text), "{prompt}");
+    }
 
     // 派工的进程先没了也停得下，放弃的一起停。
     fs::remove_file(&up).unwrap();

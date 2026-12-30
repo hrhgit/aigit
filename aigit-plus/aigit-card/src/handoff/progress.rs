@@ -3,6 +3,7 @@ use crate::{
     card::{Card, Cards},
     handoff,
     history::History,
+    launch::Destination,
     state::{Close, Pause},
 };
 use aigit_plugin_kit::{Error, Result, err, git::Git};
@@ -14,6 +15,8 @@ use std::path::Path;
 pub struct Moving {
     pub key: String,
     on: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<Destination>,
     previous: Box<Card>,
     pause_order: i64,
 }
@@ -105,19 +108,26 @@ pub fn drop_unclaimed(card: &mut Card, result: Option<String>) {
     }
 }
 
-pub fn begin(root: &Path, card: &mut Card, key: &str, on: &str) -> Result<()> {
+pub fn begin(
+    root: &Path,
+    card: &mut Card,
+    key: &str,
+    on: &str,
+    destination: Option<Destination>,
+) -> Result<()> {
     if card.moving.is_some() || awaiting_claim(card) {
         return err("handoff_pending", "这张卡正在交接，接手确认后才能再次换机");
     }
     let mut stopped = card.clone();
     let mut previous = card.clone();
-    previous.move_results.clear();
+    previous.relay_results.clear();
     previous.handoff_receipts.clear();
     stopped.pause(Pause::Stopped, previous.result.clone());
     stopped.report_pending = false;
     stopped.moving = Some(Moving {
         key: key.to_owned(),
         on: on.to_owned(),
+        destination,
         previous: Box::new(previous),
         pause_order: stopped.ordered_at(),
     });
@@ -157,7 +167,7 @@ pub fn advance(
                 .flatten()
         });
         let card = &mut cards.items[index];
-        if !card.move_results.contains_key(&moving.key) {
+        if !card.relay_results.contains_key(&moving.key) {
             let changed_card =
                 if card.plan.on.as_deref() == Some(&moving.on) && card.generation == generation {
                     settle_offer(card, &moving, receipt)
@@ -170,7 +180,7 @@ pub fn advance(
             card.save(root)?;
             changed = true;
         }
-        if card.move_results.contains_key(&moving.key) {
+        if card.relay_results.contains_key(&moving.key) {
             git.delete_ref(&pin_ref(card, &moving))?;
             card.moving = None;
             card.save(root)?;
@@ -193,7 +203,7 @@ fn advance_stop(
         || card.generation != moving.previous.generation
         || card.ordered_at() != moving.pause_order
     {
-        card.move_results.insert(moving.key.clone(), cancelled());
+        card.relay_results.insert(moving.key.clone(), cancelled());
         return Ok(true);
     }
     let mut offer = card.clone();
@@ -215,12 +225,15 @@ fn advance_stop(
             // 指令号要晚于用于停旧进程的指令。
             let order = offer.order.as_mut().unwrap();
             order.at = order.at.max(moving.pause_order + 1);
+            if let Some(destination) = &moving.destination {
+                destination.apply(&mut offer.plan);
+            }
             *card = offer;
         }
         Err(error) if error.is_code("running") => return Ok(false),
         Err(error) => {
             restore(card, moving, false);
-            card.move_results
+            card.relay_results
                 .insert(moving.key.clone(), failure(&error));
         }
     }
@@ -252,7 +265,7 @@ fn settle_offer(card: &mut Card, moving: &Moving, receipt: Option<Receipt>) -> b
             json!({"ok":false,"error":error,"message":message})
         }
     };
-    card.move_results.insert(moving.key.clone(), response);
+    card.relay_results.insert(moving.key.clone(), response);
     true
 }
 
@@ -260,7 +273,7 @@ fn restore(card: &mut Card, moving: &Moving, after_offer: bool) {
     let mut previous = (*moving.previous).clone();
     previous.moving = card.moving.take();
     previous.execution = None;
-    previous.move_results = std::mem::take(&mut card.move_results);
+    previous.relay_results = std::mem::take(&mut card.relay_results);
     previous.handoff_receipts = std::mem::take(&mut card.handoff_receipts);
     if after_offer {
         // 让已经见到目标轮次的机器认出恢复的原机，旧受理不能抢回执行权。

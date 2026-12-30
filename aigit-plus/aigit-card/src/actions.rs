@@ -147,7 +147,7 @@ pub fn details(
     Ok(())
 }
 
-/// 统一把派工卡的 stop、continue、move、drop 发给当前执行机；本机当前执行的 move 在此完成。
+/// 按实际执行者路由。一次命令只保存一次发件箱、发布一份快照。
 #[allow(clippy::too_many_arguments)]
 pub fn route(
     global: &Global,
@@ -159,106 +159,142 @@ pub fn route(
     note: Option<&str>,
     lock: &mut Option<FileLock>,
 ) -> Result<bool> {
-    let (id, operation) = match action {
-        Action::Stop {
-            id: Some(id),
-            blocked,
-        } => (
-            id,
-            Operation::Stop {
-                blocked: blocked.clone(),
-            },
-        ),
-        Action::Continue { id, say, settings } if settings.requested() => (
-            id,
-            Operation::ResumeConfigured {
-                say: say.clone(),
-                settings: settings.clone(),
-            },
-        ),
-        Action::Continue { id, say, .. } => (id, Operation::Resume { say: say.clone() }),
-        Action::Move { id, on } => (id, Operation::Move { on: on.clone() }),
-        Action::Drop {
-            id: Some(id),
-            result,
-        } => (
-            id,
-            Operation::Drop {
-                result: result.clone(),
-            },
-        ),
-        _ => return Ok(false),
-    };
-    let index = cards.find(id)?;
-    let card = &cards.items[index];
-    let worker = cards.worker(card);
-    if matches!(operation, Operation::Drop { .. }) && worker.plan.to.is_none() {
+    let Some((Some(id), mut operation)) = action.operation() else {
         return Ok(false);
-    }
-    require_worker(worker)?;
-    let remote = worker.plan.on.as_ref().or(worker.machine.as_ref());
-    if !matches!(operation, Operation::Move { .. }) && remote.is_none() {
-        return Ok(false);
-    }
-    if worker.closed() || card.closed() {
-        return err("closed", "任务卡已关闭");
-    }
-    let root = git.data_dir.join("card");
-    if matches!(operation, Operation::Move { .. }) && worker.plan.to.is_none() {
-        return err("not_dispatched", "只能移交派工卡");
-    }
-    let local = remote.is_none();
-    let me = if local {
-        Some(
-            center::request(work, &json!({"op":"main"}))?["machine"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        )
-    } else {
-        None
     };
-    let machine = remote.or(me.as_ref()).unwrap();
-    if let Operation::Move { on } = &operation
-        && machine == on
-    {
-        return err("same_machine", "已经在这台机器上");
-    }
-    let key = relay::queue(&root, worker, machine, operation)?;
-    let mut reply = json!({"ok":true,"card":card.public(),"machine":machine,"request":key});
-    let mut refreshed = Cards::load(&root)?;
-    facts::load(&root, &mut refreshed)?;
-    history.collect(git, work, &mut refreshed)?;
-    if let Some(me) = &me {
-        relay::receive(git, work, &root, &mut refreshed, me, history)?;
-        reply["card"] = refreshed.items[refreshed.find(id)?].public();
-    }
-    let response = relay::settled_answer(&refreshed, &key)
-        .or_else(|| relay::answer(&refreshed, machine, &key));
-    reply["pending"] = json!(response.is_none());
-    reply["response"] = json!(response);
-    facts::publish(git, &refreshed, history)?;
-    if local {
-        lock.take();
-        assign::notify(git, work, &refreshed, &[])?;
-        if let Some(response) = response.filter(|r| r["ok"] == false) {
-            return err(
-                response["error"].as_str().unwrap_or("handoff").to_owned(),
-                response["message"]
-                    .as_str()
-                    .unwrap_or("换机失败")
-                    .to_owned(),
-            );
+    let also = match action {
+        Action::Edit { also, .. } => also.as_slice(),
+        _ => &[],
+    };
+    let mut targets = Vec::new();
+    let mut local = Vec::new();
+    for id in std::iter::once(id).chain(also.iter().map(String::as_str)) {
+        let index = cards.find(id)?;
+        let card = &cards.items[index];
+        let worker = cards.worker(card);
+        require_worker(worker)?;
+        if worker.closed() || card.closed() {
+            return err("closed", "任务卡已关闭");
+        }
+        let remote = worker.plan.on.as_ref().or(worker.machine.as_ref());
+        if let Some(machine) = remote {
+            targets.push((index, machine.clone()));
+        } else {
+            local.push(index);
         }
     }
+    let moving = matches!(operation, Operation::Move { .. });
+    if !moving && targets.is_empty() && also.is_empty() {
+        return Ok(false);
+    }
+    let root = git.data_dir.join("card");
+    if let Operation::Edit { plan } = &mut operation {
+        crate::references(cards, plan)?;
+    }
+    if moving && !local.is_empty() {
+        let me = center::request(work, &json!({"op":"main"}))?["machine"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        targets.push((local.pop().unwrap(), me));
+    }
+    history.collect(git, work, cards)?;
+    let mut replies = Vec::new();
+    let mut dirty = false;
+    let mut outbox = std::mem::take(&mut cards.outgoing);
+    for (index, machine) in targets {
+        let card = &cards.items[index];
+        let worker = cards.worker(card);
+        let (key, added) = outbox.queue(worker, &machine, operation.clone())?;
+        dirty |= added;
+        let mut reply = json!({"ok":true,"card":card.public(),"machine":machine,"request":key});
+        let response = relay::answer(cards, &machine, &key);
+        reply["pending"] = json!(response.is_none());
+        reply["response"] = json!(response);
+        replies.push(reply);
+    }
+    if dirty {
+        outbox.save(&root)?;
+    }
+    cards.outgoing = outbox;
+    for index in local {
+        let mut next = cards.items[index].clone();
+        let result = crate::changes::apply(git, work, cards, &mut next, operation.clone(), None);
+        match result {
+            Ok(note) => {
+                next.save(&root)?;
+                replies.push(json!({"ok":true,"card":next.public(),"pending":false,"note":note}));
+                cards.items[index] = next;
+            }
+            Err(error) => replies.push(
+                json!({"ok":false,"card":next.public(),"error":error.code,"message":error.message}),
+            ),
+        }
+    }
+    let local_move = moving && cards.worker(&cards.items[cards.find(id)?]).here();
+    if local_move {
+        let machine = replies[0]["machine"].as_str().unwrap().to_owned();
+        relay::receive(git, work, &root, cards, &machine, history)?;
+        let reply = &mut replies[0];
+        reply["card"] = cards.items[cards.find(id)?].public();
+        let response = relay::settled_answer(cards, reply["request"].as_str().unwrap());
+        reply["pending"] = json!(response.is_none());
+        reply["response"] = json!(response);
+    }
+    if !also.is_empty() {
+        cards.settle(&root, Some(history))?;
+    }
+    facts::publish(git, cards, history)?;
+    lock.take();
+    if local_move || !also.is_empty() {
+        assign::notify(git, work, cards, &[])?;
+    }
+    if !also.is_empty() {
+        let pending = replies.iter().filter(|r| r["pending"] == true).count();
+        let failed = replies.iter().filter(|r| r["ok"] == false).count();
+        let text = format!(
+            "共 {} 张卡，{pending} 张已转发、尚未生效，{failed} 张失败",
+            replies.len()
+        );
+        global.say(json!({"ok":failed == 0,"operations":replies}), text);
+        return Ok(true);
+    }
+    let mut reply = replies.pop().unwrap();
     if let Some(note) = note {
         reply["note"] = json!(note);
     }
-    global.say(&reply, &reply);
+    let text = if reply["pending"] == true {
+        format!(
+            "任务卡 {} 的请求已发往 {}，尚未生效，等对方答复后用 aigit card show {} 查看",
+            reply["card"]["id"].as_str().unwrap(),
+            aigit_plugin_kit::short_id(reply["machine"].as_str().unwrap()),
+            id
+        )
+    } else if reply["response"]["ok"] == false {
+        return err(
+            reply["response"]["error"]
+                .as_str()
+                .unwrap_or("handoff")
+                .to_owned(),
+            reply["response"]["message"]
+                .as_str()
+                .unwrap_or("操作失败")
+                .to_owned(),
+        );
+    } else {
+        format!("任务卡 {id} 已处理")
+    };
+    global.say(&reply, text);
     Ok(true)
 }
 
-pub fn prepare_move(root: &Path, work: &Path, id: &str, on: &mut String) -> Result<Option<String>> {
+pub fn prepare_move(
+    root: &Path,
+    work: &Path,
+    id: &str,
+    on: &mut String,
+    destination: &crate::launch::Destination,
+) -> Result<Option<String>> {
     let mut cards = Cards::load(root)?;
     facts::load(root, &mut cards)?;
     let worker = cards.worker(&cards.items[cards.find(id)?]);
@@ -267,6 +303,7 @@ pub fn prepare_move(root: &Path, work: &Path, id: &str, on: &mut String) -> Resu
         return err("not_dispatched", "只能交接未关闭的派工卡");
     }
     let mut plan = worker.plan.clone();
+    destination.apply(&mut plan);
     plan.on = Some(on.clone());
     let note = target::vet(work, &mut plan)?;
     let me = center::request(work, &json!({"op":"main"}))?["machine"]
@@ -281,7 +318,7 @@ pub fn prepare_move(root: &Path, work: &Path, id: &str, on: &mut String) -> Resu
         .or(worker.machine.as_ref())
         .unwrap_or(&me);
     if from == on {
-        return err("same_machine", "已经在这台机器上");
+        return err("same_machine", "已经在这台机器上，交接请选择另一台机器");
     }
     handoff::require_drafts(work, from, on)?;
     Ok(note)

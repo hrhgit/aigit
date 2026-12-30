@@ -133,7 +133,7 @@ pub fn publish(git: &Git, cards: &Cards, history: &History) -> Result<Value> {
             row
         })
         .collect::<Vec<_>>();
-    let mail = relay::Outbox::read(&git.data_dir.join("card"))?.snapshot();
+    let mail = cards.outgoing.snapshot();
     let count = rows.len();
     let mut snapshot = json!({"format":FORMAT,"relay":mail});
     snapshot["cards"] = Value::Array(rows);

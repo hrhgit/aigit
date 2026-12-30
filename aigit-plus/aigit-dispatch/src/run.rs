@@ -470,9 +470,9 @@ fn launch(
     let prompt = match (session, why, handoff) {
         (_, _, Some(handoff)) => prompt(card, Some(&handoff.text)),
         (_, None, None) => prompt(card, None),
-        (Some(_), Some(why), None) => follow_up(id, why),
+        (Some(_), Some(why), None) if card["include_updated_plan"] != true => follow_up(id, why),
         // 认不出会话就另开一个，把活和进展都交代清楚。
-        (None, Some(why), None) => format!("{}\n\n{}", prompt(card, None), follow_up(id, why)),
+        (_, Some(why), None) => format!("{}\n\n{}", prompt(card, None), follow_up(id, why)),
     };
     let deadline = verified.map(|start| start.deadline);
     repair::check_deadline(deadline)?;

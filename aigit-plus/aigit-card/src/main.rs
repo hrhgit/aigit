@@ -1,6 +1,7 @@
 mod actions;
 mod assign;
 mod card;
+mod changes;
 mod delivery;
 mod dispatch;
 mod facts;
@@ -50,6 +51,9 @@ enum Action {
     },
     Edit {
         id: Option<String>,
+        /// 同一份修改再发给这些卡，逐张核对
+        #[arg(long, requires = "id")]
+        also: Vec<String>,
         #[command(flatten)]
         plan: Plan,
     },
@@ -128,6 +132,8 @@ enum Action {
         id: String,
         #[arg(long)]
         on: String,
+        #[command(flatten)]
+        destination: launch::Destination,
     },
     /// 派工用的本机执行状态和已占用目录，一次查询多张卡
     #[command(hide = true)]
@@ -327,20 +333,10 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
         None
     };
     let mut vetted = None;
-    if let Action::New { plan, .. } | Action::Edit { plan, .. } = &action
+    if let Action::New { plan, .. } = &mut action
         && plan.assigns()
     {
-        let mut whole = card::Plan::default();
-        if let Action::Edit { id: Some(id), .. } = &action {
-            let cards = Cards::load(&root)?;
-            whole = cards.items[cards.find(id)?].plan.clone();
-        }
-        whole.update(plan.clone());
-        vetted = target::vet(work, &mut whole)?;
-        match &mut action {
-            Action::New { plan, .. } | Action::Edit { plan, .. } => plan.on = whole.on,
-            _ => unreachable!(),
-        }
+        vetted = target::vet(work, plan)?;
     }
     let mut resume = None;
     if let Action::Continue { id, settings, .. } = &action
@@ -354,8 +350,13 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             resume = Some(worker.dispatch_revision());
         }
     }
-    if let Action::Move { id, on } = &mut action {
-        vetted = actions::prepare_move(&root, work, id, on)?;
+    if let Action::Move {
+        id,
+        on,
+        destination,
+    } = &mut action
+    {
+        vetted = actions::prepare_move(&root, work, id, on, destination)?;
     }
     let mut lock = if writing {
         fs::create_dir_all(&root)?;
@@ -404,6 +405,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
     let created = matches!(action, Action::New { .. });
     if writing {
         let ending = matches!(action, Action::End { .. } | Action::Retry { .. });
+        let starting_dispatch = matches!(action, Action::Start { .. });
         let stopping = matches!(action, Action::Stop { .. });
         let dropping = matches!(action, Action::Drop { .. });
         let done = matches!(action, Action::Done { .. });
@@ -440,9 +442,11 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             if card.moving.is_some() {
                 return err("changed", "任务卡正在交接，请等执行机确认");
             }
-            settings.apply(&mut card.plan);
         }
-        let index = match write(&git, &root, &mut cards, action, agent, work) {
+        if matches!(action, Action::Edit { .. }) {
+            history.collect(&git, work, &mut cards)?;
+        }
+        let (index, write_note) = match write(&git, &root, &mut cards, action, agent, work) {
             Ok(index) => index,
             Err(error)
                 if starting_handoff && (received_stop || !error.is_code("handoff_waiting")) =>
@@ -486,6 +490,9 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             wait::line_tag(wait::effective(&cards, card), now())
         ));
         answer["card"] = history.detail(card);
+        if starting_dispatch && card.edit_pending {
+            answer["card"]["include_updated_plan"] = json!(true);
+        }
         cards.observe(card, &mut answer["card"]);
         if (stopping || dropping)
             && let Some(note) = told.iter().find_map(|t| t["message"].as_str())
@@ -494,7 +501,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             lines.push(note.into());
         }
         answer["told"] = json!(told);
-        if let Some(note) = vetted {
+        if let Some(note) = write_note.or(vetted) {
             answer["note"] = json!(note);
             lines.push(note);
         }
@@ -570,7 +577,8 @@ fn write(
     action: Action,
     agent: Option<String>,
     work: &Path,
-) -> Result<usize> {
+) -> Result<(usize, Option<String>)> {
+    let mut note = None;
     let dir = &*work.to_string_lossy();
     let execution = std::env::var("AIGIT_CARD_EXECUTION").ok();
     let index = match action {
@@ -587,7 +595,7 @@ fn write(
                 card.by_dir = Some(dir.into());
                 card.save(root)?;
                 cards.items.insert(0, card);
-                return Ok(0);
+                return Ok((0, None));
             }
             let current = cards.current(agent.as_deref(), dir);
             let mut card = Card::new(id, plan, agent, dir.into(), main, now());
@@ -660,132 +668,72 @@ fn write(
                         "任务卡已经结束，要接着改就发一张带 --follows 的新卡",
                     );
                 }
-                Action::Continue { .. } if !card.can_resume() => {
-                    return err(
-                        "not_stopped",
-                        "任务卡没有停着，要改方向先用 aigit card stop",
-                    );
-                }
                 _ if card.away() => {
                     return err("remote", "任务卡正在别的机器上做，只能在那边修改");
                 }
-                Action::Done { .. } if !card.active() => {
-                    return err("queued", "只有正在做的任务卡可以写完成结果");
-                }
-                Action::Edit { plan, .. } if plan.assigns() && !card.dir.is_empty() => {
-                    return err("started", "已经开工，不能再改派给谁");
-                }
                 _ => {}
             }
-            match action {
-                Action::Edit { mut plan, .. } => {
-                    references(cards, &mut plan)?;
-                    let assigns = plan.assigns();
-                    let manual_edit = plan.goal.is_some()
-                        || plan.plan.is_some()
-                        || plan.done_when.is_some()
-                        || !plan.bounds.is_empty()
-                        || !plan.files.is_empty()
-                        || !plan.alters.is_empty()
-                        || !plan.tests.is_empty();
-                    let mut merged = cards.items[index].plan.clone();
-                    if !plan.after.is_empty() && cards.items[index].active() {
-                        if cards.items[index].here() && execution.is_some() {
-                            cards.items[index].expect_executor(
-                                execution.as_deref(),
-                                dir,
-                                agent.as_deref(),
-                            )?;
+            if let Some((_, operation)) = action.operation() {
+                let mut next = card.clone();
+                let caller = changes::Caller {
+                    execution: execution.as_deref(),
+                    dir,
+                    agent: agent.as_deref(),
+                    explicit: id.is_some(),
+                };
+                note = changes::apply(git, work, cards, &mut next, operation, Some(caller))?;
+                cards.items[index] = next;
+            } else {
+                match action {
+                    Action::Retry {
+                        wait_reason,
+                        check_at,
+                        order_at,
+                        ..
+                    } => wait::retry(&mut cards.items[index], wait_reason, check_at, order_at)?,
+                    Action::Start {
+                        at,
+                        log,
+                        fresh_session,
+                        expect,
+                        sync_dir,
+                        ..
+                    } => {
+                        if expect.is_some() && cards.items[index].dir.is_empty() {
+                            dispatch::prepare_dir(cards, Path::new(&at), sync_dir)?;
                         }
-                        cards.items[index].state = State::Waiting;
-                        cards.items[index].execution = None;
-                        cards.items[index].launch = None;
-                        cards.items[index].result = None;
-                    }
-                    merged.update(plan);
-                    if assigns {
-                        assign::check(git, work, &mut merged)?;
-                    }
-                    cards.items[index].plan = merged;
-                    if manual_edit {
-                        cards.items[index].auto = false;
-                    }
-                }
-                Action::Done { result, lesson, .. } => {
-                    let card = &mut cards.items[index];
-                    if card.plan.to.is_some() {
-                        card.expect_executor(execution.as_deref(), dir, agent.as_deref())?;
-                        if card.agent.is_none() {
-                            card.agent = agent;
+                        let card = &mut cards.items[index];
+                        if let Err(error) = assign::start(git, card, &at, log, fresh_session) {
+                            if handoff::progress::rejected(card) {
+                                card.save(root)?;
+                            }
+                            return Err(error);
                         }
                     }
-                    card.record_result(result, lesson);
-                }
-                Action::Drop { result, .. } => {
-                    let card = &mut cards.items[index];
-                    handoff::progress::drop_unclaimed(card, result.clone());
-                    card.finish(Close::Dropped, result, vec![]);
-                    card.report_pending &= agent != card.by;
-                }
-                Action::Stop { blocked, .. } => {
-                    let card = &mut cards.items[index];
-                    if handoff::progress::stop(card, blocked) {
-                        card.report_pending &= agent != card.by;
-                    }
-                }
-                Action::Continue { say, settings, .. } => {
-                    let card = &mut cards.items[index];
-                    card.resume_only = settings.requested();
-                    card.resume(say);
-                }
-                Action::Retry {
-                    wait_reason,
-                    check_at,
-                    order_at,
-                    ..
-                } => wait::retry(&mut cards.items[index], wait_reason, check_at, order_at)?,
-                Action::Start {
-                    at,
-                    log,
-                    fresh_session,
-                    expect,
-                    sync_dir,
-                    ..
-                } => {
-                    if expect.is_some() && cards.items[index].dir.is_empty() {
-                        dispatch::prepare_dir(cards, Path::new(&at), sync_dir)?;
-                    }
-                    let card = &mut cards.items[index];
-                    if let Err(error) = assign::start(git, card, &at, log, fresh_session) {
-                        if handoff::progress::rejected(card) {
-                            card.save(root)?;
+                    Action::End {
+                        error,
+                        dropped,
+                        blocked,
+                        ..
+                    } => {
+                        let card = &mut cards.items[index];
+                        if let Some(reason) = blocked {
+                            if !card.closed() && !card.paused() {
+                                card.pause(Pause::Blocked, Some(reason));
+                            }
+                        } else {
+                            assign::end(card, error, dropped);
                         }
-                        return Err(error);
                     }
+                    _ => unreachable!(),
                 }
-                Action::End {
-                    error,
-                    dropped,
-                    blocked,
-                    ..
-                } => {
-                    let card = &mut cards.items[index];
-                    if let Some(reason) = blocked {
-                        if !card.closed() && !card.paused() {
-                            card.pause(Pause::Blocked, Some(reason));
-                        }
-                    } else {
-                        assign::end(card, error, dropped);
-                    }
-                }
-                _ => unreachable!(),
             }
             index
         }
     };
     cards.items[index].save(root)?;
     cards.invalidate_collected();
-    Ok(index)
+    Ok((index, note))
 }
 
 fn references(cards: &Cards, plan: &mut Plan) -> Result<()> {
@@ -891,6 +839,9 @@ fn opening(git: &Git, root: &Path, work: &Path) -> Result<()> {
                 card.agent = Some(agent.clone());
                 card.save(root)?;
             }
+        }
+        if cards.items[index].edit_pending {
+            changes::notify(git, &cards.items[index]);
         }
         facts::load(root, &mut cards)?;
         // 没有别的活跃任务时只需本卡标题，省去整次会话与版本查询。

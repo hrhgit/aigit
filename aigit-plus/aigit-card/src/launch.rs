@@ -64,6 +64,27 @@ impl Settings {
     }
 }
 
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    #[arg(long)]
+    pub to: Option<String>,
+    #[command(flatten)]
+    pub settings: Settings,
+}
+
+impl Destination {
+    pub fn requested(&self) -> bool {
+        self.to.is_some() || self.settings.requested()
+    }
+
+    pub fn apply(&self, plan: &mut Plan) {
+        if let Some(host) = &self.to {
+            plan.to = Some(host.clone());
+        }
+        self.settings.apply(plan);
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     execution: String,
@@ -88,6 +109,17 @@ struct Report {
 }
 
 impl Card {
+    pub fn failed_to_launch(&self) -> bool {
+        let confirmed = self.launch.as_ref().is_some_and(|launch| launch.confirmed);
+        let rejected = self
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.error.is_some());
+        self.paused()
+            && !confirmed
+            && (self.state == crate::state::State::Paused(crate::state::Pause::Failed) || rejected)
+    }
+
     pub fn launch_view(&self) -> Value {
         if let Some(report) = &self.launch {
             return json!(report);
@@ -198,6 +230,10 @@ pub fn receive(git: &Git, root: &Path, work: &Path) -> Result<Value> {
         .and_then(|()| crate::facts::publish(git, &cards, &history))
     {
         aigit_plugin_kit::warn!(code = error.code, "更新任务卡事实失败：{error}");
+    }
+    drop(_lock);
+    if cards.items[index].edit_pending {
+        crate::changes::notify(git, &cards.items[index]);
     }
     Ok(answer)
 }

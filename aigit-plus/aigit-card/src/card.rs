@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Args, Clone, Serialize, Deserialize, Default)]
+#[derive(Args, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Plan {
     #[arg(long)]
     pub goal: Option<String>,
@@ -136,6 +136,11 @@ pub struct Card {
     /// 接受派工的机器沿用原卡号。换机时递增，用来排除前一个工作目录的迟到结果。
     #[serde(default)]
     pub generation: u64,
+    /// 编辑与写结果的版本号。执行中的改卡不改变本轮的收场凭据。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_pending: bool,
     /// 每次实际启动都换号，恢复同一会话也一样。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<String>,
@@ -164,8 +169,13 @@ pub struct Card {
     /// 成功交接后本机保留的两条指令号，用于转送途中发出的停卡。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_orders: Option<crate::handoff::progress::HandoffOrders>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub move_results: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 请求答复与卡片一同落盘，快照清理后仍能识别重放。
+    #[serde(
+        rename = "move_results",
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub relay_results: std::collections::BTreeMap<String, serde_json::Value>,
     /// 接手机在真实文件核对或拒绝后落盘。下一轮也保留本机的先前结论。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub handoff_receipts: std::collections::BTreeMap<String, crate::handoff::progress::Receipt>,
@@ -205,6 +215,10 @@ pub struct Card {
     pub from_reply: bool,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl Card {
     pub fn new(
         id: String,
@@ -232,6 +246,8 @@ impl Card {
             published: None,
             log: None,
             generation: 0,
+            revision: 0,
+            edit_pending: false,
             execution: None,
             launch: None,
             resume_only: false,
@@ -243,7 +259,7 @@ impl Card {
             manual_record_clean: None,
             moving: None,
             handoff_orders: None,
-            move_results: Default::default(),
+            relay_results: Default::default(),
             handoff_receipts: Default::default(),
             running: None,
             message: None,
@@ -295,7 +311,8 @@ impl Card {
         card.resume_only = false;
         card.moving = None;
         card.handoff_orders = None;
-        card.move_results.clear();
+        card.relay_results.clear();
+        card.edit_pending = false;
         card.handoff_receipts.clear();
         card.running = None;
         card.ephemeral = false;
@@ -340,7 +357,7 @@ impl Card {
     }
     pub fn save(&self, root: &Path) -> Result<()> {
         let durable = self.moving.is_some()
-            || !self.move_results.is_empty()
+            || !self.relay_results.is_empty()
             || !self.handoff_receipts.is_empty();
         fsutil::write_atomic(
             &root.join(format!("{}.json", self.id)),
@@ -352,13 +369,17 @@ impl Card {
         Ok(())
     }
     pub fn dispatch_revision(&self) -> String {
-        format!(
+        let mut revision = format!(
             "{}:{}:{}:{:?}",
             self.generation,
             self.ordered_at(),
             self.execution.as_deref().unwrap_or_default(),
-            self.state
-        )
+            self.state,
+        );
+        if self.waiting() && self.revision != 0 {
+            revision.push_str(&format!(":{}", self.revision));
+        }
+        revision
     }
 
     pub fn expect_dispatch(&self, revision: &str) -> Result<()> {
@@ -429,7 +450,7 @@ impl Card {
     }
 }
 
-fn read(path: &Path) -> Result<Card> {
+pub(crate) fn read(path: &Path) -> Result<Card> {
     let value: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
     if value["format"] != FORMAT {
         return err("format", "不支持的任务卡格式，需要格式 2，原文件已保留");

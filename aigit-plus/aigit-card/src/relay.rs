@@ -3,9 +3,9 @@
 use crate::{
     assign,
     card::{Card, Cards},
+    changes,
     handoff::{self, progress},
     history::History,
-    state::Close,
 };
 use aigit_plugin_kit::{Error, Result, err, fsutil, git::Git, hash::sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,13 @@ use std::{collections::BTreeMap, fs, path::Path};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
+    Edit {
+        plan: Box<crate::card::Plan>,
+    },
+    Done {
+        result: String,
+        lesson: Vec<String>,
+    },
     Stop {
         blocked: Option<String>,
     },
@@ -27,6 +34,8 @@ pub enum Operation {
     },
     Move {
         on: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<crate::launch::Destination>,
     },
     Drop {
         result: Option<String>,
@@ -45,6 +54,8 @@ struct Request {
     generation: u64,
     order: i64,
     operation: Operation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +99,7 @@ impl Outbox {
         }
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
-    fn save(&self, root: &Path) -> Result<()> {
+    pub fn save(&self, root: &Path) -> Result<()> {
         fsutil::write_atomic(
             &root.join("relay"),
             &serde_json::to_vec(self)?,
@@ -109,28 +120,44 @@ impl Outbox {
 }
 
 pub fn queue(root: &Path, worker: &Card, machine: &str, operation: Operation) -> Result<String> {
-    let request = Request {
-        machine: machine.into(),
-        card: worker.id.clone(),
-        generation: worker.generation,
-        order: worker.ordered_at(),
-        operation,
-    };
-    let key = sha256_hex(&serde_json::to_vec(&request)?);
     let mut outbox = Outbox::read(root)?;
-    if !outbox.requests.contains_key(&key) {
-        // 后续读同一张卡时只同步本次所需的详情，避免长期刷新已经看完的旧日志。
-        if matches!(request.operation, Operation::Read { .. }) {
-            outbox.requests.retain(|_, old| {
-                old.card != request.card || !matches!(old.operation, Operation::Read { .. })
-            });
-        } else {
-            outbox.settled.remove(&key);
-        }
-        outbox.requests.insert(key.clone(), request);
+    let (key, added) = outbox.queue(worker, machine, operation)?;
+    if added {
         outbox.save(root)?;
     }
     Ok(key)
+}
+
+impl Outbox {
+    pub fn queue(
+        &mut self,
+        worker: &Card,
+        machine: &str,
+        operation: Operation,
+    ) -> Result<(String, bool)> {
+        let request = Request {
+            machine: machine.into(),
+            card: worker.id.clone(),
+            generation: worker.generation,
+            order: worker.ordered_at(),
+            seen: operation.seen(worker),
+            operation,
+        };
+        let key = sha256_hex(&serde_json::to_vec(&request)?);
+        let added = !self.requests.contains_key(&key);
+        if added {
+            // 后续读同一张卡时只同步本次所需的详情，避免长期刷新已经看完的旧日志。
+            if matches!(request.operation, Operation::Read { .. }) {
+                self.requests.retain(|_, old| {
+                    old.card != request.card || !matches!(old.operation, Operation::Read { .. })
+                });
+            } else {
+                self.settled.remove(&key);
+            }
+            self.requests.insert(key.clone(), request);
+        }
+        Ok((key, added))
+    }
 }
 
 pub fn answer<'a>(cards: &'a Cards, machine: &str, key: &str) -> Option<&'a Value> {
@@ -212,6 +239,7 @@ pub fn receive(
 ) -> Result<(Vec<String>, bool)> {
     let mut local = Outbox::read(root)?;
     let mut changed = settle_answered(&mut local, cards);
+    let mut manual_done = false;
     let requests: BTreeMap<_, _> = cards
         .mail
         .values()
@@ -236,13 +264,14 @@ pub fn receive(
             answers.insert(key.clone(), known.clone());
             continue;
         }
-        let Some(card) = cards
+        let Some(index) = cards
             .items
-            .iter_mut()
-            .find(|c| c.id == request.card && c.machine.is_none())
+            .iter()
+            .position(|c| c.id == request.card && c.machine.is_none())
         else {
             continue;
         };
+        let card = &cards.items[index];
         if matches!(request.operation, Operation::Stop { .. }) {
             if let Some(done) = local.settled.get(key) {
                 answers.insert(key.clone(), done.response.clone());
@@ -267,15 +296,29 @@ pub fn receive(
                 continue;
             }
         }
-        if let Some(known) = card.move_results.get(key) {
+        if let Some(known) = card.relay_results.get(key) {
             answers.insert(key.clone(), known.clone());
         } else if !card
             .moving
             .as_ref()
             .is_some_and(|moving| moving.key == *key)
         {
-            match apply_first(work, root, card, history, me, key, request, &mut dropped) {
+            match apply_first(
+                git,
+                work,
+                root,
+                cards,
+                index,
+                history,
+                me,
+                key,
+                request,
+                &mut dropped,
+            ) {
                 Ok(Some(value)) => {
+                    changed |= !read;
+                    manual_done |= matches!(request.operation, Operation::Done { .. })
+                        && cards.items[index].awaiting_landing();
                     answers.insert(key.clone(), value);
                 }
                 Ok(None) => {
@@ -287,13 +330,16 @@ pub fn receive(
             }
         }
     }
+    if manual_done {
+        cards.finish_manual(root, work, history)?;
+    }
     changed |= progress::advance(git, work, root, cards, me, history)?;
     for (key, request) in &requests {
         if let Some(known) = cards
             .items
             .iter()
             .find(|card| card.id == request.card && card.machine.is_none())
-            .and_then(|card| card.move_results.get(key))
+            .and_then(|card| card.relay_results.get(key))
         {
             answers.insert(key.clone(), known.clone());
         }
@@ -350,15 +396,18 @@ fn error_json(error: Error) -> Value {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_first(
+    git: &Git,
     work: &Path,
     root: &Path,
-    card: &mut Card,
+    cards: &mut Cards,
+    index: usize,
     history: &History,
     me: &str,
     key: &str,
     request: &Request,
     dropped: &mut Vec<String>,
 ) -> Result<Option<Value>> {
+    let card = &cards.items[index];
     if card.generation != request.generation || card.plan.on.is_some() {
         return err("moved", "执行机器已经更换");
     }
@@ -371,7 +420,10 @@ fn apply_first(
     if card.ordered_at() != request.order {
         return err("changed", "卡上已有更新的指令");
     }
-    if let Operation::Move { on } = &request.operation {
+    if request.seen != request.operation.seen(card) {
+        return err("changed", "任务卡内容或执行轮次已变，请重新查看后再操作");
+    }
+    if let Operation::Move { on, destination } = &request.operation {
         if on == me {
             return err("same_machine", "已经在这台机器上");
         }
@@ -379,43 +431,38 @@ fn apply_first(
             return err("not_dispatched", "只能转交还在本机派工的卡");
         }
         handoff::require_drafts(work, me, on)?;
-        progress::begin(root, card, key, on)?;
+        progress::begin(root, &mut cards.items[index], key, on, destination.clone())?;
         return Ok(None);
     }
     let mut next = card.clone();
-    let mut note = None;
-    match &request.operation {
-        Operation::Stop { blocked } => {
-            progress::stop(&mut next, blocked.clone());
-        }
-        Operation::Resume { say } | Operation::ResumeConfigured { say, .. } => {
-            if !card.can_resume() {
-                return err("not_stopped", "这张卡没有暂停或定时等待");
-            }
-            next.resume_only = false;
-            if let Operation::ResumeConfigured { settings, .. } = &request.operation {
-                note = settings.prepare(card)?;
-                settings.apply(&mut next.plan);
-                next.resume_only = true;
-            }
-            next.resume(say.clone());
-        }
-        Operation::Drop { result } => {
-            progress::drop_unclaimed(&mut next, result.clone());
-            next.finish(Close::Dropped, result.clone(), vec![]);
-        }
-        Operation::Move { .. } | Operation::Read { .. } => unreachable!(),
-    }
-    next.save(root)?;
-    *card = next;
-    if matches!(request.operation, Operation::Drop { .. }) {
-        dropped.push(card.id.clone());
-    }
-    let mut answer = ok_json(card);
+    let note = changes::apply(git, work, cards, &mut next, request.operation.clone(), None)?;
+    let mut answer = ok_json(&next);
     if let Some(note) = note {
         answer["note"] = json!(note);
     }
+    next.relay_results.insert(key.to_owned(), answer.clone());
+    next.save(root)?;
+    if matches!(request.operation, Operation::Drop { .. }) {
+        dropped.push(next.id.clone());
+    }
+    cards.items[index] = next;
+    cards.invalidate_collected();
     Ok(Some(answer))
+}
+
+impl Operation {
+    fn seen(&self, card: &Card) -> Option<String> {
+        match self {
+            Self::Edit { .. }
+            | Self::Done { .. }
+            | Self::Drop { .. }
+            | Self::Move {
+                destination: Some(_),
+                ..
+            } => Some(format!("{}:{}", card.dispatch_revision(), card.revision)),
+            _ => None,
+        }
+    }
 }
 
 pub fn read(

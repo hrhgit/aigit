@@ -93,6 +93,7 @@ impl Card {
         fields.remove("moving");
         fields.remove("handoff_orders");
         fields.remove("move_results");
+        fields.remove("edit_pending");
         if !self.paused() && !self.closed() {
             value["reason"] = Value::Null;
         }
@@ -113,6 +114,7 @@ impl Card {
     }
 
     pub fn finish(&mut self, reason: Close, result: Option<String>, lessons: Vec<String>) {
+        self.edit_pending = false;
         self.end = Some(now());
         self.state = State::Closed(reason);
         self.wait = None;

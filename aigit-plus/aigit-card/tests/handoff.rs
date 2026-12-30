@@ -164,13 +164,21 @@ fn handoff_transfers_non_utf8_and_binary_files_intact() {
     sync(&trio.b);
     sync(&trio.c);
 
-    trio.c
-        .aigit(&trio.c.repo, &["card", "move", &id, "--on", "gamma"]);
+    trio.c.aigit(
+        &trio.c.repo,
+        &[
+            "card", "move", &id, "--on", "gamma", "--to", "codex", "--model", "m2", "--effort",
+            "high",
+        ],
+    );
     relay(&trio.c, &trio.b, &trio.c);
 
     let started = claim(&trio.c, &id, &trio.c.repo);
     assert_eq!(started.code, 0, "{started:?}");
     assert_eq!(started.json["card"]["state"], "active");
+    assert_eq!(started.json["card"]["to"], "codex");
+    assert_eq!(started.json["card"]["model"], "m2");
+    assert_eq!(started.json["card"]["effort"], "high");
     assert_eq!(fs::read(trio.c.repo.join("latin1.txt")).unwrap(), latin1);
     assert_eq!(fs::read(trio.c.repo.join("raw.bin")).unwrap(), binary);
 }

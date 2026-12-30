@@ -1,6 +1,6 @@
 # 任务卡（`aigit-card`）
 
-**2026-12-29，任务卡格式 2。** 为什么做、哪些内容值得写、协作约定，见[任务卡设想](../ideas/task-card.md)。
+**2026-12-30，任务卡格式 2。** 为什么做、哪些内容值得写、协作约定，见[任务卡设想](../ideas/task-card.md)。
 
 agent 只做两件事：一件事开头写卡，结尾写结果。中间不要求它做任何协作的事，由程序从观察里补。
 
@@ -13,10 +13,11 @@ aigit card new --goal <目标> [--done-when <怎样算做完>] [--plan <打算>]
                [--minutes <预计分钟>] [--after <卡号>]… [--follows <卡号>]
                [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]]
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]…
-aigit card edit [<卡号>] …       # 选项同 new，给了哪项换哪项
+aigit card edit [<卡号>] [--also <另一张卡号>]… …  # 选项同 new，给了哪项换哪项
 aigit card drop [<卡号>] [--result <原因>]
 aigit card ls [--all | --related <卡号>] / show <卡号> [--recent [<条数>]] [--full] [--log]
-aigit card say <卡号> --text <补充> / move <卡号> --on <机器>
+aigit card say <卡号> --text <补充>
+aigit card move <卡号> --on <机器> [--to <宿主>] [--model <模型>] [--effort <强度>]
 aigit card stop [<卡号>] [--blocked <原因>]
 aigit card continue <卡号> [--model <模型>] [--effort <强度>] [--speed standard|fast] [--say <补充>]
 aigit card install / uninstall / status [--all-machines]
@@ -130,7 +131,7 @@ aigit card install / uninstall / status [--all-machines]
 
 怎么用、怎么启动 agent，见[派工](dispatch.md)。这里只讲卡这一边和给派工插件的接口。
 
-- `new --to` 不会换掉发卡人现在开着的卡。没开工前 `dir` 是空的，`edit` 可以改派给谁，开工后不能改。
+- `new --to` 不会换掉发卡人现在开着的卡。排队、等前置、启动失败且核实没有改动的卡可以用 `edit` 改派。见[按卡号换配置](dispatch.md#按卡号换配置)。
 - 本机排着的卡到达 `wait.check_at` 且所有 `--after` 前置条件满足后可以开工。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。到点后由定时核对（`aigit daemon` 每分钟调 `_tick`）、写卡和请求开头的检查通知派工。
 - agent 运行 `done` 只写下结果，卡仍是 `active`。改动落到主干后由派工插件运行 `end`，这时才是 `closed/done`，等它的卡也才开工。
 - 本机没有登记派工插件时，`new --to` 报 `no_dispatcher`，不留下没人管的卡。
@@ -161,7 +162,7 @@ aigit card install / uninstall / status [--all-machines]
 
 **指定别的机器时**，发卡和执行两端沿用同一个卡号，各写自己这边的记录。列表只显示一张，详情会带上实际会话、目录、改动、落地提交和执行机器。接单确认看 `confirmed`，实际程序运行情况看 `running`，未上报时为 `null`。跨机器的往返靠定时同步。
 
-`card say` 按卡找到当前会话，跨机用 `message send`，返回的 `delivery` 可用于查收件结果。派工卡的 `stop`、`continue`、`move`、`drop` 统一发给当前执行机，只有当前执行机改状态，发卡机和旧执行机的记录只跟随显示；卡上 `operations` 给出请求编号、是否待处理和对方的答复，已答复的请求在请求方收到后从双方快照清理。换机接手依赖草稿同步传递已记版本，保留卡上全部内容，交接记录以结构化列表保存并在接手后从原机器快照移除，详见[派工](dispatch.md)。
+`card say` 按卡找到当前会话，跨机用 `message send`，返回的 `delivery` 可用于查收件结果。换机接手依赖草稿同步传递已记版本，保留卡上全部内容，交接记录以结构化列表保存并在接手后从原机器快照移除，详见[派工](dispatch.md)。
 
 ## 登记
 
@@ -195,7 +196,9 @@ aigit card install / uninstall / status [--all-machines]
 ### 收到以后
 
 - `ls --all`、`ls --related`、`show`、`new` 当场给的几条，都把别的机器的卡算进来。JSON 每张卡多一个 `machine`，本机的是 `null`。给人看的一行末尾写“在 〈机器号前 8 位〉 上”。
-- 别的机器的卡永远算“别人”，目录和会话碰巧同名也不算自己的。普通卡的 `done`、`edit`、`drop` 只认本机的卡，给了别的机器的卡号就报错说明；派工卡的 `stop`、`continue`、`move`、`drop` 统一发给当前执行机。
+- 别的机器的卡永远算“别人”，目录和会话碰巧同名也不算自己的。按卡号做 `edit`、`done`、`drop`、`stop`、`continue` 或 `move` 时，普通卡发给开卡机，派工卡发给当前执行机。只有那台机器改卡，其他机器跟随显示。
+- 对方离线时先把请求留在本机，等同步后处理。命令显示“尚未生效”，JSON 给出 `request` 和 `pending: true`。用 `show <卡号>` 看 `operations` 中对应的答复。执行机核对卡的版本、执行轮次和停续指令。内容已变时返回 `changed`，重新查看后再决定。已答复的请求从双方快照清理，重复送达的成功请求沿用原答复。
+- `edit <卡号> --also <卡号> --also <卡号> --goal …` 一次发出同一份修改。每张卡分别核对，JSON 的 `operations` 逐张列出结果。每批只发布一份快照。
 - 请求开头那句话也看别的机器新开的重合卡，仍然最多附 1 张。收来的卡已经带着实际文件，不用再比较版本。
 
 **很久没动的卡不算相关。** 每张卡算一个 `last`：它名下的请求和版本里最晚的时间，都没有就用开卡时间。开着但 24 小时没动过的，`related` 和请求开头不提，`ls` 仍列出。本机和别的机器同一条规则，这样关了机的机器和丢下不做的事不会一直占着提示。
@@ -220,7 +223,7 @@ aigit card install / uninstall / status [--all-machines]
 12. 别的机器开着的卡和我要改的文件重合，写卡和请求开头都会提到，且一共不超过原来的条数。24 小时没动的不提。
 13. 内容没变时，`refresh` 前后引用是同一个对象号。没装多机时，写卡照常，不报错。
 14. 来源 blob 损坏或格式不认识：报出是哪台，留着上一份，别家照收。
-15. 对别的机器的卡做 `done`，报错，本机没有任何改动。
+15. 在另一台机器上改卡、写结果或放弃，执行机按本机规则处理。排队和暂停时写结果被拒绝。离线时保留请求，重连后核对最新内容，重复送达只生效一次。
 16. `/api/work` 里卡挂在对的会话上，`aigit-web` 和 `aigit-site` 对同一份数据给出一样的 `cards`。没装 `aigit-card`、没有 `fact-card` 时照常，`cards` 是空的。
 17. 被打断的老请求不会算进后来的卡。
 
