@@ -134,6 +134,45 @@ fn an_issue_goes_from_new_to_closed_with_its_fix() {
     );
 }
 
+/// 需求和故障放在一处，按 `kind` 分开看。没写 `kind` 的旧文件都算故障。
+#[test]
+fn a_need_met_at_work_is_kept_apart_from_bugs() {
+    let lab = Lab::new("need");
+    lab.new_issue("sweep-flake", "清理偶尔失败");
+    let base = [
+        "new",
+        "pick-tests",
+        "--area",
+        "test",
+        "--title",
+        "想只跑几条",
+        "--what",
+        "只能全跑",
+    ];
+    let need = [&base[..], &["--kind", "need"]].concat();
+    for args in [&need[..], &[&base[..], &["--want", "能指定"]].concat()] {
+        assert_eq!(lab.run(args).json["error"], "argument", "{args:?}");
+    }
+    let made = lab.ok(&[&need[..], &["--impact", "多等一轮", "--want", "能指定"]].concat());
+    let text = fs::read_to_string(lab.repo.join(made["path"].as_str().unwrap())).unwrap();
+    assert!(
+        text.starts_with("---\nstatus: open\nkind: need\narea: test\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("**现象：** 只能全跑\n\n**影响：** 多等一轮\n\n**想要的：** 能指定\n"),
+        "{text}"
+    );
+    assert_eq!(lab.names(&["--kind", "need"]), ["pick-tests"]);
+    assert_eq!(lab.names(&["--kind", "bug"]), ["sweep-flake"]);
+    assert_eq!(lab.names(&[]).len(), 2);
+    lab.ok(&["seen", "pick-tests", "--version", "v2"]);
+    lab.ok(&["close", "pick-tests", "加了选项"]);
+    let all = lab.ok(&["list", "--all", "--kind", "need"]);
+    assert_eq!(all["issues"][0]["status"], "fixed", "{all}");
+    assert_eq!(all["issues"][0]["kind"], "need", "{all}");
+}
+
 #[test]
 fn a_badly_written_file_is_reported_and_left_alone() {
     let lab = Lab::new("broken");

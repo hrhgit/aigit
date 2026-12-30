@@ -19,7 +19,10 @@ use store::{Found, Repo};
 const DEFAULT_DIR: &str = "docs/issues";
 
 #[derive(Parser)]
-#[command(name = "aigit issue", about = "记下发现但当次不修的问题")]
+#[command(
+    name = "aigit issue",
+    about = "记下发现但当次不修的问题，和干活时碰到的缺功能"
+)]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -33,24 +36,30 @@ enum Action {
     New {
         /// 英文短名，小写加短横，如 disk-handoff-flake
         name: String,
+        /// bug 是出了错，need 是因为缺功能实际绕了路
+        #[arg(long, value_enum, default_value = "bug")]
+        kind: Sort,
         /// 归哪一块：包名或目录名
         #[arg(long)]
         area: String,
-        /// 一句话说清现象
+        /// 一句话说清现象，需求写想做什么、做不到
         #[arg(long)]
         title: String,
-        /// 现象：看到了什么
+        /// 现象：看到了什么。需求写当时要做什么，卡在哪一步
         #[arg(long)]
         what: Option<String>,
         /// 重现：怎样能再次看到
         #[arg(long, default_value = "")]
         repro: String,
-        /// 影响：耽误什么，怎么绕过
+        /// 影响：耽误什么，怎么绕过。需求写最后怎么绕的，多花了什么
         #[arg(long, default_value = "")]
         impact: String,
         /// 已知原因：查到哪里写到哪里
         #[arg(long, default_value = "")]
         cause: String,
+        /// 想要的：要达到的效果，不用设计方案。只给需求写，也必须写
+        #[arg(long)]
+        want: Option<String>,
         /// 从这个候选来
         #[arg(long)]
         from: Option<String>,
@@ -62,6 +71,9 @@ enum Action {
     List {
         #[arg(long)]
         area: Option<String>,
+        /// 只看故障或只看需求
+        #[arg(long, value_enum)]
+        kind: Option<Sort>,
         /// 已经了结的也列
         #[arg(long)]
         all: bool,
@@ -109,6 +121,21 @@ enum Action {
     Tick,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Sort {
+    Bug,
+    Need,
+}
+
+impl Sort {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Bug => issue::BUG,
+            Self::Need => issue::NEED,
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum End {
     Fixed,
@@ -144,15 +171,24 @@ fn act(global: &Global, action: Action) -> Result<()> {
     match action {
         Action::New {
             name,
+            kind,
             area,
             title,
             what,
             repro,
             impact,
             cause,
+            want,
             from,
             version,
         } => {
+            let want = want.unwrap_or_default();
+            if (kind == Sort::Need) == want.trim().is_empty() {
+                return err(
+                    "argument",
+                    "需求要用 --want 写想达到的效果，故障不写 --want",
+                );
+            }
             let said = from.as_ref().map(|id| collect::what(&repo.git, id));
             let Some(what) = what.or(said.transpose()?) else {
                 return err("argument", "用 --what 写看到了什么");
@@ -162,9 +198,11 @@ fn act(global: &Global, action: Action) -> Result<()> {
                 ("重现", &repro),
                 ("影响", &impact),
                 ("已知原因", &cause),
+                ("想要的", &want),
             ];
             let new = New {
                 name: &name,
+                kind: kind.text(),
                 area: &area,
                 title: &title,
                 parts: &parts,
@@ -173,7 +211,12 @@ fn act(global: &Global, action: Action) -> Result<()> {
             };
             create(global, &repo, &new)
         }
-        Action::List { area, all, main } => list(global, &repo, area.as_deref(), all, main),
+        Action::List {
+            area,
+            kind,
+            all,
+            main,
+        } => list(global, &repo, area.as_deref(), kind, all, main),
         Action::Seen {
             name,
             from,
@@ -262,6 +305,7 @@ fn declared() -> Vec<Setting> {
 
 struct New<'a> {
     name: &'a str,
+    kind: &'a str,
     area: &'a str,
     title: &'a str,
     parts: &'a [(&'a str, &'a str)],
@@ -284,6 +328,7 @@ fn create(global: &Global, repo: &Repo, new: &New) -> Result<()> {
     let (date, seen) = repo.seen_now(new.version)?;
     let file = format!("{date}-{}.md", new.name);
     let text = issue::render(&Draft {
+        kind: new.kind,
         area: new.area.trim(),
         seen: &seen,
         title: new.title.trim(),
@@ -316,26 +361,42 @@ fn create(global: &Global, repo: &Repo, new: &New) -> Result<()> {
     }
     let near: Vec<_> = near
         .iter()
-        .map(|i| json!({"name": i.name, "path": i.path, "status": i.status, "title": i.title}))
+        .map(|i| json!({"name": i.name, "path": i.path, "status": i.status, "kind": i.kind, "title": i.title}))
         .collect();
     global.say(json!({"ok": true, "path": path, "similar": near}), said);
     Ok(())
 }
 
 fn line(issue: &Issue) -> String {
+    let kind = if issue.kind == issue::NEED {
+        " 需求"
+    } else {
+        ""
+    };
     format!(
-        "  {}  [{}] {} {}",
+        "  {}  [{}{kind}] {} {}",
         issue.name, issue.status, issue.area, issue.title
     )
 }
 
-fn list(global: &Global, repo: &Repo, area: Option<&str>, all: bool, main: bool) -> Result<()> {
+fn list(
+    global: &Global,
+    repo: &Repo,
+    area: Option<&str>,
+    kind: Option<Sort>,
+    all: bool,
+    main: bool,
+) -> Result<()> {
     let Found { mut issues, broken } = if main {
         repo.on_main()?
     } else {
         repo.in_workdir()?
     };
-    issues.retain(|i| (all || i.is_open()) && area.is_none_or(|area| i.area == area));
+    issues.retain(|i| {
+        (all || i.is_open())
+            && area.is_none_or(|area| i.area == area)
+            && kind.is_none_or(|kind| i.kind == kind.text())
+    });
     let candidates = collect::candidates(&repo.git)?;
     let mut said: Vec<String> = match issues.is_empty() {
         true => vec!["没有记着的问题。".into()],

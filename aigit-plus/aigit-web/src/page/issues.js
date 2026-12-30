@@ -14,17 +14,19 @@ function body(text) {
 }
 
 function item(i) {
-  const kind = i.status === "open" ? "bad" : "";
-  return `<details class="issue" id="${esc(i.name)}"><summary><span class="chip ${kind}">${STATUS[i.status] || esc(i.status)}</span><b>${esc(i.title)}</b>
+  const kind = i.status === "open" && i.kind !== "need" ? "bad" : "";
+  return `<details class="issue" id="${esc(i.name)}"><summary><span class="chip ${kind}">${i.kind === "need" ? "需求 · " : ""}${STATUS[i.status] || esc(i.status)}</span><b>${esc(i.title)}</b>
     <span class="muted">${esc(i.area)} · ${esc(i.name.slice(0, 10))}${i.seen.length > 1 ? ` · 碰到 ${i.seen.length} 次` : ""}</span></summary>
     ${body(i.body)}<p class="muted">${i.seen.map((s) => "看到：" + esc(s)).join("<br>")}<br>${esc(i.path)}</p></details>`;
 }
 
 function draw() {
-  const status = $("status").value, area = $("area").value, find = $("q").value.trim().toLowerCase();
-  const open = D.issues.filter((i) => i.status === "open").length;
-  $("sum").innerHTML = open ? `${open} 个问题没解决` : "没有没解决的问题";
+  const status = $("status").value, kind = $("kind").value, area = $("area").value, find = $("q").value.trim().toLowerCase();
+  const open = D.issues.filter((i) => i.status === "open"), needs = open.filter((i) => i.kind === "need").length;
+  const bugs = open.length - needs;
+  $("sum").innerHTML = (bugs ? `${bugs} 个问题没解决` : "没有没解决的问题") + (needs ? `，${needs} 个需求没做` : "");
   const shown = D.issues.filter((i) => (!status || (i.status === "open") === (status === "open")) && (!area || i.area === area)
+    && (!kind || (i.kind === "need") === (kind === "need"))
     && (!find || `${i.title}\n${i.name}\n${i.body}`.toLowerCase().includes(find)));
   const opened = new Set([...document.querySelectorAll("details[open]")].map((d) => d.id));
   $("list").innerHTML = shown.map(item).join("") || '<p class="muted">没有对得上的。</p>';
@@ -45,6 +47,6 @@ async function load() {
   $("area").innerHTML = '<option value="">所有模块</option>' + all.map((a) => `<option${a === area ? " selected" : ""}>${esc(a)}</option>`).join("");
   draw();
 }
-for (const id of ["status", "area", "q"]) $(id).addEventListener("input", draw);
+for (const id of ["status", "kind", "area", "q"]) $(id).addEventListener("input", draw);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 load();

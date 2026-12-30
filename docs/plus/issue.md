@@ -1,12 +1,13 @@
 # 问题记录：`aigit issue`
 
-把发现但当次不修的问题按统一写法记进仓库，各台机器共用。问题就是主干上的普通文件，写法见[问题记录](../issues/README.md)，不装插件也能看、能改。
+把发现但当次不修的问题，和干活时因为缺功能绕了路的需求，按统一写法记进仓库，各台机器共用。问题就是主干上的普通文件，写法见[问题记录](../issues/README.md)，不装插件也能看、能改。
 
 ## 命令
 
 ```sh
-aigit issue list [--area <哪一块>] [--all] [--main]
+aigit issue list [--area <哪一块>] [--kind bug|need] [--all] [--main]
 aigit issue new <英文短名> --area … --title … --what … [--repro …] [--impact …] [--cause …] [--from <候选号>]
+aigit issue new <英文短名> --kind need --area … --title … --what … --want … [--impact …]   # 需求
 aigit issue seen <名字>                       # 又碰到了，补一行时间、机器和提交
 aigit issue close <名字> "<怎么修的>" [--as wontfix|duplicate]
 aigit issue skip <候选号>                     # 不值得记，不再提
@@ -14,6 +15,7 @@ aigit issue report <名字> [--full]            # 整理给别的项目，只打
 ```
 
 - **`new`、`seen`、`close` 都改当前工作目录里的文件，** 随这次改动一起提交和落地。所以修复被撤回时，状态也跟着退回。
+- **需求用 `--kind need`，** 必须写 `--want`，故障不写。查相近、`seen`、`close` 都和故障一样。JSON 每条带 `kind`，文件里没写的算 `bug`。
 - **`new` 写完就列出相近的几条，** 按同一块没解决的，或用词差不多的找。是不是同一件由写的人判断。
 - **名字写其中一段就行，** 对得上几条时停下让人写全。
 - **`list` 顺带指出写法不对的文件，** 不动它们。`--main` 看主干上的，不看当前目录。
@@ -49,7 +51,7 @@ aigit issue report <名字> [--full]            # 整理给别的项目，只打
 
 ## 网页
 
-`aigit web start` 后打开“问题记录”，看主干上的问题和本机的候选，可以按状态、模块和文字筛选。只看不改。网页经 `aigit issue list --all --main --json` 取数，没装这个插件时说明原因。
+`aigit web start` 后打开“问题记录”，看主干上的问题和本机的候选，可以按状态、故障或需求、模块和文字筛选。只看不改。网页经 `aigit issue list --all --main --json` 取数，没装这个插件时说明原因。
 
 ## 自带的 skill
 

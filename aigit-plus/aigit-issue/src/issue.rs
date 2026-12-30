@@ -3,6 +3,9 @@
 use serde::Serialize;
 
 pub const OPEN: &str = "open";
+/// 不写 `kind` 就是故障。
+pub const BUG: &str = "bug";
+pub const NEED: &str = "need";
 pub const STATUSES: [&str; 4] = [OPEN, "fixed", "wontfix", "duplicate"];
 
 #[derive(Debug, Clone, Serialize)]
@@ -11,6 +14,7 @@ pub struct Issue {
     pub name: String,
     pub path: String,
     pub status: String,
+    pub kind: String,
     pub area: String,
     pub seen: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +47,10 @@ impl Issue {
                 STATUSES.join("、")
             ));
         }
+        let kind = one("kind").unwrap_or_else(|| BUG.into());
+        if ![BUG, NEED].contains(&kind.as_str()) {
+            return Err(format!("kind 要是 {BUG} 或 {NEED}，现在是 {kind}"));
+        }
         let (title, body) = rest
             .trim_start()
             .strip_prefix("# ")
@@ -52,6 +60,7 @@ impl Issue {
             name: name.into(),
             path: path.into(),
             status,
+            kind,
             area: one("area").ok_or("没写 area")?,
             seen: all("seen"),
             old: one("old"),
@@ -67,6 +76,7 @@ fn split(text: &str) -> Option<(&str, &str)> {
 }
 
 pub struct Draft<'a> {
+    pub kind: &'a str,
     pub area: &'a str,
     pub seen: &'a str,
     pub title: &'a str,
@@ -75,8 +85,13 @@ pub struct Draft<'a> {
 }
 
 pub fn render(draft: &Draft) -> String {
+    // 故障不写这一行，和早先的文件一个样。
+    let kind = match draft.kind {
+        BUG => String::new(),
+        kind => format!("kind: {kind}\n"),
+    };
     let mut text = format!(
-        "---\nstatus: {OPEN}\narea: {}\nseen: {}\n---\n\n# {}\n",
+        "---\nstatus: {OPEN}\n{kind}area: {}\nseen: {}\n---\n\n# {}\n",
         draft.area, draft.seen, draft.title
     );
     for (name, said) in draft.parts {
@@ -178,6 +193,10 @@ mod tests {
             ("# 没有字段\n", "---"),
             ("---\nstatus: done\narea: a\n---\n\n# t\n", "status"),
             ("---\nstatus: open\n---\n\n# t\n", "area"),
+            (
+                "---\nstatus: open\nkind: wish\narea: a\n---\n\n# t\n",
+                "kind",
+            ),
             ("---\nstatus: open\narea: a\n---\n\n没有标题\n", "标题"),
         ] {
             let said = Issue::parse("x", "x.md", text).unwrap_err();
@@ -191,6 +210,7 @@ mod tests {
             name: name.into(),
             path: String::new(),
             status: status.into(),
+            kind: BUG.into(),
             area: area.into(),
             seen: vec![],
             old: None,
