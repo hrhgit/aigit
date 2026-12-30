@@ -42,7 +42,6 @@ pub(super) fn append(
             )
         }
         Ok(SweepOutcome::Busy) => ("busy", 0, 0, 0),
-        Ok(SweepOutcome::SkippedNoProcs) => ("no_procs", 0, 0, 0),
         Err(error) => {
             errors.push(json!({"error": error.message}));
             ("failed", 0, 0, 0)

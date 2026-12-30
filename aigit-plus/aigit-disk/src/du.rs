@@ -179,7 +179,6 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
         procs.as_ref(),
         &held_map,
         &mut tracker,
-        false,
         now(),
     );
     let mut grouped = group_evaluated(evaluated);

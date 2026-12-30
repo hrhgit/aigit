@@ -23,12 +23,11 @@ fn evaluate_single(
     tracker: &mut SpaceTracker,
     checks: &mut LiveChecks,
     force_fresh: bool,
-    request_permission: bool,
+    in_scope: bool,
 ) -> Result<Verdict> {
     if let Some(reason) = inuse::protection_reason(&m.candidate) {
         return Ok(Verdict::keep(reason));
     }
-    let allow_no_procs = opts.manual && !opts.now_mode;
     let held = match m.candidate.scope.worktree() {
         Some(wt) => checks.held_for(wt, force_fresh)?,
         None => false,
@@ -42,7 +41,6 @@ fn evaluate_single(
             &HashSet::new(),
             held,
             tight_or_now,
-            allow_no_procs,
             cfg.idle,
             now(),
         ));
@@ -61,15 +59,13 @@ fn evaluate_single(
         // later rejects the candidate and avoids two prompts for one item.
         return Ok(Verdict::Clean);
     }
-    let (procs, ignored) =
-        checks.ensure_procs(repo, force_fresh, opts.now_mode && request_permission)?;
+    let (procs, ignored) = checks.ensure_procs(repo, force_fresh, opts.now_mode && in_scope)?;
     Ok(inuse::decide(
         m,
         procs,
         ignored,
         held,
         tight_or_now,
-        allow_no_procs,
         cfg.idle,
         now_secs,
     ))
