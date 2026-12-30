@@ -2,6 +2,7 @@
 status: open
 area: aigit-test
 seen: 2026-12-30 claude-code-dev 491fe6a9
+seen: 2026-12-30 ruihuas-MacBook-Air.local 69ee246c
 ---
 
 # 同一提交的快检在一条测试里编了两遍
