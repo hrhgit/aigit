@@ -62,9 +62,11 @@ pub fn write(
         card.by_dir = Some(dir.into());
         card
     } else {
+        // 写过结果的卡不算被换掉，留着等落地后照常关闭。
         let current = cards
             .current(agent.as_deref(), dir)
-            .filter(|&index| Some(&cards.items[index].id) != old.as_ref());
+            .filter(|&index| Some(&cards.items[index].id) != old.as_ref())
+            .filter(|&index| !cards.items[index].awaiting_landing());
         let mut card = Card::new(id.clone(), plan, agent.clone(), dir.into(), main, now());
         if !card.plan.after.is_empty() {
             card.state = State::Waiting;

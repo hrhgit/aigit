@@ -76,7 +76,12 @@ impl Owners {
                 .filter(matches)
                 .max_by_key(|&i| {
                     let c = &cards.items[i];
-                    (c.start, c.end.is_none(), c.end.unwrap_or(i64::MAX))
+                    (
+                        c.start,
+                        c.end.is_none(),
+                        !c.awaiting_landing(),
+                        c.end.unwrap_or(i64::MAX),
+                    )
                 });
             if let Some(index) = newest {
                 return Attribution::Card(index);
@@ -87,7 +92,8 @@ impl Owners {
                     .filter(matches),
             );
         }
-        // 没有会话标识，只有同目录唯一开着的卡可以认领。同秒换卡时优先仍开着的一张。
+        // 没有会话标识，只有同目录唯一开着的卡可以认领。同秒换卡时优先仍开着的一张，
+        // 写过结果只等落地的让位给还在做的。
         let open = in_dir.clone().filter(|&i| {
             let card = &cards.items[i];
             card.start <= at && card.end.is_none_or(|end| at <= end)
@@ -95,7 +101,10 @@ impl Owners {
         match unique(open.clone()) {
             Attribution::Card(i) => Attribution::Card(i),
             Attribution::Ambiguous => {
-                match unique(open.filter(|&i| cards.items[i].end != Some(at))) {
+                match unique(open.filter(|&i| {
+                    let card = &cards.items[i];
+                    card.end != Some(at) && !card.awaiting_landing()
+                })) {
                     Attribution::Card(i) => Attribution::Card(i),
                     _ => Attribution::Ambiguous,
                 }

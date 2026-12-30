@@ -101,6 +101,46 @@ fn the_next_card_of_a_session_is_recorded_on_the_old_one() {
     }
 }
 
+/// 回归：2026-12-30-card-result-lost-on-next-card。
+#[test]
+fn a_written_result_survives_the_next_card_and_closes_on_landing() {
+    let lab = Lab::new();
+    let old = lab.card("codex/a", &["new", "--goal", "旧"])["card"]["id"].clone();
+    let id = old.as_str().unwrap();
+    let next = lab.card("codex/b", &["new", "--goal", "后续", "--after", id]);
+    lab.change(false);
+    let args = [
+        "done",
+        "--result",
+        "写完了",
+        "--lesson",
+        "别绕路",
+        "--left",
+        "没实测",
+    ];
+    assert_eq!(lab.card("codex/a", &args)["card"]["state"], "active");
+
+    let new = lab.card("codex/a", &["new", "--goal", "新"])["card"]["id"].clone();
+    let waiting = lab.show(&old);
+    assert_eq!(waiting["state"], "active", "{waiting}");
+    assert_eq!(waiting["result"], "写完了");
+    assert_eq!(lab.show(&next["card"]["id"])["state"], "waiting");
+    // 不写卡号时动的是新卡，再开一张时换掉的也是它。
+    let edited = lab.card("codex/a", &["edit", "--plan", "分两步"]);
+    assert_eq!(edited["card"]["id"], new);
+    let third = lab.card("codex/a", &["new", "--goal", "再新"])["card"]["id"].clone();
+    assert_eq!(lab.show(&new)["replaced_by"], third);
+
+    lab.change(true);
+    let closed = lab.show(&old);
+    assert_eq!(closed["reason"], "done", "{closed}");
+    assert_eq!(closed["result"], "写完了");
+    assert_eq!(closed["lessons"], json!(["别绕路"]));
+    assert_eq!(closed["left"], json!(["没实测"]));
+    assert_eq!(lab.show(&third)["state"], "active");
+    assert_eq!(lab.show(&next["card"]["id"])["state"], "active");
+}
+
 #[test]
 fn a_long_goal_is_kept_and_only_hinted_at() {
     let lab = Lab::new();

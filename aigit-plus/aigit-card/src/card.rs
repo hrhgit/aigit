@@ -557,8 +557,12 @@ impl Cards {
         }
         Ok(index)
     }
+    /// 写过结果、只等落地的卡让位给还在做的那张。
     pub fn current(&self, agent: Option<&str>, dir: &str) -> Option<usize> {
-        self.owned(agent, dir, |card| !card.closed())
+        self.owned(agent, dir, |card| {
+            !card.closed() && !card.awaiting_landing()
+        })
+        .or_else(|| self.owned(agent, dir, |card| !card.closed()))
     }
     /// 落盘的卡（含手写与写前自动建的）里归这个会话的那张。同一个目录里还可能有没主人的卡，会话对得上的先认。
     pub fn owned(
