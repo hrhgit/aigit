@@ -112,6 +112,48 @@ fn rules_priority_and_tight_override_recent() {
 }
 
 #[test]
+fn shared_cache_still_protects_open_files_under_pressure() {
+    let mut cache = sample_cache(0, false, false);
+    cache.candidate.why = CacheWhy::SharedTag;
+    cache.candidate.scope = CacheScope::Center {
+        owner: "test".into(),
+        owner_dir: PathBuf::from("/center/test"),
+    };
+    cache.candidate.path = PathBuf::from("/center/test/cache");
+    assert_eq!(
+        decide(&cache, None, &HashSet::new(), false, true, true, 1, 100),
+        Verdict::keep(REASON_NO_PROCS)
+    );
+    let mut table = empty_table();
+    table.procs.push(ProcessInfo {
+        pid: 7,
+        ppid: 1,
+        start_time: 0,
+        exe: None,
+        cwd: None,
+        open_files: vec![cache.candidate.path.join("artifact")],
+        exe_unlinked: false,
+        live_open_files: None,
+    });
+    assert_eq!(
+        decide(
+            &cache,
+            Some(&table),
+            &HashSet::new(),
+            false,
+            true,
+            false,
+            0,
+            100
+        ),
+        Verdict::Keep {
+            reason: REASON_OPEN,
+            pids: vec![7]
+        }
+    );
+}
+
+#[test]
 fn worktree_blocks_even_when_tight_and_sits_between_mount_and_held() {
     let now = 100_000;
     let idle = 10_800;

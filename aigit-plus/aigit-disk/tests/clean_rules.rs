@@ -1,8 +1,75 @@
 //! 清什么、留什么、配置 `aigit-disk.cache`、`clean -n`、`clean <工作目录>` 和 `du`（方案第 1、2、3、8 条）。
 
-use crate::common::{Lab, make_plain_dir, make_tagged_cache, set_tree_age};
+use crate::common::{Lab, make_plain_dir, make_shared_cache, make_tagged_cache, set_tree_age};
 use aigit_plugin_kit::platform;
 use std::fs;
+
+#[test]
+fn shared_cache_is_retained_only_for_exact_center_marker() {
+    let lab = Lab::new("shared-cache");
+    lab.config_set("aigit-disk.minFree", "0%");
+    let center = lab.data_dir();
+    let shared = make_shared_cache(&center, "test/cache/shared", 0, 4096);
+    let ordinary = make_tagged_cache(&center, "test/cache/ordinary", 0, 4096);
+    let worktree = make_shared_cache(&lab.repo(), "target", 0, 4096);
+    fs::write(
+        ordinary.join("CACHEDIR.TAG"),
+        format!("{}# aigit-disk: shared-extra\n", crate::common::TAG_LINE),
+    )
+    .unwrap();
+
+    let du = lab.disk(&["du", "--json"]);
+    assert_eq!(du.code, 0, "{}", du.err);
+    let caches = du.json["center"]["caches"].as_array().unwrap();
+    assert_eq!(caches.len(), 2);
+    assert_eq!(caches[1]["why"], "tag");
+    assert_eq!(caches[1]["verdict"], "keep");
+    assert_eq!(caches[1]["reason"], "shared");
+    let dry = lab.disk(&["clean", "-n", "--json"]);
+    assert!(
+        dry.json["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reason"] == "shared")
+    );
+    let clean = lab.disk(&["clean", "--json"]);
+    assert_eq!(clean.code, 0, "{}", clean.err);
+    assert!(shared.join("debug/artifact.bin").exists());
+    if platform::supports_process_table() {
+        assert!(!ordinary.exists() && !worktree.exists());
+        let sweep = lab.sweep();
+        assert_eq!(sweep.code, 0, "{}", sweep.err);
+        assert!(shared.exists());
+        let now = lab.disk(&["clean", "--now", "--json"]);
+        assert_eq!(now.code, 0, "{}", now.err);
+        assert!(!shared.exists());
+    }
+}
+
+#[test]
+fn shared_cache_uses_existing_space_limits() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    let lab = Lab::new("shared-cache-pressure");
+    lab.config_set("aigit-disk.minFree", "0%");
+    let center = lab.data_dir();
+    let older = make_shared_cache(&center, "test/cache/older", 100, 65536);
+    let newer = make_shared_cache(&center, "test/cache/newer", 0, 65536);
+    let du = lab.disk(&["du", "--json"]);
+    let total = du.json["totals"]["caches"].as_u64().unwrap();
+    lab.config_set("aigit-disk.maxSize", &(total * 3 / 4).to_string());
+    let clean = lab.disk(&["clean", "--json"]);
+    assert_eq!(clean.code, 0, "{}", clean.err);
+    assert_eq!(clean.json["tight"], false);
+    assert!(!older.exists() && newer.exists());
+    lab.config_unset("aigit-disk.maxSize");
+    lab.config_set("aigit-disk.minFree", "100%");
+    let sweep = lab.sweep();
+    assert_eq!(sweep.code, 0, "{}", sweep.err);
+    assert!(!newer.exists());
+}
 
 #[test]
 fn cleans_tagged_ignored_and_center_caches_while_preserving_other_files() {

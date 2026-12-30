@@ -245,6 +245,25 @@ fn lock_contention_returns_busy_without_state_or_deletion() {
 }
 
 #[test]
+fn shared_cache_survives_when_another_cache_shrinks_before_removal() {
+    if !platform::supports_process_table() {
+        return;
+    }
+    let lab = Lab::new("shared-cache-stale-limit");
+    lab.config_set("aigit-disk.minFree", "0%");
+    lab.config_set("aigit-disk.maxSize", "128k");
+    let shared = common::make_shared_cache(&lab.data_dir(), "test/cache/old", 300, 8192);
+    let large = make_tagged_cache(&lab.repo(), "target", 60, 256 * 1024);
+    let out = paused_with(&lab, &["clean", "--json"], "before_size_verify", || {
+        fs::write(large.join("debug/artifact.bin"), b"x").unwrap();
+    })
+    .0;
+    assert_kept(&out, "shared");
+    assert_eq!(out.json["tight"], false, "{}", out.out);
+    assert!(shared.exists());
+}
+
+#[test]
 fn shrink_at_locked_size_barrier_preserves_idle() {
     let lab = Lab::new("sweep-size-barrier");
     if !platform::supports_process_table() {

@@ -1,6 +1,6 @@
 //! 什么算有人在用：统一的“清 / 留”判断函数与 `aigit hold --list` 查询。
 
-use crate::find::{CacheCandidate, CacheProtection};
+use crate::find::{CacheCandidate, CacheProtection, CacheWhy};
 use crate::measure::MeasuredCache;
 use crate::{Error, Result};
 use aigit_plugin_kit::aigit;
@@ -14,6 +14,7 @@ pub const REASON_CHANGED: &str = "changed";
 pub const REASON_PRIVATE: &str = "private";
 pub const REASON_DECLARATION: &str = "declaration_error";
 pub const REASON_RECENT: &str = "recent";
+pub const REASON_SHARED: &str = "shared";
 pub const REASON_HELD: &str = "held";
 pub const REASON_OPEN: &str = "open";
 pub const REASON_CWD: &str = "cwd";
@@ -123,6 +124,11 @@ pub fn decide(
         };
     }
 
+    let retained = normal_retention(cache, idle_secs, now_secs);
+    let shared = cache.candidate.why == CacheWhy::SharedTag;
+    if !tight_or_now && shared {
+        return Verdict::keep(REASON_SHARED);
+    }
     match procs {
         Some(table) => {
             if let Some(verdict) = check_cache_processes(&cache.candidate.path, table, ignored_pids)
@@ -131,7 +137,7 @@ pub fn decide(
             }
         }
         None => {
-            if !allow_no_procs || idle_secs == 0 {
+            if !allow_no_procs || idle_secs == 0 || shared {
                 return Verdict::Keep {
                     reason: REASON_NO_PROCS,
                     pids: Vec::new(),
@@ -140,18 +146,23 @@ pub fn decide(
         }
     }
 
-    let idle_i64 = i64::try_from(idle_secs).unwrap_or(i64::MAX);
-    let recent = now_secs.saturating_sub(cache.written) < idle_i64;
-    if !recent {
-        return Verdict::Clean;
+    match retained {
+        Some(reason) if !tight_or_now || procs.is_none() => Verdict::keep(reason),
+        _ => Verdict::Clean,
     }
-    if tight_or_now && procs.is_some() {
-        return Verdict::Clean;
+}
+
+/// 平时留着的块，只有空间紧或 --now 才能进入删除流程。
+pub(crate) fn normal_retention(
+    cache: &MeasuredCache,
+    idle_secs: u64,
+    now_secs: i64,
+) -> Option<&'static str> {
+    if cache.candidate.why == CacheWhy::SharedTag {
+        return Some(REASON_SHARED);
     }
-    Verdict::Keep {
-        reason: REASON_RECENT,
-        pids: Vec::new(),
-    }
+    let idle = i64::try_from(idle_secs).unwrap_or(i64::MAX);
+    (now_secs.saturating_sub(cache.written) < idle).then_some(REASON_RECENT)
 }
 
 pub(crate) fn protection_reason(cache: &CacheCandidate) -> Option<&'static str> {
@@ -295,6 +306,7 @@ pub fn describe_reason(reason: Option<&str>, pids: &[u32]) -> String {
         Some(REASON_PRIVATE) => "含声明为私密的文件".into(),
         Some(REASON_DECLARATION) => "无法核对文件分类声明".into(),
         Some(REASON_RECENT) => "刚被写过".into(),
+        Some(REASON_SHARED) => "中心共用缓存，空间足够".into(),
         Some(REASON_HELD) => "目录被 aigit hold 占着".into(),
         Some(REASON_OPEN) => format!("有进程正打开里面的文件{}", fmt_pids()),
         Some(REASON_CWD) => format!("有刚启动的进程在目录里{}", fmt_pids()),

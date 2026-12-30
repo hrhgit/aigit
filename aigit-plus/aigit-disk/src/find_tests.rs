@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn shared_tag_requires_exact_second_line() {
+    for (suffix, expected) in [
+        ("\n# aigit-disk: shared", true),
+        ("\r\n# aigit-disk: shared\r\n# other", true),
+        ("\n# aigit-disk: shared \n", false),
+        ("\n\n# aigit-disk: shared\n", false),
+        (" # aigit-disk: shared\n", false),
+        ("", false),
+    ] {
+        assert_eq!(shared_marker(suffix.as_bytes()), expected, "{suffix:?}");
+    }
+}
+
+#[test]
 fn filter_leaf_entries_drops_parent_collapse_dirs() {
     let raw = vec![
         "build/".into(),

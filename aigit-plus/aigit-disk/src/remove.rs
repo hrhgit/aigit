@@ -6,14 +6,14 @@
 //! - 跨文件系统（`CrossesDevices` / `EXDEV`）无法改名进 `trash/` 时，原地安全不跟软链接自底向上删除；
 //! - 删除目录树时绝不跟随内部软链接、绝不跨文件系统挂载点递归、受深度上限保护。
 
-use crate::find::CACHEDIR_TAG_SIGNATURE;
+use crate::find::has_cachedir_tag;
 use crate::now;
 use crate::prune_guard::strip_trailing_sep;
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::owned::parents_real;
 use aigit_plugin_kit::platform;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -321,7 +321,7 @@ pub(crate) fn remove_cache_in_scope(
             return Ok(RemoveMethod::Changed);
         }
     }
-    if require_tag && !has_valid_cachedir_tag(&clean_cache) {
+    if require_tag && !has_cachedir_tag(&clean_cache) {
         return Ok(RemoveMethod::Changed);
     }
 
@@ -343,18 +343,6 @@ pub(crate) fn remove_cache_in_scope(
     }
 }
 
-pub(crate) fn has_valid_cachedir_tag(dir: &Path) -> bool {
-    let tag = dir.join("CACHEDIR.TAG");
-    if !fs::symlink_metadata(&tag).is_ok_and(|m| m.file_type().is_file()) {
-        return false;
-    }
-    let Ok(mut f) = File::open(&tag) else {
-        return false;
-    };
-    let mut buf = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
-    f.read_exact(&mut buf).is_ok() && buf == CACHEDIR_TAG_SIGNATURE
-}
-
 fn unique_path_in(dir: &Path, prefix: &str) -> Result<PathBuf, RemoveError> {
     for _ in 0..32 {
         let seq = SLOT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -371,6 +359,7 @@ fn unique_path_in(dir: &Path, prefix: &str) -> Result<PathBuf, RemoveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::find::CACHEDIR_TAG_SIGNATURE;
 
     fn tmp_root(tag: &str) -> PathBuf {
         let seq = SLOT_SEQ.fetch_add(1, Ordering::Relaxed);

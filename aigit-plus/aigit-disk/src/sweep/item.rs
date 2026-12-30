@@ -2,7 +2,6 @@
 
 use super::{SweepAcc, SweepOptions, checks::LiveChecks, snapshot::Sample};
 use crate::config::Config;
-use crate::find::CacheWhy;
 use crate::inuse::{self, Verdict};
 use crate::measure::MeasuredCache;
 use crate::remove::{self, DiskWorkspace};
@@ -48,12 +47,8 @@ fn evaluate_single(
         ));
     }
     let now_secs = now();
-    let idle_i64 = i64::try_from(cfg.idle).unwrap_or(i64::MAX);
-    if !tight_or_now && now_secs.saturating_sub(m.written) < idle_i64 {
-        return Ok(Verdict::Keep {
-            reason: inuse::REASON_RECENT,
-            pids: Vec::new(),
-        });
+    if !tight_or_now && let Some(reason) = inuse::normal_retention(m, cfg.idle, now_secs) {
+        return Ok(Verdict::keep(reason));
     }
     if opts.now_mode && !force_fresh && !opts.dry_run {
         // A real `--now` clean performs its process check immediately before
@@ -125,7 +120,7 @@ pub(super) fn process_one(
     let disk = disk.expect("non-dry-run sweep holds disk workspace");
     if acc.refreshed_sizes.is_none()
         && !opts.now_mode
-        && now().saturating_sub(m.written) < i64::try_from(cfg.idle).unwrap_or(i64::MAX)
+        && inuse::normal_retention(m, cfg.idle, now()).is_some()
         && cfg
             .max_size
             .is_some_and(|limit| acc.total_cache_bytes > limit)
@@ -190,7 +185,7 @@ pub(super) fn process_one(
         disk.state_dir(),
         &m.candidate.path,
         Some(scope_root),
-        m.candidate.why == CacheWhy::Tag,
+        m.candidate.why.requires_tag(),
     );
     apply_remove_result(rm_res, m, path_str, tracker, checks, acc)
 }

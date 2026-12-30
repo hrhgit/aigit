@@ -13,6 +13,7 @@ pub mod setup_lab;
 
 pub const DISK: &str = env!("CARGO_BIN_EXE_aigit-disk");
 pub const TAG_LINE: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+pub const SHARED_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# aigit-disk: shared\n";
 
 /// 测试仓库只模拟本场景的进程，不依赖测试机上无关程序的可见性。
 fn configure_processes(repo: &mut TestRepo) {
@@ -184,6 +185,15 @@ pub fn make_tagged_cache(dir: &Path, rel: &str, age_secs: u64, payload_bytes: us
         set_tree_age(&root, age_secs);
     }
     root
+}
+
+pub fn make_shared_cache(dir: &Path, rel: &str, age_secs: u64, bytes: usize) -> PathBuf {
+    let cache = make_tagged_cache(dir, rel, 0, bytes);
+    fs::write(cache.join("CACHEDIR.TAG"), SHARED_TAG).unwrap();
+    if age_secs > 0 {
+        set_tree_age(&cache, age_secs);
+    }
+    cache
 }
 
 /// 建一块不带标记的目录并拨回修改时间（用于 `aigit-disk.cache` 或普通被忽略目录测试）。

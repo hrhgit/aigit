@@ -1,10 +1,9 @@
 //! 锁外量缓存并在持锁删除前复核目录链身份、工作目录身份、配置与树指纹。
 
 use crate::config::Config;
-use crate::find::{self, CacheCandidate, CacheScope, CacheWhy};
+use crate::find::{self, CacheCandidate, CacheScope};
 use crate::measure::{self, MeasuredCache};
 use crate::prune_guard::strip_trailing_sep;
-use crate::remove::has_valid_cachedir_tag;
 use crate::{Repo, Result, err};
 use aigit_plugin_kit::platform::{self, FileIdentity, FileStamp};
 use aigit_plugin_kit::{fsutil, git};
@@ -305,7 +304,10 @@ impl Sample {
             return false;
         };
         let c = &self.measured.candidate;
-        let tag_ok = c.why != CacheWhy::Tag || has_valid_cachedir_tag(&c.path);
+        let tag_ok = match &c.scope {
+            CacheScope::Center { .. } => find::center_tag(&c.path).as_ref() == Some(&c.why),
+            CacheScope::Worktree(_) => !c.why.requires_tag() || find::has_cachedir_tag(&c.path),
+        };
         capture_path_chain(&c.path, root).as_ref() == Some(expected)
             && self.worktree_guard_ok(repo)
             && tag_ok
