@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "platform",
   "entrypoints": ["aigit-platform"],
+  "go": {"aigit-platform": "aigit-plus/aigit-platform"},
   "interfaces": {},
   "capabilities": {"commands": ["platform"], "points": []}
 }

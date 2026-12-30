@@ -16,6 +16,8 @@ mod wait;
 
 pub use aigit_plugin_kit::test_env::isolate_test_env;
 pub use build::{aigit_bin, build_bin, is_bin_fresh, target_bin_dir, use_built_aigit};
+#[doc(hidden)]
+pub use cargo_paths::program_path;
 pub use cargo_paths::{cargo_path, manifest_dir, workspace_root};
 pub use path::test_path;
 pub use repo::{MAIN_REF, RunOut, TestRepo};

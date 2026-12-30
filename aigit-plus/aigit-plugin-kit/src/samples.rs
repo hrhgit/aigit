@@ -119,3 +119,28 @@ fn logs_match_the_samples() {
     let rows = log::read_from(&samples().join("log/log"), Some(&samples().join("log")));
     assert_eq!(json!(rows), json_in("log.expected.json"));
 }
+
+#[test]
+fn points_and_settings_match_the_samples() {
+    use crate::aigit::Point;
+    let all = json_in("points.json");
+    let points = [Point::PreLand, Point::OnEvent, Point::Status];
+    assert_eq!(
+        json!(points.map(|p| json!({"key":p.config_key(),"flag":p.flag()}))),
+        all["points"]
+    );
+    for case in list(&all["registration"]) {
+        let pairs: Vec<_> = list(&case["keys"])
+            .iter()
+            .map(|key| (text(key).to_owned(), Some("x".to_owned())))
+            .collect();
+        let report =
+            crate::registration::check_points_from_pairs("x", &points, "aigit x install", &pairs);
+        assert_eq!(report.to_json(), case["result"]);
+        assert_eq!(report.format_status(), text(&case["text"]));
+    }
+    assert_eq!(
+        settings::answer(&[settings::Setting::enabled("x", true, "报警")]),
+        all["settings"]
+    );
+}

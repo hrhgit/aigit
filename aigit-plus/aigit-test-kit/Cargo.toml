@@ -10,3 +10,12 @@ tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+# Go 插件沿用原来的 Rust 黑盒测试，程序由 cargo_bin! 按清单编出。
+[[test]]
+name = "files"
+path = "../aigit-files/tests/all.rs"
+
+[[test]]
+name = "platform"
+path = "../aigit-platform/tests/command.rs"

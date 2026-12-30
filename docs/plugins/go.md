@@ -12,7 +12,9 @@
 
 好处主要是冷编译快，以及改 `aigit-plugin-kit` 时少一个要跟着重编的包。测试时间大多花在启动 `aigit` 和 `git` 上，换语言不会变快。
 
-已有的 Rust 插件不用为了统一去改写。
+负责人 2026-12-30 点名迁移的插件中，files、platform、issue、line、github、daemon、dispatch、card、versions、server、multi、board、message 迁 Go，web、site 迁 TypeScript。其余已有插件不动。
+
+已迁完的有 `aigit-files` 和 `aigit-platform`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
 
 ## 放在哪
 
@@ -41,6 +43,8 @@ func main() {
 
 `kit.Start` 已经带上 `--version`、`-C`、`--json`、`--help` 和[日志](logs.md)。版本号在打包时填入，平时 `go build` 出来的是 `unknown`。
 
+登记和撤掉插件点用 `Git.SetPoints`，一次核对用 `Git.CheckPoints`。用 `App.SaySettings` 列出设置，用 `kit.ReceiveEvents` 逐行接收 `on-event` 的标准输入，主动读取用 `kit.Events`。处理失败时把错误传回调用者，由插件以非零退出码通知投递方。
+
 ## 三条规矩
 
 1. **读 JSON 用 `kit.Decode`，不直接用 `json.Unmarshal`。** Go 会把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。`kit.Decode` 把不是指针的字段都当必填，缺了就报错。可能没有的写成指针，用 `kit.Says` 问开关是不是明确写了真。确实可以当成零值的才标 `kit:"optional"`。
@@ -50,6 +54,7 @@ func main() {
 ## 编译、测试、检查
 
 ```sh
+aigit test exec -- cargo test -p aigit-test-kit --test files --test platform
 aigit test exec -- go test ./...                      # 全部 Go 测试，会先编出要用的 Rust 程序
 aigit test exec -- go test ./aigit-plus/aigit-logs    # 只测一个插件
 go vet ./... && go tool errcheck ./... && go tool exhaustive ./...

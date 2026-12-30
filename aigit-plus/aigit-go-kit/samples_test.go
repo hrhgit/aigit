@@ -1,6 +1,7 @@
 package kit
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
@@ -165,4 +166,54 @@ func TestLogsMatchTheSamples(t *testing.T) {
 	var want any
 	readSample(t, "log.expected.json", &want)
 	equal(t, plain(t, readLogs(filepath.Join(samples, "log/log"), filepath.Join(samples, "log"))), want)
+}
+
+func TestPointsAndEvents(t *testing.T) {
+	var all struct {
+		Points       []map[string]string `json:"points"`
+		Registration []struct {
+			Keys   []string `json:"keys"`
+			Result any      `json:"result"`
+			Text   string   `json:"text"`
+		} `json:"registration"`
+		Settings any   `json:"settings"`
+		Events   []any `json:"events"`
+	}
+	readSample(t, "points.json", &all)
+	points := []Point{PreLand, OnEvent, Status}
+	for i, p := range points {
+		equal(t, map[string]string{"key": string(p), "flag": p.flag()}, all.Points[i])
+	}
+	for _, c := range all.Registration {
+		r := checkPoints(points, "aigit x install", c.Keys)
+		equal(t, plain(t, r), c.Result)
+		equal(t, r.Text(), c.Text)
+	}
+	equal(t, plain(t, map[string]any{"ok": true, "protocol": 1, "settings": []Setting{Enabled("x", true, "报警")}}), all.Settings)
+	var input bytes.Buffer
+	for _, event := range all.Events {
+		data, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input.Write(data)
+		input.WriteByte('\n')
+	}
+	var got []any
+	if err := ReceiveEvents(&input, func(event Event) error { got = append(got, plain(t, event)); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got, all.Events)
+}
+
+func TestMissingEventAndPointFieldsAreUnknown(t *testing.T) {
+	for _, data := range []string{`{"time":1,"kind":"opened","change":null,"data":{}}`, `{"seq":1,"time":1,"kind":"opened","change":null}`, `{"seq":1,"time":1,"kind":"opened","data":{}}`} {
+		if err := ReceiveEvents(bytes.NewBufferString(data), func(Event) error { return nil }); !IsCode(err, "json") {
+			t.Fatal(err)
+		}
+	}
+	var result PointChange
+	if err := Decode([]byte(`{"ok":true,"installed":true}`), &result); !IsCode(err, "json") {
+		t.Fatal(err)
+	}
 }

@@ -2,6 +2,7 @@ package kit
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 // Git 是一个仓库：公共目录（各工作目录共用）和当前的工作目录。
 type Git struct {
 	CommonDir string
+	GitDir    string
 	// WorkTree 是工作目录的根，在 .git 里或裸仓库时是空的。
 	WorkTree string
 }
@@ -29,26 +31,67 @@ func gitCommand(dir string, args []string, env ...string) *exec.Cmd {
 
 // Discover 从 start 找仓库。
 func Discover(start string) (*Git, error) {
+	return discover(start, false)
+}
+
+// DiscoverWorktree 也接受工作目录内的文件，和 Rust 插件的目录查找一致。
+func DiscoverWorktree(start string) (*Git, error) {
+	return discover(start, true)
+}
+
+func discover(start string, allowFile bool) (*Git, error) {
+	dir := start
+	if allowFile {
+		if info, err := os.Stat(start); err == nil && !info.IsDir() {
+			dir = filepath.Dir(start)
+		}
+	}
 	ask := func(what ...string) (output, []string, error) {
 		args := append([]string{"rev-parse", "--path-format=absolute"}, what...)
-		out, err := run(gitCommand(start, args), nil)
+		out, err := run(gitCommand(dir, args), nil)
 		return out, strings.Split(out.text(), "\n"), err
 	}
-	out, lines, err := ask("--git-common-dir", "--show-toplevel")
+	out, lines, err := ask("--git-common-dir", "--git-dir", "--show-toplevel")
 	if err == nil && out.code != 0 {
-		out, lines, err = ask("--git-common-dir") // 裸仓库或在 .git 里，没有工作目录
+		out, lines, err = ask("--git-common-dir", "--git-dir") // 裸仓库或在 .git 里，没有工作目录
 	}
 	if err != nil {
-		return nil, Errorf("git", "无法启动 git：%v", err)
+		return nil, Errorf("git", "无法启动 git：%v", SystemError(err))
 	}
 	if out.code != 0 {
+		if allowFile && outsideRepo(dir) {
+			return nil, Errorf("not_a_repo", "%s 不在 git 仓库里", start)
+		}
 		return nil, Errorf("not_a_repo", "%s 不在 git 仓库里：%s", start, out.stderr)
 	}
-	g := &Git{CommonDir: realPath(lines[0])}
-	if len(lines) > 1 {
-		g.WorkTree = realPath(lines[1])
+	if len(lines) < 2 {
+		return nil, Errorf("git", "git rev-parse 没有给出仓库目录")
+	}
+	g := &Git{CommonDir: realPath(lines[0]), GitDir: realPath(lines[1])}
+	if len(lines) > 2 {
+		g.WorkTree = realPath(lines[2])
 	}
 	return g, nil
+}
+
+// 只有确实找不到仓库时才省去 Git 的诊断，保留损坏仓库的详细错误。
+func outsideRepo(dir string) bool {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	for {
+		for _, name := range []string{".git", "HEAD"} {
+			if _, err := os.Lstat(filepath.Join(path, name)); !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return true
+		}
+		path = parent
+	}
 }
 
 func realPath(path string) string {
@@ -175,4 +218,16 @@ func (g *Git) Objects(ids []string) ([][]byte, error) {
 func isDir(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
+}
+
+// GitOutput 在工作目录里运行 git，保留退出码 1（如配置没有匹配项）。
+func GitOutput(dir, what string, input []byte, args ...string) ([]byte, int, error) {
+	out, err := run(gitCommand(dir, args), input)
+	if err != nil {
+		return nil, -1, Errorf("git", "无法启动 git：%v", SystemError(err))
+	}
+	if out.code != 0 && (out.code != 1 || args[0] != "config") {
+		return nil, out.code, Errorf("git", "%s 失败：%s", what, out.stderr)
+	}
+	return out.stdout, out.code, nil
 }

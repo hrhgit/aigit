@@ -1,0 +1,17 @@
+{
+  "points": [
+    {"key":"aigit.preLand","flag":"--pre-land"},
+    {"key":"aigit.onEvent","flag":"--on-event"},
+    {"key":"aigit.status","flag":"--status"}
+  ],
+  "registration": [
+    {"keys":[],"result":{"any":false,"complete":false,"present":[],"missing":["aigit.preLand","aigit.onEvent","aigit.status"],"fix":"aigit x install"},"text":"没登记（缺少 aigit.preLand、aigit.onEvent、aigit.status；运行 aigit x install）"},
+    {"keys":["aigit.onevent"],"result":{"any":true,"complete":false,"present":["aigit.onEvent"],"missing":["aigit.preLand","aigit.status"],"fix":"aigit x install"},"text":"登记不全（缺少 aigit.preLand、aigit.status；运行 aigit x install 补齐）"},
+    {"keys":["aigit.status","aigit.preland","aigit.onevent"],"result":{"any":true,"complete":true,"present":["aigit.preLand","aigit.onEvent","aigit.status"],"missing":[],"fix":"aigit x install"},"text":"已登记"}
+  ],
+  "settings":{"ok":true,"protocol":1,"settings":[{"key":"aigit-setup.x.enabled","scope":"repo","type":"switch","default":"true","min":0,"group":"插件","title":"报警"}]},
+  "events":[
+    {"seq":3,"time":1796558845,"kind":"opened","change":"3c8a","data":{"title":"改动"}},
+    {"seq":4,"time":1796558846,"kind":"dir_connected","change":null,"data":{"dir":"目录"}}
+  ]
+}

@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "files",
   "entrypoints": ["aigit-files"],
+  "go": {"aigit-files": "aigit-plus/aigit-files"},
   "interfaces": {},
   "capabilities": {"commands": ["files"], "points": ["status"]}
 }

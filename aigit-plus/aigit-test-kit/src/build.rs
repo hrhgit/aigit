@@ -3,10 +3,10 @@
 
 mod external;
 
+use crate::workspace_root;
 use external::{
     BinSource, go_build, is_go_bin_fresh, is_ts_bin_fresh, manifest_bin_source, ts_build,
 };
-use crate::workspace_root;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,13 @@ use std::time::SystemTime;
 pub fn target_bin_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let parent = exe.parent().expect("exe parent");
+    // 排队运行的测试可在 target/debug/build/<包>/out 下启动。
+    if let Some(profile) = parent
+        .ancestors()
+        .find(|p| p.ends_with("debug") || p.ends_with("release"))
+    {
+        return profile.to_path_buf();
+    }
     if parent.file_name().is_some_and(|n| n == "deps") {
         parent.parent().expect("target profile dir").to_path_buf()
     } else {
@@ -50,11 +57,28 @@ pub fn use_built_aigit(plugin_bin: impl AsRef<Path>) -> &'static Path {
 /// 同一进程里同时准备同一个目标的普通调用共用一次检查和构建，下一轮重新检查。
 pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
     let dir = plugin_bin.parent().expect("bin dir");
+    build_in(
+        dir,
+        package,
+        bin,
+        manifest_bin_source(workspace_root(), bin),
+    )
+}
+
+pub(crate) fn external_bin(bin: &str) -> Option<PathBuf> {
+    let source = manifest_bin_source(workspace_root(), bin);
+    if source == BinSource::Cargo {
+        return None;
+    }
+    Some(build_in(&target_bin_dir(), bin, bin, source))
+}
+
+fn build_in(dir: &Path, package: &str, bin: &str, source: BinSource) -> PathBuf {
     let exe = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
     let force_rebuild =
         std::env::var("AIGIT_TEST_REBUILD").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
     let ws = workspace_root();
-    match manifest_bin_source(ws, bin) {
+    match source {
         BinSource::Ts(ts_dir) => {
             prepare_bin_with(
                 &exe,
@@ -80,16 +104,10 @@ pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
             );
         }
         BinSource::Cargo => {
-            prepare_bin_with(
-                &exe,
-                package,
-                force_rebuild,
-                || is_bin_fresh(&exe, ws, package),
-                || {
-                    cargo_build(dir, package, bin);
-                    assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
-                },
-            );
+            prepare_bin(&exe, package, force_rebuild, || {
+                cargo_build(dir, package, bin);
+                assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
+            });
         }
     }
     exe

@@ -41,12 +41,20 @@ pub fn workspace_root() -> &'static Path {
     *ROOT
 }
 
-/// 只拼接变量名。每个程序路径在测试进程首次使用时从环境读取。
+/// 非 Rust 入口没有 Cargo 生成的变量，按发行清单在测试进程里构建。
+pub fn program_path(name: &str, key: &str) -> String {
+    if let Some(path) = crate::build::external_bin(name) {
+        return path.into_os_string().into_string().unwrap();
+    }
+    cargo_path(key)
+}
+
 #[macro_export]
 macro_rules! cargo_bin {
     ($name:literal) => {{
-        static BIN: ::std::sync::LazyLock<String> =
-            ::std::sync::LazyLock::new(|| $crate::cargo_path(concat!("CARGO_BIN_EXE_", $name)));
+        static BIN: ::std::sync::LazyLock<String> = ::std::sync::LazyLock::new(|| {
+            $crate::program_path($name, concat!("CARGO_BIN_EXE_", $name))
+        });
         BIN.as_str()
     }};
 }

@@ -10,7 +10,7 @@
 
 ## 和其它插件的关系
 
-跨平台的文件、目录、进程和命令原语放在 `aigit-plugin-kit` 的 `platform` 模块。`aigit-disk` 和其它插件直接共用这套库，不调用诊断命令，也不各自判断系统名称。
+`aigit-platform` 用 Go 写，直接读取系统进程信息。Rust 插件用 `aigit-plugin-kit` 的 `platform` 模块。`aigit-disk` 和其它插件直接共用这套库，不调用诊断命令，也不各自判断系统名称。
 
 进程表只列当前账号启动的进程。其它账号的系统进程不在 aigit 的本机单用户工作范围内。轻量“可用”只表示当前程序能读到基本系统接口，不代表整张进程表都完整。实际读取会报告 `available`、`partial`、`permission_denied`、`unsupported` 或 `unavailable`。当前账号里有进程读不全时，依赖完整占用检查的操作会保留目标。
 

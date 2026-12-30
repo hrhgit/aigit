@@ -135,9 +135,16 @@ pub(super) fn go_build(dir: &Path, exe: &Path, bin: &str, go_dir: &str) {
         std::process::id(),
         std::env::consts::EXE_SUFFIX
     ));
+    let kit = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit";
+    let flags = format!(
+        "-X {kit}.Version={} -X {kit}.Commit={} -X {kit}.Dirty={}",
+        env!("CARGO_PKG_VERSION"),
+        aigit_plugin_kit::version::COMMIT,
+        u8::from(aigit_plugin_kit::version::DIRTY)
+    );
     let status = Command::new("go")
         .current_dir(ws)
-        .args(["build", "-o"])
+        .args(["build", "-ldflags", &flags, "-o"])
         .arg(&tmp)
         .arg(format!("./{go_dir}"))
         .status()
@@ -192,6 +199,15 @@ pub(super) fn is_go_bin_fresh(exe: &Path, workspace_root: &Path, go_dir: &str) -
     let Some(mut newest) = mtime(&workspace_root.join("go.mod")) else {
         return false;
     };
+    for input in [
+        "Cargo.toml",
+        "aigit-plus/aigit-test-kit/src/build/external.rs",
+    ] {
+        let Some(t) = mtime(&workspace_root.join(input)) else {
+            return false;
+        };
+        newest = newest.max(t);
+    }
     if let Some(t) = mtime(&workspace_root.join("go.sum")) {
         newest = newest.max(t);
     }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -80,4 +81,16 @@ func NowMS() uint64 { return uint64(max(0, time.Now().UnixMilli())) }
 // UTCTime 把 Unix 秒数写成 `2026-12-30 06:38:49 UTC`。
 func UTCTime(secs int64) string {
 	return time.Unix(secs, 0).UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// SystemError 用原插件的系统错误格式，避免把 Go 的操作名和路径混进 JSON。
+func SystemError(err error) error {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		message := errno.Error()
+		if len(message) > 0 {
+			message = strings.ToUpper(message[:1]) + message[1:]
+		}
+		return Errorf("io", "%s (os error %d)", message, errno)
+	}
+	return err
 }

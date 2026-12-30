@@ -1,6 +1,7 @@
 package kit
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"reflect"
@@ -32,6 +33,9 @@ func missing(raw any, want reflect.Type, at string) string {
 		}
 		return missing(raw, want.Elem(), at)
 	}
+	if want == reflect.TypeFor[jsontext.Value]() {
+		return ""
+	}
 	if raw == nil {
 		if at == "" {
 			return "."
@@ -52,6 +56,11 @@ func missing(raw any, want reflect.Type, at string) string {
 				continue
 			}
 			value := object[name]
+			if field.Tag.Get("kit") == "nullable" {
+				if _, ok := object[name]; !ok {
+					return at + "." + name
+				}
+			}
 			if value == nil && field.Tag.Get("kit") == "optional" {
 				continue
 			}

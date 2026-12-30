@@ -157,17 +157,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-files"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "aigit-test-kit",
- "clap",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "aigit-github"
 version = "0.4.0"
 dependencies = [
@@ -359,16 +348,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "aigit-platform"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "aigit-test-kit",
- "clap",
- "serde_json",
 ]
 
 [[package]]
