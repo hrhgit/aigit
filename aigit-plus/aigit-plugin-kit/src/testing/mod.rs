@@ -27,6 +27,21 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command};
 
+/// 没指定运行位置时，从测试目录启动，避免把调用测试的仓库当成被测仓库。
+pub fn test_cwd(cmd: &mut Command, root: &Path) {
+    if cmd.get_current_dir().is_none() {
+        cmd.current_dir(root);
+    }
+}
+
+/// 直接运行插件的测试可以再用 `current_dir` 指定自己的仓库。
+pub fn test_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    isolate_test_env(&mut cmd);
+    test_cwd(&mut cmd, &std::env::temp_dir());
+    cmd
+}
+
 /// 供 tempfile::tempdir_in 创建独立的通信目录。Unix 套接字的完整路径
 /// 必须装进 sockaddr_un，不能带上测试工作目录里任意深的 TMPDIR 前缀。
 pub fn socket_temp_root() -> PathBuf {

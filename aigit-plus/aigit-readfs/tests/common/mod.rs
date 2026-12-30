@@ -87,7 +87,7 @@ pub fn fuse_or_skip(test: &str) -> bool {
 }
 
 pub fn readfs() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_aigit-readfs"))
+    aigit_plugin_kit::testing::test_command(env!("CARGO_BIN_EXE_aigit-readfs"))
 }
 
 /// `aigit-readfs run --dir <dir> --out <out> -- <args>`，返回退出码和 JSON。
