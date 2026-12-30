@@ -125,11 +125,7 @@ fn accept(repo: &Repo, want: &Selection, batch: &Batch, reader: &mut impl Read) 
         if pack.len() != batch.pack_bytes {
             return err("notify", "订阅包中断");
         }
-        repo.run_input(
-            &["index-pack", "--stdin", "--fix-thin", "--strict"],
-            Some(&pack),
-        )?
-        .checked(|| "核对订阅包".into())?;
+        store_pack(repo, &pack)?;
     }
     let records = manifest::read_commits_batch(repo, &sheets)?;
     for (machine, sheet) in machines.into_iter().zip(records) {
@@ -161,4 +157,70 @@ fn accept(repo: &Repo, want: &Selection, batch: &Batch, reader: &mut impl Read) 
         return err("notify", "订阅包缺少提交");
     }
     Ok(())
+}
+
+// 和 Git 的 fetch.unpackLimit 默认值一样，小批次直接解成松散对象。
+fn store_pack(repo: &Repo, pack: &[u8]) -> Result<()> {
+    const UNPACK_LIMIT: u32 = 100;
+    let object_count = pack
+        .get(8..12)
+        .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four bytes")));
+    let args: &[&str] = if object_count.is_some_and(|count| count < UNPACK_LIMIT) {
+        &["unpack-objects", "--strict", "-q"]
+    } else {
+        &["index-pack", "--stdin", "--fix-thin", "--strict"]
+    };
+    repo.run_input(args, Some(pack))?
+        .checked(|| "核对订阅包".into())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aigit_plugin_kit::git::{command, output};
+
+    #[test]
+    fn repeated_small_subscription_packs_stay_loose_and_are_verified() {
+        let lab = aigit_plugin_kit::testing::TestRepo::scratch("multi", "packed-batch");
+        let sender = lab.root.join("sender");
+        let receiver = lab.root.join("receiver");
+        for path in [&sender, &receiver] {
+            std::fs::create_dir(path).unwrap();
+            output(command(path).args(["init", "-q"]), None)
+                .unwrap()
+                .checked(|| "git init".into())
+                .unwrap();
+        }
+        let source = Repo::discover(&sender).unwrap();
+        let target = Repo::discover(&receiver).unwrap();
+        for contents in [b"first".as_slice(), b"second"] {
+            let oid = source
+                .run_input(&["hash-object", "-w", "--stdin"], Some(contents))
+                .unwrap()
+                .checked(|| "hash object".into())
+                .unwrap()
+                .text();
+            let pack = source
+                .run_input(&["pack-objects", "--stdout"], Some(oid.as_bytes()))
+                .unwrap()
+                .checked(|| "pack object".into())
+                .unwrap()
+                .stdout;
+            store_pack(&target, &pack).unwrap();
+            assert_eq!(
+                target.checked(&["cat-file", "blob", &oid]).unwrap().stdout,
+                contents
+            );
+            let mut damaged = pack;
+            *damaged.last_mut().unwrap() ^= 1;
+            assert!(store_pack(&target, &damaged).is_err());
+        }
+        assert_eq!(
+            std::fs::read_dir(target.common_dir.join("objects/pack"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }
