@@ -1,4 +1,4 @@
-//! `aigit-disk`：把工作目录里能还的空间还回去（看占用、清没人用的缓存）。
+//! `aigit-disk`：把工作目录里能还的空间还回去（看占用、清旧缓存）。
 
 use aigit_disk::{
     NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
@@ -32,7 +32,7 @@ fn uninstall_about() -> String {
 #[command(
     name = "aigit-disk",
     version,
-    about = "把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收做完的工作目录"
+    about = "把工作目录里能还的空间还回去：看占用、清旧缓存、回收做完的工作目录"
 )]
 struct Cli {
     #[command(flatten)]
@@ -54,7 +54,7 @@ enum Cmd {
         #[arg(short = 'v', long)]
         verbose: bool,
     },
-    /// 清理没人用的缓存
+    /// 清理旧缓存
     Clean {
         /// 预演，不实际删除、不拿锁、不写状态
         #[arg(short = 'n', long = "dry-run")]
@@ -118,7 +118,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 res["changed"] = serde_json::json!(true);
             }
             let text = if on {
-                format!("aigit-disk：已登记到 {keys}，将在后台自动清理没人用的缓存")
+                format!("aigit-disk：已登记到 {keys}，空间紧时在后台清理旧缓存")
             } else {
                 format!("aigit-disk：已从 {keys} 撤掉登记")
             };
