@@ -47,8 +47,8 @@ pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::
     // Two starts may both see an oversized file. Lock only on rotation and
     // recheck the path so the second start cannot replace .1 with the new file.
     if std::fs::metadata(log).is_ok_and(|m| m.len() >= LOG_MAX)
-        && let Ok(old) = File::options().append(true).open(log)
-        && old.try_lock().is_ok()
+        && let Ok(rotation) = platform::lock_at(&log.with_extension("rotate.lock"))
+        && rotation.try_lock().is_ok()
         && std::fs::metadata(log).is_ok_and(|m| m.len() >= LOG_MAX)
     {
         let mut previous = log.as_os_str().to_owned();
