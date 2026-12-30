@@ -472,7 +472,7 @@ fn run(global: &Global, mut action: Action) -> Result<()> {
             .collect(&git, work, &mut cards)
             .and_then(|()| facts::publish(&git, &cards, &history))
         {
-            eprintln!("更新任务卡事实失败：{error}");
+            aigit_plugin_kit::warn!(code = error.code, "更新任务卡事实失败：{error}");
         }
         drop(lock);
         let dropped = dropping.then(|| cards.items[index].id.clone());

@@ -209,7 +209,7 @@ pub fn run(repo: &Repo) -> Result<()> {
     let ids = jobs.keys().cloned().collect::<Vec<_>>();
     for id in ids {
         if let Err(e) = reconcile(repo, probes.as_mut(), dispatch, &mut jobs, &id) {
-            eprintln!("aigit-test：修复 {id}：{e}");
+            aigit_plugin_kit::warn!(code = e.code, "aigit-test：修复 {id}：{e}");
         }
     }
     Ok(())

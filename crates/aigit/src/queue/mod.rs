@@ -13,6 +13,7 @@ pub(crate) use checks::{RUNNER_LOCK, has_work};
 pub(crate) use kick::{kick, kick_with, probe_work};
 pub(crate) use ops::{alarms, broken_checks, retry_entry};
 
+use crate::background;
 use crate::center::Center;
 use crate::follow::FollowRun;
 use crate::mirror::AlignResult;
@@ -157,7 +158,8 @@ fn run_maintenance(center: &Center) {
     {
         use std::io::Write;
         for line in lines {
-            let _ = writeln!(f, "{line}");
+            let row = background::row("warn", "git", "maintenance", &line);
+            let _ = writeln!(f, "{row}");
         }
     }
 }

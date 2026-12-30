@@ -120,11 +120,11 @@ fn ask_plugins<T: Send>(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
-                eprintln!("aigit-agent: {kind}.{name} 配置无效");
+                aigit_plugin_kit::warn!("aigit-agent: {kind}.{name} 配置无效");
                 continue;
             }
             let Some(path) = locator.find(name) else {
-                eprintln!("aigit-agent: 找不到 aigit-{name}");
+                aigit_plugin_kit::warn!("aigit-agent: 找不到 aigit-{name}");
                 continue;
             };
             let (dir, parse) = (&place.root, &parse);
@@ -132,7 +132,7 @@ fn ask_plugins<T: Send>(
                 match invoke(&path, dir, subcommand, input).and_then(parse) {
                     Ok(answer) => answer,
                     Err(error) => {
-                        eprintln!("aigit-agent: {kind}.{name} {error}");
+                        aigit_plugin_kit::warn!("aigit-agent: {kind}.{name} {error}");
                         None
                     }
                 }

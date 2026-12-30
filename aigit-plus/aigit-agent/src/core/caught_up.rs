@@ -181,7 +181,7 @@ pub fn apply_caught_up(state: &mut DirState, plan: CaughtUpPlan) {
         } => {
             super::origin::apply(state, origins);
             for err in errors {
-                eprintln!("aigit-agent: {err}");
+                aigit_plugin_kit::warn!("aigit-agent: {err}");
             }
             if let Some(pair) = told {
                 state.repo.caught_told = Some(pair);

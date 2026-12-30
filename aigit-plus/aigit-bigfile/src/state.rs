@@ -233,7 +233,7 @@ fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
                     Ok(s) => format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", s.format),
                     Err(e) => e.to_string(),
                 };
-                eprintln!(
+                aigit_plugin_kit::warn!(
                     "aigit-bigfile: 状态文件 {} 无法读取（{why}），已移至 {BAD_FILE} 并重建",
                     path.display()
                 );

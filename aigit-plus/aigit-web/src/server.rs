@@ -486,6 +486,7 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
         "aigit-web：在 http://{addr}/ 上，进程 {}",
         std::process::id()
     );
+    aigit_plugin_kit::note!("started", "在 http://{addr}/ 上");
     let runner = hub.clone();
     let hub_thread = std::thread::spawn(move || runner.run(cache));
     let watcher = Watcher::new();
@@ -532,7 +533,7 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
             if let Err(e) = routes::handle(&hub, stream, &token, &shutdown, addr)
                 && !matches!(e.kind(), BrokenPipe | ConnectionReset)
             {
-                eprintln!("aigit-web：{e}");
+                aigit_plugin_kit::warn!("aigit-web：{e}");
             }
         });
     }

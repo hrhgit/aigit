@@ -233,7 +233,7 @@ pub(in crate::core) fn review_pending(cwd: &Path) -> Result<(), String> {
             && observed.landing.has_check_review(main.as_deref())
             && let Err(e) = review_directory(&data, &observed)
         {
-            eprintln!("aigit-agent: {}: {e}", observed.dir);
+            aigit_plugin_kit::warn!("aigit-agent: {}: {e}", observed.dir);
         }
     }
     Ok(())

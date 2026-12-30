@@ -21,4 +21,5 @@
   - **谁写**：用户或其它脚本可自行登记非混写的纯生成路径进 `aigit.generated`。可能和用户配置混写的宿主文件（如 `.claude/settings.json`、`.agents/plugins/aigit-agent/`）不由 `aigit setup` 自动写入 `aigit.generated`，而是按工作目录记进该目录 git 目录里的 `aigit-generated.json`（`aigit-plugin-kit::owned`）；旧版遗留的本地键 `aigit-setup.generated` 在 `aigit setup` 与 `--remove` 期间自动清除（`--check` 仅提示不阻塞，绝不删改 `aigit.generated`，普通用户的 `aigit.generated` 不误删也不当作旧状态）。
   - **谁读**：`aigit disk prune` 同时从各工作目录绑定的 `aigit-generated.json` 与 `aigit.generated` 汇集被忽略的生成物候选，在证据根内必须有清单作证才随目录删（见 `../plus/disk/rules.md`）；`aigit disk du` 同样把这两处单列成“生成物”一块报出来。
   - **和 `aigit-disk.cache` 的区别**：缓存（`CACHEDIR.TAG` 或 `aigit-disk.cache`）在目录没人用时随时可以清，工作目录还留着；生成物只在整个工作目录被删时才跟着删，平时绝不清（工作目录还在用时删掉宿主 hook 配置会坏事）。
+- **日志**：报错、警告和关键决定按统一格式记进数据目录的 `log/`，用 `aigit logs` 查看。日志不能拿来做判断。格式和写法见[插件日志](logs.md)。
 - **报出自己的设置（`settings --json`）**：有配置项的插件实现 `aigit-<名字> settings --json`，说明每一项归仓库还是归机器、什么类型、默认值是什么，就能出现在 `aigit settings` 里。读多值配置时要认空值，它表示前面写的都不算。格式见[统一设置](../plus/settings.md#插件怎么报出自己的设置)。

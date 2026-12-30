@@ -292,7 +292,9 @@ fn finish_run(
     }
     add_record(&mut res, &unmounted.record);
     if unmounted.lazy {
-        eprintln!("aigit-readfs：命令留下的进程还在用挂载点，只能懒卸载；记录截到卸载那一刻");
+        aigit_plugin_kit::warn!(
+            "aigit-readfs：命令留下的进程还在用挂载点，只能懒卸载；记录截到卸载那一刻"
+        );
     }
     match emit(&res, out) {
         Ok(()) => code,

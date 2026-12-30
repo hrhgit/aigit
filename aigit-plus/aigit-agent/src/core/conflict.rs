@@ -154,7 +154,12 @@ pub fn peers(
     if !query_ids.is_empty() {
         match fetch_changes_batch(state, aigit, &query_ids) {
             Ok(found) => by_id = found,
-            Err(e) => eprintln!("aigit-agent: 没能查询对方改动（{}）：{}", e.code, e.message),
+            Err(e) => aigit_plugin_kit::warn!(
+                code = e.code,
+                "aigit-agent: 没能查询对方改动（{}）：{}",
+                e.code,
+                e.message
+            ),
         }
     }
 

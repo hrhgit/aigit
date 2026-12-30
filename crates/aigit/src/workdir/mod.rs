@@ -310,7 +310,7 @@ impl WorkDir {
             if e.code == "unfinished_write" {
                 return Err(e);
             }
-            eprintln!(
+            complain!(
                 "aigit: 恢复工作目录 {} 时受阻，下次重试：{}",
                 self.root.display(),
                 e.message

@@ -21,6 +21,7 @@ use crate::state::State;
 use crate::{CenterConn, Error, Repo, Result, acquire_round_lock, err};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::ConfigWatch;
+use aigit_plugin_kit::log::Level;
 use aigit_plugin_kit::platform::ExeWatch;
 use aigit_plugin_kit::run_lock::RunLockWatch;
 use std::time::{Duration, Instant};
@@ -74,7 +75,12 @@ struct DaemonCtx {
 impl DaemonCtx {
     fn note_center_error(&mut self, repo: &Repo, msg: &str, record_state: bool) {
         if self.last_center_error.as_deref() != Some(msg) {
-            log_daemon(repo, &format!("连不上本机中心：{msg}"));
+            log_daemon(
+                repo,
+                Level::Warn,
+                Some("center"),
+                &format!("连不上本机中心：{msg}"),
+            );
             self.last_center_error = Some(msg.to_string());
             if record_state {
                 record_daemon_error(repo, &self.cfg, "center", msg, &self.version);
@@ -133,7 +139,7 @@ pub fn run_daemon(repo: &Repo, background: Option<BackgroundMode>) -> Result<()>
 
     let upgrade = run_daemon_loop(repo, daemon_lock, &mut ctx)?;
     if upgrade {
-        log_daemon(repo, EXE_CHANGED_LOG);
+        log_daemon(repo, Level::Info, Some("exe_changed"), EXE_CHANGED_LOG);
         let watch = ctx.exe_watch.take().expect("upgrade detected by watcher");
         drop(ctx);
         return aigit_plugin_kit::daemon::handoff(&watch);
@@ -238,7 +244,12 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config, after_install: bool) -> Opt
                 (cur, None, Duration::ZERO, now_inst)
             }
             Err(e) => {
-                log_daemon(repo, &format!("连不上本机中心：{}", e.message));
+                log_daemon(
+                    repo,
+                    Level::Warn,
+                    Some(&e.code),
+                    &format!("连不上本机中心：{}", e.message),
+                );
                 record_daemon_error(repo, &cfg, "center", &e.message, &version);
                 let wait = Duration::from_millis(200);
                 (0, Some(e.message), wait, now_inst + wait)
@@ -427,7 +438,12 @@ fn check_config_reload(
         Err(e) => {
             // 配置戳变化时更新独立的错误状态，连续无效期间只记一次日志。
             if ctx.config_error.is_none() {
-                log_daemon(repo, &format!("配置读取失败（留用旧配置）：{}", e.message));
+                log_daemon(
+                    repo,
+                    Level::Warn,
+                    Some(&e.code),
+                    &format!("配置读取失败（留用旧配置）：{}", e.message),
+                );
             }
             save_error(Some(&e.message), &ctx.version);
             ctx.config_error = Some(e.message);
@@ -477,7 +493,12 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
     let _round_lock = match acquire_round_lock(repo) {
         Ok(l) => l,
         Err(e) => {
-            log_daemon(repo, &format!("{} ({})", e.message, e.code));
+            log_daemon(
+                repo,
+                Level::Warn,
+                Some(&e.code),
+                &format!("{} ({})", e.message, e.code),
+            );
             ctx.last_round_at = Instant::now();
             ctx.last_round_ok = false;
             ctx.consecutive_errors = ctx.consecutive_errors.saturating_add(1);
@@ -545,7 +566,12 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
             if e.code == "center" {
                 ctx.note_center_error(repo, &e.message, false);
             } else {
-                log_daemon(repo, &format!("{} ({})", e.message, e.code));
+                log_daemon(
+                    repo,
+                    Level::Warn,
+                    Some(&e.code),
+                    &format!("{} ({})", e.message, e.code),
+                );
             }
             ctx.last_round_ok = false;
             ctx.consecutive_errors = ctx.consecutive_errors.saturating_add(1);

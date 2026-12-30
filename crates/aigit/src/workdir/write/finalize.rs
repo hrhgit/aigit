@@ -287,7 +287,7 @@ impl WorkDir {
             self.state.merging = None;
             self.save()?;
             if who == Who::User {
-                eprintln!(
+                complain!(
                     "aigit: 先前未完成的并入主干（目标 {}）已作废：当前分支或 HEAD 已被改动，未自动快进。",
                     &m.main[..m.main.len().min(12)]
                 );

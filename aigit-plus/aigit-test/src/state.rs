@@ -71,9 +71,11 @@ impl WorkerLock {
     /// Wait out a probe, but coalesce with an active worker immediately.
     pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
         let _start = lock_worker_start(state_dir)?;
-        Ok(fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?.map(|file| Self {
-            _lock: crate::schedule::HeldLock::worker(file, state_dir),
-        }))
+        Ok(
+            fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?.map(|file| Self {
+                _lock: crate::schedule::HeldLock::worker(file, state_dir),
+            }),
+        )
     }
 
     /// Foreground runs wait for either kind of holder without blocking wakeups.
@@ -422,7 +424,9 @@ fn recover_if_unlocked(
     let _start = lock_worker_start(state_dir)?;
     let Some(_lock) = fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))? else {
         if let Some(why) = corrupt {
-            eprintln!("aigit-test: 状态库损坏（{why}），后台任务正在运行，跳过只读隔离");
+            aigit_plugin_kit::warn!(
+                "aigit-test: 状态库损坏（{why}），后台任务正在运行，跳过只读隔离"
+            );
         }
         return Ok(None);
     };
@@ -506,7 +510,7 @@ fn quarantine_corrupt_db(db_path: &Path, why: &str) {
         s.push(suffix);
         let _ = fs::remove_file(s);
     }
-    eprintln!(
+    aigit_plugin_kit::warn!(
         "aigit-test: 状态库损坏（{why}），已移至 {} 并重建",
         backup.display()
     );

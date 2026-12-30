@@ -63,6 +63,7 @@ mod who;
 mod whoami;
 
 use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::log;
 use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
@@ -102,7 +103,7 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
         "_review-checks" => Some(match landing::review_pending(&cwd) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("aigit-agent: {e}");
+                aigit_plugin_kit::warn!("aigit-agent: {e}");
                 1
             }
         }),
@@ -220,6 +221,7 @@ fn finish(value: &Value, json: bool, render: impl FnOnce(&Value) -> String) -> i
     if json {
         return print_json(value);
     }
+    log_refused(value);
     if value["ok"] == true {
         line(render(value));
         0
@@ -230,7 +232,16 @@ fn finish(value: &Value, json: bool, render: impl FnOnce(&Value) -> String) -> i
     }
 }
 
+/// These commands answer with JSON instead of `Global::fail`, so record here.
+pub fn log_refused(value: &Value) {
+    if value["ok"] != true {
+        let text = value["message"].as_str().unwrap_or("操作失败");
+        log::write(log::Level::Error, value["error"].as_str(), text, None);
+    }
+}
+
 fn print_json(value: &Value) -> i32 {
+    log_refused(value);
     line(value);
     if value["ok"] == true { 0 } else { 1 }
 }

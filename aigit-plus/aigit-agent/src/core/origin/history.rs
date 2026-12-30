@@ -56,7 +56,7 @@ pub(in crate::core) fn followed(
     match log {
         Ok(log) => parse(&log, visible),
         Err(error) => {
-            eprintln!("aigit-agent: 读取同步提交失败：{error}");
+            aigit_plugin_kit::warn!("aigit-agent: 读取同步提交失败：{error}");
             Vec::new()
         }
     }
@@ -115,7 +115,7 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
     let observations = match who::latest_in_dir(place, &files) {
         Ok(rows) => rows,
         Err(error) => {
-            eprintln!("aigit-agent: 读取本目录写入记录失败：{error}");
+            aigit_plugin_kit::warn!("aigit-agent: 读取本目录写入记录失败：{error}");
             return;
         }
     };

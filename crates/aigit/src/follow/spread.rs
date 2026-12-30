@@ -222,7 +222,7 @@ fn consume(center: &Center, job: Job, target: &Target) -> Result<DirResult> {
     let res = match attempt(center, &job, target) {
         Ok(out) => out,
         Err(e) => {
-            eprintln!(
+            complain!(
                 "aigit: {} 没能跟上主干：{}",
                 job.wt.root.display(),
                 e.message

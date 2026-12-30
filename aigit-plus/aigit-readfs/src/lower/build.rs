@@ -348,7 +348,7 @@ fn fill(
                 Err(e) if crate::imp::is_hardlink_benign_fallback(&e) => {}
                 Err(e) if crate::imp::is_hardlink_degraded(&e) => {
                     let msg = format!("下层库不支持硬链接（{e}），已退化为全量复制");
-                    eprintln!("aigit-readfs：{msg}");
+                    aigit_plugin_kit::warn!("aigit-readfs：{msg}");
                     link_warning = Some(msg);
                     link_disabled = true;
                 }

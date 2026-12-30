@@ -220,7 +220,7 @@ fn report_env_fault(state: &mut DirState, settled: Settled, print_env: bool) {
         && let Some(env_fault) = settled.env_fault
         && state.landing.reported_env_entry != Some(env_fault.entry)
     {
-        eprintln!(
+        aigit_plugin_kit::warn!(
             "aigit-agent: 落地因环境故障被拒（{}），已记入警报，先放行回合结束",
             env_fault.shown
         );

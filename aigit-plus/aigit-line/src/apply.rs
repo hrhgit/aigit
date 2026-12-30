@@ -158,7 +158,7 @@ impl<'a> Work<'a> {
 impl Drop for Work<'_> {
     fn drop(&mut self) {
         if let Err(error) = aigit::hold(&self.repo.root, &self.hold, None) {
-            eprintln!("aigit-line: {}", error.message);
+            aigit_plugin_kit::warn!(code = error.code, "aigit-line: {}", error.message);
         }
     }
 }

@@ -123,7 +123,7 @@ fn apply_hold_action(
 
 pub fn turn_end(call: &Call, mut locked: Locked, at: u64) -> Reply {
     if let Err(e) = locked.ensure_seen_loaded() {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
         return Reply::Nothing;
     }
     let actor = locked.state.actor_role(call.event, at);
@@ -199,7 +199,7 @@ fn finish_helper(
             if reply != Reply::Nothing {
                 record_agent_head(&mut locked.state, agent, call.place.head_fast().as_deref());
                 if let Err(e) = locked.save(false) {
-                    eprintln!("aigit-agent: {e}");
+                    aigit_plugin_kit::warn!("aigit-agent: {e}");
                 }
                 return reply;
             }
@@ -211,7 +211,7 @@ fn finish_helper(
         Reply::Nothing
     };
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     reply
 }
@@ -321,7 +321,7 @@ fn finish_lead<'a>(
         &reply,
     );
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     reply
 }
@@ -454,7 +454,7 @@ fn publish_and_land_at_turn_end(
     let out = match call.aigit.publish_snapshot(&[], catch_up) {
         Ok(out) => out,
         Err(e) => {
-            eprintln!("aigit-agent: 回合结束时没能记下版本：{e}");
+            aigit_plugin_kit::warn!("aigit-agent: 回合结束时没能记下版本：{e}");
             let view = super::hook::snapshot_now(call, state).map(|s| s.landing_view());
             record_agent_head(state, actor_id, call.place.head_fast().as_deref());
             return (None, view, Some(e.message));

@@ -13,7 +13,7 @@ fn main() {
             Some(aigit_agent::run_bundled_hook),
         )
         .unwrap_or_else(|e| {
-            eprintln!("{ID}: {e}");
+            aigit_plugin_kit::warn!("{ID}: {e}");
             1
         }),
     );

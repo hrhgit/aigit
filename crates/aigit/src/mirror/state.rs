@@ -179,9 +179,10 @@ pub(crate) fn finish_seen(center: &Center, seen: Option<&str>, to: &str, sync_se
         return;
     }
     if let Err(e) = remember(center, seen, to).and_then(|_| forget_note(center)) {
-        eprintln!(
+        complain!(
             "aigit: 分支 {} 已前进，但没能更新对齐记录：{}",
-            center.main_branch, e.message
+            center.main_branch,
+            e.message
         );
     }
 }

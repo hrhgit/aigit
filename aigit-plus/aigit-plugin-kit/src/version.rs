@@ -79,7 +79,7 @@ pub fn parse_args<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> Option<bool>
 
 /// 每个插件 `main` 的第一行：先让自己的标准输入输出不交给自己起的程序
 /// （[`crate::platform::keep_std_handles`]），再看命令行是不是在问 `--version` / `-V`
-/// （可带 `--json`）：是就打印版本并退出 0，否则继续执行。
+/// （可带 `--json`）：是就打印版本并退出 0，否则接上日志（[`crate::log`]）继续执行。
 pub fn handle(name: &str, version: &str) {
     crate::platform::keep_std_handles();
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -92,6 +92,7 @@ pub fn handle(name: &str, version: &str) {
         }
         std::process::exit(0);
     }
+    crate::log::begin(name, &raw);
 }
 
 #[cfg(test)]

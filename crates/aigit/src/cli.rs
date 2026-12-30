@@ -212,7 +212,11 @@ pub(crate) enum QueueCmd {
         all: bool,
     },
     /// 把队列处理完（平时由 aigit 命令自动拉起）
-    Run,
+    Run {
+        /// 由 aigit 在后台拉起：输出是 queue.log，一行一条 JSON
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     /// 让 hook 说“还要等”的请求重新问一遍
     Retry { entry: i64 },
     /// 取消一个请求
@@ -234,7 +238,11 @@ pub(crate) enum PluginCmd {
     /// 列出登记的程序和各自的情况
     Ls,
     /// 把还没送出的事件交给登记的程序（平时由留下事件的命令自动拉起）
-    Run,
+    Run {
+        /// 由 aigit 在后台拉起：输出是 plugin.log，一行一条 JSON
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     /// 把插件登记到 aigit.preLand、aigit.onEvent、aigit.status 里的一个或几个，并记下程序在哪
     Add {
         name: String,

@@ -144,7 +144,7 @@ impl Center {
             let mut seen = self.seen_warnings.borrow_mut();
             for msg in list.iter().filter_map(Value::as_str) {
                 if seen.insert(msg.to_string()) {
-                    eprintln!("aigit: {msg}");
+                    complain!("aigit: {msg}");
                 }
             }
         }

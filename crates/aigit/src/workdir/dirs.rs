@@ -112,7 +112,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
 /// after the worktree had detached. Respect any concurrent landing request.
 pub fn close_gone(center: &Center) {
     if let Err(e) = close_detached(center) {
-        eprintln!("aigit: 没能关闭脱离工作目录的改动：{}", e.message);
+        complain!("aigit: 没能关闭脱离工作目录的改动：{}", e.message);
     }
 }
 
@@ -229,7 +229,7 @@ fn close_detached(center: &Center) -> Result<()> {
         match center.ask(close) {
             Ok(_) => {}
             Err(e) if e.code == "changed" && e.data["queued"] == true => {}
-            Err(e) => eprintln!("aigit: 关闭改动 {change} 失败：{}", e.message),
+            Err(e) => complain!("aigit: 关闭改动 {change} 失败：{}", e.message),
         }
     }
     if !attempted_close {

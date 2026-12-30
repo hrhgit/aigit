@@ -277,7 +277,7 @@ fn write_log(
     result: &Result<SweepOutcome>,
 ) {
     if let Err(e) = log::append(repo, started_at, trigger, clock.elapsed(), result) {
-        eprintln!("写清理日志失败：{}", e.message);
+        aigit_plugin_kit::warn!(code = e.code, "写清理日志失败：{}", e.message);
     }
 }
 

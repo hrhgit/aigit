@@ -223,7 +223,7 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             return Err(reason);
         }
         ReadResult::Corrupt { reason, .. } => {
-            eprintln!("aigit-agent: 重建状态文件 {}：{reason}", path.display());
+            aigit_plugin_kit::warn!("aigit-agent: 重建状态文件 {}：{reason}", path.display());
             let mut s = DirState {
                 recovered: true,
                 ..DirState::fresh(dir)

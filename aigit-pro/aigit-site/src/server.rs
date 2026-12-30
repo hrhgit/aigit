@@ -1,6 +1,6 @@
 //! 连接只关心工作记录的版本。所有页面共用一次文件戳检查和一份总表。
 use crate::Site;
-use aigit_plugin_kit::{Global, Result, err};
+use aigit_plugin_kit::{Global, Result, err, log};
 use aigit_web_kit::{WORK_CSS, WORK_HTML, WORK_JS, http, sse};
 use serde_json::json;
 use std::{
@@ -60,7 +60,10 @@ fn answer(stream: &mut TcpStream, pages: &Mutex<Pages>) -> io::Result<()> {
                 let result = pages.lock().unwrap().site.work();
                 return match result {
                     Ok(view) => http::respond(stream, 200, JSON, view.to_string().as_bytes()),
-                    Err(e) => http::respond(stream, 503, JSON, e.to_json().to_string().as_bytes()),
+                    Err(e) => {
+                        log::failed(&e);
+                        http::respond(stream, 503, JSON, e.to_json().to_string().as_bytes())
+                    }
                 };
             }
             _ => (404, JSON, ""),
@@ -81,7 +84,10 @@ fn stream_work(stream: &mut TcpStream, pages: &Mutex<Pages>) -> io::Result<()> {
         let rev = {
             let mut pages = pages.lock().unwrap();
             if sent == 0 || pages.last_poll.is_none_or(|at| at.elapsed() >= POLL) {
-                pages.site.work().map_err(|e| io::Error::other(e.message))?;
+                pages.site.work().map_err(|e| {
+                    log::failed(&e);
+                    io::Error::other(e.message)
+                })?;
                 pages.last_poll = Some(Instant::now());
             }
             pages.site.rev

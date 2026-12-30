@@ -108,7 +108,7 @@ pub fn transfer(repo: &Repo) -> Result<()> {
                 Err(error) if matches!(error.code.as_ref(), "unknown_attempt" | "log_mismatch") => {
                     row.error = Some(error.message)
                 }
-                Err(error) => eprintln!("aigit-test: {error}"),
+                Err(error) => aigit_plugin_kit::warn!(code = error.code, "aigit-test: {error}"),
             }
             Ok(())
         })?;

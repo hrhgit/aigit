@@ -18,6 +18,7 @@ pub mod git;
 pub mod glob;
 pub mod hash;
 pub mod junit;
+pub mod log;
 pub mod machines;
 pub mod notes;
 pub mod out;
@@ -35,6 +36,8 @@ pub mod util;
 pub mod version;
 pub mod versioned_json;
 
+#[doc(hidden)]
+pub use log::warn as __warn;
 pub use util::{format_age, format_duration};
 
 use serde_json::{Value, json};
@@ -136,8 +139,9 @@ impl Global {
         }
     }
 
-    /// 出错了：要 JSON 的打印 JSON，不然把那句话写到标准错误，以 `code` 退出。
+    /// 出错了：记进日志，要 JSON 的打印 JSON，不然把那句话写到标准错误，以 `code` 退出。
     pub fn fail(&self, name: &str, e: &Error, code: i32) -> ! {
+        log::failed(e);
         if self.json {
             out::line(e.to_json());
         } else {

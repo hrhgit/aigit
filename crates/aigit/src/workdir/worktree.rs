@@ -142,7 +142,7 @@ pub(crate) fn warn_unreachable_once(key: &Path, why: &str) {
     }
     let first = WARNED.with(|w| w.borrow_mut().insert(key.to_path_buf()));
     if first {
-        eprintln!("aigit: 跳过无法访问的工作目录：{why}");
+        complain!("aigit: 跳过无法访问的工作目录：{why}");
     }
 }
 

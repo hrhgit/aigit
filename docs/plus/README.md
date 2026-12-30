@@ -49,6 +49,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-card` | 任务卡、相关改动和请求记录 | 装 | [card.md](card.md) |
 | `aigit-dispatch` | 任务卡写明派给谁，就自动启动那个 agent | 用 `aigit dispatch install` 启用 | [dispatch.md](dispatch.md) |
 | `aigit-line` | 目录线、按目录撤回和实验 | 用 `aigit line install` 登记实验状态 | [line.md](line.md) |
+| `aigit-logs` | 按时间合起来看各插件的报错、警告和决定 | 不用装：命令直接能用 | [插件日志](../plugins/logs.md) |
 | `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收整目录（`du`/`clean`/`prune` 已做，`dedup` 未做） | 没定 | `disk/README.md` |
 
 ## 一圈怎么转

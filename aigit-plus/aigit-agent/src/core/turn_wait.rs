@@ -122,7 +122,7 @@ fn reconcile_after_wait(
     let mut locked = match state::lock(&data, dir) {
         Ok(locked) => locked,
         Err(e) => {
-            eprintln!("aigit-agent: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {e}");
             return None;
         }
     };
@@ -139,7 +139,7 @@ fn reconcile_after_wait(
     let prepared = match fetched {
         Ok(prepared) => prepared,
         Err(e) => {
-            eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}");
+            aigit_plugin_kit::warn!("aigit-agent: 等落地后读取目录现状失败：{e}");
             return finish_unapplied_wait(place, locked, fresh);
         }
     };
@@ -152,7 +152,7 @@ fn reconcile_after_wait(
         return Some(locked);
     }
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     None
 }
@@ -178,7 +178,7 @@ pub(super) fn wait_for_landing(
     let snap_main = locked.state.repo.main.clone();
     let snap_stir_seq = locked.state.inbox.stir_seq;
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
         return None;
     }
     drop(locked);
@@ -360,7 +360,7 @@ pub(super) fn wait_confirmed(
         }
         if !saved_initial {
             if let Err(e) = locked.save(false) {
-                eprintln!("aigit-agent: {e}");
+                aigit_plugin_kit::warn!("aigit-agent: {e}");
                 return None;
             }
             saved_initial = true;
@@ -392,7 +392,7 @@ pub(super) fn wait_confirmed(
         locked = match state::lock(&data, &dir) {
             Ok(locked) => locked,
             Err(e) => {
-                eprintln!("aigit-agent: {e}");
+                aigit_plugin_kit::warn!("aigit-agent: {e}");
                 return None;
             }
         };

@@ -15,7 +15,7 @@ pub(super) fn command(cwd: &Path, args: &[String], leading_json: bool) -> i32 {
             if json_mode {
                 line(json!({"ok": false, "error": error.code, "message": error.message}));
             } else {
-                eprintln!("aigit-agent：{}", error.message);
+                aigit_plugin_kit::warn!(code = error.code, "aigit-agent：{}", error.message);
             }
             if error.code == "usage" { 2 } else { 1 }
         }

@@ -97,7 +97,7 @@ fn intercept_late_after_end(
     hold::drain_agent_all(&mut locked.state, place, &agent, at);
     locked.state.session.select_active();
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     true
 }
@@ -361,7 +361,11 @@ fn on_end(mut locked: Locked, place: &Place, at: u64) -> Result<(), String> {
     let view = match Client::new(&place.root).status() {
         Ok(raw) => Snapshot::from(&raw).landing_view(),
         Err(error) => {
-            eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message);
+            aigit_plugin_kit::warn!(
+                code = error.code,
+                "aigit-agent: 会话结束时读取撤回记录失败：{}",
+                error.message
+            );
             return Ok(());
         }
     };

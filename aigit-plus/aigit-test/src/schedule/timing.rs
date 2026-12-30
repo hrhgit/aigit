@@ -102,7 +102,7 @@ impl Timing {
 
     pub(super) fn estimate(&self, home: &Path) -> Option<u64> {
         history::estimate(home, &self.test_key).unwrap_or_else(|error| {
-            eprintln!("aigit-test：读取调度用时失败：{error}");
+            aigit_plugin_kit::warn!(code = error.code, "aigit-test：读取调度用时失败：{error}");
             None
         })
     }
@@ -162,7 +162,7 @@ impl Job {
             estimated_ms: self.estimated_ms,
         };
         if let Err(error) = history::record(home, &sample) {
-            eprintln!("aigit-test：保存调度用时失败：{error}");
+            aigit_plugin_kit::warn!(code = error.code, "aigit-test：保存调度用时失败：{error}");
         }
     }
 }

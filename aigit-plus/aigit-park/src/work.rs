@@ -204,7 +204,7 @@ pub fn while_judging<T>(git: &Git, store: &Store, run: impl FnOnce() -> Result<T
         let renewer = scope.spawn(move || {
             while wait.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout) {
                 if let Err(error) = renew() {
-                    eprintln!("aigit-park：续占位失败：{error}");
+                    aigit_plugin_kit::warn!(code = error.code, "aigit-park：续占位失败：{error}");
                 }
             }
         });

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "id": "logs",
+  "entrypoints": ["aigit-logs"],
+  "interfaces": {},
+  "capabilities": {"commands": ["logs"], "points": []}
+}

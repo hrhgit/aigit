@@ -1,4 +1,4 @@
-use aigit_plugin_kit::{Global, Result};
+use aigit_plugin_kit::{Global, Result, log};
 use aigit_site::Site;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -41,7 +41,11 @@ fn run(cli: &Cli) -> Result<()> {
     let start = cli.global.start()?;
     match &cli.command {
         Cmd::Serve { repository, listen } => {
-            Site::open(&start.join(repository))?.serve(*listen, &cli.global)
+            let repository = start.join(repository);
+            // 裸仓库没有中心，服务出的错记在仓库自己下面。
+            log::about(Some(&repository), None);
+            log::fallback(repository.join(log::BARE_DIR));
+            Site::open(&repository)?.serve(*listen, &cli.global)
         }
         Cmd::Work { repository } => {
             let view = Site::open(&start.join(repository))?.work()?;

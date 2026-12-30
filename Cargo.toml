@@ -18,6 +18,7 @@ members = [
     "aigit-plus/aigit-card",
     "aigit-plus/aigit-daemon",
     "aigit-plus/aigit-line",
+    "aigit-plus/aigit-logs",
     "aigit-plus/aigit-graph",
     "aigit-plus/aigit-mergedriver",
     "aigit-plus/aigit-park",

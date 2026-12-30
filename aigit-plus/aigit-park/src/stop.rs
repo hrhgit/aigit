@@ -223,7 +223,7 @@ pub fn apply(
         Ok(Advance::Landed) => {
             upgrade::notify(git, store, park, &mut journal)?;
             if let Err(error) = handoff::open(git, park, &journal) {
-                eprintln!("aigit-park：修复交接 {id}：{error}");
+                aigit_plugin_kit::warn!(code = error.code, "aigit-park：修复交接 {id}：{error}");
             }
         }
         Ok(Advance::Moved) => {

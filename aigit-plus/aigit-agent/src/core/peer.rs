@@ -211,7 +211,7 @@ fn all_commits_cherry_matched(
     match place.git(&args) {
         Ok(out) => parse_cherry_all_present(&out),
         Err(e) => {
-            eprintln!("aigit-agent: 检查对方提交是否已并入失败：{e}");
+            aigit_plugin_kit::warn!("aigit-agent: 检查对方提交是否已并入失败：{e}");
             false
         }
     }
@@ -261,11 +261,11 @@ fn peer_activity(
         Ok(ReadResult::Ok(st)) => st,
         Ok(ReadResult::Missing | ReadResult::Corrupt { .. }) => return PeerActivity::Active,
         Ok(ReadResult::UnsupportedFormat { reason, .. }) => {
-            eprintln!("aigit-agent: 读取对方目录状态失败：{reason}");
+            aigit_plugin_kit::warn!("aigit-agent: 读取对方目录状态失败：{reason}");
             return PeerActivity::Active;
         }
         Err(e) => {
-            eprintln!("aigit-agent: 读取对方目录状态失败：{e}");
+            aigit_plugin_kit::warn!("aigit-agent: 读取对方目录状态失败：{e}");
             return PeerActivity::Active;
         }
     };

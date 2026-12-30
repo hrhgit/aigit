@@ -433,7 +433,7 @@ pub(in crate::core) fn deliver_notes(
     let mut locked = match state::lock_light(&origin.data(), &dir) {
         Ok(locked) => locked,
         Err(e) => {
-            eprintln!("aigit-agent: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {e}");
             return inline_warnings(call.replies, reply, notes);
         }
     };
@@ -455,7 +455,7 @@ pub(in crate::core) fn deliver_notes(
         }
     }
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     append_warnings(reply, message)
 }

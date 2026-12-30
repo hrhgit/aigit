@@ -3,7 +3,7 @@ mod gate;
 mod identity;
 mod setup;
 
-use aigit_plugin_kit::{Global, Result, err, platform};
+use aigit_plugin_kit::{Global, Result, err, log, platform};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,7 @@ fn main() {
     let cli: Cli = aigit_plugin_kit::cli::parse(&["pre-receive", "serve"]);
     if let Err(e) = dispatch(&cli) {
         if matches!(cli.command, Cmd::PreReceive { .. }) {
+            log::failed(&e);
             let rejection = json!({"protocol":1,"error":e.code,"message":e.message});
             eprintln!("AIGIT-REJECT {rejection}");
             std::process::exit(1);
@@ -70,6 +71,16 @@ fn main() {
 
 fn dispatch(cli: &Cli) -> Result<()> {
     let start = cli.global.start()?;
+    // 裸仓库没有中心，收推送和接连接时出的错记在仓库自己下面。
+    let bare = match &cli.command {
+        Cmd::PreReceive { .. } => Some(start.clone()),
+        Cmd::Serve { repository, .. } => Some(start.join(repository)),
+        _ => None,
+    };
+    if let Some(bare) = bare {
+        log::about(Some(&bare), None);
+        log::fallback(bare.join(log::BARE_DIR));
+    }
     match &cli.command {
         Cmd::Setup {
             repository,

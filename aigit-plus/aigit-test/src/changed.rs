@@ -60,7 +60,7 @@ pub(crate) fn notify(repo: &Repo, plugins: Vec<String>) {
     let log = repo.state_dir.join("changed.log");
     for name in plugins {
         let Some(program) = aigit::find_plugin(repo, &name) else {
-            eprintln!("aigit-test：找不到失败条目通知程序 aigit-{name}");
+            aigit_plugin_kit::warn!("aigit-test：找不到失败条目通知程序 aigit-{name}");
             continue;
         };
         if let Err(err) = platform::spawn_detached(
@@ -70,7 +70,7 @@ pub(crate) fn notify(repo: &Repo, plugins: Vec<String>) {
             &log,
             &[("AIGIT_EXE", &exe)],
         ) {
-            eprintln!("aigit-test：无法通知 aigit-{name}：{err}");
+            aigit_plugin_kit::warn!("aigit-test：无法通知 aigit-{name}：{err}");
         }
     }
 }

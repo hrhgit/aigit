@@ -336,7 +336,10 @@ fn reconcile(git: &Git, store: &Store, client: &Client) -> Result<Value> {
                                         store.history(git, &main, true)?.parks.get(id)
                                     && let Err(error) = handoff::open(git, park, &journal)
                                 {
-                                    eprintln!("aigit-park：修复交接 {id}：{error}");
+                                    aigit_plugin_kit::warn!(
+                                        code = error.code,
+                                        "aigit-park：修复交接 {id}：{error}"
+                                    );
                                 }
                                 store.forget("decision.json")?;
                                 return Ok(json!({"ok":true,"stopped":id,"retries":retries}));

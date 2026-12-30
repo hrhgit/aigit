@@ -116,7 +116,7 @@ pub(super) fn after_tool(
     let (reads, read_ranges) = collect_reads(call, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
     if let Err(e) = who::record(&call.place, &step, call.event) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     let head = step.snapshot.as_ref().and_then(|snap| snap.head.clone());
     let fast_head = if head.is_none() {
@@ -307,6 +307,6 @@ fn note_looks(call: &Call, state: &mut DirState, agent: &str, tool: &Tool) {
         state.session.look_agent = Some(agent.to_string());
     }
     if let Err(e) = looklog::record(&call.place.data(), state, &looks) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
 }

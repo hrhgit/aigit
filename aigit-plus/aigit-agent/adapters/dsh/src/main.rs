@@ -11,7 +11,7 @@ fn main() {
             .ok_or_else(|| "缺少 DSH 启动参数".to_owned())
             .and_then(|payload| aigit_host_dsh::launch::run(&payload));
         std::process::exit(result.unwrap_or_else(|error| {
-            eprintln!("dsh: {error}");
+            aigit_plugin_kit::warn!("dsh: {error}");
             1
         }));
     }
@@ -22,7 +22,7 @@ fn main() {
             Some(aigit_agent::run_bundled_hook),
         )
         .unwrap_or_else(|error| {
-            eprintln!("dsh: {error}");
+            aigit_plugin_kit::warn!("dsh: {error}");
             1
         }),
     );

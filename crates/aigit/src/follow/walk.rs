@@ -165,7 +165,7 @@ fn align_after_batch(center: &Center) -> AlignResult {
         Ok(res) => res,
         Err(e) => {
             let name = &center.main_branch;
-            eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
+            complain!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
             AlignResult::default()
         }
     }

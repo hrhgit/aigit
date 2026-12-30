@@ -72,7 +72,7 @@ impl History {
     }
 
     pub fn unavailable() -> Self {
-        eprintln!("请求记录不可用，无法补全原话和回复");
+        aigit_plugin_kit::warn!("请求记录不可用，无法补全原话和回复");
         Self::default()
     }
 }

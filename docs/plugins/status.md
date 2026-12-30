@@ -60,7 +60,7 @@ $ aigit plugin ls
 
 要列出“装了哪些能问情况的插件”，读 `point` 是 `status` 的那几行，不用自己记一份插件名单。
 
-`aigit plugin run` 现在就把欠着的事件送一遍。后台送事件的程序说的话在数据目录的 `plugin.log` 里。
+`aigit plugin run` 现在就把欠着的事件送一遍。后台送事件的程序说的话在数据目录的 `plugin.log` 里，一行一条 JSON，用 `aigit logs --level info` 看（见 [logs.md](logs.md)）。
 
 拿掉一个插件：
 

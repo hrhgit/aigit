@@ -166,7 +166,7 @@ impl Config {
             match Self::try_load_dirs(&place.repo_dirs()) {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("aigit-agent: {e}");
+                    aigit_plugin_kit::warn!("aigit-agent: {e}");
                     Config::default()
                 }
             }
@@ -190,7 +190,7 @@ impl Config {
             match res {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("aigit-agent: {e}");
+                    aigit_plugin_kit::warn!("aigit-agent: {e}");
                     Config::default()
                 }
             }
@@ -251,7 +251,10 @@ impl Config {
         // 空值表示同一个键前面写的都不算，仓库设置靠它盖过本机写的多条。
         let kept = kit_git::drop_cleared(pairs);
         let test_queue = TestQueue::from_pairs(&kept);
-        let pairs = kept.into_iter().filter_map(|(k, v)| Some((k, v?))).collect();
+        let pairs = kept
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect();
         let mut config = Self::from_pairs(pairs)?;
         config.test_queue = test_queue;
         Ok((config, all_file_origins))

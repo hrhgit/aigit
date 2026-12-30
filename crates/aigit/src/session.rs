@@ -111,7 +111,7 @@ impl CenterSession {
         self.open_center()?;
         let center = self.center.as_ref().expect("opened center");
         if let Err(e) = plugin::ensure_noticed(center, &self.on_event_names) {
-            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
+            complain!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
         let skip_align = align == PrepareMode::ForAbandon && is_dir_on_main(center, &self.dir);
         if !skip_align {
@@ -125,7 +125,7 @@ impl CenterSession {
                 Ok(res) => self.align_result = res,
                 Err(e) => {
                     let name = &center.main_branch;
-                    eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+                    complain!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
                 }
             }
         }
@@ -256,7 +256,7 @@ fn read_on_event_names(center: &Center) -> Vec<String> {
     match plugin::on_event_names(center) {
         Ok(names) => names,
         Err(e) => {
-            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
+            complain!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
             Vec::new()
         }
     }
@@ -266,7 +266,7 @@ fn load_on_event_names(center: &Center) -> Vec<String> {
     match plugin::notice(center) {
         Ok(names) => names,
         Err(e) => {
-            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
+            complain!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
             Vec::new()
         }
     }

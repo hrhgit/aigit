@@ -3,6 +3,7 @@
 mod batch;
 
 use crate::{Files, quota, repair, slot};
+use aigit_plugin_kit::log::{self, Level};
 use aigit_plugin_kit::{
     Error, Result, aigit, center, err,
     fsutil::FileLock,
@@ -67,6 +68,12 @@ fn run(
         ];
         if let Some(error) = &error {
             writeln!(files.open_log(id)?, "任务卡 {id}：{error}")?;
+            log::write(
+                Level::Warn,
+                Some(&error.code),
+                &format!("任务卡 {id}：{error}"),
+                None,
+            );
             let flag = if error.is_code("repair_abandoned") {
                 "--dropped"
             } else if error.is_code("no_result") || error.is_code("launch_blocked") {

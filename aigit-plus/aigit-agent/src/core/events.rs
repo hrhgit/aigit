@@ -141,7 +141,7 @@ pub fn on_event() -> i32 {
     let (targets, change_dirs, current_open) = match resolve_targets(&cwd, live, &events) {
         Ok(resolved) => resolved,
         Err(e) => {
-            eprintln!("aigit-agent: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {e}");
             return 1;
         }
     };
@@ -165,9 +165,11 @@ pub fn on_event() -> i32 {
         match center::command_json(&cwd, &["dirs", "--status"]) {
             Ok(resp) => Some(LandingView::from_dirs_status(&resp).0),
             Err(e) => {
-                eprintln!(
+                aigit_plugin_kit::warn!(
+                    code = e.code,
                     "aigit-agent: 没能读取各目录现状（{}）：{}",
-                    e.code, e.message
+                    e.code,
+                    e.message
                 );
                 return 1;
             }
@@ -290,7 +292,7 @@ fn update_one(
     let mut locked = match state::lock_light(data, dir) {
         Ok(locked) => locked,
         Err(e) => {
-            eprintln!("aigit-agent: {dir}: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {dir}: {e}");
             return Err(());
         }
     };
@@ -306,7 +308,7 @@ fn update_one(
     if needs_writers_for_dir(&locked.state, dir, events, change_dirs, views)
         && let Err(e) = locked.ensure_seen_loaded()
     {
-        eprintln!("aigit-agent: {dir}: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {dir}: {e}");
         return Err(());
     }
     locked.state.inbox.stirred.get_or_insert(now());
@@ -319,13 +321,13 @@ fn update_one(
         current_open,
         views,
     )
-    .map_err(|e| eprintln!("aigit-agent: {dir}: {e}"))?;
+    .map_err(|e| aigit_plugin_kit::warn!("aigit-agent: {dir}: {e}"))?;
     // Only invoke `wake::wake_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
     let should_wake = needs_wake(&locked.state);
     if let Err(e) = locked.save_file_durable() {
-        eprintln!("aigit-agent: {dir}: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {dir}: {e}");
         return Err(());
     }
     Ok((true, should_wake))
@@ -490,17 +492,17 @@ pub(super) fn tick(cwd: &Path) -> i32 {
                 && st.inbox.notes.iter().any(|n| n.is_active_todo(&st.repo))
                 && let Err(e) = wake::follow_up(&st)
             {
-                eprintln!("aigit-agent: {e}");
+                aigit_plugin_kit::warn!("aigit-agent: {e}");
             }
             needs_wake(&st).then_some(st.dir)
         })
         .collect();
     if let Err(e) = landing::wake_review(&place, pending_review) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     wake_all(&data, &dirs);
     if let Err(error) = super::models::refresh(&place.root) {
-        eprintln!("aigit-agent: {error}");
+        aigit_plugin_kit::warn!("aigit-agent: {error}");
         return 1;
     }
     0
@@ -510,7 +512,7 @@ fn wake_all(data: &Path, dirs: &[String]) {
     let deadline = (dirs.len() > 1).then(|| Instant::now() + WAKE_BUDGET);
     for_each_parallel_until(dirs, deadline, |dir| {
         if let Err(e) = wake::wake_dir(data, dir) {
-            eprintln!("aigit-agent: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {e}");
         }
     });
 }

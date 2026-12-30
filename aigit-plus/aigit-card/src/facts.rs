@@ -352,7 +352,7 @@ pub fn load(root: &Path, cards: &mut Cards) -> Result<()> {
             }
             Err(error) => {
                 let report = format!("{id}：{error}");
-                eprintln!("{report}");
+                aigit_plugin_kit::warn!("{report}");
                 cards.errors.push(report);
             }
         }

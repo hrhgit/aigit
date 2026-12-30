@@ -148,7 +148,7 @@ pub(in crate::core) fn report_boundary(state: &mut DirState) {
     if let Some(pending) = &mut state.landing.pending
         && !pending.reported
     {
-        eprintln!(
+        aigit_plugin_kit::warn!(
             "aigit-agent: 版本 {} 的落地请求未确认，{}",
             pending.version,
             pending.diagnostic()

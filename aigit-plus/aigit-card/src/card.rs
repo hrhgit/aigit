@@ -473,7 +473,7 @@ impl Cards {
                 Ok(card) => cards.items.push(card),
                 Err(e) => {
                     let report = format!("{}：{}", path.display(), e);
-                    eprintln!("{report}");
+                    aigit_plugin_kit::warn!("{report}");
                     cards.errors.push(report);
                     if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
                         cards.unreadable.push(id.to_owned());

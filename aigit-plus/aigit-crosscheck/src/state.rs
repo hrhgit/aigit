@@ -180,7 +180,7 @@ pub fn inspect(repo: &Repo) -> Result<Loaded> {
 /// 持 `check.lock` 时隔离已确认损坏的状态文件并打印提示（不再重读磁盘）。
 pub fn quarantine(repo: &Repo, why: &str) {
     let target = path(repo);
-    eprintln!(
+    aigit_plugin_kit::warn!(
         "aigit-crosscheck: 状态文件 {} 无法读取（{why}），已移至 state.json.bad 并重建",
         target.display()
     );

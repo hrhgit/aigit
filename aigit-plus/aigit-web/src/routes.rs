@@ -114,15 +114,17 @@ pub(crate) fn handle(
             let (code, body) = match guard::check_action(&req, token) {
                 Ok(()) => {
                     let (code, body) = act::run(hub.source(), &req.body);
-                    eprintln!(
-                        "aigit-web：网页上动手 {}：{}",
-                        body["command"].as_str().unwrap_or("?"),
-                        if body["ok"] == true {
-                            "成了"
-                        } else {
-                            "没成"
-                        }
-                    );
+                    let command = body["command"].as_str().unwrap_or("?");
+                    if body["ok"] == true {
+                        eprintln!("aigit-web：网页上动手 {command}：成了");
+                        aigit_plugin_kit::note!("action", "网页上动手 {command}：成了");
+                    } else {
+                        let code = body["error"].as_str().unwrap_or("action");
+                        aigit_plugin_kit::warn!(
+                            code = code,
+                            "aigit-web：网页上动手 {command}：没成"
+                        );
+                    }
                     hub.poke(); // 不等事件，马上重看一遍
                     (code, body)
                 }
@@ -188,6 +190,7 @@ pub(crate) fn handle(
             Ok(()) => {
                 http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")?;
                 eprintln!("aigit-web：叫停了");
+                aigit_plugin_kit::note!("stopped", "叫停了");
                 shutdown.store(true, Ordering::SeqCst);
                 hub.stop();
                 let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));

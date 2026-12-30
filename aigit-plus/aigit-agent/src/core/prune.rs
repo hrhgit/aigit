@@ -27,7 +27,7 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
     // and busy locks. A second attempt could act on a different generation.
     let mut files = auxiliary_files(&dirs_dir, &reads_dir)
         .inspect_err(|e| {
-            eprintln!(
+            aigit_plugin_kit::warn!(
                 "aigit-agent: 没能枚举 {}，跳过清理：{e}",
                 agent_home.display()
             )
@@ -46,7 +46,7 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
                 }
                 Ok(false) => Candidate::Deleted(st.dir),
                 Err(e) => {
-                    eprintln!(
+                    aigit_plugin_kit::warn!(
                         "aigit-agent: 没能检查 {}，保留原文件 {}：{e}",
                         st.dir,
                         entry.path.display()
@@ -57,7 +57,7 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
             Ok(ReadResult::Corrupt { dir, .. }) => Candidate::Corrupt(dir),
             Ok(ReadResult::UnsupportedFormat { .. } | ReadResult::Missing) => continue,
             Err(e) => {
-                eprintln!("aigit-agent: 保留原文件与辅助文件：{e}");
+                aigit_plugin_kit::warn!("aigit-agent: 保留原文件与辅助文件：{e}");
                 continue;
             }
         };
@@ -78,7 +78,7 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
                     }
                 }
             }
-            Err(e) => eprintln!("aigit-agent: 工作树清单不完整，保留辅助文件：{e}"),
+            Err(e) => aigit_plugin_kit::warn!("aigit-agent: 工作树清单不完整，保留辅助文件：{e}"),
         }
     }
 
@@ -194,7 +194,7 @@ impl AuxiliaryFiles {
     fn prune_key(&self, data: &Path, k: &str, candidate: Candidate) {
         let temps = self.temps.get(k).map(Vec::as_slice).unwrap_or_default();
         if let Err(e) = prune_key_locked(data, k, candidate, temps) {
-            eprintln!("aigit-agent: 停止清理 {k}：{e}");
+            aigit_plugin_kit::warn!("aigit-agent: 停止清理 {k}：{e}");
         }
     }
 }

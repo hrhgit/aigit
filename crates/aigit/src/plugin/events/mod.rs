@@ -24,6 +24,7 @@ pub(in crate::plugin) use state::{on_registered, state_keys, subscriber_status};
 use self::locks::SubscriberLock;
 use self::state::Failure;
 use super::exec;
+use crate::background;
 use crate::center::{Center, MainInfo};
 use aigit_core::error::{Result, err};
 use aigit_core::platform::{self, now, test_pause};
@@ -254,8 +255,9 @@ pub(crate) fn kick(
     let common = &center.git.common;
     let at = common.to_string_lossy().into_owned();
     let log = center.dir.join("plugin.log");
-    if let Err(e) = platform::spawn_detached(&exe, &["-C", &at, "plugin", "run"], common, &log) {
-        eprintln!("aigit: 没能启动送事件的程序：{e}");
+    let args = ["-C", &at, "plugin", "run", "--background"];
+    if let Err(e) = platform::spawn_detached(&exe, &args, common, &log) {
+        complain!("aigit: 没能启动送事件的程序：{e}");
     }
 }
 
@@ -378,7 +380,15 @@ fn deliver_while_locked(center: &Center, name: &str, lock: &SubscriberLock) -> R
         }
 
         let lock_env = lock.child_env();
-        let why = exec::run_on_event(center, name, lock_env.as_deref(), &scratch, &input, limit)?;
+        let (why, said) =
+            exec::run_on_event(center, name, lock_env.as_deref(), &scratch, &input, limit)?;
+        // Only the last failure is kept with the subscription, and what a
+        // subscriber that succeeded had to say is kept nowhere else.
+        let shown = exec::shown_name(name, POINT);
+        match &why {
+            Some(why) => background::note("error", &shown, "subscriber_failed", why),
+            None => background::note("warn", &shown, "subscriber_stderr", &said),
+        }
         match settle_batch_result(center, name, &sub, next_seen, first_seq, why)? {
             BatchSettle::Confirmed(confirmed) => {
                 sub.at = confirmed;
@@ -502,14 +512,22 @@ pub(crate) fn run(center: &Center) -> Result<Value> {
 
 pub(crate) fn run_text(r: &Value) -> String {
     let told = r["told"].as_object().into_iter().flatten();
-    let sum: u64 = told.filter_map(|(_, n)| n.as_u64()).sum();
+    let told: Vec<_> = told
+        .filter_map(|(name, n)| Some((name, n.as_u64().filter(|n| *n > 0)?)))
+        .collect();
+    let sum: u64 = told.iter().map(|(_, n)| n).sum();
+    let each: Vec<_> = told.iter().map(|(name, n)| format!("{name} {n}")).collect();
+    let each = match each.is_empty() {
+        true => String::new(),
+        false => format!("：{}", each.join("、")),
+    };
     if r["running"] == true {
         if sum > 0 {
-            format!("交出了 {sum} 个事件（另有订阅者正在投递）")
+            format!("交出了 {sum} 个事件{each}（另有订阅者正在投递）")
         } else {
             "已经有一个程序在送事件".to_string()
         }
     } else {
-        format!("交出了 {sum} 个事件")
+        format!("交出了 {sum} 个事件{each}")
     }
 }

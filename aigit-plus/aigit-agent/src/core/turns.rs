@@ -133,7 +133,7 @@ fn write(
         Ok::<_, std::io::Error>(())
     })();
     if let Err(error) = result {
-        eprintln!("aigit-agent: 写入请求记录 {} 失败：{error}", path.display());
+        aigit_plugin_kit::warn!("aigit-agent: 写入请求记录 {} 失败：{error}", path.display());
     }
 }
 

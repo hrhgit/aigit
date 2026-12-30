@@ -364,13 +364,13 @@ impl<'a> EvalCtx<'a> {
             }
             Recorded::NotRun(why) => {
                 self.attempts.extend(outcome.attempt.iter().cloned());
-                eprintln!("aigit-test：aigit-readfs 挂不上（{why}），这次不记读集");
+                aigit_plugin_kit::warn!("aigit-test：aigit-readfs 挂不上（{why}），这次不记读集");
                 self.readfs = Some(None);
                 self.readfs_transient_err = true;
                 Ok((run(plain())?, ReadsOutcome::Unavailable))
             }
             Recorded::Lost(why) => {
-                eprintln!("aigit-test：aigit-readfs 没给出记录（{why}）");
+                aigit_plugin_kit::warn!("aigit-test：aigit-readfs 没给出记录（{why}）");
                 let out = if outcome.passed || outcome.timed_out {
                     outcome
                 } else {

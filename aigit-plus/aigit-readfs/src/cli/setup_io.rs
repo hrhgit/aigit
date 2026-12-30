@@ -30,7 +30,7 @@ pub(crate) fn emit_setup_failure(err: SetupFailure) -> i32 {
         SetupFailure::Err(e) => fail(&e, None),
         SetupFailure::Interrupted(sig) => {
             let e = Error::new("interrupted", format!("收到信号 {sig}，已回滚清理"));
-            eprintln!("aigit-readfs：{}", e.message);
+            aigit_plugin_kit::warn!(code = e.code, "aigit-readfs：{}", e.message);
             aigit_plugin_kit::out::line(e.to_json());
             128 + sig
         }

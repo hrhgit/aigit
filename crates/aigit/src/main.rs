@@ -1,5 +1,7 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
+#[macro_use]
+mod background;
 mod center;
 mod cli;
 mod follow;
@@ -64,7 +66,11 @@ fn emit_result(
 ) -> i32 {
     match result {
         Ok(o) => {
-            if !is_external {
+            if background::on() {
+                if let Some(row) = background::summary(&o.value, &o.text) {
+                    say(&row);
+                }
+            } else if !is_external {
                 if as_json {
                     let mut value = o.value;
                     // An answer that says itself it did not do what was
@@ -80,7 +86,9 @@ fn emit_result(
             o.code
         }
         Err(e) => {
-            if as_json {
+            if background::on() {
+                background::note("error", "aigit", &e.code, &e.message);
+            } else if as_json {
                 // A refused request says too which way of writing them
                 // this center reads up to.
                 let mut said = match requesting {
@@ -114,7 +122,22 @@ fn main() {
     aigit_core::platform::keep_std_handles();
     version::handle();
     let cli = cli::parse_cli(say);
-    if matches!(cli.cmd, Cmd::Queue { cmd: QueueCmd::Run }) {
+    if matches!(
+        cli.cmd,
+        Cmd::Queue {
+            cmd: QueueCmd::Run { background: true }
+        } | Cmd::Plugin {
+            cmd: PluginCmd::Run { background: true }
+        }
+    ) {
+        background::enter();
+    }
+    if matches!(
+        cli.cmd,
+        Cmd::Queue {
+            cmd: QueueCmd::Run { .. }
+        }
+    ) {
         // SAFETY: The CLI has not started workers or invoked plugins yet.
         // No thread can read the process environment concurrently here.
         unsafe { std::env::remove_var("AIGIT_AGENT") };
@@ -143,12 +166,17 @@ fn main() {
         Cmd::External(args) if has_json_flag(args.iter().skip(1).map(OsString::as_os_str))
     );
     let as_json = cli.json || requesting || ext_json;
-    let finish_mode = if matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run }) {
+    let finish_mode = if matches!(
+        &cli.cmd,
+        Cmd::Queue {
+            cmd: QueueCmd::Run { .. }
+        }
+    ) {
         FinishMode::QueueRun
     } else if matches!(
         &cli.cmd,
         Cmd::Plugin {
-            cmd: PluginCmd::Run
+            cmd: PluginCmd::Run { .. }
         }
     ) {
         FinishMode::PluginRun
@@ -233,10 +261,11 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
     }
     let background = matches!(
         cli.cmd,
-        Cmd::Queue { cmd: QueueCmd::Run }
-            | Cmd::Plugin {
-                cmd: PluginCmd::Run
-            }
+        Cmd::Queue {
+            cmd: QueueCmd::Run { .. }
+        } | Cmd::Plugin {
+            cmd: PluginCmd::Run { .. }
+        }
     );
     let session = session_slot.insert(CenterSession::new(dir.clone(), background));
     let markers = matches!(cli.cmd, Cmd::Merge(_));
@@ -483,7 +512,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     let text = lines_or(&r["entries"], entry_line, "队列是空的");
                     out(r, text)
                 }
-                QueueCmd::Run => {
+                QueueCmd::Run { .. } => {
                     let (r, text) = queue::run(center, initial)?;
                     out(r, text)
                 }
@@ -520,7 +549,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 let r = plugin::list(center)?;
                 told(r, plugin::list_text)
             }
-            PluginCmd::Run => {
+            PluginCmd::Run { .. } => {
                 if plugin::run_busy_before_prepare(&dir) {
                     let r = json!({"running": true, "told": {}});
                     return out(r, "已经有一个程序在送事件");

@@ -141,7 +141,7 @@ impl Drop for Rollback {
         if let Some(layer) = &self.daemon_layer
             && !self.stop_daemon_safely(layer)
         {
-            eprintln!(
+            aigit_plugin_kit::warn!(
                 "aigit-readfs：回滚卸载 {} 超时，挂载或层锁仍在，已中止删除底层目录以避免破坏活挂载",
                 self.workdir.as_deref().unwrap_or(layer).display()
             );

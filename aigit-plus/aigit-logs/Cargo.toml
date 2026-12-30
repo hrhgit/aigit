@@ -1,0 +1,14 @@
+[package]
+autotests = false
+name = "aigit-logs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+clap.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

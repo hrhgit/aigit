@@ -499,9 +499,17 @@ fn record_wake_outcome(
             // Keep `idle` intact so newer unrelated todos can still wake an
             // idle session; `defer_picked` already prevents re-sending `picked`.
             delivery_wake::defer_picked(state, picked);
+            aigit_plugin_kit::warn!(
+                code = "wake_unconfirmed",
+                "aigit-agent: 没确认叫醒会话 {session}：{why}"
+            );
             state.session.woken = Some(Woken { at, ok: false, why });
         }
         WakeOutcome::Failed(why) => {
+            aigit_plugin_kit::warn!(
+                code = "wake_failed",
+                "aigit-agent: 没能叫醒会话 {session}：{why}"
+            );
             state.session.woken = Some(Woken { at, ok: false, why });
         }
     }

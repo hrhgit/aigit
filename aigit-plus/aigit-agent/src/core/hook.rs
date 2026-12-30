@@ -161,7 +161,7 @@ fn record_without_state(call: &mut Call) {
     let agent = session::agent_env(event, event.session.as_deref()).unwrap_or_default();
     call.aigit.set_agent(Some(agent));
     if let Err(error) = call.aigit.publish_snapshot(&[], false) {
-        eprintln!("aigit-agent: 目录状态打不开，记版本也失败：{error}");
+        aigit_plugin_kit::warn!("aigit-agent: 目录状态打不开，记版本也失败：{error}");
     }
 }
 
@@ -174,7 +174,7 @@ fn decide_visitor(
     main_warnings: &[String],
 ) -> Reply {
     if let Err(e) = locked.ensure_seen_loaded() {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
         return Reply::Nothing;
     }
     call.aigit.set_agent(session::agent_env(
@@ -183,7 +183,7 @@ fn decide_visitor(
     ));
     let reply = visitor_after_tool(call, &mut locked.state, at);
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     drop(locked);
     delivery::hook::deliver_notes(call, reply, cwd_place, binding, main_warnings)
@@ -197,7 +197,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         Moment::SessionStart => match session::on_start(call, &mut locked) {
             Ok(reply) => reply,
             Err(e) => {
-                eprintln!("aigit-agent: {e}");
+                aigit_plugin_kit::warn!("aigit-agent: {e}");
                 return Reply::Nothing;
             }
         },
@@ -217,7 +217,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
             match result {
                 Ok(message) => context = Some(message),
                 Err(e) => {
-                    eprintln!("aigit-agent: {e}");
+                    aigit_plugin_kit::warn!("aigit-agent: {e}");
                     return Reply::Nothing;
                 }
             }
@@ -230,7 +230,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
             });
             if freed && landing::has_deferred_on_task_free(&locked.state) {
                 if let Err(e) = locked.ensure_seen_loaded() {
-                    eprintln!("aigit-agent: {e}");
+                    aigit_plugin_kit::warn!("aigit-agent: {e}");
                     return Reply::Nothing;
                 }
                 let actor = locked.state.actor_role(call.event, at);
@@ -242,7 +242,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         Moment::TurnEnd => return turn::turn_end(call, locked, at),
     };
     if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
+        aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     drop(locked);
     let reply = context.map_or(reply, |context| context.reply(&call.place));

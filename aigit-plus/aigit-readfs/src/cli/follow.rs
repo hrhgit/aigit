@@ -103,7 +103,8 @@ fn follow_inner(explicit_layer: Option<&Path>, explicit_store: Option<&Path>) ->
             done.value["prune_started"] = json!(true);
         }
         Ok(false) => {}
-        Err(e) => eprintln!(
+        Err(e) => aigit_plugin_kit::warn!(
+            code = e.code,
             "aigit-readfs：触发后台清理旧下层未完成（不影响跟主干）：{}",
             e.message
         ),

@@ -133,7 +133,12 @@ pub(super) fn publish_latest(
                 Ok(Some(res)) => res,
                 Ok(None) => continue,
                 Err(err) => {
-                    eprintln!("aigit-test：快速检查块 {} 出错：{}", unit.name, err.message);
+                    aigit_plugin_kit::warn!(
+                        code = err.code,
+                        "aigit-test：快速检查块 {} 出错：{}",
+                        unit.name,
+                        err.message
+                    );
                     continue;
                 }
             };

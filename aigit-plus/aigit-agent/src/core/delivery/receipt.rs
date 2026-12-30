@@ -353,7 +353,7 @@ impl Drop for Receipt {
         if self.armed
             && let Err(e) = self.release()
         {
-            eprintln!("aigit-agent: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {e}");
         }
     }
 }

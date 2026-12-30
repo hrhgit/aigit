@@ -1,6 +1,6 @@
 //! 每个用户一个的常驻进程，隔一阵把登记过的仓库各核对一次。
 use crate::{check, repos};
-use aigit_plugin_kit::{Error, Result, daemon, fsutil, git::Git, now, platform};
+use aigit_plugin_kit::{Error, Result, daemon, fsutil, git::Git, log, now, platform};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,13 @@ fn visit(dir: &Path) -> Value {
         .err();
     if let Some(error) = &error {
         eprintln!("{}：{error}", dir.display());
+        log::write_in(
+            dir,
+            log::Level::Warn,
+            Some(&error.code),
+            &error.message,
+            None,
+        );
     }
     json!({"at":at,"ms":start.elapsed().as_millis() as u64,"error":error.map(|e| e.message)})
 }
@@ -47,6 +54,8 @@ pub fn run(home: &Path) -> Result<bool> {
     let Some(lock) = fsutil::try_lock_exclusive(&home.join("lock"))? else {
         return Ok(false);
     };
+    // 不属于哪个仓库的错记在底座自己的目录里。
+    log::fallback(home.join(log::DIR));
     let watch = platform::ExeWatch::for_current_exe();
     let mut busy: HashMap<PathBuf, JoinHandle<Value>> = HashMap::new();
     // 换版后先沿用上次的结果，等各仓库重新核对完再换掉。
@@ -77,7 +86,7 @@ pub fn run(home: &Path) -> Result<bool> {
                             .or_insert_with(|| thread::spawn(move || visit(&dir)));
                     }
                 }
-                Err(e) => eprintln!("{e}"),
+                Err(e) => aigit_plugin_kit::warn!(code = e.code, "{e}"),
             }
         }
         let ready: Vec<_> = busy

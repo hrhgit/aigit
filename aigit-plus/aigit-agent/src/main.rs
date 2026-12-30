@@ -29,6 +29,7 @@ fn main() {
         Some("host") if args.get(1).is_some_and(|op| op == "setup") => {
             let response = extension::setup(std::io::stdin().lock(), &args[2..]);
             let success = response["ok"] == true;
+            core::log_refused(&response);
             line(response);
             std::process::exit(i32::from(!success));
         }
@@ -40,6 +41,7 @@ fn main() {
                 extension::queue(input)
             };
             let success = response["ok"] == true;
+            core::log_refused(&response);
             line(response);
             std::process::exit(i32::from(!success));
         }
@@ -52,7 +54,7 @@ fn main() {
                     hosts::emit_matchers_text().map(line)
                 };
                 if let Err(error) = result {
-                    eprintln!("aigit-agent: {error}");
+                    aigit_plugin_kit::warn!("aigit-agent: {error}");
                     std::process::exit(1);
                 }
             } else {

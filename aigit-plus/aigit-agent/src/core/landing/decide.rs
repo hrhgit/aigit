@@ -18,6 +18,7 @@ use crate::core::snapshot::Snapshot;
 use crate::core::state::{DirState, Locked};
 use crate::core::texts;
 use aigit_plugin_kit::center::Client;
+use aigit_plugin_kit::short_id;
 use std::time::Duration;
 
 /// Which moment asks to land, and so what it lands past.
@@ -71,6 +72,20 @@ pub(super) enum Landing {
 }
 
 impl Landing {
+    /// Why this moment did not land, for the log. `None` for a landing that
+    /// went ahead or had nothing to do.
+    fn held_back(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Landing::Blocked => Some(("blocked", "和主干有冲突")),
+            Landing::Held => Some(("held", "目录里还有任务没完，或正被别的会话或程序占着")),
+            Landing::Missed => Some(("missed", "自己上一次落地的内容还没跟上")),
+            Landing::CheckFailed => Some(("check_failed", "最近一次检查没通过")),
+            Landing::Refused => Some(("refused", "落地请求被拒或已取消")),
+            Landing::Unconfirmed => Some(("unconfirmed", "落地请求还没确认")),
+            Landing::Nothing | Landing::SameAsMain | Landing::Asked(_) | Landing::Done => None,
+        }
+    }
+
     /// Not asked for a reason that passes (an open background task, or the
     /// directory's own landing not followed yet): the moment that asked
     /// (a commit, a passing check) is kept for a later chance, not used up.
@@ -103,6 +118,22 @@ pub(super) fn land_with_subject(
 /// landing still not followed holds the moment back (`MissedLanding`); other
 /// commits main brought in along the way land as usual with the new version.
 pub(super) fn land_version(
+    call: &Call,
+    locked: &mut Locked,
+    snap: &mut Snapshot,
+    version: &str,
+    subject: Option<&str>,
+    ask: Ask,
+) -> Landing {
+    let landing = decide_landing(call, locked, snap, version, subject, ask);
+    if let Some((code, why)) = landing.held_back() {
+        let version = short_id(version);
+        aigit_plugin_kit::note!(code, "版本 {version} 这次没落地（{ask:?}）：{why}");
+    }
+    landing
+}
+
+fn decide_landing(
     call: &Call,
     locked: &mut Locked,
     snap: &mut Snapshot,

@@ -219,7 +219,7 @@ impl WorkDir {
         self.state_dirty.set(!readonly);
         if readonly {
             if !quiet {
-                eprintln!(
+                complain!(
                     "aigit: 读不了 {}（{why}），未改名原文件，下次写入命令会将其改名留作 .bad",
                     path.display()
                 );
@@ -230,7 +230,7 @@ impl WorkDir {
         fs::rename(&path, &kept)?;
         if !quiet {
             let (path, kept) = (path.display(), kept.display());
-            eprintln!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
+            complain!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
         }
         Ok(())
     }
@@ -251,7 +251,7 @@ impl WorkDir {
             Ok(open) => open,
             Err(e) => {
                 if !quiet {
-                    eprintln!("aigit: 没能查中心记着这个目录在做哪个改动：{}", e.message);
+                    complain!("aigit: 没能查中心记着这个目录在做哪个改动：{}", e.message);
                 }
                 self.verify_local_change(center, me);
                 return;
@@ -263,7 +263,7 @@ impl WorkDir {
         {
             if self.state.change.as_deref() != Some(center_change) {
                 if self.state.change.is_none() && !quiet {
-                    eprintln!(
+                    complain!(
                         "aigit: 这个目录没记着在做哪个改动，中心记着这里在做改动 {center_change}：接着做"
                     );
                 }

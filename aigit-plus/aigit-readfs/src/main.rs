@@ -142,6 +142,7 @@ pub(crate) fn fail(e: &Error, out: Option<&Path>) -> i32 {
 
 /// 带附加结构化 `data` 字段的错误输出（如 `cow unmount` 遇忙列出 `holders`，S14）。
 pub(crate) fn fail_with_data(e: &Error, data: Value, out: Option<&Path>) -> i32 {
+    aigit_plugin_kit::log::failed(e);
     eprintln!("aigit-readfs：{}", e.message);
     let value = json!({
         "ok": false,
@@ -150,7 +151,7 @@ pub(crate) fn fail_with_data(e: &Error, data: Value, out: Option<&Path>) -> i32 
         "data": data,
     });
     if let Err(write_err) = emit(&value, out) {
-        eprintln!("aigit-readfs：{}", write_err.message);
+        aigit_plugin_kit::warn!(code = write_err.code, "aigit-readfs：{}", write_err.message);
     }
     if aigit_readfs::is_mount_failure(e) {
         EXIT_MOUNT

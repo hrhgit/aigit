@@ -245,7 +245,11 @@ fn finish_report(
         .map(|s| s.block.as_str())
         .collect();
     if let Err(e) = coverage::check_ran(ctx, &ran, last_tested, main_commit) {
-        eprintln!("aigit-test：核对块的配置没做成：{}", e.message);
+        aigit_plugin_kit::warn!(
+            code = e.code,
+            "aigit-test：核对块的配置没做成：{}",
+            e.message
+        );
     }
 
     Ok(RunReport {

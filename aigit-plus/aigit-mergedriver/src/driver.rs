@@ -45,13 +45,15 @@ fn config(repo: Option<&Repo>) -> Config {
 /// 读参数，合并，返回给 git 的退出码。
 pub fn main(raw: &[String]) -> i32 {
     let Some(args) = parse_args(raw) else {
-        eprintln!("{NAME} driver：参数应当是 %O %A %B %L %P [%S %X %Y]，收到 {raw:?}");
+        aigit_plugin_kit::warn!(
+            "{NAME} driver：参数应当是 %O %A %B %L %P [%S %X %Y]，收到 {raw:?}"
+        );
         return 2;
     };
     match merge(&args) {
         Ok(clean) => i32::from(!clean),
         Err(e) => {
-            eprintln!("{NAME} driver：{}：{}", args.path, e.message);
+            aigit_plugin_kit::warn!(code = e.code, "{NAME} driver：{}：{}", args.path, e.message);
             1
         }
     }
@@ -87,9 +89,11 @@ fn warn_log(repo: Option<&Repo>, rec: &Record) {
     if let Some(repo) = repo
         && let Err(e) = record::append(repo, rec)
     {
-        eprintln!(
+        aigit_plugin_kit::warn!(
+            code = e.code,
             "{NAME} driver：警告：写记录失败（{}）：{}",
-            rec.path, e.message
+            rec.path,
+            e.message
         );
     }
 }

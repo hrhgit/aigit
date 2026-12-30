@@ -136,7 +136,11 @@ pub fn notify(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Resu
         .filter(|c| c.report_pending && c.machine.is_none())
     {
         if let Err(error) = report(git, &sessions, cards, card) {
-            eprintln!("任务卡 {} 的结果待重试：{error}", card.id);
+            aigit_plugin_kit::warn!(
+                code = error.code,
+                "任务卡 {} 的结果待重试：{error}",
+                card.id
+            );
         }
     }
     notify_ready(git, work, cards, dropped)
@@ -166,7 +170,7 @@ fn notify_ready(git: &Git, work: &Path, cards: &Cards, dropped: &[String]) -> Re
             .unwrap_or_default();
         let ok = out.is_some_and(|o| o.status.success()) && answer["ok"] == true;
         if !ok {
-            eprintln!("派工插件 {name} 没有接下任务卡：{}", answer["message"]);
+            aigit_plugin_kit::warn!("派工插件 {name} 没有接下任务卡：{}", answer["message"]);
         }
         told.push(json!({"name":name,"ok":ok,"message":answer["message"]}));
     }
@@ -213,7 +217,7 @@ pub fn exchange(git: &Git, work: &Path, root: &Path, me: &str) -> Result<()> {
             }
         };
         if let Err(error) = facts::publish(git, &cards, &h) {
-            eprintln!("更新任务卡事实失败：{error}");
+            aigit_plugin_kit::warn!(code = error.code, "更新任务卡事实失败：{error}");
         }
     }
     drop(lock);

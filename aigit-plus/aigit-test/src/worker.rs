@@ -38,13 +38,13 @@ pub fn tick(repo: &Repo) -> Result<()> {
 
 fn wake(repo: &Repo, refresh: bool) -> Result<()> {
     match Config::load(repo) {
-        Err(e) => eprintln!("aigit-test: {}", e.message),
+        Err(e) => aigit_plugin_kit::warn!(code = e.code, "aigit-test: {}", e.message),
         Ok(config) => {
             if refresh {
                 crate::repair::wake(repo, &config)?;
             }
             if let Err(err) = crate::fast::wake(repo, &config, refresh) {
-                eprintln!("aigit-test：快速检查未启动：{err}");
+                aigit_plugin_kit::warn!(code = err.code, "aigit-test：快速检查未启动：{err}");
             }
             if config.is_active()
                 && !is_worker_locked(&repo.state_dir)?

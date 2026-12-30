@@ -59,6 +59,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `pre-land.md` | 落地前被问：`pre-land` |
 | `on-event.md` | 有事件时被告诉：`on-event`，订阅与投递规则 |
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
+| [`logs.md`](logs.md) | 日志：用 `aigit logs` 看，插件里怎么记，格式 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `base.md` | 统一插件管理底座（`crates/aigit`）：清单与安装包合一、依赖、全仓升级与热切换 |

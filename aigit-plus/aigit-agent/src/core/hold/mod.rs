@@ -102,7 +102,11 @@ fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
             Some(until)
         }
         Err(e) => {
-            eprintln!("aigit-agent: 没能占住目录、挡住主干并入：{}", e.message);
+            aigit_plugin_kit::warn!(
+                code = e.code,
+                "aigit-agent: 没能占住目录、挡住主干并入：{}",
+                e.message
+            );
             None
         }
     }
@@ -135,7 +139,11 @@ fn kernel_release(dir: &Path, key: &str) -> bool {
     match aigit_plugin_kit::aigit::hold(dir, key, None) {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("aigit-agent: 没能放开目录占用 {key}：{}", e.message);
+            aigit_plugin_kit::warn!(
+                code = e.code,
+                "aigit-agent: 没能放开目录占用 {key}：{}",
+                e.message
+            );
             false
         }
     }

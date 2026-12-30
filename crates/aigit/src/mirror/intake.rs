@@ -51,7 +51,7 @@ pub(super) fn moved_back(center: &Center, seen: Option<&str>, branch: &str) -> O
 fn warn_branch_rewritten(center: &Center, old: &str, new: &str) {
     let old_s = &old[..old.len().min(12)];
     let new_s = &new[..new.len().min(12)];
-    eprintln!(
+    complain!(
         "aigit: {} 分支被退回或改写过（{old_s} → {new_s}）。主干只往前加，不跟着退；要撤回落地用 aigit revert <落地提交>，要回到某个提交用 aigit revert --to <提交>。",
         center.main_branch
     );
@@ -287,7 +287,7 @@ pub(super) fn take_in(
             return Ok(None);
         };
         if let Err(e) = journal::recover(center, wd.as_deref_mut()) {
-            eprintln!("aigit: 主检出更新未完成，下次重试：{}", e.message);
+            complain!("aigit: 主检出更新未完成，下次重试：{}", e.message);
             return Ok(None);
         }
         inspect_intake_locked(center, defer_rewrite, fetch_attached)?

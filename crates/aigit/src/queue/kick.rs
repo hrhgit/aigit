@@ -14,7 +14,7 @@ pub(super) fn spawn_runner(common: &Path, data_dir: &Path, checks: bool) -> bool
             Ok(None) => return false,
             Err(error) if error.code == "nested" => return false,
             Err(error) => {
-                eprintln!("aigit: 没能检查队列处理程序的锁：{error}");
+                complain!("aigit: 没能检查队列处理程序的锁：{error}");
                 return false;
             }
         }
@@ -26,10 +26,9 @@ pub(super) fn spawn_runner(common: &Path, data_dir: &Path, checks: bool) -> bool
     };
     let common_text = common.to_string_lossy().into_owned();
     let log = data_dir.join("queue.log");
-    if let Err(e) =
-        platform::spawn_detached(&exe, &["-C", &common_text, "queue", "run"], common, &log)
-    {
-        eprintln!("aigit: 没能启动队列处理程序：{e}");
+    let args = ["-C", &common_text, "queue", "run", "--background"];
+    if let Err(e) = platform::spawn_detached(&exe, &args, common, &log) {
+        complain!("aigit: 没能启动队列处理程序：{e}");
         return false;
     }
     true
@@ -64,7 +63,7 @@ pub(crate) fn kick_with(center: &Center, info: &MainInfo, queue_work: bool) -> b
         follow::walk_need(center, &info.main)
     };
     let record = super::record_gap::pending(center).unwrap_or_else(|error| {
-        eprintln!("aigit: 无法查询核对进度：{}", error.message);
+        complain!("aigit: 无法查询核对进度：{}", error.message);
         false
     });
     if !queue_work && walk == WalkNeed::None && !record {

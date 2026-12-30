@@ -81,7 +81,7 @@ pub(crate) fn walk_need(center: &Center, main: &str) -> WalkNeed {
     match pending(center, main, true) {
         Ok(true) => WalkNeed::Spread,
         Err(e) => {
-            eprintln!("aigit: 无法查询跟随进度：{}", e.message);
+            complain!("aigit: 无法查询跟随进度：{}", e.message);
             WalkNeed::Spread
         }
         Ok(false) if mirror::needs_align(center, Some(main)).unwrap_or(false) => {

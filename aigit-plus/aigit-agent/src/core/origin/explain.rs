@@ -90,7 +90,7 @@ impl Told {
             return;
         }
         if let Err(error) = self.write(place) {
-            eprintln!("aigit-agent: 没能记下介绍过的来源：{error}");
+            aigit_plugin_kit::warn!("aigit-agent: 没能记下介绍过的来源：{error}");
         }
     }
 

@@ -137,7 +137,7 @@ pub(super) fn apply(
         let state = locked.state.clone();
         drop(locked);
         if let Err(e) = wake::follow_up(&state) {
-            eprintln!("aigit-agent: {e}");
+            aigit_plugin_kit::warn!("aigit-agent: {e}");
         }
     } else if should_wake {
         match wake::wake(&data, locked) {
@@ -155,7 +155,7 @@ pub(super) fn apply(
                     }
                 }
             }
-            Err(e) => eprintln!("aigit-agent: {e}"),
+            Err(e) => aigit_plugin_kit::warn!("aigit-agent: {e}"),
         }
     }
     Ok(results)

@@ -79,7 +79,7 @@ impl Drop for Handoff<'_> {
             && matches!(fsutil::probe_lock_busy(&self.repo.lock_path()), Ok(false))
             && let Err(error) = spawn(self.repo, "pending")
         {
-            eprintln!("无法接续待清理事件：{}", error.message);
+            aigit_plugin_kit::warn!(code = error.code, "无法接续待清理事件：{}", error.message);
         }
     }
 }

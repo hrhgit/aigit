@@ -316,6 +316,7 @@ impl Called {
 /// Resolve and invoke one `on-event` subscriber with `input` on stdin,
 /// exporting only `lock_env` as `AIGIT_LOCKS`. Returns `Ok(None)` on exit 0,
 /// or `Ok(Some(why))` on failure.
+/// Why it did not take the events (`None` when it did), and its standard error.
 pub(super) fn run_on_event(
     center: &Center,
     name: &str,
@@ -323,7 +324,7 @@ pub(super) fn run_on_event(
     scratch: &Path,
     input: &str,
     limit: Duration,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, String)> {
     let program = resolve_one(center, events::POINT, events::KEY, name);
     let mut cmd = match program.command_with_locks(
         events::POINT,
@@ -332,11 +333,16 @@ pub(super) fn run_on_event(
         lock_env,
     ) {
         Ok(cmd) => cmd,
-        Err(why) => return Ok(Some(why.message)),
+        Err(why) => return Ok((Some(why.message), String::new())),
     };
     cmd.current_dir(&center.git.common);
     center.done();
-    Ok(run(cmd, scratch, input, limit, &|| Ok(false))?.failure(limit, 2000))
+    let ran = run(cmd, scratch, input, limit, &|| Ok(false))?;
+    let said = match &ran {
+        Ran::Exited { stderr, .. } => tail(stderr.trim(), 2000),
+        _ => String::new(),
+    };
+    Ok((ran.failure(limit, 2000), said))
 }
 
 /// How an external program run ended.

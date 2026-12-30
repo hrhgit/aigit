@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::state::State;
 use crate::{Repo, Result, err, now};
 use aigit_plugin_kit::fsutil::{self, FileLock};
+use aigit_plugin_kit::log::{self, Level};
 use aigit_plugin_kit::platform;
 use clap::ValueEnum;
 use std::fs::{self, OpenOptions};
@@ -328,7 +329,9 @@ pub(crate) fn record_daemon_error(repo: &Repo, cfg: &Config, code: &str, msg: &s
 
 /// 写一行常驻日志：总是输出到 stderr；若当前进程不是经 `daemon.log` 重定向启动（如从终端直接运行），
 /// 同时追加进 `daemon.log`，保证无论哪种方式拉起都能在 `daemon.log` 看到诊断。
-pub(crate) fn log_daemon(repo: &Repo, msg: &str) {
+/// 各插件共用的日志里也记一条，那里会合并重复。
+pub(crate) fn log_daemon(repo: &Repo, level: Level, code: Option<&str>, msg: &str) {
+    log::write_in(&repo.common_dir, level, code, msg, None);
     let log_path = repo.daemon_log_path();
     trim_log_if_large(&log_path);
     let line = format!("aigit-multi [{}]: {msg}\n", now());

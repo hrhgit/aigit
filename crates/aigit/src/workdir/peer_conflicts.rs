@@ -132,11 +132,11 @@ fn all_commits_cherry_matched(
     match center.git.exec(&args, &[], None) {
         Ok(out) if out.code == 0 => parse_cherry_all_present(&out.stdout),
         Ok(out) => {
-            eprintln!("aigit: 检查对方提交是否已并入失败：{}", out.stderr.trim());
+            complain!("aigit: 检查对方提交是否已并入失败：{}", out.stderr.trim());
             false
         }
         Err(e) => {
-            eprintln!("aigit: 检查对方提交是否已并入失败：{}", e.message);
+            complain!("aigit: 检查对方提交是否已并入失败：{}", e.message);
             false
         }
     }
