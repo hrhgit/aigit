@@ -24,7 +24,7 @@ use std::time::Duration;
 /// Which moment asks to land, and so what it lands past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ask {
-    /// A passing check, a new area, idle steps, or a turn end while another
+    /// A passing check, or a turn end while another
     /// agent's task is open. There will be a later chance.
     Timing,
     /// A turn end with at most the ending agent's own tasks open.
@@ -150,10 +150,6 @@ fn decide_landing(
     }
     let mut version = version.to_string();
     if snap.missed_landing.is_some() {
-        // An area switch names an earlier version: after following it is no
-        // longer the directory's content, and landing it would bring back what
-        // the followed landing removed.
-        let earlier = snap.version.as_deref() != Some(version.as_str());
         let Ok(value) = hold::publish_past_open_tasks(state, &call.place, &call.aigit) else {
             return Landing::Missed;
         };
@@ -163,8 +159,8 @@ fn decide_landing(
             return Landing::Missed;
         }
         match snap.version.clone() {
-            Some(v) if !earlier => version = v,
-            _ => return Landing::Nothing,
+            Some(v) => version = v,
+            None => return Landing::Nothing,
         }
     }
     let version = version.as_str();

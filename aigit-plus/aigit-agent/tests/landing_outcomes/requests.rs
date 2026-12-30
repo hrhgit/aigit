@@ -114,7 +114,7 @@ fn interrupted_after_main_moves_recovers_without_resending() {
 }
 
 #[test]
-fn a_real_external_landing_with_null_entry_finishes_the_batch() {
+fn a_real_external_landing_with_null_entry_finishes_the_request() {
     let scene = edited("null-entry");
     let version = scene.version("a");
     let out = stop(&scene, "external");
@@ -127,7 +127,7 @@ fn a_real_external_landing_with_null_entry_finishes_the_batch() {
     assert_eq!(calls(&scene).len(), 1);
     assert!(scene.queue().is_empty());
     assert!(!scene.root.join("wait").exists());
-    assert!(scene.state("a")["landing"]["batch"].is_null());
+    assert!(scene.state("a")["landing"]["pending"].is_null());
     assert!(scene.agent_status("a")["unconfirmed"].is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn landed() {}\n");
 }
@@ -251,15 +251,20 @@ fn read(scene: &Scene) -> Value {
 }
 
 #[test]
-fn new_area_recovery_keeps_the_prior_version_and_its_files_summary() {
+fn passed_check_recovery_keeps_the_version_and_its_files_summary() {
     let scene = edited("prior-version");
     let version = scene.version("a");
-    let path = scene.write("a", "docs/guide.md", "draft\n");
-    let event = post_tool(&scene.dir("a"), "s", "Edit", json!({"file_path": path}));
+    scene.pre_bash("a", "s", "chk", "cargo test");
+    let mut event = post_tool(
+        &scene.dir("a"),
+        "s",
+        "Bash",
+        json!({"command": "cargo test"}),
+    );
+    event["tool_use_id"] = json!("chk");
+    event["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false});
     let out = hook(&scene, event, "offline");
     assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
-    let latest = scene.version("a");
-    assert_ne!(latest, version);
     assert_eq!(scene.agent_status("a")["unconfirmed"]["version"], version);
     scene.write("a", "g.txt", "dirty\n");
     let recovered = hook(&scene, read(&scene), "normal");
@@ -268,12 +273,7 @@ fn new_area_recovery_keeps_the_prior_version_and_its_files_summary() {
     assert_eq!(log.len(), 2);
     assert_eq!(log[0][0], log[1][0]);
     assert_eq!(log[0][0]["files"], 3);
-    assert_eq!(scene.on_main("docs/guide.md"), None);
     assert_eq!(scene.on_main("g.txt").unwrap(), "g\n");
-    assert_eq!(
-        scene.state("a")["landing"]["batch"],
-        json!(["docs/guide.md"])
-    );
 }
 
 #[test]

@@ -126,9 +126,8 @@ fn update_check_outcome_handles_compound_pass_ambiguous_fail_and_unknown() {
     ));
     assert!(state.landing.check_failed.is_empty());
 
-    // Ambiguous compound failure clears checked_version/idle_steps without marking check_failed.
+    // Ambiguous compound failure clears checked_version without marking check_failed.
     state.landing.checked_version = Some("v1".into());
-    state.landing.idle_steps = 4;
     let fail_both = cmd_tool("cargo test && cargo clippy", Some(false), Some(false));
     let fail_chk = analyze_tool_check(&fail_both, || &[]);
     assert!(update_check_outcome(
@@ -141,7 +140,6 @@ fn update_check_outcome_handles_compound_pass_ambiguous_fail_and_unknown() {
         None
     ));
     assert!(state.landing.checked_version.is_none());
-    assert_eq!(state.landing.idle_steps, 0);
     assert!(state.landing.check_failed.is_empty());
 }
 

@@ -1,5 +1,5 @@
 //! The core of aigit-agent: the same for every host. It records versions
-//! after tool calls, asks for landing at all six landing triggers, and
+//! after tool calls, asks for landing at all four landing triggers, and
 //! delivers notes to the agent when it touches the files they hang on.
 //! It talks to aigit only through aigit's commands and their JSON; host
 //! differences stay in `hosts/` and `contract/`.
@@ -9,7 +9,6 @@
 mod agents;
 mod agents_seen;
 pub mod alarms;
-pub mod area;
 mod caught_up;
 mod caught_up_diff;
 mod check_cmd;

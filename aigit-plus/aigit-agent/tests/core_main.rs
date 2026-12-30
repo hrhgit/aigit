@@ -230,11 +230,14 @@ fn main_moved_by_an_after_tool_synchronous_landing_holds_stale_path_note() {
         ],
     );
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    // Switching from `src/lib.rs` to `f.txt` triggers Signal 4 (new area),
-    // landing `src/lib.rs` synchronously before delivering notes on `f.txt`.
-    let edit_f = scene.edit("a", "s1", "f.txt", "fixed\n");
+    // One command writes `f.txt` and commits: the commit lands synchronously
+    // before notes on `f.txt` are delivered.
+    let dir = scene.dir("a");
+    scene.write("a", "f.txt", "fixed\n");
+    scene.git(&dir, &["commit", "-qam", "both"]);
+    let edit_f = scene.bash("a", "s1", "git commit -qam both");
     let m2 = main_now(&scene);
-    assert_ne!(m2, m1, "Signal 4 landed src/lib.rs synchronously");
+    assert_ne!(m2, m1, "the commit landed synchronously");
     assert!(
         Scene::said(&edit_f).is_empty(),
         "stale --main path note must wait after synchronous landing: {edit_f}"

@@ -40,7 +40,7 @@ pub fn all_files(paths: &[String]) -> String {
 
 const MERGE: &str = MERGE_MAIN;
 
-pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。你的改动会自动落到主干：`git commit`、这一轮结束、测试跑通、转去改别处等时候都会落，不用另外操作。";
+pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。你的改动会自动落到主干：`git commit`、这一轮结束、测试跑通时都会落，不用另外操作。";
 
 pub const CHECK_FAILED_NO_AUTO_LAND: &str =
     "最近一次检查失败，这一版先不自动落，提交或检查通过后落";

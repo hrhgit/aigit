@@ -36,7 +36,7 @@ pub(in crate::core) use triggers::{after_tool, at_turn_end, on_task_update_freed
 
 /// Single entry point to reset session-scoped landing state on session end or
 /// session switch (`DirState::close_session` and `DirState::switch_session`).
-/// Preserves change-scoped state (`check_failed`, `batch`, `pending`, etc.).
+/// Preserves change-scoped state (`check_failed`, `pending`, etc.).
 pub(in crate::core) fn on_session_reset(dir: &mut DirState) {
     dir.landing.reset_session();
 }
@@ -57,11 +57,6 @@ pub(in crate::core) fn on_confirmed_idle(dir: &mut DirState) {
     dir.landing.check_starts.clear();
     dir.landing.review_starts.clear();
     dir.landing.local_starts.clear();
-}
-
-/// Record a `TurnStart` or `BeforeModel` step boundary for `agent`.
-pub(in crate::core) fn on_model_step(dir: &mut DirState, agent: &str, is_before_model: bool) {
-    dir.landing.bump_step(agent, is_before_model);
 }
 
 /// Record `HEAD` observed when a local tool enters `BeforeTool`.
@@ -103,17 +98,9 @@ pub(in crate::core) fn has_deferred_on_task_free(dir: &DirState) -> bool {
     dir.landing.checked_version.is_some() || dir.landing.pending.is_some()
 }
 
-/// Whether `AfterTool` may land via a pending retry or Signal 5 idle steps and
-/// therefore needs `.seen.json` loaded for refresh/ownership.
-pub(in crate::core) fn needs_seen_after_tool(
-    dir: &DirState,
-    touched: bool,
-    idle_limit: impl FnOnce() -> u32,
-) -> bool {
+/// Whether `AfterTool` may land via a pending retry and therefore needs `.seen.json` loaded for refresh/ownership.
+pub(in crate::core) fn needs_seen_after_tool(dir: &DirState) -> bool {
     dir.landing.pending.is_some()
-        || (!touched
-            && !dir.landing.batch.is_empty()
-            && dir.landing.idle_steps.saturating_add(1) >= idle_limit())
 }
 
 /// Whether `aigit agent status` in fast plugin mode must query kernel directory

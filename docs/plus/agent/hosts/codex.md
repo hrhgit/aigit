@@ -113,7 +113,7 @@
 ## 4. 已知局限
 
 - 插件 hook 装后默认 `untrusted`，需人工 `/hooks` 信任或 `--dangerously-bypass-hook-trust`。
-- 纯字符串 `PostToolUse` 导致 `tool.ok == None` 时，无法触发“检查通过当场落”，仍照常在提交、信号 4/5 和回合结束落地。
+- 纯字符串 `PostToolUse` 导致 `tool.ok == None` 时，无法触发“检查通过当场落”，仍照常在提交和回合结束落地。
 - `codex queue` 属实验命令且 TUI 轮询约有 5 秒延迟；桌面端与 VS Code 扩展未在本机 GUI 实测。
   完整前端支持见 [README.md](README.md)。
 

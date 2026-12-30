@@ -44,7 +44,7 @@
 | 接口入口 | 交给宿主适配器 | `aigit-agent` 或安装程序保留 |
 |---|---|---|
 | [适配器包声明](../../aigit-plus/aigit-agent/adapters/)与编译期生成的随包清单 | 原生 hook 包、工具字段解析、过滤清单、原生回复渲染 | 解析登记、核对接口版本、按本次能力选回复 |
-| [hook](../../aigit-plus/aigit-agent/src/core/hook.rs) 与 [wake](../../aigit-plus/aigit-agent/src/core/wake.rs) | 如何查明父子关系、提取任务身份、找到和联系宿主 | 会话归属、占位、六个落地机会、待办、去重、何时允许叫醒 |
+| [hook](../../aigit-plus/aigit-agent/src/core/hook.rs) 与 [wake](../../aigit-plus/aigit-agent/src/core/wake.rs) | 如何查明父子关系、提取任务身份、找到和联系宿主 | 会话归属、占位、四个落地机会、待办、去重、何时允许叫醒 |
 | [目标选择](../../aigit-plus/aigit-setup/src/ext_targets.rs)和[批量装卸](../../aigit-plus/aigit-agent/src/extension/setup.rs) | 支持的安装范围、原生探测与安装、配置合并、移除和特有提示 | `setup` 汇总计划、统一预演和执行、核对结果、记录文件归属 |
 
 一个宿主包同时带原生接入文件和适配程序。随发行版带的四家仍可一次装好。不同宿主可在同一仓库的不同目录同时工作。`agent` 在仓库只登记一份 `on-event`、`status`，继续接收 `agent tell`。占位、落地和消息状态只有 `aigit-agent` 写，各家不各存一份。

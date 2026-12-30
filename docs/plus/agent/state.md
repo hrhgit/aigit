@@ -100,7 +100,6 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 | `aigit-agent.wake` | `true` | 空闲时是否从外面叫醒（见 [wake.md](wake.md)） |
 | `aigit-agent.backgroundHold` | 7200 秒 | 后台占位上限（上限 86400，`0` 表示立即放掉并不再占） |
 | `aigit-agent.foregroundHold` | 600 秒 | 前台占位上限（上限 7200，`0` 表示立即放掉并关闭） |
-| `aigit-agent.idleSteps` | 10 | 信号 5：连续多少步工具调用未触碰写过的文件即落当前版本（正整数） |
 
 ## `aigit agent status`、`install`、`uninstall`
 

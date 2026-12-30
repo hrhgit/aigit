@@ -3,7 +3,7 @@
 //! follow main, only commits and turn ends land, and the command's check result
 //! waits for the end report (agy: the late `PostToolUse` with `Command exited with code N`).
 //! Scenarios follow two real agy sessions: kmain (`task-353`, a check landed
-//! by Signal 5 while it still ran) and upreq2 (`task-346`, a 4m40s test run
+//! by the since-removed idle-steps rule while it still ran) and upreq2 (`task-346`, a 4m40s test run
 //! that ended with code 1).
 
 use crate::common;
@@ -122,18 +122,17 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
 #[test]
 fn open_task_keeps_main_out_and_its_check_lands_when_it_ends_with_code_0() {
     let scene = Scene::new("open-task-code0", &["a", "b"]);
-    scene.config("aigit-agent.idleSteps", "3");
     write(&scene, 1, "src/lib.rs", "pub fn x() { 1; }\n");
     start_background(&scene, 3, "cargo test");
     assert!(held(&scene, "a"));
 
-    // kmain: steps that touch nothing would land by Signal 5.
+    // kmain: steps that touch nothing never land.
     for step in 5..10 {
         read(&scene, step);
     }
     assert!(
         scene.queue().is_empty(),
-        "idle steps do not land while the task is open"
+        "reads do not land while the task is open"
     );
     assert!(held(&scene, "a"));
 
@@ -215,7 +214,6 @@ fn first_of_two_background_tasks_ending_leaves_the_directory_held() {
 #[test]
 fn failed_check_after_idle_reads_and_truncated_output_does_not_land() {
     let scene = Scene::new("open-task-code1-idle", &["a"]);
-    scene.config("aigit-agent.idleSteps", "3");
     write(&scene, 1, "src/lib.rs", "pub fn x() { 4; }\n");
     let cmd = "cargo test -p aigit-core -p aigit -p aigit-agent";
     start_background(&scene, 346, cmd);
@@ -236,7 +234,7 @@ fn failed_check_after_idle_reads_and_truncated_output_does_not_land() {
     assert!(!held(&scene, "a"));
     assert!(
         scene.queue().is_empty(),
-        "failed check must not land via Signal 5 even after idle reads"
+        "failed check must not land after a run of reads"
     );
     assert!(scene.state("a")["landing"]["checked_version"].is_null());
 }

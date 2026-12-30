@@ -1,12 +1,13 @@
 //! Unified landing gate (`may_land`), after-tool triggers (clean commit,
-//! passing check, Signal 4 new area, Signal 5 idle steps), task-update
-//! deferred landing, and turn-end landing coordination.
+//! passing check), task-update deferred landing, and turn-end landing
+//! coordination.
 //!
-//! All six landing triggers (commit, turn end, passing check, new area, idle
-//! steps, plus any unblocked retry when main moves) share `may_land` and
-//! `decide::land_version` -> `decide::land`. While a background task is open in
-//! the directory (`hold::has_open_task`) only commits land, and turn ends when the
-//! open tasks are the ending agent's own; a check that passed then lands when the last open task ends.
+//! All four landing triggers (commit, turn end, passing check, plus any
+//! unblocked retry when main moves) share `may_land` and `decide::land_version`
+//! -> `decide::land`. While a background task is open in the directory
+//! (`hold::has_open_task`) only commits land, and turn ends when the open tasks
+//! are the ending agent's own; a check that passed then lands when the last
+//! open task ends.
 
 use super::CompilerHint;
 use super::decide::{Ask, Landing, land_version, land_with_subject};
@@ -16,7 +17,6 @@ use super::request;
 use super::state as landing_state;
 use crate::contract::{HookEvent, Moment, Tool};
 use crate::core::agents::ActorRole;
-use crate::core::area::{self, is_new_area};
 use crate::core::check_cmd::{self, CheckRun};
 use crate::core::config::Config;
 use crate::core::delivery::note::CORE;
@@ -101,12 +101,10 @@ fn active_entry_for_current(snap: &Snapshot) -> Option<i64> {
 }
 
 /// Evaluate after-tool landing triggers:
-/// - Signal 4 (new area): lands `step.before` before counting the new writes;
 /// - Signal 1 (clean commit): boundary; lands immediately and settles active rejection;
 /// - Signal 3 (passing check): updates `checked_version` and lands immediately, or,
 ///   when another background task was still open, at the hook that closes the
-///   last one (`freed`); a failing check clears `checked_version`;
-/// - Signal 5 (idle steps): lands current version once `idle_steps >= idleSteps`.
+///   last one (`freed`); a failing check clears `checked_version`.
 ///
 /// Returns whether a clean commit boundary was handled (W28) and any candidate
 /// for a same-tool compiler note.
@@ -180,18 +178,8 @@ pub(in crate::core) fn after_tool<'a>(
     if snap.is_none() {
         *snap = step.snapshot.clone();
     }
-    let area = allowed && should_land_new_area(state, agent, step);
-    let mut blocked = false;
-    if area && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_mut()) {
-        blocked =
-            land_version(call, locked, cur_snap, before, None, Ask::Timing) == Landing::Blocked;
-    }
-
-    let state = &mut locked.state;
-    count_step(state, agent, step);
-
     let mut check_due = false;
-    if !failed_check && let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
+    if !failed_check && let Some(cur_snap) = step.snapshot.as_ref() {
         if allowed && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), check) {
             state.landing.checked_version = cur_snap.version.clone();
             check_due = cur_snap.version.is_some();
@@ -201,7 +189,7 @@ pub(in crate::core) fn after_tool<'a>(
     }
     check_due |= freed && state.landing.checked_version.is_some();
 
-    if !allowed || blocked {
+    if !allowed {
         return (false, compiler_hint);
     }
 
@@ -232,13 +220,13 @@ pub(in crate::core) fn after_tool<'a>(
         return (false, compiler_hint);
     }
 
-    if !failed_check && !area {
-        maybe_land_idle(call, locked, snap, config);
+    if !failed_check {
+        resume_pending(call, locked, snap);
     }
     (false, compiler_hint)
 }
 
-/// Update `check_failed` / `checked_version` / `idle_steps` from a completed
+/// Update `check_failed` / `checked_version` from a completed
 /// check command (`AfterTool`). Returns whether `tool` was a non-stale failed
 /// check (either a proved single check kind or an ambiguous compound failure).
 fn update_check_outcome(
@@ -258,7 +246,6 @@ fn update_check_outcome(
     }
     if tool.ok == Some(false) {
         state.landing.checked_version = None;
-        state.landing.idle_steps = 0;
         if step.snapshot.is_some() {
             for scope in &check.passed_scopes {
                 landing_state::clear_check_kind(state, scope);
@@ -324,18 +311,6 @@ fn land_checked_version(call: &Call, locked: &mut Locked, snap: &mut Option<Snap
     true
 }
 
-fn should_land_new_area(state: &DirState, agent: &str, step: &Step) -> bool {
-    if state.landing.batch.is_empty() || state.landing.same_model_step(agent) {
-        return false;
-    }
-    let mut non_test = step
-        .writes
-        .iter()
-        .filter(|w| area::kind(w) != area::Kind::Test)
-        .peekable();
-    non_test.peek().is_some() && non_test.all(|w| is_new_area(&state.landing.batch, w))
-}
-
 fn commit_subject(
     call: &Call,
     state: &DirState,
@@ -381,36 +356,6 @@ fn settle_commit_boundary(
     true
 }
 
-fn maybe_land_idle<'a>(
-    call: &Call,
-    locked: &mut Locked,
-    snap: &mut Option<Snapshot>,
-    config: impl Fn() -> &'a Config,
-) {
-    let state = &mut locked.state;
-    if state.landing.batch.is_empty()
-        || state.landing.idle_steps == 0
-        || state.landing.idle_steps < config().idle_steps
-    {
-        resume_pending(call, locked, snap);
-        return;
-    }
-    if hold::has_open_task(state, now()) {
-        return;
-    }
-    ensure_snapshot(call, state, snap);
-    if let Some(cur_snap) = snap.as_mut() {
-        if cur_snap.version.is_some() {
-            if land_with_subject(call, locked, cur_snap, None, Ask::Timing) == Landing::Held {
-                return;
-            }
-        } else {
-            state.landing.clear_batch();
-        }
-    }
-    locked.state.landing.idle_steps = 0;
-}
-
 /// Only a lead hook without a newer signal may retry. Do not publish again or
 /// catch up to a different target on behalf of an interrupted request.
 fn resume_pending(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>) {
@@ -439,28 +384,6 @@ fn ensure_snapshot(call: &Call, state: &mut DirState, snap: &mut Option<Snapshot
     if let Some(fresh) = snap.as_ref() {
         refresh(state, &call.place, &call.aigit, fresh);
         record::switch(state, fresh);
-    }
-}
-
-/// Count a step toward Signal 5 and add written files to the current batch.
-fn count_step(state: &mut DirState, agent: &str, step: &Step) {
-    if step.touched || !step.files.is_empty() {
-        state.landing.idle_steps = 0;
-    } else if !state.landing.batch.is_empty() {
-        state.landing.idle_steps = state.landing.idle_steps.saturating_add(1);
-    }
-    if step.snapshot.as_ref().is_some_and(|s| s.change.is_none()) {
-        state.landing.clear_batch();
-        state.landing.idle_steps = 0;
-        return;
-    }
-    for file in &step.files {
-        if !state.landing.batch.contains(file) {
-            state.landing.batch.push(file.clone());
-        }
-        if area::kind(file) != area::Kind::Test {
-            state.landing.record_batch_step(agent);
-        }
     }
 }
 

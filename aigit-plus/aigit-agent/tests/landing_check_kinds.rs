@@ -31,7 +31,6 @@ fn fail_bash(scene: &Scene, dir: &str, session: &str, command: &str) -> Value {
 #[test]
 fn other_check_kind_passing_does_not_land_until_failed_kind_passes() {
     let scene = Scene::new("check-kind-clippy-vs-test", &["a"]);
-    scene.config("aigit-agent.idleSteps", "2");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn broken_test() {}\n");
 
@@ -54,7 +53,7 @@ fn other_check_kind_passing_does_not_land_until_failed_kind_passes() {
         scene.queue()
     );
 
-    // Signal 5 (idle reads) and TurnEnd still do not land.
+    // Reads and TurnEnd still do not land.
     for _ in 0..3 {
         scene.read("a", "s1");
     }
@@ -242,7 +241,6 @@ fn foreground_and_chain_clears_both_failed_kinds_in_either_order() {
 #[test]
 fn compound_failure_stays_diagnostic_while_repeated_single_kind_blocks() {
     let scene = Scene::new("check-kind-compound-fail", &["a"]);
-    scene.config("aigit-agent.idleSteps", "2");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn comp_v1() {}\n");
 

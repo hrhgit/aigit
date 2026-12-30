@@ -36,7 +36,6 @@ fn needs_seen_for_refresh(state: &DirState, snap: &Snapshot) -> bool {
 }
 
 fn need_seen_for_after_tool(
-    call: &Call,
     state: &DirState,
     reads: &[String],
     read_ranges: &[(String, usize, usize)],
@@ -53,9 +52,7 @@ fn need_seen_for_after_tool(
             .snapshot
             .as_ref()
             .is_some_and(|s| needs_seen_for_refresh(state, s))
-        || landing::needs_seen_after_tool(state, step.touched, || {
-            Config::load_for(&call.place).idle_steps
-        })
+        || landing::needs_seen_after_tool(state)
 }
 
 fn collect_reads(call: &Call, tool: &Tool) -> (Vec<String>, Vec<(String, usize, usize)>) {
@@ -118,7 +115,7 @@ pub(super) fn after_tool(
     };
     let current = head.as_deref().or(fast_head.as_deref());
     let moved = matches!((current, locked.state.repo.head.as_deref()), (Some(new), Some(old)) if new != old);
-    if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step, moved) {
+    if need_seen_for_after_tool(&locked.state, &reads, &read_ranges, &step, moved) {
         locked.ensure_seen_loaded()?;
     }
     note_looks(call, &mut locked.state, &agent, tool);

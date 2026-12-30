@@ -1,6 +1,6 @@
 //! Failed-check landing gate: when the directory's latest completed check
-//! command failed, timing signals (TurnEnd, Signal 4 new area, Signal 5 idle
-//! steps) do not auto-land until the agent commits or a check passes; versions
+//! command failed, timing signals (TurnEnd, another check
+//! passing) do not auto-land until the agent commits or a check passes; versions
 //! that never ran a check still land; failure state persists across sessions;
 //! and when blocked, a once-only plain note is delivered on the next read or edit of
 //! any file of that version.
@@ -163,9 +163,8 @@ fn failed_check_blocks_turn_end_and_delivers_notice_once_on_first_access() {
 }
 
 #[test]
-fn failed_check_blocks_signal4_and_signal5_and_agy_delivers_once_at_pre_invocation() {
-    let scene = Scene::new("check-failed-sig4-sig5", &["a"]);
-    scene.config("aigit-agent.idleSteps", "3");
+fn failed_check_blocks_other_checks_and_agy_delivers_once_at_pre_invocation() {
+    let scene = Scene::new("check-failed-agy", &["a"]);
     agy_hook(
         &scene,
         "SessionStart",
@@ -181,24 +180,25 @@ fn failed_check_blocks_signal4_and_signal5_and_agy_delivers_once_at_pre_invocati
         json!(["cargo test -p aigit-agent"])
     );
 
-    // Signal 5 (idleSteps = 3 reads): must not land.
+    // A run of reads: must not land.
     agy_pre_inv(&scene, CONV, 2);
     for step in 3..7 {
         agy_read(&scene, CONV, &format!("r{step}"), "f.txt");
     }
     assert!(
         scene.queue().is_empty(),
-        "Signal 5 after failed check must not land: {:?}",
+        "reads after failed check must not land: {:?}",
         scene.queue()
     );
 
-    // Signal 4 (unrelated area in a new model step): must not land `src/lib.rs`
+    // An edit elsewhere and another check passing: must not land `src/lib.rs`
     // and must not attach the notice to `docs/guide.md`.
     agy_pre_inv(&scene, CONV, 3);
     agy_edit(&scene, CONV, "e7", "docs/guide.md", "# doc\n");
+    agy_run_command(&scene, CONV, 8, "cargo clippy --all-targets", 0);
     assert!(
         scene.queue().is_empty(),
-        "Signal 4 after failed check must not land: {:?}",
+        "another check passing must not land: {:?}",
         scene.queue()
     );
     let inv4 = agy_pre_inv(&scene, CONV, 4);
@@ -356,7 +356,6 @@ fn never_ran_check_and_non_check_failure_still_land_at_turn_end() {
 #[test]
 fn failed_check_persists_across_session_switch_with_and_without_session_end() {
     let scene = Scene::new("check-failed-sessions", &["a"]);
-    scene.config("aigit-agent.idleSteps", "2");
 
     // Session 1 edits and fails a check, then closes cleanly.
     scene.session_start("a", "s1");

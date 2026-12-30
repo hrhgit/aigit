@@ -1,7 +1,6 @@
-//! Plugin-local landing tracking state (`LandingTrack`): batch & idle-step
-//! counters for Signals 4/5, model-step separation for parallel multi-file
-//! writes, verification-start snapshots, exact unconfirmed requests, and
-//! turn-end env-fault report cursor.
+//! Plugin-local landing tracking state (`LandingTrack`): verification-start
+//! snapshots, failed checks, exact unconfirmed requests, and the turn-end
+//! env-fault report cursor.
 //!
 //! All fields and raw mutators are `pub(super)` so only `core/landing/` can
 //! modify landing state.
@@ -21,14 +20,6 @@ pub(super) const CHECK_FAILED_NOTE: &str = "check-failed";
 /// Maximum in-flight foreground shell tool snapshots tracked in `check_starts`.
 const MAX_CHECK_STARTS: usize = 64;
 
-fn is_zero_u64(n: &u64) -> bool {
-    *n == 0
-}
-
-fn is_zero_u32(n: &u32) -> bool {
-    *n == 0
-}
-
 /// Plugin-local landing state (no kernel queue/outcome/reverted mirrors;
 /// outcomes and reverted status are read directly from CLI `LandingView`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -40,28 +31,6 @@ pub(in crate::core) struct LandingTrack {
     /// An explicit command refusal without a queue row to show in status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) request_error: Option<RequestError>,
-    /// Files written since landing was last asked for (Signals 4 and 5).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) batch: Vec<String>,
-    /// Monotonic counter incremented on each main-agent `BeforeModel` (and on
-    /// `TurnStart` once `has_before_model` is observed so turns never share a step).
-    #[serde(skip_serializing_if = "is_zero_u64")]
-    pub(super) model_step: u64,
-    /// Per-subagent model-step counters (isolated from main agent).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) subagent_steps: BTreeMap<String, u64>,
-    /// `model_step` (for `batch_agent`) when `batch` last received a non-test write.
-    #[serde(skip_serializing_if = "is_zero_u64")]
-    pub(super) batch_step: u64,
-    /// Agent that made the last non-test write into `batch` (`""` = main agent).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(super) batch_agent: String,
-    /// Whether this session has seen any `BeforeModel` boundary.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) has_before_model: bool,
-    /// Steps in a row that touched none of `batch` (Signal 5).
-    #[serde(skip_serializing_if = "is_zero_u32")]
-    pub(super) idle_steps: u32,
     /// Version that passed a foreground verification command whose version was
     /// unchanged from `BeforeTool` to `AfterTool`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,61 +153,8 @@ impl LandingTrack {
         }
     }
 
-    /// Current model step counter for `agent` (`""` = main agent).
-    pub(super) fn step_of(&self, agent: &str) -> u64 {
-        if agent.is_empty() {
-            self.model_step
-        } else {
-            self.subagent_steps.get(agent).copied().unwrap_or(0)
-        }
-    }
-
-    /// Increment the model step counter for `agent` on `BeforeModel` (and on
-    /// `TurnStart` only when this host emits `BeforeModel`, so hosts without
-    /// `BeforeModel` keep `model_step == 0` and never suppress Signal 4 across
-    /// an entire turn).
-    pub(super) fn bump_step(&mut self, agent: &str, is_before_model: bool) {
-        if is_before_model {
-            self.has_before_model = true;
-        } else if !self.has_before_model {
-            return;
-        }
-        if agent.is_empty() {
-            self.model_step = self.model_step.saturating_add(1);
-        } else {
-            let entry = self.subagent_steps.entry(agent.to_string()).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-    }
-
-    /// Whether `agent` is still inside the same `BeforeModel` step that last
-    /// wrote a non-test file into `batch`.
-    pub(super) fn same_model_step(&self, agent: &str) -> bool {
-        let cur = self.step_of(agent);
-        cur > 0 && cur == self.batch_step && self.batch_agent == agent
-    }
-
-    /// Record that `agent` made a non-test write into `batch` at its current step.
-    pub(super) fn record_batch_step(&mut self, agent: &str) {
-        self.batch_step = self.step_of(agent);
-        self.batch_agent.clear();
-        self.batch_agent.push_str(agent);
-    }
-
-    /// Clear batched files and step metadata after enqueueing or settling.
-    pub(super) fn clear_batch(&mut self) {
-        self.batch.clear();
-        self.batch_step = 0;
-        self.batch_agent.clear();
-    }
-
     /// Reset session-scoped tracking on session switch / end.
     pub(super) fn reset_session(&mut self) {
-        self.subagent_steps.clear();
-        self.has_before_model = false;
-        self.model_step = 0;
-        self.batch_step = 0;
-        self.batch_agent.clear();
         self.check_starts.clear();
         self.review_starts.clear();
         self.local_starts.clear();
@@ -343,8 +259,6 @@ pub(super) fn clear_check_failed(dir: &mut DirState) {
 pub(super) fn clear_progress(dir: &mut DirState) {
     dir.landing.pending = None;
     dir.landing.request_error = None;
-    dir.landing.clear_batch();
-    dir.landing.idle_steps = 0;
     dir.landing.checked_version = None;
     clear_check_failed(dir);
     outcome::withdraw_landing_notes(dir);
@@ -386,9 +300,6 @@ mod tests {
     fn close_session_resets_all_session_scoped_landing_fields_and_keeps_change_state() {
         let mut st = DirState::fresh("/tmp/demo");
         st.session.id = Some("s1".into());
-        st.landing.bump_step("", true);
-        st.landing.bump_step("sub-1", true);
-        st.landing.record_batch_step("");
         st.landing.record_check_start("main:t1".into(), "v1".into());
         st.landing.record_tool_head("main:t1".into(), "h1".into());
         st.landing.last_commit_head = Some("h1".into());
@@ -402,7 +313,6 @@ mod tests {
         let mut switched = st.clone();
         switched.switch_session("s2".into());
         let sw_json = serde_json::to_value(&switched).unwrap();
-        assert!(sw_json["landing"]["model_step"].is_null());
         assert!(sw_json["landing"]["tool_heads"].is_null());
         assert!(sw_json["landing"]["last_commit_head"].is_null());
         assert_eq!(
@@ -418,16 +328,7 @@ mod tests {
         // close_session must go through the same single session-reset entry point.
         st.close_session();
         let closed_json = serde_json::to_value(&st).unwrap();
-        for key in [
-            "model_step",
-            "subagent_steps",
-            "has_before_model",
-            "batch_step",
-            "batch_agent",
-            "check_starts",
-            "tool_heads",
-            "last_commit_head",
-        ] {
+        for key in ["check_starts", "tool_heads", "last_commit_head"] {
             assert!(
                 closed_json["landing"][key].is_null(),
                 "close_session must reset landing.{key}: {}",
@@ -447,13 +348,10 @@ mod tests {
     }
 
     #[test]
-    fn close_change_clears_change_scoped_landing_state_and_notes_while_keeping_session_steps() {
+    fn close_change_clears_change_scoped_landing_state_and_notes_while_keeping_tool_heads() {
         let mut st = DirState::fresh("/tmp/demo");
         st.repo.change = Some("c1".into());
-        st.landing.bump_step("", true);
         st.landing.record_tool_head("main:t1".into(), "h1".into());
-        st.landing.batch.push("src/lib.rs".into());
-        st.landing.idle_steps = 3;
         st.landing.checked_version = Some("v1".into());
         st.landing
             .check_starts
@@ -501,8 +399,6 @@ mod tests {
         st.close_change();
         let v = serde_json::to_value(&st).unwrap();
         for key in [
-            "batch",
-            "idle_steps",
             "checked_version",
             "check_failed",
             "unverified",
@@ -516,7 +412,6 @@ mod tests {
                 "close_change missed {key}: {v}"
             );
         }
-        assert_eq!(v["landing"]["model_step"], 1);
         assert_eq!(v["landing"]["tool_heads"]["main:t1"], "h1");
         assert!(st.note(CORE, CHECK_FAILED_NOTE).is_none());
         assert!(st.note(CORE, "land-failed:7").is_none());

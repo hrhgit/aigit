@@ -40,7 +40,6 @@ struct StoredConfig {
     checks: Vec<String>,
     test_queue: TestQueue,
     turn_end_wait_secs: u64,
-    idle_steps: u32,
     alarm_after: u64,
     confirm_wait: u64,
     check_wait: u64,
@@ -58,7 +57,6 @@ impl From<&Config> for StoredConfig {
             checks: c.checks.clone(),
             test_queue: c.test_queue.clone(),
             turn_end_wait_secs: c.turn_end_wait.as_secs(),
-            idle_steps: c.idle_steps,
             alarm_after: c.alarm_after,
             confirm_wait: c.wait.confirm,
             check_wait: c.wait.check,
@@ -78,7 +76,6 @@ impl From<StoredConfig> for Config {
             checks: s.checks,
             test_queue: s.test_queue,
             turn_end_wait: Duration::from_secs(s.turn_end_wait_secs),
-            idle_steps: s.idle_steps,
             alarm_after: s.alarm_after,
             wait: Wait {
                 confirm: s.confirm_wait,

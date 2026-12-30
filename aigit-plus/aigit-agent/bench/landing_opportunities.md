@@ -1,6 +1,6 @@
 # 早落地机会与干扰离线回放工具
 
-`landing_opportunities.py` 对应 `docs/plan-local/plan.md` 的“早落地与干扰”和 `docs/plan-local/plugins.md` 的统一落地入口与结局规则。它在临时仓库登记预编译的 `aigit-agent-claude`，用静态 Claude hook 样例驱动同目录的 `aigit-agent` 和 `aigit`，测量 6 种落地机会、确切原版进度、5 类阻拦原因及成功或静默阶段的额外消息。脚本复用同目录 `hookbench.py` 与 `codex_bg_replay.py` 的环境、载荷、统计和内核占位辅助函数。
+`landing_opportunities.py` 对应 `docs/plan-local/plan.md` 的“早落地与干扰”和 `docs/plan-local/plugins.md` 的统一落地入口与结局规则。它在临时仓库登记预编译的 `aigit-agent-claude`，用静态 Claude hook 样例驱动同目录的 `aigit-agent` 和 `aigit`，测量 4 种落地机会、确切原版进度、5 类阻拦原因及成功或静默阶段的额外消息。脚本复用同目录 `hookbench.py` 与 `codex_bg_replay.py` 的环境、载荷、统计和内核占位辅助函数。
 
 ## 隔离与观测口径
 
@@ -23,18 +23,16 @@
 | **不能由本工具测** | 外部插件经 `aigit agent tell` 写入的任意自然语言语义矛盾（仅核对核心冲突与拒绝待办之间不出现矛盾指令） |
 | **不能由本工具测** | 写中断恢复（`merge_files`/`merge_index`/`merge_head`）与 8/16 目录高并发锁竞争（分别归内容保护与规模压测） |
 
-注：`6_main_advance_requeue`、`progress_waiting_and_cancel`、`progress_rejected_mid_vs_boundary` 使用 POSIX `#!/bin/sh` 的临时 `pre-land` 钩子。
+注：`4_main_advance_requeue`、`progress_waiting_and_cancel`、`progress_rejected_mid_vs_boundary` 使用 POSIX `#!/bin/sh` 的临时 `pre-land` 钩子。
 
-## 场景清单（15 项）
+## 场景清单（13 项）
 
 | 分组 | 场景 | 核验内容（均校验确切目标版本与干扰指标） |
 |---|---|---|
 | 机会 1 | `1_commit` | 真实 `git commit` 后由提交 hook 触发落地，主干提交沿用原提交标题，成功零提醒 |
 | 机会 2 | `2_turn_end` | 回合结束 `Stop` 触发当前版落地，成功零提醒 |
 | 机会 3 | `3_check_pass` | 前台 `cargo test && cargo clippy` 通过后当场触发落地，成功零提醒 |
-| 机会 4 | `4_new_area` | 切到无关目录 `docs/guide.md` 时仅落前一版 `step.before`，新文件留在主干外，成功零提醒 |
-| 机会 5 | `5_idle_steps` | 临时设 `aigit-agent.idleSteps=2`，第 1 步只读不入队、第 2 步入队并落确切版，全程静默 |
-| 机会 6 | `6_main_advance_requeue` | 旧主干被拒后同主干重触发去重（0 请求）；同伴推进主干后再触发成功入队并落确切原版 |
+| 机会 4 | `4_main_advance_requeue` | 旧主干被拒后同主干重触发去重（0 请求）；同伴推进主干后再触发成功入队并落确切原版 |
 | 阻拦 | `block_bg_hold` | 后台任务未结束时 `Stop` 零入队且内核/插件占位生效；任务结束后 `Stop` 放占位并落原版 |
 | 阻拦 | `block_missed_landing` | `aigit.follow=false` 留有未跟自身落地时 `Stop` 零入队并给单一提示；`aigit sync` 后再 `Stop` 静默落成 |
 | 阻拦 | `block_check_failed` | `cargo test` 失败后 `Stop` 零入队并挂 `check-failed`；无关 `cargo clippy` 不放行；`cargo test && cargo clippy` 清除并落原版 |

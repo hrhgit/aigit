@@ -131,12 +131,11 @@ fn agy_stop_with_fully_idle_false_acquires_hold_to_block_catch_up() {
 }
 
 /// Replay 1 (`agentfix8-hooks.jsonl` L681–715): async `run_command` promotes on
-/// `PreInvocation`, keeps hold while `manage_task` reports RUNNING (Signal 5
-/// does not land while the task is open), and releases on `manage_task(kill)`.
+/// `PreInvocation`, keeps hold while `manage_task` reports RUNNING (nothing
+/// lands while the task is open), and releases on `manage_task(kill)`.
 #[test]
 fn replay_agentfix8_async_run_command_keeps_hold_until_cancelled() {
     let scene = Scene::new("s08-agentfix8", &["a"]);
-    scene.config("aigit-agent.idleSteps", "5");
     let dir_a = scene.dir("a");
     let events = load_fixture("agentfix8_async_run_command.jsonl", &dir_a);
     let edit_target = "aigit-plus/aigit-agent/src/core/hold.rs";
@@ -155,7 +154,7 @@ fn replay_agentfix8_async_run_command_keeps_hold_until_cancelled() {
             assert!(held(&scene, "a"));
             assert!(
                 scene.queue().is_empty(),
-                "Signal 5 must not land while the background task is open"
+                "nothing may land while the background task is open"
             );
         }
     }

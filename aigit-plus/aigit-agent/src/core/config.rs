@@ -53,9 +53,6 @@ pub struct Config {
     /// How long the end of a turn waits for its landing
     /// (`aigit-agent.turnEndWait`, integer seconds, default 4, max 600).
     pub turn_end_wait: Duration,
-    /// Steps in a row without touching the files written since the last
-    /// landing before landing anyway (`aigit-agent.idleSteps`, positive integer, default 10).
-    pub idle_steps: u32,
     /// How long something may wait to be said before it is an alarm
     /// (`aigit-agent.alarmAfter`, seconds, default 1800).
     pub alarm_after: u64,
@@ -87,7 +84,6 @@ impl Default for Config {
             checks: Vec::new(),
             test_queue: TestQueue::default(),
             turn_end_wait: Duration::from_secs(4),
-            idle_steps: 10,
             alarm_after: 1800,
             wait: Wait {
                 confirm: 10,
@@ -136,12 +132,6 @@ pub fn settings() -> Vec<Setting> {
             c.turn_end_wait.as_secs(),
             "一轮结束时等落地多少秒",
         ),
-        machine(
-            "idleSteps",
-            c.idle_steps.into(),
-            "连续几步没碰改过的文件就落地",
-        )
-        .min(1),
         machine("alarmAfter", c.alarm_after, "话多久没送到算警报，秒"),
         machine("confirmWait", c.wait.confirm, "等重新确认一句话多少秒"),
         machine("checkWait", c.wait.check, "等重新核对一句话多少秒"),
@@ -287,10 +277,6 @@ impl Config {
                 "aigit-agent.turnendwait" => {
                     turn_end_wait_raw = Some(value.to_string());
                 }
-                "aigit-agent.idlesteps" => {
-                    let n = value.parse::<u32>().ok().filter(|&n| n > 0);
-                    c.idle_steps = n.unwrap_or(c.idle_steps);
-                }
                 "aigit-agent.alarmafter" => c.alarm_after = secs.unwrap_or(c.alarm_after),
                 "aigit-agent.confirmwait" => {
                     c.wait.confirm = secs.map_or(c.wait.confirm, |n| n.min(600));
@@ -378,7 +364,6 @@ mod tests {
             &["config", "aigit-agent.check", "just test\n\n  ./run-ci  "][..],
             &["config", "--add", "aigit-agent.check", "make verify"][..],
             &["config", "aigit-agent.turnEndWait", "15"][..],
-            &["config", "aigit-agent.idleSteps", "4"][..],
         ] {
             assert!(
                 Command::new("git")
@@ -392,7 +377,6 @@ mod tests {
         let loaded = Config::try_load(&tmp.0).expect("valid config");
         assert_eq!(loaded.checks, vec!["just test", "./run-ci", "make verify"]);
         assert_eq!(loaded.turn_end_wait, Duration::from_secs(15));
-        assert_eq!(loaded.idle_steps, 4);
 
         assert!(
             Command::new("git")

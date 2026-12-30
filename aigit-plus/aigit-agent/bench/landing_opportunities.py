@@ -346,20 +346,7 @@ def sc_3_check_pass(ctx):
     sc, (_, ver) = open_edit(ctx, body)
     return check_opp(sc, '3_check_pass', ver, sc.checked_bash('a', 'chk1', 'cargo test && cargo clippy', trace=True), body)
 
-def sc_4_new_area(ctx):
-    body = 'pub fn area_prior() {}\n'
-    sc, (_, prior) = open_edit(ctx, body)
-    res, kept_off = sc.edit('a', 'docs/guide.md', '# new area\n', trace=True), sc.on_main('docs/guide.md') is None
-    return check_opp(sc, '4_new_area', prior, res, body, extra_ok=kept_off, detail={'new_area_kept_off_main': kept_off})
-
-def sc_5_idle_steps(ctx):
-    body = 'pub fn idle_opp() {}\n'
-    sc, (_, ver) = open_edit(ctx, body, cfg=[('aigit-agent.idleSteps', '2')])
-    step1, res = sc.read('a', 'f.txt', trace=True), sc.read('a', 'f.txt', trace=True)
-    return check_opp(sc, '5_idle_steps', ver, res, body, extra_ok=(not enq_vers(step1)),
-                     extra_add=silent_err(step1), detail={'step1_enqueues': len(enq_vers(step1))})
-
-def sc_6_main_advance_requeue(ctx):
+def sc_4_main_advance_requeue(ctx):
     body = 'pub fn requeued() {}\n'
     hook = ('cand=$(sed -n \'s/.*"candidate":"\\([^"]*\\)".*/\\1/p\')\n'
             'if ! git cat-file -e "$cand:peer.txt" 2>/dev/null; then echo "waiting for peer.txt" >&2; exit 1; fi')
@@ -368,7 +355,7 @@ def sc_6_main_advance_requeue(ctx):
     first_rej, dedup = sc.entry_for(ver).get('state') == 'rejected', sc.checked_bash('a', 'r2', 'cargo test', trace=True)
     sc.peer_land([('peer.txt', 'ready\n')])
     res = sc.checked_bash('a', 'r3', 'cargo test', trace=True)
-    return check_opp(sc, '6_main_advance_requeue', ver, res, body, extra_ok=(first_rej and not enq_vers(dedup)),
+    return check_opp(sc, '4_main_advance_requeue', ver, res, body, extra_ok=(first_rej and not enq_vers(dedup)),
                      extra_add=silent_err(dedup), detail={'first_rejected': first_rej, 'same_main_dedup_enqueues': len(enq_vers(dedup))})
 
 def sc_block_bg_hold(ctx):

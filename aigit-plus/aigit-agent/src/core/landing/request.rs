@@ -33,8 +33,6 @@ pub(super) struct Pending {
     pub(super) version: String,
     message: String,
     files: Option<i64>,
-    /// Signal 4 asks for the previous version, while `latest` is already newer.
-    latest: String,
     dir_id: Option<String>,
     previous: Option<Observed>,
     previous_landing: Option<String>,
@@ -48,14 +46,13 @@ pub(super) struct Pending {
 pub(super) struct RequestError {
     change: String,
     version: String,
-    latest: String,
     code: String,
     reason: String,
 }
 
-fn same_pending_context(view: &LandingView, change: &str, latest: &str, version: &str) -> bool {
+fn same_pending_context(view: &LandingView, change: &str, version: &str) -> bool {
     view.change.as_deref() == Some(change)
-        && view.version.as_deref() == Some(latest)
+        && view.version.as_deref() == Some(version)
         && view
             .last_landed
             .as_ref()
@@ -64,7 +61,7 @@ fn same_pending_context(view: &LandingView, change: &str, latest: &str, version:
 
 impl RequestError {
     pub(super) fn current(&self, view: &LandingView) -> bool {
-        same_pending_context(view, &self.change, &self.latest, &self.version)
+        same_pending_context(view, &self.change, &self.version)
             && view
                 .last_entry
                 .as_ref()
@@ -90,7 +87,7 @@ impl RequestError {
 
 impl Pending {
     pub(super) fn current(&self, view: &LandingView) -> bool {
-        same_pending_context(view, &self.change, &self.latest, &self.version)
+        same_pending_context(view, &self.change, &self.version)
             && view
                 .last_entry
                 .as_ref()
@@ -191,7 +188,6 @@ pub(super) fn submit(
             version: version.to_owned(),
             message,
             files,
-            latest: snap.version.clone().unwrap_or_else(|| version.to_owned()),
             dir_id: snap.dir_id.clone().or_else(|| place.dir_id()),
             previous: snap.last_entry.as_ref().map(Observed::from),
             previous_landing: snap.last_landed.as_ref().map(|l| l.main.clone()),
@@ -201,8 +197,6 @@ pub(super) fn submit(
             reported: false,
         };
         track.request_error = None;
-        track.clear_batch();
-        track.idle_steps = 0;
         track.clear_checked_if(Some(version));
         // Only fall back to an initial `changes` probe when `dir_id` was not
         // available locally; otherwise `expect.queue` on `enqueue` detects any
@@ -293,7 +287,6 @@ fn send(
             state.landing.request_error = Some(RequestError {
                 change: pending.change.clone(),
                 version: pending.version.clone(),
-                latest: pending.latest.clone(),
                 code: error.code,
                 reason: error.message,
             });
@@ -382,7 +375,7 @@ fn probe(
     if item["state"] != "open" || dir["attached"] != true || dir["gone"] != false {
         return Err("无法核实目录归属".into());
     }
-    if !same_dir(client.dir(), Path::new(path)) || latest != pending.latest {
+    if !same_dir(client.dir(), Path::new(path)) || latest != pending.version {
         return Ok(Some(Landing::Refused));
     }
     if pending.dir_id.is_none() {
@@ -437,10 +430,7 @@ fn check_queue(
         }
         // An older enqueue (or a conflict/noop awaiting rule recheck) made
         // before the first send should not consume the opportunity to submit.
-        if previous
-            || recheck
-            || (initial && entry.version != pending.version && pending.version == pending.latest)
-        {
+        if previous || recheck || (initial && entry.version != pending.version) {
             pending.previous = Some(Observed::from(&entry));
         } else {
             return Ok(Some(Landing::Refused));
@@ -463,8 +453,7 @@ fn check_landings(item: &Value, pending: &Pending) -> Result<Option<Landing>, St
             reverted = true;
         }
     }
-    // A new landing may require catch-up or supersede an earlier Signal 4
-    // target. A retry must never restore an intervening revert.
+    // A new landing may require catch-up. A retry must never restore an intervening revert.
     if reverted
         || item["last_landing"]["main_commit"].as_str() != pending.previous_landing.as_deref()
     {

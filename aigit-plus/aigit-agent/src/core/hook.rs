@@ -302,11 +302,6 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<delivery::access::Co
     } else {
         hold::on_before_model(&mut locked.state, &call.place, &agent, at);
     }
-    landing::on_model_step(
-        &mut locked.state,
-        &agent,
-        call.event.moment == Moment::BeforeModel,
-    );
     if call.event.moment == Moment::TurnStart
         || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
     {
