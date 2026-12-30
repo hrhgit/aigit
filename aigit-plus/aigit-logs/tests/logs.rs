@@ -58,21 +58,31 @@ fn rows_of_all_programs_come_in_order_and_can_be_narrowed() {
         &[row("aigit-multi", "error", "timeout", "超时", 90)],
     );
     write(
-        "queue.log",
+        "queue.log.1",
         &[
             row("aigit", "info", "done", "处理了 1 个请求", 1),
             "旧的纯文字\n".into(),
         ],
     );
     write(
-        "plugin.log",
+        "plugin.log.1",
         &[row("aigit-x", "warn", "subscriber_stderr", "别家说的", 10)],
     );
+    write("queue.log", &[row("aigit", "info", "done", "新队列", 0)]);
+    write("plugin.log", &[row("aigit-x", "info", "done", "新事件", 0)]);
 
     assert_eq!(texts(&logs(&repo, &[])), ["超时", "写不了", "别家说的"]);
     assert_eq!(
         texts(&logs(&repo, &["--level", "info"])),
-        ["超时", "写不了", "别家说的", "没落地", "处理了 1 个请求"]
+        [
+            "超时",
+            "写不了",
+            "别家说的",
+            "没落地",
+            "处理了 1 个请求",
+            "新队列",
+            "新事件"
+        ]
     );
     assert_eq!(texts(&logs(&repo, &["--level", "error"])), ["超时"]);
     assert_eq!(

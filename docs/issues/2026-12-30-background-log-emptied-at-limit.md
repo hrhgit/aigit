@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit
 seen: 2026-12-30 claude-code-dev eba9c491
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev eba9c491
 **影响：** 清空后短时间内查不到之前的投递失败。每天约几百行，很久才碰到一次。
 
 **已知原因：** 两边各写了一套截断。改 aigit-core 属于动内核，接日志时没有顺手改。
+
+**修复：** 后台程序启动前把满 1 MiB 的日志换成 .log.1，再打开新文件。aigit logs 同时读取上一份和当前文件。

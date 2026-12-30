@@ -379,7 +379,7 @@ fn read_from(dir: &Path, center: Option<&Path>) -> Vec<Row> {
             rows.extend(read_rows(&entry.path()));
         }
     }
-    for name in ["plugin.log", "queue.log"] {
+    for name in ["plugin.log.1", "plugin.log", "queue.log.1", "queue.log"] {
         let Some(data) = center else { break };
         // 插件写到标准错误的话，它自己有日志时已经记过一遍。
         rows.extend(

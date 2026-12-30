@@ -146,6 +146,30 @@ fn zombie_children() -> Vec<String> {
     out
 }
 
+#[test]
+fn detached_logs_keep_the_previous_generation() {
+    let dir = std::env::temp_dir().join(format!("aigit-log-rotate-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for name in ["queue.log", "plugin.log"] {
+        let path = dir.join(name);
+        let mut previous = vec![b'x'; 1 << 20];
+        previous.extend_from_slice(b"\nlatest\n");
+        fs::write(&path, &previous).unwrap();
+        platform::spawn_detached(std::path::Path::new("git"), &["--version"], &dir, &path).unwrap();
+        assert_eq!(fs::read(dir.join(format!("{name}.1"))).unwrap(), previous);
+        let start = Instant::now();
+        while fs::metadata(&path).unwrap().len() == 0 && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("git version")
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 // A long-lived caller (`aigit request --stream`) starts background programs with
 // `spawn_detached`: each one is reaped when it ends, none is left a zombie.
 #[test]

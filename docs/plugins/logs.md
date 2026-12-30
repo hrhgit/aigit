@@ -22,7 +22,7 @@ aigit logs --grep <会话号或目录>     # 目录、会话或正文里含有�
 |---|---|
 | `<数据目录>/log/<程序名>.jsonl` | 一个程序一份。超过 1 MiB 换成 `.jsonl.1`，留最近两份 |
 | `<数据目录>/log/<程序名>.repeats.json` | 正在重复的话和次数 |
-| `<数据目录>/plugin.log`、`queue.log` | aigit 后台送事件、处理队列的程序，同样一行一条 JSON |
+| `<数据目录>/plugin.log`、`queue.log` | aigit 后台送事件、处理队列的程序，同样一行一条 JSON。满 1 MiB 后下次启动换新文件，上一份保留为 `.log.1`，两份都可查询 |
 | `<裸仓库>/aigit-log/` | 没有中心的服务端仓库，由 `aigit-server` 和 `aigit-site` 写 |
 | `<用户状态目录>/aigit/daemon/log/` | `aigit-daemon` 不属于哪个仓库的错。`aigit logs` 不读这里 |
 

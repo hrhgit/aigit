@@ -42,13 +42,20 @@ pub fn shell_path(path: &Path) -> Option<String> {
 }
 
 /// Start `exe args…` so that it keeps running after the caller exits or is killed.
-/// Its output is appended to `log`, which is emptied first when it has
-/// grown long: a few lines are added by every start, for as long as the
-/// repository is used.
+/// Keep the previous generation when the current log grows too large.
 pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::Result<()> {
-    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
-        // Whoever still writes to it goes on at its end: it is opened to append.
-        let _ = File::create(log);
+    // Two starts may both see an oversized file. Lock only on rotation and
+    // recheck the path so the second start cannot replace .1 with the new file.
+    if std::fs::metadata(log).is_ok_and(|m| m.len() >= LOG_MAX)
+        && let Ok(old) = File::options().append(true).open(log)
+        && old.try_lock().is_ok()
+        && std::fs::metadata(log).is_ok_and(|m| m.len() >= LOG_MAX)
+    {
+        let mut previous = log.as_os_str().to_owned();
+        previous.push(".1");
+        // A writer still holding the old file can finish there. If the rename
+        // fails, keep appending to the current file.
+        let _ = std::fs::rename(log, previous);
     }
     let out = File::options().create(true).append(true).open(log)?;
     let err = out.try_clone()?;
