@@ -377,6 +377,25 @@ fn config_queries_match_git_for_values_origins_and_changes() {
                 .any(|e| e.scope == "local" && e.key == "demo.flag")
         );
         assert!(!local.iter().any(|(k, _)| k == "demo.global"));
+        #[cfg(feature = "git-lib")]
+        if std::env::var_os("AIGIT_NO_LIB").is_none() {
+            let trace = PathBuf::from(std::env::var_os("GIT_TRACE2_EVENT").unwrap());
+            let rows = fs::read_to_string(trace).unwrap_or_default();
+            for row in rows
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            {
+                if row["event"] == "start"
+                    && let Some(argv) = row["argv"].as_array()
+                {
+                    assert!(
+                        !argv.iter().any(|arg| arg == "--null")
+                            || !argv.iter().any(|arg| arg == "--list"),
+                        "plain config must use the library: {argv:?}"
+                    );
+                }
+            }
+        }
         git.set_local_config("demo.changed", "first").unwrap();
         assert_eq!(
             git.config("demo.changed").unwrap().as_deref(),
@@ -402,7 +421,7 @@ fn config_queries_match_git_for_values_origins_and_changes() {
     fs::write(&global, "[demo]\n global = yes\n value = old\n").unwrap();
     let cfg = repo.join(".git/config");
     let base = fs::read_to_string(&cfg).unwrap();
-    fs::write(&cfg, format!("{base}\n[demo]\n value =\n[demo]\n value = new\n value = next\n flag\n empty =\n text = a\\nb\n[demo \"MixedCase\"]\n key = yes\n")).unwrap();
+    fs::write(&cfg, format!("{base}\n[demo]\n value =\n value = new\n value = next\n flag\n flag =\n flag\n empty =\n text = a\\nb\n[demo \"MixedCase\"]\n key = yes\n")).unwrap();
     let run = |no_lib: bool| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([
@@ -411,6 +430,7 @@ fn config_queries_match_git_for_values_origins_and_changes() {
             "--nocapture",
         ])
         .env(CHILD, &repo)
+        .env("GIT_TRACE2_EVENT", root.path().join("config-compare.trace"))
         .env("GIT_CONFIG_GLOBAL", &global)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG_COUNT")

@@ -69,30 +69,21 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
             prefix.push_str(sub.to_str().ok()?);
             prefix.push('.');
         }
-        let body = section.body();
-        let names = body.value_names().collect::<Vec<_>>();
-        let mut explicit = body.into_iter().peekable();
-        for name in &names {
-            let (value, has_value) = match explicit.peek() {
-                Some((key, _)) if key == name => {
-                    let value = explicit.next()?.1;
-                    if value.is_empty()
-                        && names
-                            .iter()
-                            .filter(|key| key.eq_ignore_ascii_case(name))
-                            .count()
-                            > 1
-                    {
-                        // The iterator emits empty bytes for both spellings. For
-                        // repeated keys, value_implicit only describes the last one.
-                        return None;
-                    }
-                    let has_value = !value.is_empty() || body.value_implicit(name) != Some(None);
-                    (value, has_value)
-                }
-                _ if body.value_implicit(name) == Some(None) => (Default::default(), false),
-                _ => return None,
-            };
+        let syntax = gix::config::parse::Events::from_bytes(&section.to_bstring(), None).ok()?;
+        let mut separators = Vec::new();
+        for event in syntax.iter() {
+            use gix::config::parse::EventRef::*;
+            match event {
+                SectionValueName(_) => separators.push(false),
+                KeyValueSeparator => *separators.last_mut()? = true,
+                _ => {}
+            }
+        }
+        let body: Vec<_> = section.body().into_iter().collect();
+        if body.len() != separators.len() {
+            return None;
+        }
+        for ((name, value), has_value) in body.into_iter().zip(separators) {
             let key = format!("{prefix}{}", name.to_ascii_lowercase());
             if key == "include.path" {
                 // Git 保留来源路径里的相对段，gix 可能将其规范化。
@@ -108,9 +99,6 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
                 },
                 has_value,
             ));
-        }
-        if explicit.next().is_some() {
-            return None;
         }
     }
     Some(entries)

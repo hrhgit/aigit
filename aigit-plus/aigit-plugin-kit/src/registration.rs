@@ -247,7 +247,7 @@ pub fn check_points_in_dirs(
         Vec::new()
     } else {
         let regex = keys_regex(&keys);
-        crate::git::config_regexp_in_dirs(dirs, &regex)?
+        crate::git::config_regexp_in_dirs(dirs, &regex, None)?
     };
     let spec = RegistrationSpec {
         plugin,

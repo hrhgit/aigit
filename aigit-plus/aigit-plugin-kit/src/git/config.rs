@@ -159,6 +159,10 @@ pub(super) struct Config {
 
 type Cache = HashMap<RepoDirs, Arc<Config>>;
 
+fn force_external() -> bool {
+    std::env::var_os("AIGIT_NO_LIB").is_some()
+}
+
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -225,8 +229,8 @@ pub(super) fn read(dirs: &RepoDirs) -> Result<Arc<Config>> {
 
 fn read_for(dirs: &RepoDirs, what: Option<&str>) -> Result<Arc<Config>> {
     let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
-    let file_override = std::env::var_os("GIT_CONFIG").is_some();
-    if let Some(config) = cache.get(dirs).filter(|c| !file_override && c.current()) {
+    let uncached = force_external() || std::env::var_os("GIT_CONFIG").is_some();
+    if let Some(config) = cache.get(dirs).filter(|c| !uncached && c.current()) {
         return Ok(config.clone());
     }
     let cwd = dirs.worktree.as_ref().unwrap_or(&dirs.git_dir).clone();
@@ -259,7 +263,7 @@ fn read_for(dirs: &RepoDirs, what: Option<&str>) -> Result<Arc<Config>> {
         local,
         files,
     });
-    if !file_override
+    if !uncached
         && config.current()
         && !config
             .entries
@@ -340,24 +344,39 @@ fn values(pairs: Pairs) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) fn config_regexp_in_dirs(dirs: &RepoDirs, regex: &str) -> Result<Pairs> {
-    let config = read_for(dirs, Some(regex))?;
-    if let Some(pairs) = matching(&config, regex, false) {
+pub(crate) fn config_regexp_in_dirs(
+    dirs: &RepoDirs,
+    regex: &str,
+    what: Option<&str>,
+) -> Result<Pairs> {
+    if !force_external()
+        && !(what.is_none() && std::env::var_os("GIT_CONFIG").is_some())
+        && let Some(pairs) = matching(read_for(dirs, what)?.as_ref(), regex, false)
+    {
         return Ok(pairs);
     }
     let mut cmd = super::command_for(dirs);
     let out = output(cmd.args(["config", "--null", "--get-regexp", regex]), None)?;
+    if what.is_none() && !matches!(out.code, 0 | 1) {
+        return err("config", format!("读配置失败：{}", out.stderr.trim()));
+    }
     Ok(parse_config_pairs_opt(config_records_from(
         out,
-        regex,
+        what.unwrap_or(regex),
         Some("config"),
     )?))
 }
 
 /// 在工作目录查询，保留该工作树自己的配置和条件包含。
 pub fn config_regexp_in(cwd: &Path, regex: &str) -> Result<Vec<(String, String)>> {
-    if let Ok(dirs) = super::discover_dirs(cwd, false) {
-        return Ok(values(drop_cleared(config_regexp_in_dirs(&dirs, regex)?)));
+    if !force_external()
+        && let Ok(dirs) = super::discover_dirs(cwd, false)
+    {
+        return Ok(values(drop_cleared(config_regexp_in_dirs(
+            &dirs,
+            regex,
+            Some(regex),
+        )?)));
     }
     let mut cmd = command(cwd);
     let out = output(cmd.args(["config", "--null", "--get-regexp", regex]), None)?;
@@ -389,7 +408,8 @@ impl Git {
     }
 
     fn query(&self, regex: &str, local: bool) -> Result<Pairs> {
-        if let Some(config) = self.config_table(regex, local)?
+        if !force_external()
+            && let Some(config) = self.config_table(regex, local)?
             && let Some(pairs) = matching(&config, regex, local)
         {
             return Ok(pairs);
@@ -406,7 +426,32 @@ impl Git {
         )?))
     }
 
+    fn direct_all(&self, key: &str, local: bool) -> Result<Vec<String>> {
+        let mut args = vec!["config", "--null"];
+        if local {
+            args.push("--local");
+        }
+        args.extend(["--get-all", key]);
+        let mut out = self.run(&args)?;
+        if !local {
+            let raw = out.stdout.strip_suffix(b"\0").unwrap_or(&out.stdout);
+            let mut at = 0;
+            let mut start = 0;
+            for value in raw.split(|&b| b == 0) {
+                at += value.len() + 1;
+                if value.trim_ascii().is_empty() {
+                    start = at.min(raw.len());
+                }
+            }
+            out.stdout = raw[start..].to_vec();
+        }
+        config_records_from(out, key, self.config_error)
+    }
+
     fn all(&self, key: &str, local: bool) -> Result<Vec<String>> {
+        if force_external() {
+            return self.direct_all(key, local);
+        }
         let name = normalize_key(key);
         let mut all: Vec<String> = if let Some(config) = self.config_table(key, local)? {
             config
@@ -415,8 +460,7 @@ impl Git {
                 .map(|(_, v)| v.unwrap_or_default().to_string())
                 .collect()
         } else if local {
-            let out = self.run(&["config", "--null", "--local", "--get-all", key])?;
-            config_records_from(out, key, self.config_error)?
+            return self.direct_all(key, local);
         } else {
             Vec::new()
         };
@@ -464,6 +508,16 @@ impl Git {
     }
 
     pub fn config_bool(&self, key: &str, default: bool) -> Result<bool> {
+        if force_external() {
+            let out = self.run(&["config", "--type=bool", "--get", key])?;
+            return match (out.code, self.config_error) {
+                (0, _) => Ok(out.text() == "true"),
+                (_, Some(code)) if out.code != 1 => {
+                    err(code, format!("读配置 {key} 失败：{}", out.stderr.trim()))
+                }
+                _ => Ok(default),
+            };
+        }
         let Some(config) = self.config_table(key, false)? else {
             return Ok(default);
         };
