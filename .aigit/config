@@ -8,14 +8,16 @@
 	shadow = true
 	fastCmd = cargo check --workspace --all-targets --keep-going --message-format=json
 
-# 两块都检查整个仓库。普通主干检查和 --all 都会跑到两块。
+# 两块都检查整个仓库。显式匹配所有改动，避免命中 go 的路径时漏掉这两块。
 [aigit-test "block.nextest"]
+	paths = **
 	cmd = cargo-nextest nextest run --workspace --profile ci --no-tests=pass
 	report = target/nextest/ci/junit.xml
 	rerun = cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'
 	useGlobalFast = true
 
 [aigit-test "block.windows"]
+	paths = **
 	# 目标库缺失时按命令未运行处理。先用本机 rustc 查当前工具链的库目录。
 	cmd = "target=x86_64-pc-windows-gnu; libs=$(rustc --print target-libdir --target \"$target\") || exit 127; \
 		set -- \"$libs\"/libstd-*.rlib; if ! test -f \"$1\"; then echo \"缺少 Rust 目标库 $target\" >&2; exit 127; fi; \
@@ -23,8 +25,49 @@
 
 # 用 Go 写的插件。没装 Go 时按命令未运行处理。
 [aigit-test "block.go"]
+	# gotestsum 把失败的子测试和它的父测试都写成失败。只保留最具体的失败项，
+	# 否则重跑父测试时会把同组的其他子测试也跑一遍。
 	cmd = "command -v go >/dev/null || { echo '缺少 Go，见 docs/plugins/go.md' >&2; exit 127; }; \
-		go vet ./... && go tool errcheck ./... && go tool exhaustive ./... && exec go test ./..."
+		go vet ./... && go tool errcheck ./... && go tool exhaustive ./... || exit $?; \
+		go tool gotestsum --junitfile target/go/junit.xml --junitfile-testcase-classname full -- -count=1 ./... && exit 0; \
+		status=$?; \
+		if test -f target/go/junit.xml; then python3 -c 'import xml.etree.ElementTree as xml\n\
+tree = xml.parse(\"target/go/junit.xml\")\n\
+root = tree.getroot()\n\
+for suite in root.findall(\"testsuite\"):\n\
+    failed = suite.findall(\"testcase[failure]\")\n\
+    parents = {case.get(\"name\").rsplit(\"/\", 1)[0] for case in failed if \"/\" in case.get(\"name\")}\n\
+    for case in failed:\n\
+        if case.get(\"name\") in parents:\n\
+            suite.remove(case)\n\
+            for node in (suite, root):\n\
+                for key in (\"tests\", \"failures\"):\n\
+                    node.set(key, str(int(node.get(key)) - 1))\n\
+tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; fi; \
+		exit \"$status\""
+	report = target/go/junit.xml
+	# Go 按 / 分段匹配。先转义正则特殊字符，再把每一段限定为完整名字。
+	rerun = "pattern=$(printf '%s\\n' {name} | sed -e 's/[][\\.^$*+?(){}|]/\\\\&/g' -e 's|/|$/^|g' -e 's/^/^/' -e 's/$/$/') && \
+		exec go tool gotestsum --junitfile target/go/junit.xml --junitfile-testcase-classname full -- -count=1 -run \"$pattern\" {class}"
+	paths = **/*.go
+	paths = go.mod
+	paths = go.sum
+	paths = aigit-plus/aigit-plugin-kit/samples/
+	# kittest 编译 aigit、aigit-multi、aigit-versions 和它们的仓库内依赖。
+	paths = Cargo.toml
+	paths = Cargo.lock
+	paths = .cargo/config.toml
+	paths = crates/aigit/
+	paths = crates/aigit-core/
+	paths = crates/aigit-store/
+	paths = aigit-plus/aigit-plugin-kit/
+	paths = aigit-pro/aigit-multi/
+	paths = aigit-pro/aigit-multi-kit/
+	paths = aigit-pro/aigit-versions/
+	# aigit-logs 的打包和源码安装测试。
+	paths = release/package.sh
+	paths = release/plugin_package.py
+	paths = release/plugins/
 
 [aigit-setup "dispatch"]
 	enabled = true
