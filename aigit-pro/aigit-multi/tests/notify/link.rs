@@ -164,7 +164,12 @@ fn push_to_applied_with_200ms_round_trip_needs_no_remote_reads() {
     eprintln!("draft after sender round: {:?}", start.elapsed());
     wait_mode(b, "listening");
     let trace = collect_git_trace(&c.root.join("trace"));
-    assert!(trace.iter().any(|s| s == "index-pack"), "{trace:?}");
+    assert!(
+        trace
+            .iter()
+            .any(|s| matches!(s.as_str(), "index-pack" | "unpack-objects")),
+        "{trace:?}"
+    );
     assert!(
         !trace
             .iter()

@@ -86,7 +86,7 @@ fn run(cli: &Cli) -> Result<()> {
     if command && cli.global.json && cli.filter.plugins[0] == "settings" {
         let all = [
             settings::shared("logs", false, "跨机日志查询"),
-            settings::shared_refresh("logs", "1", "隔多少秒登记日志查询能力"),
+            settings::shared_refresh("logs", remote::REFRESH_SECONDS, "隔多少秒登记日志查询能力"),
         ];
         cli.global.say(settings::answer(&all), settings::text(&all));
         return Ok(());

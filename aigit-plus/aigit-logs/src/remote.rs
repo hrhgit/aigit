@@ -12,6 +12,8 @@ use std::path::Path;
 const REF: &str = "refs/aigit/facts/logs";
 const FACT: &str = "aigit-multi.fact.logs";
 const REFRESH: &str = "aigit-multi.factRefresh.logs";
+/// 只在第一次登记时有事做，之后每次都是空跑，所以隔一天才叫一次。没叫过时下一轮就会叫。
+pub const REFRESH_SECONDS: &str = "86400";
 const FORMAT: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -204,11 +206,13 @@ pub fn install(git: &Git, work: &Path) -> Result<()> {
     if aigit_plugin_kit::settings::managed(git)? {
         return err(
             "managed",
-            "仓库统一管理设置，请用 aigit settings on aigit-multi.fact.logs 和 aigit settings set aigit-multi.factRefresh.logs -- 1",
+            format!(
+                "仓库统一管理设置，请用 aigit settings on {FACT} 和 aigit settings set {REFRESH} -- {REFRESH_SECONDS}"
+            ),
         );
     }
     git.set_local_config(FACT, "v1:both")?;
-    git.set_local_config(REFRESH, "1")?;
+    git.set_local_config(REFRESH, REFRESH_SECONDS)?;
     update(git, &me, |_| Ok(()))
 }
 

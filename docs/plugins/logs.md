@@ -20,7 +20,7 @@ aigit logs agent --since 2h --on wsl # 查看 wsl 机器的结果
 ## 查看别的机器
 
 两机启用多机同步和现状单后，各运行一次 `aigit logs --enable-remote`。仓库统一管理设置时，在仓库里运行
-`aigit settings on aigit-multi.fact.logs` 和 `aigit settings set aigit-multi.factRefresh.logs -- 1`，等各机同步。
+`aigit settings on aigit-multi.fact.logs` 和 `aigit settings set aigit-multi.factRefresh.logs -- 86400`，等各机同步。
 
 `--on` 和任务卡一样接受机器名、完整机器号、至少四位且唯一的机器号前缀，以及 `self`。
 第一次运行时登记查询。两机同步后重试同一命令即可取结果。对方按插件、级别、时间、错误码、文字和条数筛选，只发查询结果。
