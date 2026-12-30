@@ -83,7 +83,7 @@ pub fn ancestor_pids(table: &ProcessTable, self_pid: u32) -> HashSet<u32> {
 /// 统一判断一块缓存是“清”还是“留”以及原因。当前进程表用实际打开/执行路径判断占用。
 ///
 /// - `tight_or_now`：此刻空间紧（文件系统低于 `minFree` 或缓存合计超过 `maxSize`）或者 `--now`。
-/// - `procs` 为 `None`（看不到进程）时只按写入时间判断，空间紧也不提前清。
+/// - `allow_no_procs`：手动 `clean`（不含 `--now`）在问不出进程的系统上允许只用第 1、2 条。
 #[allow(clippy::too_many_arguments)]
 pub fn decide(
     cache: &MeasuredCache,
@@ -91,6 +91,7 @@ pub fn decide(
     ignored_pids: &HashSet<u32>,
     held: bool,
     tight_or_now: bool,
+    allow_no_procs: bool,
     idle_secs: u64,
     now_secs: i64,
 ) -> Verdict {
@@ -130,7 +131,7 @@ pub fn decide(
             }
         }
         None => {
-            if idle_secs == 0 {
+            if !allow_no_procs || idle_secs == 0 {
                 return Verdict::Keep {
                     reason: REASON_NO_PROCS,
                     pids: Vec::new(),

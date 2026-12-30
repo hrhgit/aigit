@@ -4,8 +4,8 @@ use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err};
 use aigit_plugin_kit::aigit::{RegistrationReport, check_points_from_pairs};
 use aigit_plugin_kit::git::parse_bool;
 
-/// 默认一小时没写过才算没人用。落地后马上会检查一圈，不留宽限就会清掉还要接着用的构建目录。
-pub const DEFAULT_IDLE: u64 = 3600;
+/// 默认不按最后写入时间延迟清理；有进程时直接按实际占用判断。
+pub const DEFAULT_IDLE: u64 = 0;
 /// 默认两圈之间至少隔多久（10 分钟）。
 pub const DEFAULT_INTERVAL: u64 = 600;
 /// 默认剩余空间的线：2%（200 万分比）。
@@ -341,7 +341,7 @@ mod tests {
     fn defaults_and_valid_overrides() {
         let def = Config::from_pairs(&[]).unwrap();
         assert_eq!(def, Config::default());
-        assert_eq!(def.idle, 3600);
+        assert_eq!(def.idle, 0);
         assert_eq!(def.min_free, MinFree::PercentBps(200));
 
         let cfg = Config::from_pairs(&pairs(&[

@@ -42,6 +42,7 @@ pub fn evaluate_plan(
     procs: Option<&ProcessTable>,
     held_map: &DirMap<bool>,
     tracker: &mut SpaceTracker,
+    allow_no_procs: bool,
     now_secs: i64,
 ) -> Vec<(MeasuredCache, Verdict)> {
     let mut items = measured;
@@ -69,6 +70,7 @@ pub fn evaluate_plan(
             &ignored_pids,
             held,
             tight,
+            allow_no_procs,
             cfg.idle,
             now_secs,
         );

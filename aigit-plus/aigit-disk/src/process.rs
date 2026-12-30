@@ -1,6 +1,5 @@
 //! Process snapshot requests shared by explicit cleanup operations.
 
-use crate::config::Config;
 use crate::{Error, Repo, Result};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::platform::{self, ProcessTable};
@@ -16,48 +15,17 @@ pub(crate) fn snapshot(repo: &Repo) -> std::result::Result<ProcessTable, platfor
     platform::read_process_table()
 }
 
-/// 现在能不能看到进程。
-pub(crate) fn available(repo: &Repo) -> bool {
-    #[cfg(debug_assertions)]
-    if let Some(result) = crate::testhook::process_snapshot(repo) {
-        return result.is_ok();
-    }
-    #[cfg(not(debug_assertions))]
-    let _ = repo;
-    platform::supports_process_table()
-}
-
-/// 看不到进程时只能按写入时间判断；`idle` 为 0 就没有任何依据，自动清理不用跑。
-pub(crate) fn cannot_judge(repo: &Repo, cfg: &Config) -> bool {
-    cfg.idle == 0 && !available(repo)
-}
-
-/// 清缓存用的进程表：读得到多少用多少，个别进程读不全不妨碍清理。
-///
-/// 整张表都读不到时返回 `None`，由调用方改按写入时间判断。`now_mode` 不看写入时间，
-/// 必须有一张表，缺权限时请平台助手读取。
-pub(crate) fn read_for_clean(repo: &Repo, now_mode: bool) -> Result<Option<ProcessTable>> {
-    match snapshot(repo) {
-        Ok(table) => Ok(Some(table)),
-        Err(_) if !now_mode => Ok(None),
-        Err(platform::ProcessIssue::Partial | platform::ProcessIssue::PermissionDenied) => {
-            request_snapshot(repo).map(Some)
-        }
-        Err(issue) => Err(Error::new(issue.code(), issue.description())),
-    }
-}
-
-/// 删整个工作目录用的进程表。`request_permission` 时要求完整，缺权限就请平台助手读取。
-pub(crate) fn read_for_prune(
+/// 只在明确要求即时清理且缺少权限时调用平台助手。
+pub(crate) fn read_for_cleanup(
     repo: &Repo,
     request_permission: bool,
 ) -> Result<Option<ProcessTable>> {
     match snapshot(repo) {
-        Ok(table) if request_permission && table.skipped > 0 => request_complete(repo).map(Some),
+        Ok(table) if request_permission && table.skipped > 0 => request_snapshot(repo).map(Some),
         Err(platform::ProcessIssue::Partial | platform::ProcessIssue::PermissionDenied)
             if request_permission =>
         {
-            request_complete(repo).map(Some)
+            request_snapshot(repo).map(Some)
         }
         Ok(table) => Ok(Some(table)),
         Err(issue) => no_table_for_issue(issue),
@@ -70,17 +38,6 @@ fn no_table_for_issue(issue: platform::ProcessIssue) -> Result<Option<ProcessTab
     } else {
         Err(Error::new(issue.code(), issue.description()))
     }
-}
-
-fn request_complete(repo: &Repo) -> Result<ProcessTable> {
-    let table = request_snapshot(repo)?;
-    if table.skipped > 0 {
-        return Err(Error::new(
-            "permission_denied",
-            "系统仍拒绝读取部分当前账号进程，未回收工作目录",
-        ));
-    }
-    Ok(table)
 }
 
 fn request_snapshot(repo: &Repo) -> Result<ProcessTable> {
@@ -124,6 +81,12 @@ fn request_snapshot(repo: &Repo) -> Result<ProcessTable> {
             "系统未返回发起清理进程的信息，未执行即时清理",
         ));
     }
+    if table.skipped > 0 {
+        return Err(Error::new(
+            "permission_denied",
+            "系统仍拒绝读取部分当前账号进程，未执行即时清理",
+        ));
+    }
     Ok(table)
 }
 
@@ -133,7 +96,7 @@ mod tests {
     use aigit_plugin_kit::platform::ProcessIssue;
 
     #[test]
-    fn prune_only_treats_unsupported_as_an_empty_capability() {
+    fn cleanup_only_treats_unsupported_as_an_empty_capability() {
         assert!(
             no_table_for_issue(ProcessIssue::Unsupported)
                 .unwrap()

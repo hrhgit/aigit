@@ -12,8 +12,6 @@ pub(super) struct LiveChecks {
     seq: u64,
     procs: Option<(Option<ProcessTable>, u64)>,
     ignored: HashSet<u32>,
-    /// 最近一次进程表里有几个进程读不全。
-    pub skipped: Option<usize>,
     held: DirMap<(bool, u64)>,
     pub review: snapshot::Review,
 }
@@ -24,7 +22,6 @@ impl LiveChecks {
             seq: 0,
             procs: None,
             ignored: HashSet::new(),
-            skipped: None,
             held: DirMap::new(),
             review: snapshot::Review::default(),
         }
@@ -44,30 +41,29 @@ impl LiveChecks {
         &mut self,
         repo: &Repo,
         need_fresh: bool,
-        now_mode: bool,
+        request_permission: bool,
     ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)> {
-        self.ensure_procs_with(need_fresh, now_mode, || {
-            crate::process::read_for_clean(repo, now_mode)
+        self.ensure_procs_with(need_fresh, request_permission, || {
+            crate::process::read_for_cleanup(repo, request_permission)
         })
     }
 
     fn ensure_procs_with<F>(
         &mut self,
         need_fresh: bool,
-        now_mode: bool,
+        request_permission: bool,
         fetch: F,
     ) -> Result<(Option<&ProcessTable>, &HashSet<u32>)>
     where
         F: FnOnce() -> Result<Option<ProcessTable>>,
     {
-        // 范围外的缓存允许没有进程表，不能代替 `--now` 目标自己的检查。
+        // 范围外的预演可能只读到了部分记录，不能代替后续目标的完整检查。
         let reusable = self.procs.as_ref().is_some_and(|(table, seq)| {
             (!need_fresh || *seq == self.seq)
-                && (!now_mode || table.is_some())
+                && (!request_permission || table.as_ref().is_some_and(|t| t.skipped == 0))
         });
         if !reusable {
             let table = fetch()?;
-            self.skipped = table.as_ref().map(|t| t.skipped);
             self.ignored = table
                 .as_ref()
                 .map(|t| inuse::ancestor_pids(t, std::process::id()))

@@ -74,7 +74,7 @@ impl LivePruneState {
 
     fn procs(&mut self, repo: &Repo) -> Result<Option<&ProcessTable>> {
         if self.procs.is_none() {
-            self.procs = Some(crate::process::read_for_prune(
+            self.procs = Some(crate::process::read_for_cleanup(
                 repo,
                 self.request_permission,
             )?);
