@@ -3,7 +3,7 @@
 use super::Options;
 use crate::bisect::EvalCtx;
 use crate::config::{Config, TestUnit};
-use crate::fingerprint::{Seen, Store};
+use crate::fingerprint::{self, Seen, Store};
 use crate::git::Repo;
 use crate::hash::{push_bytes, push_field};
 use crate::state::StateDb;
@@ -54,13 +54,7 @@ impl Scope {
         cmd: &Command,
         options: &Options<'_>,
     ) -> Result<Self> {
-        let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
-        for (name, value) in cmd.get_envs() {
-            env.remove(name);
-            if let Some(value) = value {
-                env.insert(name.to_owned(), value.to_owned());
-            }
-        }
+        let mut env = environment(cmd);
         // Replaced by the runner for each request. Their contents and the test's
         // interactions with them can still produce disagreements.
         for name in ["TMPDIR", "TMP", "TEMP", schedule::PARENT_ENV] {
@@ -119,6 +113,18 @@ impl Scope {
             files: summary(&files),
         })
     }
+}
+
+/// What the command will see: this process's variables with its own changes.
+pub(crate) fn environment(cmd: &Command) -> BTreeMap<OsString, OsString> {
+    let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
+    for (name, value) in cmd.get_envs() {
+        env.remove(name);
+        if let Some(value) = value {
+            env.insert(name.to_owned(), value.to_owned());
+        }
+    }
+    env
 }
 
 fn summary(fields: &[u8]) -> String {
@@ -180,7 +186,7 @@ impl Block {
             .ok_or_else(|| Error::new("compare_input", "块对照需要工作目录"))?;
         let listing = Cell::new(Some(std::thread::spawn({
             let dirs = dirs.clone();
-            move || list(&dirs)
+            move || fingerprint::list(&dirs)
         })));
         let config = Config::load_blocks(&repo)?;
         let mut unit = config
@@ -220,7 +226,7 @@ impl Block {
     fn add_paths(&self, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
         let listed = match self.listing.take() {
             Some(listing) => listing.join().expect("listing files does not panic"),
-            None => list(&self.dirs),
+            None => fingerprint::list(&self.dirs),
         }?;
         let listed = std::str::from_utf8(&listed)
             .map_err(|_| Error::new("compare_input", "工作目录含有无法按块匹配的文件名"))?;
@@ -233,16 +239,4 @@ impl Block {
         );
         Ok(())
     }
-}
-
-fn list(dirs: &git::RepoDirs) -> Result<Vec<u8>> {
-    let args = [
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-    ];
-    let output = git::output(git::command_for(dirs).args(args), None)?;
-    Ok(output.checked(|| "列出工作目录的文件".into())?.stdout)
 }

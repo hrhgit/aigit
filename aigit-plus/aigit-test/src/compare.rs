@@ -5,6 +5,7 @@ mod inputs;
 
 use crate::junit::{CaseStatus, TestCase, xml::parse_junit_xml};
 use crate::{Error, Result};
+pub(crate) use inputs::environment;
 use inputs::{Inputs, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

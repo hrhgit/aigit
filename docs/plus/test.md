@@ -8,7 +8,7 @@
 
 单次测试不切换版本、不改主干记录、不发通知。直接运行 `cargo test` 等命令仍由原工具管理，aigit 不会事后根据名称或目录猜测哪些进程属于那次测试。
 
-用 `exec --compare` 可以[对照输入是否相同、逐条核对实际结果](test-compare.md)。开启后命令照常执行。
+用 `exec --compare` 可以[对照输入是否相同、逐条核对实际结果](test-compare.md)。开启后命令照常执行。打开 `aigit-test.shadow` 后，每次 `exec` 自动记录，用 `aigit test repeats` [看有多少测试是重复的](test-shadow.md)。
 
 在甲目录开会话、到乙目录测试时，用 `aigit -C ../乙 test exec -- cargo test`，或先进入乙再运行 `aigit test exec -- cargo test`。排队期间目录可以跟上主干。轮到后，`exec` 在启动程序前用 `aigit hold` 占住实际启动目录所属的工作目录，直到本次进程组收尾。测试过程中主干的新内容暂缓自动并入，本目录仍可落地。最后一条命令放开后，下次自动并入或 `aigit publish --catch-up` 即可跟上。
 
@@ -191,6 +191,7 @@
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
 | `aigit-test.env` | 无 | 只属于这台机器的环境变量，写成 `名字=值`（可多值），运行测试命令时带上，如构建目录 `CARGO_TARGET_DIR=/data/target`。命令本身归仓库共用（见[统一设置](settings.md)），快速检查仍用自己的构建目录 |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
+| `aigit-test.shadow` | `false` | 记下每次 `exec` 的输入指纹和结果，不跳过任何测试，见[影子记录](test-shadow.md) |
 | `aigit-test.trimBuilds` | `true` | `exec` 编译后清掉旧结果，见[编译后清掉旧结果](test-trim.md) |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
 | `aigit-test.restHours` | `0` | 后台测完一轮主干后，至少歇这么多小时再测。期间的落地攒在一起，下次测最新主干，坏了再二分。`aigit test run` 不受影响，快速编译照常。`status` 的 `rest_until` 是歇到什么时候 |

@@ -42,6 +42,12 @@ pub fn all() -> Vec<Setting> {
             "后台测完一轮主干后，至少歇几小时再测，0 是不歇",
         )
         .default("0"),
+        repo(
+            Kind::Switch,
+            "shadow",
+            "记下每次 exec 的输入指纹和结果，用来核对能省多少重复测试",
+        )
+        .default("false"),
         repo(Kind::Switch, "autoBlocks", "自动挑受影响的测试块").default("false"),
         repo(Kind::Switch, "graphCheck", "按依赖关系核对测试块").default("true"),
         repo(Kind::Number, "alarmAfter", "连续几次失败才报警")

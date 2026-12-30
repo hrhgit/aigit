@@ -4,7 +4,7 @@
 mod hold;
 
 use self::hold::ExecHold;
-use crate::{Error, Result, compare, platform, schedule};
+use crate::{Error, Result, compare, platform, schedule, shadow};
 use aigit_plugin_kit::hash::sha256_hex;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsString;
@@ -34,7 +34,22 @@ pub(crate) fn run(
     commit: Option<&str>,
     record: impl FnMut(Option<u32>) -> Result<()>,
 ) -> Result<End> {
-    run_observed(cmd, source, timeout, description, commit, record, None)
+    run_observed(
+        cmd,
+        source,
+        timeout,
+        description,
+        commit,
+        record,
+        &mut Observers::default(),
+    )
+}
+
+/// Look at the files before and after a command, without a say in it.
+#[derive(Default)]
+struct Observers<'a> {
+    compare: Option<compare::Observation<'a>>,
+    shadow: Option<shadow::Watch>,
 }
 
 fn run_observed(
@@ -44,7 +59,7 @@ fn run_observed(
     description: String,
     commit: Option<&str>,
     mut record: impl FnMut(Option<u32>) -> Result<()>,
-    mut observer: Option<&mut compare::Observation<'_>>,
+    observers: &mut Observers<'_>,
 ) -> Result<End> {
     let directory = cmd
         .get_current_dir()
@@ -74,7 +89,10 @@ fn run_observed(
         Source::Exec => ExecHold::acquire(&directory, scratch.path())?,
         _ => None,
     };
-    if let Some(observation) = observer.as_mut() {
+    if let Some(shadow) = &mut observers.shadow {
+        shadow.settle();
+    }
+    if let Some(observation) = &mut observers.compare {
         observation.begin(&cmd);
         if let Some(hold) = &mut hold {
             hold.renew_if_due();
@@ -106,8 +124,14 @@ fn run_observed(
     {
         activity.completed(elapsed);
     }
-    if let (Some(observation), Ok(End::Exited(status))) = (observer, &result) {
-        observation.finish(platform::exit_code(*status), elapsed);
+    if let Ok(End::Exited(status)) = &result {
+        let code = platform::exit_code(*status);
+        if let Some(shadow) = &mut observers.shadow {
+            shadow.finish(code, elapsed);
+        }
+        if let Some(observation) = &mut observers.compare {
+            observation.finish(code, elapsed);
+        }
     }
     drop(hold);
     result
@@ -201,7 +225,10 @@ pub fn exec(
         cmd.stdout(std::io::stderr());
     }
     let description = schedule::render_args(argv.iter().map(OsString::as_os_str));
-    let mut observation = options.map(|options| compare::Observation::new(dir, argv, options));
+    let mut observers = Observers {
+        compare: options.map(|options| compare::Observation::new(dir, argv, options)),
+        shadow: shadow::Watch::begin(dir, argv, &cmd),
+    };
     let code = match run_observed(
         cmd,
         Source::Exec,
@@ -209,7 +236,7 @@ pub fn exec(
         description,
         None,
         |_| Ok(()),
-        observation.as_mut(),
+        &mut observers,
     )? {
         End::Exited(status) => platform::exit_code(status),
         End::Interrupted(signal) => 128 + signal,
@@ -221,6 +248,10 @@ pub fn exec(
     {
         crate::trim::after_build(&root, &target);
     }
+    if let Some(shadow) = observers.shadow {
+        shadow.save();
+    }
+    let observation = observers.compare;
     if json {
         let mut reply = serde_json::json!({"ok": true, "passed": code == 0, "exit_code": code});
         if let Some(observation) = observation {

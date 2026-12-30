@@ -11,6 +11,7 @@ mod resource;
 mod tests;
 mod timing;
 
+pub(crate) use self::history::open_db;
 pub use self::report::{Report, report};
 use self::resource::{Resource, can_start};
 use self::timing::Timing;
@@ -428,6 +429,11 @@ pub(crate) fn own_target(dir: &Path, argv: &[OsString]) -> Option<(PathBuf, Path
     let target = root.join("target");
     (target.is_dir() && fsutil::dir_key(&target).to_string_lossy() == output)
         .then_some((root, target))
+}
+
+/// Same for the same command in any checkout of the repository.
+pub(crate) fn test_key() -> Option<String> {
+    CURRENT.with_borrow(|current| Some(current.as_ref()?.job.timing.test_key.clone()))
 }
 
 pub(crate) fn parent_job() -> Option<std::ffi::OsString> {

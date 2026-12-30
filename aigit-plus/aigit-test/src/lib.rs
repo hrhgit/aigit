@@ -36,6 +36,7 @@ pub mod rerun;
 pub mod round_commit;
 pub mod runner;
 pub mod schedule;
+pub mod shadow;
 pub mod schema;
 pub mod settings;
 pub mod shared;

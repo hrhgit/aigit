@@ -3,6 +3,8 @@
 	# windows-wsl
 	runner = 762910304361ff1ffbff1b5eb1e432d4
 	shareFast = true
+	# 只记录，不跳过测试。看汇总用 aigit test repeats，见 docs/plus/test-shadow.md。
+	shadow = true
 	fastCmd = cargo check --workspace --all-targets --keep-going --message-format=json
 
 # 两块都检查整个仓库。普通主干检查和 --all 都会跑到两块。

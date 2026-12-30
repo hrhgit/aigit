@@ -7,8 +7,8 @@
 //! remembered. Losing the store only costs hashing again.
 
 use crate::platform::{self, Look, Stamp};
-use crate::schedule;
-use aigit_plugin_kit::fsutil;
+use crate::{Result, schedule};
+use aigit_plugin_kit::{fsutil, git};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
@@ -65,9 +65,7 @@ impl Store {
 
     /// Every path, in order; `None` for one that is not there.
     pub(crate) fn look(&mut self, paths: &[PathBuf]) -> io::Result<Vec<Option<Seen>>> {
-        let looks = parallel(paths, paths.len() / FILES_PER_THREAD, |path| {
-            platform::look(path)
-        })?;
+        let looks = looks(paths)?;
         let today = seconds() / DAY;
         let mut missing = Vec::new();
         let mut bytes = 0;
@@ -124,6 +122,27 @@ impl Store {
         }
         self.changed = fsutil::write_private_atomic(file, &bytes, false, false).is_err();
     }
+}
+
+/// Every path, in order, without its content.
+pub(crate) fn looks(paths: &[PathBuf]) -> io::Result<Vec<Option<Look>>> {
+    parallel(paths, paths.len() / FILES_PER_THREAD, |path| {
+        platform::look(path)
+    })
+}
+
+/// Tracked and new files of a worktree, without the ignored ones, each name
+/// ending in a zero byte.
+pub(crate) fn list(dirs: &git::RepoDirs) -> Result<Vec<u8>> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let output = git::output(git::command_for(dirs).args(args), None)?;
+    Ok(output.checked(|| "列出工作目录的文件".into())?.stdout)
 }
 
 /// Hash with a small buffer rather than a memory map: a program may be linked

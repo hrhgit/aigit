@@ -77,6 +77,12 @@ enum Cmd {
         #[arg(long, value_name = "N")]
         recent: Option<usize>,
     },
+    /// 从影子记录看有多少测试是重复的、复用结果会不会误判
+    Repeats {
+        /// 看最近几天
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
     /// 查指定提交的完整测试记录，默认当前主干
     History { commit: Option<String> },
     /// 查看一次执行的原始输出，或在运行机显式发布该份日志
@@ -237,6 +243,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Cmd::Jobs { recent } => {
             let report = schedule::report(*recent)?;
+            (serde_json::to_string(&report)?, report.text(), 0)
+        }
+        Cmd::Repeats { days } => {
+            let report = aigit_test::shadow::report(*days)?;
             (serde_json::to_string(&report)?, report.text(), 0)
         }
         Cmd::Log { attempt, publish } => {

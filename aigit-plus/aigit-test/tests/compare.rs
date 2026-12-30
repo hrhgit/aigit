@@ -162,3 +162,45 @@ fn named_block_hashes_working_files_using_existing_paths_and_globals() {
     fs::write(repo.join("b/optional"), "looked for earlier").unwrap();
     assert_eq!(status(), "inputs_changed");
 }
+
+#[test]
+fn shadow_records_count_repeats_only_where_they_are_switched_on() {
+    let lab = Lab::new("shadow-exec");
+    let repo = lab.repo();
+    fs::create_dir_all(repo.join("app/src")).unwrap();
+    fs::write(repo.join("app/Cargo.toml"), "").unwrap();
+    fs::write(repo.join("app/src/lib.rs"), "one").unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    let outside = lab.root.join("outside");
+    let script = format!("test ! -f '{}'", outside.display());
+    let args = ["exec", "--", "sh", "-c", script.as_str()];
+    let report = || lab.test_cmd(&["repeats", "--json"]).json;
+
+    assert_eq!(lab.test_cmd(&args).code, 0);
+    assert_eq!(report()["runs"], 0);
+    lab.git(&repo, &["config", "aigit-test.shadow", "true"]);
+
+    assert_eq!(lab.test_cmd(&args).code, 0);
+    assert_eq!(lab.test_cmd(&args).code, 0);
+    fs::write(repo.join("docs/new.md"), "text").unwrap();
+    assert_eq!(lab.test_cmd(&args).code, 0);
+    fs::write(repo.join("app/src/lib.rs"), "two").unwrap();
+    assert_eq!(lab.test_cmd(&args).code, 0);
+    let seen = report();
+    assert_eq!(seen["runs"], 4, "{seen}");
+    assert_eq!(seen["same"]["runs"], 1, "{seen}");
+    assert_eq!(seen["outside_packages"]["runs"], 1, "{seen}");
+    assert_eq!(seen["mismatches"].as_array().unwrap().len(), 0, "{seen}");
+
+    // Depends on something the record cannot see.
+    fs::write(&outside, "").unwrap();
+    assert_eq!(lab.test_cmd(&args).code, 1);
+    let seen = report();
+    assert_eq!(seen["same"]["wrong"], 1, "{seen}");
+    assert_eq!(seen["mismatches"].as_array().unwrap().len(), 1, "{seen}");
+
+    // A command that edits its own input says nothing about either state.
+    let edits = ["exec", "--", "sh", "-c", "echo x >> app/src/lib.rs"];
+    assert_eq!(lab.test_cmd(&edits).code, 0);
+    assert_eq!(report()["moved"], 1);
+}
