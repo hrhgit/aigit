@@ -28,9 +28,17 @@ pub fn render(report: &Value) -> String {
     if let Some(subscriptions) = report["subscriptions"].as_object() {
         for (name, status) in subscriptions {
             let detail = if let Some(version) = status["incompatible_protocol"].as_u64() {
-                format!("服务器订阅协议 {version} 不兼容，需要协议 2，请升级服务器。当前轮询")
+                format!(
+                    "服务器订阅协议 {version} 不兼容，需要协议 {}，请升级服务器。当前轮询",
+                    aigit_multi_kit::notify::PROTOCOL
+                )
             } else if status["invalid_batch"] == true {
-                "增量核对失败，已改用普通拉取".into()
+                match status["error"].as_str() {
+                    Some(error) => format!("增量核对失败，已改用普通拉取：{error}"),
+                    None => "增量核对失败，已改用普通拉取".into(),
+                }
+            } else if let Some(since) = status["receiving_since"].as_i64() {
+                format!("正在接收一批变化，已经 {} 秒", (now_secs - since).max(0))
             } else {
                 match status["mode"].as_str() {
                     Some("listening") => "已订阅变化和对象".into(),

@@ -165,7 +165,7 @@ fn a_server_only_ssh_install_can_stream_notifications() {
         Some(b""),
     );
     assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(out.json, serde_json::json!({"protocol":2,"event":"ready"}));
+    assert_eq!(out.json, serde_json::json!({"protocol":3,"event":"ready"}));
     c.stop_and_assert_clean();
 }
 

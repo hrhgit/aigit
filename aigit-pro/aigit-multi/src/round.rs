@@ -14,6 +14,7 @@ use crate::remote::RemoteRefs;
 use crate::round_fetch;
 use crate::round_outcome::{count_remote_machines, record_remote_error};
 use crate::round_push::{self, Step5Outcome};
+use crate::round_steps::Steps;
 use crate::sources;
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::sweep;
@@ -291,7 +292,14 @@ fn run_active_steps(
     st: &mut State,
 ) -> Result<RoundOutcome> {
     // 2. 拉共有主干、本机现状单和对端现状单（合并成一次 fetch，拉入 seen 校验后才收下）。
+    let mut steps = Steps::start(&ctx.repo.common_dir, ctx.started);
     let mut step2 = round_fetch::run(ctx, opts.reuse_fetched_peers || !ctx.routes.is_empty(), st)?;
+    steps.done("拉取");
+
+    // 任务卡、消息这些事实先交出去，不等主干和推送。出错留到最后报，不挡住主干。
+    let early_main = &ctx.main_info.main;
+    let early_facts = crate::facts::receive(ctx, early_main, &mut step2.peer_sync);
+    steps.done("交接事实");
 
     // 3. 主干这一步（改写检查、落后快进、分叉合并或抢输让路）。
     let trunk_step = step3_trunk(
@@ -302,6 +310,7 @@ fn run_active_steps(
         st,
     )?;
     apply_trunk_state(ctx, st, &trunk_step);
+    steps.done("主干");
     let mut cur_main = trunk_step.local_main.clone();
     let mut synced_shared = trunk_step.synced_shared.clone();
 
@@ -315,6 +324,7 @@ fn run_active_steps(
         opts,
         st,
     )?;
+    steps.done("本机改动");
 
     // 5. 三步推（加 -> 换单 -> 删；遵守 pushInterval；合并提交推成后再 advance）。
     let prev_push_attempt = st.last_push_attempt_at;
@@ -328,6 +338,7 @@ fn run_active_steps(
         opts.respect_push_interval,
     )?;
     let attempted_push = st.last_push_attempt_at != prev_push_attempt;
+    steps.done("推送");
     if let Some(m) = &push_res.new_local_main {
         cur_main = m.clone();
     }
@@ -348,8 +359,18 @@ fn run_active_steps(
 
     // 6. 别的机器的改动（versions 开着才做；按机器隔离，单台出错记警报不挡别的）。
     let theirs_res = step6_theirs(ctx, &cur_main, &mut step2.peer_sync, st)?;
+    steps.done("别人的改动");
 
-    crate::facts::receive(ctx, &cur_main, &mut step2.peer_sync)?;
+    // 主干走了或收到了新版本，靠它们作判断的提供方要按现在的再看一次。
+    let unchanged =
+        cur_main == *early_main && theirs_res.published.is_empty() && theirs_res.closed.is_empty();
+    let facts = if unchanged {
+        early_facts
+    } else {
+        crate::facts::receive(ctx, &cur_main, &mut step2.peer_sync)
+    };
+    step2.peer_sync.peer_errors.extend(facts?);
+    steps.done("再交接事实");
 
     // 7. 每日孤儿引用清扫（versions 开着、本轮没延推、到点或 state.json 丢失时执行）。
     let swept_refs = step7_sweep(ctx, center, &own_plan, &push_res, st)?;

@@ -1,13 +1,14 @@
 //! 每条连接只记上一份引用表。首批从请求中的提交号算起，之后每批承接上一批。
+//! 对方收完一批才发下一批，等待期间的变化合进下一批。收得慢时只会跳过中间状态，不会越排越长。
 use super::{Event, RefWatch, Signal};
 use crate::{Repo, Result, err, refs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
-use std::sync::mpsc;
+use std::io::{self, BufRead, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-pub const PROTOCOL: u8 = 2;
+pub const PROTOCOL: u8 = 3;
 pub type Tips = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +60,18 @@ pub struct Batch {
     pub protocol: u8,
     pub changes: BTreeMap<String, Change>,
     pub pack_bytes: usize,
+}
+
+/// 告诉服务器这一批已经收下。
+pub fn received(input: &mut impl Write) -> Result<()> {
+    let mut line = serde_json::to_vec(&Signal {
+        protocol: PROTOCOL,
+        event: Event::Received,
+    })?;
+    line.push(b'\n');
+    input.write_all(&line)?;
+    input.flush()?;
+    Ok(())
 }
 
 fn changes(before: &Tips, after: &Tips) -> BTreeMap<String, Change> {
@@ -161,10 +174,14 @@ pub(super) fn serve(repo: &Repo, once: bool) -> Result<()> {
             return err("notify", "订阅基线无效");
         }
     }
-    let (sender, disconnected) = mpsc::channel();
+    // 一行是一次收妥。读到头表示对方断开，发送端随线程结束释放。
+    let (sender, received) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = io::stdin().read(&mut [0]);
-        let _ = sender.send(());
+        for line in io::stdin().lock().lines() {
+            if line.is_err() || sender.send(()).is_err() {
+                return;
+            }
+        }
     });
     let roots = want.roots();
     let mut watch = RefWatch::new(&repo.common_dir, &roots);
@@ -194,11 +211,13 @@ pub(super) fn serve(repo: &Repo, once: bool) -> Result<()> {
             }
             previous = current;
             initial = false;
+            if received.recv().is_err() {
+                return Ok(());
+            }
         }
         while observed == watch.files.len() && !watch.changed() {
-            if disconnected
-                .recv_timeout(Duration::from_millis(250))
-                .is_ok()
+            if let Err(RecvTimeoutError::Disconnected) =
+                received.recv_timeout(Duration::from_millis(250))
             {
                 return Ok(());
             }

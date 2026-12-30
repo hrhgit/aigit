@@ -67,9 +67,9 @@ aigit multi status --json
 
 手动观察一次变化可运行 `aigit-multi wait /srv/demo.git --once`。先输出 `{"protocol":1,"event":"ready"}`，分支、现状单或事实引用变化后输出 `{"protocol":1,"event":"changed"}`。持续观察时每行一个对象。
 
-连接用的 `--connected` 走协议 2。客户端先报想接收的内容和已有提交。服务器立即补齐差异，随后每 250 毫秒看文件戳，变化时让 Git 核对引用，直接发新旧提交号和增量包。事实随现状单分块送达。客户端核对旧值、包、所需提交和事实内容，再按现有规则接收。验收失败就放弃该批，改用普通 Git 拉取。输入管道关闭后等待程序退出。
+连接用的 `--connected` 走协议 3。客户端先报想接收的内容和已有提交。服务器立即补齐差异，随后每 250 毫秒看文件戳，变化时让 Git 核对引用，直接发新旧提交号和增量包。收到客户端回执才发下一批，期间的变化合成一批。事实随现状单分块送达。客户端核对旧值、包、所需提交和事实内容，再按现有规则接收。验收失败就放弃该批，改用普通 Git 拉取。输入管道关闭后等待程序退出。
 
-`status --json` 的 `notification` 显示总体状态。`subscriptions` 按远端名列出 `mode`（`poll` 轮询、`connecting` 连接中、`listening` 已订阅、`unavailable` 已转轮询）、`incompatible_protocol`（不兼容的服务器协议号）和 `invalid_batch`（增量核对失败）。断线后按 `pollInterval` 轮询和重连，各来源独立恢复。普通 Git 托管可直接使用轮询。
+`status --json` 的 `notification` 显示总体状态。`subscriptions` 按远端名列出 `mode`（`poll` 轮询、`connecting` 连接中、`listening` 已订阅、`unavailable` 已转轮询）、`incompatible_protocol`（不兼容的服务器协议号）、`invalid_batch`（增量核对失败）、`error`（失败原因）和 `receiving_since`（正在收的一批已超过 5 秒时，写它的开始时间）。断线后按 `pollInterval` 轮询和重连，各来源独立恢复。普通 Git 托管可直接使用轮询。
 
 ### 升级顺序
 

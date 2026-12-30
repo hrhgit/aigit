@@ -14,7 +14,7 @@ use crate::config::{Config, NOT_INSTALLED_REMOTE_MSG};
 use crate::daemon_support::{
     DaemonSchedule, MIN_WAKE_STEP, NextAction, clear_config_error_unlocked, compute_next_action,
     ensure_daemon_meta_unlocked, format_already_running, log_daemon, read_daemon_pid_with_retry,
-    record_daemon_error, set_config_error, set_daemon_meta, write_daemon_pid,
+    record_daemon_error, record_subscriptions, set_config_error, set_daemon_meta, write_daemon_pid,
 };
 use crate::round::{self, RoundOpts, RoundOutcome};
 use crate::state::State;
@@ -358,7 +358,10 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
             ConfigCheck::Unchanged => {}
         }
 
-        if ctx.notifications.changed() {
+        if let Some((mode, subscriptions)) = ctx.notifications.slow() {
+            record_subscriptions(repo, mode, subscriptions);
+        }
+        if ctx.notifications.changed(repo) {
             return WaitEvent::Run {
                 woke_by_local: false,
             };

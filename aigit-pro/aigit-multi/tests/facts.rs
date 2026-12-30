@@ -4,6 +4,7 @@ use crate::common::{Cluster, Machine, has_alarm};
 use serde_json::{Value, json};
 use std::fs;
 
+mod latest;
 mod transfer;
 
 fn write_fact(m: &Machine, name: &str, body: &[u8]) -> String {

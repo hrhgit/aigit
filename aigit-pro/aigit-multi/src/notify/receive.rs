@@ -1,15 +1,25 @@
 //! 读线程只存 Git 对象。验完一整批才把引用变化交给同步程序。
+use crate::daemon_support::log_daemon;
 use crate::manifest::ParsedManifest;
 use crate::{Repo, Result, err, manifest, refs};
-use aigit_multi_kit::notify::{Batch, Event, PROTOCOL, Selection, Signal, Subscribe, Tips};
+use aigit_multi_kit::notify::{
+    Batch, Event, PROTOCOL, Selection, Signal, Subscribe, Tips, received,
+};
+use aigit_plugin_kit::log::Level;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
-use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+/// 一批收了这么久就记下来，状态里也说明正在接收。
+pub(super) const SLOW: Duration = Duration::from_secs(5);
 
 pub(super) enum Message {
     Update(Batch),
     Incompatible(u64),
-    Invalid,
+    Invalid(String),
 }
 
 pub(super) fn baseline(
@@ -53,7 +63,9 @@ pub(super) fn read(
     mut input: ChildStdin,
     output: ChildStdout,
     request: Subscribe,
-    sender: SyncSender<Message>,
+    sender: Sender<Message>,
+    // 正在收的这一批从什么时候开始，0 表示没有在收。
+    receiving: Arc<AtomicI64>,
 ) -> Result<()> {
     let mut reader = BufReader::new(output);
     let mut line = String::new();
@@ -85,13 +97,31 @@ pub(super) fn read(
             let _ = sender.send(Message::Incompatible(batch.protocol.into()));
             return Ok(());
         }
-        if accept(&repo, &request.want, &batch, &mut reader).is_err() {
-            let _ = sender.send(Message::Invalid);
+        receiving.store(crate::now(), Ordering::Relaxed);
+        let started = Instant::now();
+        let accepted = accept(&repo, &request.want, &batch, &mut reader);
+        receiving.store(0, Ordering::Relaxed);
+        if let Err(error) = accepted {
+            let _ = sender.send(Message::Invalid(error.message));
             return Ok(());
+        }
+        if started.elapsed() >= SLOW {
+            log_daemon(
+                &repo,
+                Level::Info,
+                Some("slow_batch"),
+                &format!(
+                    "收一批变化用了 {} 毫秒：{} 个引用，{} 字节",
+                    started.elapsed().as_millis(),
+                    batch.changes.len(),
+                    batch.pack_bytes
+                ),
+            );
         }
         if sender.send(Message::Update(batch)).is_err() {
             return Ok(());
         }
+        received(&mut input)?;
     }
 }
 

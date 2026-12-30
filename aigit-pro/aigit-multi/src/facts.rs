@@ -136,7 +136,11 @@ struct SourceError {
 }
 
 /// 只从收下的现状单取事实。缺失、注销、乱序的单子照常走 peer_sync 的规则。
-pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcome) -> Result<()> {
+pub(crate) fn receive(
+    ctx: &RoundCtx<'_>,
+    main: &str,
+    peers: &mut PeerSyncOutcome,
+) -> Result<Vec<PeerError>> {
     if !ctx.cfg.versions
         || !ctx
             .cfg
@@ -144,7 +148,7 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
             .values()
             .any(|cap| *cap != Capability::Publish)
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let missing: Vec<_> = peers
         .accepted
@@ -164,6 +168,7 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
         }
     }
     let mut failures = Vec::new();
+    let mut rejected = Vec::new();
     for (name, cap) in &ctx.cfg.facts {
         if *cap == Capability::Publish {
             continue;
@@ -192,7 +197,7 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
                             )
                         })?;
                     for error in errors {
-                        peers.peer_errors.push(PeerError {
+                        rejected.push(PeerError {
                             text: format!(
                                 "机器 {} 的 {name} 未接收：{}",
                                 error.machine, error.text
@@ -209,7 +214,7 @@ pub(crate) fn receive(ctx: &RoundCtx<'_>, main: &str, peers: &mut PeerSyncOutcom
     if !failures.is_empty() {
         return err("fact_plugin", failures.join("\n"));
     }
-    Ok(())
+    Ok(rejected)
 }
 
 pub(crate) fn invoke(ctx: &RoundCtx<'_>, name: &str, args: &Value) -> Result<Value> {

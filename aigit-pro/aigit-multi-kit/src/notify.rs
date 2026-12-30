@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod subscription;
-pub use subscription::{Batch, Change, PROTOCOL, Selection, Subscribe, Tips};
+pub use subscription::{Batch, Change, PROTOCOL, Selection, Subscribe, Tips, received};
 
 #[derive(Default)]
 pub struct RefWatch {
@@ -60,6 +60,8 @@ impl RefWatch {
 pub enum Event {
     Ready,
     Changed,
+    /// 客户端收完并验过一批，可以发下一批。
+    Received,
 }
 
 #[derive(Serialize, Deserialize)]

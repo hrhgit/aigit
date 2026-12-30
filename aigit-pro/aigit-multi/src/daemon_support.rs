@@ -298,6 +298,21 @@ pub(crate) fn set_config_error(repo: &Repo, msg: Option<&str>, version: &str) {
     }
 }
 
+/// 一批变化收了很久、还没轮到下一轮同步时，先把订阅状态写出来。
+pub(crate) fn record_subscriptions(
+    repo: &Repo,
+    mode: crate::notify::Mode,
+    subscriptions: std::collections::BTreeMap<String, crate::notify::ConnectionStatus>,
+) {
+    if let Ok(Some(_lock)) = fsutil::try_lock_exclusive_checked(&repo.round_lock_path())
+        && let Ok(Some(mut st)) = State::read(&repo.state_path())
+    {
+        st.notification = mode;
+        st.subscriptions = subscriptions;
+        let _ = st.write(&repo.state_path());
+    }
+}
+
 /// 持有 `round.lock` 且配置刚成功读出时清除 `state.json` 里残留的 `config_error`（供 `run --once` 用）。
 pub(crate) fn clear_config_error_unlocked(repo: &Repo) {
     if let Ok(Some(mut st)) = State::read(&repo.state_path())

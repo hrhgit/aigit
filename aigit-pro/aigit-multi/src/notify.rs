@@ -2,15 +2,19 @@
 mod receive;
 mod transport;
 
+use crate::daemon_support::log_daemon;
 use crate::{CenterConn, Repo, Result, config::Config, refs, remote::RemoteRefs};
 pub use aigit_multi_kit::notify::serve;
 use aigit_multi_kit::notify::{Batch, PROTOCOL, RefWatch, Selection, Subscribe, Tips};
+use aigit_plugin_kit::log::Level;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use receive::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 use transport::Transport;
@@ -30,6 +34,10 @@ pub struct ConnectionStatus {
     pub mode: Mode,
     pub incompatible_protocol: Option<u64>,
     pub invalid_batch: bool,
+    /// 核对没通过的具体原因。
+    pub error: Option<String>,
+    /// 正在收的一批从什么时候开始。收得久了才写。
+    pub receiving_since: Option<i64>,
 }
 
 fn sources(cfg: &Config) -> impl Iterator<Item = &String> {
@@ -151,12 +159,25 @@ impl Notifications {
         Mode::Listening
     }
 
-    pub fn changed(&mut self) -> bool {
+    pub fn changed(&mut self, repo: &Repo) -> bool {
         let mut changed = self.publishing.as_mut().is_some_and(RefWatch::changed);
         for stream in &mut self.streams {
-            changed |= stream.changed();
+            changed |= stream.changed(repo);
         }
         changed
+    }
+
+    /// 有一批收了很久、状态里还没写时，返回要写进状态的内容。
+    pub fn slow(&mut self) -> Option<(Mode, BTreeMap<String, ConnectionStatus>)> {
+        let mut found = false;
+        for stream in &mut self.streams {
+            found |= stream.note_slow();
+        }
+        found.then(|| {
+            let streams = self.streams.iter();
+            let status = streams.map(|s| (s.name.clone(), s.status.clone()));
+            (self.mode(), status.collect())
+        })
     }
 
     pub fn on_poll(&mut self, repo: &Repo, cfg: &Config) -> bool {
@@ -173,15 +194,14 @@ impl Notifications {
     pub fn for_round(&mut self, repo: &Repo) -> Repo {
         let mut round = repo.clone();
         for (index, stream) in self.streams.iter_mut().enumerate() {
-            stream.changed();
+            stream.changed(repo);
             if index == 0
                 && stream.status.mode == Mode::Listening
                 && !stream
                     .tracking_matches(repo, &self.machine)
                     .unwrap_or(false)
             {
-                stream.status.mode = Mode::Unavailable;
-                stream.status.invalid_batch = true;
+                stream.reject(repo, "主干跟踪或本机回执和订阅记下的不同".into());
                 stream.connection = None;
                 stream.tips.clear();
             }
@@ -255,6 +275,7 @@ struct Connection {
     child: ProcessGroupChild,
     transport: Transport,
     events: Receiver<Message>,
+    receiving: Arc<AtomicI64>,
 }
 
 impl Drop for Connection {
@@ -275,15 +296,19 @@ impl Connection {
         let mut child = ProcessGroupChild::spawn(cmd)?;
         let input = child.take_stdin().expect("subscription input");
         let output = child.take_stdout().expect("subscription output");
-        let (sender, events) = mpsc::sync_channel(1);
+        // 对方收到回执才发下一批，这里最多积下同步一轮里收到的几批，内容只有引用名。
+        let (sender, events) = mpsc::channel();
+        let receiving = Arc::new(AtomicI64::new(0));
+        let since = receiving.clone();
         let repo = repo.clone();
         std::thread::spawn(move || {
-            let _ = receive::read(repo, input, output, request, sender);
+            let _ = receive::read(repo, input, output, request, sender, since);
         });
         Ok(Self {
             child,
             transport,
             events,
+            receiving,
         })
     }
 }
@@ -315,7 +340,34 @@ impl Stream {
         }
     }
 
-    fn changed(&mut self) -> bool {
+    fn reject(&mut self, repo: &Repo, reason: String) {
+        let text = format!(
+            "来源 {} 的订阅核对没通过，改用普通拉取：{reason}",
+            self.name
+        );
+        log_daemon(repo, Level::Warn, Some("invalid_batch"), &text);
+        self.status = ConnectionStatus {
+            mode: Mode::Unavailable,
+            invalid_batch: true,
+            error: Some(reason),
+            ..Default::default()
+        };
+    }
+
+    fn note_slow(&mut self) -> bool {
+        let since = self
+            .connection
+            .as_ref()
+            .map_or(0, |c| c.receiving.load(Ordering::Relaxed));
+        let slow = since != 0 && crate::now() - since >= receive::SLOW.as_secs() as i64;
+        if !slow || self.status.receiving_since == Some(since) {
+            return false;
+        }
+        self.status.receiving_since = Some(since);
+        true
+    }
+
+    fn changed(&mut self, repo: &Repo) -> bool {
         let previous = self.status.clone();
         let mut wake = false;
         while let Some(connection) = &self.connection {
@@ -338,12 +390,14 @@ impl Stream {
                 Err(TryRecvError::Empty) => return wake,
                 result => {
                     self.status.mode = Mode::Unavailable;
+                    self.status.receiving_since = None;
                     match result {
                         Ok(Message::Incompatible(version)) => {
                             self.status.incompatible_protocol = Some(version)
                         }
-                        Ok(Message::Invalid | Message::Update(_)) => {
-                            self.status.invalid_batch = true
+                        Ok(Message::Invalid(reason)) => self.reject(repo, reason),
+                        Ok(Message::Update(_)) => {
+                            self.reject(repo, "收到的旧提交号和上一批接不上".into())
                         }
                         _ => {}
                     }

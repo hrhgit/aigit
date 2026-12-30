@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const RELAY: &str = r#"#!/usr/bin/env python3
-import json, os, pathlib, shlex, subprocess, sys, time
+import json, os, pathlib, shlex, subprocess, sys, threading, time
 root = pathlib.Path(__file__).parent
 args = shlex.split(sys.argv[-1])
 if args[0] != 'aigit-multi':
@@ -29,6 +29,12 @@ server.stdin.write(request)
 server.stdin.flush()
 with (root / 'requests').open('ab') as log:
     log.write(request)
+def forward():
+    for line in sys.stdin.buffer:
+        server.stdin.write(line)
+        server.stdin.flush()
+    server.stdin.close()
+threading.Thread(target=forward, daemon=True).start()
 while True:
     line = server.stdout.readline()
     if not line:
@@ -49,7 +55,11 @@ while True:
         header['changes']['refs/aigit/machines/wrong'] = {'old': None, 'new': sheet}
         line = (json.dumps(header) + '\n').encode()
     time.sleep(.1)
-    out.write(line + data)
+    out.write(line)
+    out.flush()
+    while data and (root / 'stall').exists():
+        time.sleep(.01)
+    out.write(data)
     out.flush()
 "#;
 
@@ -211,6 +221,7 @@ fn missing_objects_discard_the_batch_and_pull() {
         b.status_json()["subscriptions"]["origin"]["invalid_batch"],
         true
     );
+    assert!(b.status_json()["subscriptions"]["origin"]["error"].is_string());
     let trace = collect_git_trace(&c.root.join("trace"));
     for cmd in ["ls-remote", "fetch"] {
         assert!(trace.iter().any(|s| s == cmd), "{trace:?}");
@@ -238,8 +249,31 @@ fn an_existing_sheet_under_another_machine_discards_the_whole_batch() {
         b.status_json()["subscriptions"]["origin"]["invalid_batch"],
         true
     );
+    assert!(b.status_json()["subscriptions"]["origin"]["error"].is_string());
     let trace = collect_git_trace(&c.root.join("trace"));
     assert!(trace.iter().any(|cmd| cmd == "fetch"), "{trace:?}");
+    stop(c);
+}
+
+#[test]
+fn a_long_transfer_is_reported_while_it_is_still_arriving() {
+    let c = connected("stall");
+    let b = &c.machines[1];
+    let since = || b.status_json()["subscriptions"]["origin"]["receiving_since"].clone();
+    fs::write(c.root.join("stall"), "").unwrap();
+    let target = push_main(&c);
+    wait_for_ok("the pending transfer shows up", || {
+        if since().is_i64() {
+            Ok(())
+        } else {
+            Err(b.status_json().to_string())
+        }
+    });
+    assert_ne!(b.main_commit(), target);
+    fs::remove_file(c.root.join("stall")).unwrap();
+    wait_main(b, &target);
+    wait_mode(b, "listening");
+    assert!(since().is_null());
     stop(c);
 }
 
