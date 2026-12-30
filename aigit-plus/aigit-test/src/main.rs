@@ -96,6 +96,9 @@ enum Cmd {
         /// 只列出改动路径和将运行的命令
         #[arg(long)]
         plan: bool,
+        /// 按包选时，连同受影响的其他包一起测，默认只测改到的包
+        #[arg(long)]
+        affected: bool,
     },
     /// 在当前目录运行一次测试并收回它的进程和临时文件，不登记主干测试结果
     Exec(exec_args::ExecArgs),
@@ -187,7 +190,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let discover = || Repo::discover(&start);
     let job = match &cli.cmd {
         Cmd::Exec(_) => Some(("exec", None)),
-        Cmd::Local { plan: false } => Some(("local", None)),
+        Cmd::Local { plan: false, .. } => Some(("local", None)),
         Cmd::Run { on: None, .. } => Some(("run", None)),
         Cmd::FastCheck { commit, .. } => Some(("fast", Some(commit.as_str()))),
         Cmd::Review => Some(("_review", None)),
@@ -257,8 +260,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 0,
             )
         }
-        Cmd::Local { plan } => {
-            let report = aigit_test::local::run(&start, *plan, cli.global.json)?;
+        Cmd::Local { plan, affected } => {
+            let report = aigit_test::local::run(&start, *plan, *affected, cli.global.json)?;
             (
                 serde_json::to_string(&report)?,
                 report.text(),

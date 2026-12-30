@@ -216,3 +216,44 @@ fn automatic_blocks_consider_unpublished_graph_and_recorded_reads() {
     lab.write(&w, "data/b.rs", "fn broken(\n");
     assert_eq!(plan(&lab, &w)["reason"], "unknown_dependency");
 }
+
+#[test]
+fn without_blocks_a_cargo_workspace_is_narrowed_to_the_changed_packages() {
+    let lab = Lab::new("local-packages");
+    let w = lab.connect("local");
+    lab.write(
+        &w,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"one\", \"two\"]\n",
+    );
+    for (name, tables) in [
+        ("one", ""),
+        ("two", "[dependencies]\none.path = \"../one\"\n"),
+    ] {
+        let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\n{tables}");
+        lab.write(&w, &format!("{name}/Cargo.toml"), &manifest);
+        lab.write(&w, &format!("{name}/src/lib.rs"), "");
+    }
+    lab.land_file(&w, "guide.md", "");
+    let log = lab.root.join("runs");
+    lab.config(
+        "aigit-test.packagesCmd",
+        &format!("echo {{packages}} >> '{}'", log.display()),
+    );
+
+    lab.write(&w, "one/src/lib.rs", "// changed");
+    let p = plan(&lab, &w);
+    assert_eq!(p["packages"]["changed"], json!(["one"]), "{p}");
+    assert_eq!(p["packages"]["affected"][0]["package"], "two", "{p}");
+    assert_eq!(p["packages"]["affected"][0]["why"], "depends_on", "{p}");
+    assert_eq!(p["reason"], Value::Null, "{p}");
+    assert_eq!(local(&lab, &w, false).code, 0);
+    let all = lab.aigit_raw(&w, &["test", "local", "--affected"], &[], None);
+    assert_eq!(all.code, 0, "{all:?}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "-p one\n-p one -p two\n");
+
+    // Nothing of its own to test, and nobody reads the file.
+    lab.write(&w, "one/src/lib.rs", "");
+    lab.write(&w, "guide.md", "more");
+    assert_eq!(plan(&lab, &w)["reason"], "ignored");
+}

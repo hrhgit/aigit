@@ -194,6 +194,7 @@
 | `aigit-test.shadow` | `false` | 记下每次 `exec` 的输入指纹和结果，不跳过任何测试，见[影子记录](test-shadow.md) |
 | `aigit-test.trimBuilds` | `true` | `exec` 编译后清掉旧结果，见[编译后清掉旧结果](test-trim.md) |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
+| `aigit-test.packagesCmd` | `cargo test {packages}` | [按包选](test-local.md#按包选)时的测试命令 |
 | `aigit-test.restHours` | `0` | 后台测完一轮主干后，至少歇这么多小时再测。期间的落地攒在一起，下次测最新主干，坏了再二分。`aigit test run` 不受影响，快速编译照常。`status` 的 `rest_until` 是歇到什么时候 |
 | `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |
 | `aigit-test.readSet` | `true` | 装了 `aigit-readfs` 且能挂时，经它跑块命令、记读集（稳定包默认不带 `aigit-readfs`；没装时直接原样跑，`autoBlocks` 下退回全跑） |

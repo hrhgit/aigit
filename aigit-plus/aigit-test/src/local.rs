@@ -6,6 +6,7 @@ mod workspace;
 
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, short_id};
+use crate::packages::{self, Scope};
 use crate::{Result, owned, platform};
 use aigit_plugin_kit::{fsutil, test_env};
 use serde::Serialize;
@@ -22,6 +23,8 @@ pub struct Report {
     paths: Vec<String>,
     reason: Option<Reason>,
     units: Vec<Unit>,
+    /// Set when blocks could not narrow it down and packages could.
+    packages: Option<Scope>,
     executed: bool,
     passed: Option<bool>,
     run_id: Option<String>,
@@ -61,9 +64,15 @@ enum Reason {
     Ignored,
     AllBlocks,
     FullSuite,
+    OnlyAffected,
 }
 
 impl Reason {
+    /// Nothing smaller to look for: nothing to test, or everything on request.
+    fn is_final(self) -> bool {
+        matches!(self, Self::NoChanges | Self::Ignored | Self::Global)
+    }
+
     fn explanation(self) -> &'static str {
         match self {
             Self::NoChanges => "本目录没有改动和可供复测的自身落地",
@@ -75,6 +84,7 @@ impl Reason {
             Self::Ignored => "改动全部命中忽略规则",
             Self::AllBlocks => "改动涉及全部测试块",
             Self::FullSuite => "选中的命令与整套测试命令相同",
+            Self::OnlyAffected => "没有改到任何包，受影响的包加 --affected 才测",
         }
     }
 }
@@ -91,6 +101,15 @@ impl Report {
                 "无法缩小测试范围，未执行测试。{}",
                 reason.explanation()
             ));
+        }
+        if let Some(scope) = &self.packages {
+            if !scope.changed.is_empty() {
+                lines.push(format!("改到的包：{}", scope.changed.join("、")));
+            }
+            if !scope.affected.is_empty() {
+                lines.push(format!("还可能受影响的 {} 个包：", scope.affected.len()));
+                lines.extend(scope.affected.iter().map(|a| format!("  {}", a.text())));
+            }
         }
         for unit in &self.units {
             let state = match unit.passed {
@@ -113,13 +132,50 @@ impl Report {
     }
 }
 
-pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
+/// Blocks say nothing smaller than everything. The packages of a Cargo
+/// workspace often do.
+fn by_package(
+    config: &Config,
+    view: &workspace::Changes,
+    affected: bool,
+    reason: Reason,
+) -> Result<(Vec<Unit>, Option<Reason>, Option<Scope>)> {
+    let Some(scope) = packages::scope(&view.root, &view.paths)? else {
+        return Ok((vec![], Some(reason), None));
+    };
+    let mut names: Vec<&str> = scope.changed.iter().map(String::as_str).collect();
+    if affected {
+        names.extend(scope.affected.iter().map(|a| a.package.as_str()));
+    }
+    if names.is_empty() {
+        let reason = if scope.affected.is_empty() {
+            Reason::Ignored
+        } else {
+            Reason::OnlyAffected
+        };
+        return Ok((vec![], Some(reason), Some(scope)));
+    }
+    let selected: Vec<String> = names.iter().map(|name| format!("-p {name}")).collect();
+    let unit = Unit {
+        block: "packages".into(),
+        cmd: config
+            .packages_cmd
+            .replace("{packages}", &selected.join(" ")),
+        passed: None,
+        exit_code: None,
+        system: None,
+    };
+    Ok((vec![unit], None, Some(scope)))
+}
+
+pub fn run(start: &Path, plan: bool, affected: bool, json: bool) -> Result<Report> {
     let repo = Repo::discover(start)?;
     let config = Config::load(&repo)?;
     let view = workspace::Changes::load(&repo, start)?;
-    let (units, reason) = match selection::choose(&repo, &config, &view)? {
-        Ok(selected) => (selected.into_iter().map(Unit::from).collect(), None),
-        Err(reason) => (vec![], Some(reason)),
+    let (units, reason, packages) = match selection::choose(&repo, &config, &view)? {
+        Ok(selected) => (selected.into_iter().map(Unit::from).collect(), None, None),
+        Err(reason) if reason.is_final() => (vec![], Some(reason), None),
+        Err(reason) => by_package(&config, &view, affected, reason)?,
     };
     let mut report = Report {
         ok: true,
@@ -130,6 +186,7 @@ pub fn run(start: &Path, plan: bool, json: bool) -> Result<Report> {
         paths: view.paths,
         reason,
         units,
+        packages,
         executed: false,
         passed: None,
         run_id: None,

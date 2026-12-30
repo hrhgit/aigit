@@ -403,6 +403,7 @@ mod tests {
             timeout_secs: 1800,
             jobs: 1,
             env: vec![],
+            packages_cmd: String::new(),
             dir: "work".into(),
             alarm_after: 3,
             gone_days: 14,

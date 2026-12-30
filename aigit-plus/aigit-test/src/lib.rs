@@ -26,6 +26,7 @@ pub mod local;
 pub mod merge;
 pub mod notify;
 pub mod owned;
+mod packages;
 pub mod platform;
 pub mod readset;
 pub mod records;

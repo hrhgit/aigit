@@ -22,6 +22,12 @@ pub fn all() -> Vec<Setting> {
             "共用的测试结论是在什么环境里得出的",
         ),
         repo(Kind::Text, "cmd", "测试整个仓库的命令"),
+        repo(
+            Kind::Text,
+            "packagesCmd",
+            "只测几个包的命令，{packages} 换成 -p 甲 -p 乙",
+        )
+        .default("cargo test {packages}"),
         repo(Kind::Text, "rerun", "只重跑单条测试的命令模板"),
         repo(Kind::Text, "fastCmd", "快速检查的命令"),
         repo(

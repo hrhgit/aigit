@@ -72,6 +72,8 @@ pub struct Config {
     pub jobs: usize,
     /// `aigit-test.env`: extra variables for the test commands on this machine.
     pub env: Vec<(String, String)>,
+    /// `aigit-test.packagesCmd`: tests some packages, `{packages}` is `-p a -p b`.
+    pub packages_cmd: String,
     pub dir: PathBuf,
     pub alarm_after: u32,
     pub gone_days: u32,
@@ -206,6 +208,7 @@ impl Config {
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             jobs: platform::default_jobs(),
             env: Vec::new(),
+            packages_cmd: "cargo test {packages}".into(),
             dir: repo.state_dir.join("work"),
             alarm_after: DEFAULT_ALARM_AFTER,
             gone_days: DEFAULT_GONE_DAYS,
@@ -303,6 +306,15 @@ impl Config {
                 }
                 "aigit-test.gonedays" => {
                     config.gone_days = positive("aigit-test.goneDays")? as u32;
+                }
+                "aigit-test.packagescmd" => {
+                    if !val.contains("{packages}") {
+                        return err(
+                            "config",
+                            "配置错误：aigit-test.packagesCmd 里要写 {packages}",
+                        );
+                    }
+                    config.packages_cmd = val.to_string();
                 }
                 "aigit-test.resthours" => {
                     config.rest_hours = non_negative("aigit-test.restHours")? as u32;
