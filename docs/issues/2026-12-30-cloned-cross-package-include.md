@@ -13,3 +13,5 @@ seen: 2026-12-30 ruihuas-MacBook-Air.local 8a1985d4f0df3813869297c2ab90c358bca72
 **影响：** 副本中的包外输入变动会被漏检。移走原目录时，同一批未改源码的副本有 12 个自家包重编。见[实测](../plan-native/warm-copy.md)。
 
 **已知原因：** include_str! 把包外文件内容编入程序，Cargo 的依赖记录仍指向原目录。移走原目录后 -vv 明确报告原目录中的 formal/store-golden.json 缺失。include_bytes! 引入的宿主文件也出现了同类缺失记录。
+
+**2026-12-31 复验。** [独立编译实验](../plan-native/warm-copy.md#12-月-31-日按证明条件实现和复测)把源码和编译目录都还原到固定位置，按内容同步并核对每个受影响的目标。保留输入的修改时间，改坏同一份 JSON 时只重编 store_golden，定向测试失败，恢复后通过。等长修改 agy 的 plugin.json 也在复制出的程序中读到了新字节。普通异址复制仍可按上文复现，保留此问题。
