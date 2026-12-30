@@ -7,6 +7,8 @@ edition.workspace = true
 [dependencies]
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 clap.workspace = true
+getrandom = "0.4"
+serde.workspace = true
 serde_json.workspace = true
 
 [[test]]

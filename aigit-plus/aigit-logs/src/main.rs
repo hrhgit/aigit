@@ -1,15 +1,30 @@
 //! 把一个仓库里各插件的日志按时间合起来看。日志怎么写见 `aigit_plugin_kit::log`。
 
 use aigit_plugin_kit::log::{self, Level, Row};
-use aigit_plugin_kit::{Global, Result, err, git, now, util};
+use aigit_plugin_kit::{Global, Result, err, git, now, settings, util};
 use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+mod remote;
 
 #[derive(Parser)]
 #[command(name = "aigit logs", about = "按时间查看各插件记下的报错、警告和决定")]
 struct Cli {
     #[command(flatten)]
     global: Global,
+    /// 查看指定机器的日志
+    #[arg(long, value_name = "机器")]
+    on: Option<String>,
+    /// 登记本机的跨机日志查询
+    #[arg(long, conflicts_with_all = ["on", "plugins"])]
+    enable_remote: bool,
+    #[command(flatten)]
+    filter: Filter,
+}
+
+#[derive(clap::Args, Clone, Serialize, Deserialize)]
+struct Filter {
     /// 只看这个插件，可以写多个，如 agent
     #[arg(value_name = "插件")]
     plugins: Vec<String>,
@@ -30,7 +45,8 @@ struct Cli {
     limit: usize,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
 enum MinLevel {
     Info,
     Warn,
@@ -55,39 +71,94 @@ fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
     if let Err(error) = run(&cli) {
+        if matches!(
+            error.code.as_ref(),
+            "log_pending" | "offline" | "no_remote_logs" | "no_multi" | "not_registered"
+        ) {
+            cli.global.exit_error("aigit-logs", &error, 1);
+        }
         cli.global.fail("aigit-logs", &error, 1);
     }
 }
 
 fn run(cli: &Cli) -> Result<()> {
-    let dirs = git::discover_dirs(&cli.global.start()?, false)?;
+    let command = cli.on.is_none() && !cli.enable_remote && cli.filter.plugins.len() == 1;
+    if command && cli.global.json && cli.filter.plugins[0] == "settings" {
+        let all = [
+            settings::shared("logs", false, "跨机日志查询"),
+            settings::shared_refresh("logs", "1", "隔多少秒登记日志查询能力"),
+        ];
+        cli.global.say(settings::answer(&all), settings::text(&all));
+        return Ok(());
+    }
+    let start = cli.global.start()?;
+    let dirs = git::discover_dirs(&start, false)?;
     if !dirs.data_dir().is_dir() && !dirs.common_dir.join(log::BARE_DIR).is_dir() {
         return err("not_aigit", "这里不是用着 aigit 的仓库");
     }
-    let mut rows = log::read(&dirs.common_dir);
-    rows.retain(|row| cli.wants(row));
-    let more = match cli.limit {
-        0 => 0,
-        limit => rows.len().saturating_sub(limit),
+    let git = git::Git {
+        data_dir: dirs.data_dir(),
+        common_dir: dirs.common_dir,
+        config_error: Some("config"),
     };
-    rows.drain(..more);
-    cli.global.say(
-        json!({"ok": true, "rows": rows.iter().map(Row::to_json).collect::<Vec<_>>(), "earlier": more}),
-        render(&rows, more),
-    );
+    if command && cli.global.json && cli.filter.plugins[0] == "multi-facts" {
+        cli.global.say(remote::serve(&git)?, "");
+        return Ok(());
+    }
+    if cli.enable_remote {
+        remote::install(&git, &start)?;
+        cli.global
+            .say(json!({"ok":true}), "已登记本机的跨机日志查询");
+        return Ok(());
+    }
+    let remote = cli
+        .on
+        .as_deref()
+        .map(|on| remote::query(&git, &start, on, &cli.filter))
+        .transpose()?
+        .flatten();
+    let (answer, machine) = match remote {
+        Some((answer, machine)) => (answer, Some(machine)),
+        None => (cli.filter.select(&log::read(&git.common_dir)), None),
+    };
+    let mut data = json!({"ok": true, "rows": answer.rows, "earlier": answer.earlier});
+    let mut text = render(&answer.rows, answer.earlier);
+    if let Some(machine) = machine {
+        data["machine"] = json!(machine);
+        text = format!("机器 {}（{}）\n{text}", cli.on.as_deref().unwrap(), machine);
+    }
+    cli.global.say(data, text);
     Ok(())
 }
 
-impl Cli {
-    fn wants(&self, row: &Row) -> bool {
+#[derive(Clone, Serialize, Deserialize)]
+struct Answer {
+    rows: Vec<Row>,
+    earlier: usize,
+}
+
+impl Filter {
+    fn select(&self, rows: &[Row]) -> Answer {
+        let from = self
+            .since
+            .map_or(0, |ms| (now() as u64 * 1000).saturating_sub(ms));
+        let rows: Vec<_> = rows.iter().filter(|row| self.wants(row, from)).collect();
+        let earlier = match self.limit {
+            0 => 0,
+            limit => rows.len().saturating_sub(limit),
+        };
+        Answer {
+            rows: rows[earlier..].iter().map(|row| (*row).clone()).collect(),
+            earlier,
+        }
+    }
+
+    fn wants(&self, row: &Row, from: u64) -> bool {
         let least = match self.level {
             MinLevel::Info => Level::Info,
             MinLevel::Warn => Level::Warn,
             MinLevel::Error => Level::Error,
         };
-        let from = self
-            .since
-            .map_or(0, |ms| (now() as u64 * 1000).saturating_sub(ms));
         row.level >= least
             && row.last() >= from
             && (self.plugins.is_empty() || self.plugins.iter().any(|name| is_from(row, name)))

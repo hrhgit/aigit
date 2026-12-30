@@ -7,6 +7,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_aigit-logs");
 
 fn repo(name: &str) -> TestRepo {
     let mut repo = TestRepo::new("aigit-logs", name, BIN);
+    repo.aigit = repo.link_bin(&repo.aigit, "aigit");
     repo.link_bin(BIN, "aigit-logs");
     repo.set_env("AIGIT_NO_RUNNER", "1");
     repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "initial"]);
@@ -21,7 +22,9 @@ fn logs(repo: &TestRepo, args: &[&str]) -> Value {
 }
 
 fn texts(answer: &Value) -> Vec<&str> {
-    let rows = answer["rows"].as_array().unwrap();
+    let rows = answer["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("缺少日志结果：{answer}"));
     rows.iter().map(|r| r["text"].as_str().unwrap()).collect()
 }
 
@@ -120,4 +123,137 @@ fn a_repository_without_a_center_is_refused() {
     assert_eq!((out.code, &out.json["error"]), (1, &json!("not_aigit")));
     assert!(!plain.join(".git/aigit").exists());
     assert!(!plain.join(".git/aigit-log").exists());
+}
+
+#[test]
+fn without_multi_only_remote_requests_fail() {
+    let repo = repo("no-multi");
+    repo.init_aigit();
+    let multi = repo.aigit_plain(&repo.repo, &["multi", "machines", "--json"], &[], None);
+    assert_ne!(multi.code, 0, "{multi:?}");
+    let out = repo.aigit_plain(&repo.repo, &["logs", "--on", "other", "--json"], &[], None);
+    assert_eq!(out.json["error"], "no_multi", "{out:?}");
+    assert!(texts(&logs(&repo, &[])).is_empty());
+}
+
+fn sync(repo: &TestRepo) {
+    repo.aigit(&repo.repo, &["multi", "run", "--once"]);
+}
+
+fn two_machines() -> (TestRepo, TestRepo, TestRepo) {
+    use aigit_plugin_kit::testing::build_bin;
+    let seed = repo("seed");
+    let remote = seed.root.join("remote.git");
+    let path = remote.to_str().unwrap();
+    seed.git(&seed.repo, &["init", "--bare", "-q", "-b", "main", path]);
+    seed.git(&seed.repo, &["push", "-q", path, "main"]);
+    let machine = |name: &str| {
+        let mut repo = TestRepo::from_seed("logs", name, BIN, &remote);
+        repo.aigit = repo.link_bin(&repo.aigit, "aigit");
+        repo.set_env("AIGIT_NO_RUNNER", "1");
+        repo.link_bin(BIN, "aigit-logs");
+        for program in ["aigit-multi", "aigit-versions"] {
+            let path = build_bin(std::path::Path::new(BIN), program, program);
+            repo.link_bin(path, program);
+        }
+        repo.config("aigit.machineName", name);
+        repo.init_aigit();
+        repo.aigit(&repo.repo, &["multi", "install", "origin"]);
+        repo.aigit(&repo.repo, &["multi", "stop"]);
+        repo
+    };
+    let a = machine("alpha");
+    let b = machine("beta");
+    (seed, a, b)
+}
+
+fn request(repo: &TestRepo, args: &[&str]) -> Value {
+    let args = [&["logs", "--json"][..], args].concat();
+    repo.aigit_plain(&repo.repo, &args, &[], None).json
+}
+
+#[test]
+fn both_machines_filter_before_sending_and_report_missing_capability_and_offline() {
+    let (seed, a, b) = two_machines();
+    a.aigit(&a.repo, &["logs", "--enable-remote"]);
+    sync(&a);
+    sync(&b);
+    sync(&a);
+    let old = request(&a, &["--on", "beta"]);
+    assert_eq!(old["error"], "no_remote_logs", "{old}");
+    b.aigit(&b.repo, &["logs", "--enable-remote"]);
+    sync(&b);
+    sync(&a);
+    let id = b.aigit(&b.repo, &["multi", "machines"])["machines"][0]["machine"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (repo, label) in [(&a, "alpha"), (&b, "beta")] {
+        let dir = repo.data_dir().join("log");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("aigit-agent.jsonl"),
+            [
+                row("aigit-agent", "warn", "io", "excluded-by-level", 3),
+                row("aigit-agent", "error", "io", "excluded-by-age", 120),
+                row("aigit-agent", "error", "io", "excluded-by-limit", 2),
+                row("aigit-agent", "error", "io", label, 1),
+            ]
+            .concat(),
+        )
+        .unwrap();
+    }
+    let ask = |repo: &TestRepo, target: &str| {
+        request(
+            repo,
+            &[
+                "--on",
+                target,
+                "agent",
+                "--level",
+                "error",
+                "--code",
+                "io",
+                "--since",
+                "1h",
+                "--grep",
+                "claude/s1",
+                "-n",
+                "1",
+            ],
+        )
+    };
+    assert_eq!(texts(&logs(&a, &["agent", "-n", "1"])), ["alpha"]);
+    assert_eq!(
+        texts(&logs(&a, &["--on", "self", "agent", "-n", "1"])),
+        ["alpha"]
+    );
+    assert_eq!(ask(&a, "beta")["error"], "log_pending");
+    assert_eq!(ask(&b, "alpha")["error"], "log_pending");
+    sync(&a);
+    sync(&b);
+    sync(&a);
+    sync(&b);
+    sync(&a);
+    // 一轮先发布本机现有答案，再处理新收到的请求。
+    // 乙还需要拉取甲在上一轮发布的答案。
+    sync(&b);
+    for repo in [&a, &b] {
+        let sent = repo.git(&repo.repo, &["cat-file", "blob", "refs/aigit/facts/logs"]);
+        assert!(!sent.contains("excluded-by"), "{sent}");
+    }
+    let answer = ask(&a, &id[..8]);
+    assert_eq!(texts(&answer), ["beta"]);
+    assert_eq!(answer["earlier"], 1);
+    assert_eq!(answer["machine"], id);
+    assert_eq!(texts(&ask(&b, "alpha")), ["alpha"]);
+    assert_eq!(ask(&a, "beta")["error"], "log_pending");
+    seed.git(
+        &seed.root.join("remote.git"),
+        &["update-ref", "-d", &format!("refs/aigit/machines/{id}")],
+    );
+    sync(&a);
+    let offline = ask(&a, "beta");
+    assert_eq!(offline["error"], "offline", "{offline}");
+    assert!(offline["message"].as_str().unwrap().contains("beta"));
 }
