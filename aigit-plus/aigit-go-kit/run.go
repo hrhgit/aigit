@@ -108,22 +108,24 @@ func Checked(data []byte, into any, what string) error {
 	return answer(output{stdout: data}, into, what)
 }
 
+// 成功的回答里 message、error 可以是任意内容，比如 aigit message send 的 message
+// 是整条消息。只有失败时才把它们当文字读。
 func answer(out output, into any, what string) error {
 	var said struct {
-		OK      *bool   `json:"ok"`
-		Error   *string `json:"error"`
-		Message *string `json:"message"`
+		OK      any `json:"ok"`
+		Error   any `json:"error"`
+		Message any `json:"message"`
 	}
 	bad := json.Unmarshal(out.stdout, &said)
-	if bad == nil && out.code == 0 && said.OK != nil && *said.OK {
+	if bad == nil && out.code == 0 && said.OK == true {
 		return Decode(out.stdout, into)
 	}
 	code, message := "aigit", out.stderr
-	if said.Error != nil && *said.Error != "" {
-		code = *said.Error
+	if text, _ := said.Error.(string); text != "" {
+		code = text
 	}
-	if said.Message != nil && *said.Message != "" {
-		message = *said.Message
+	if text, _ := said.Message.(string); text != "" {
+		message = text
 	}
 	if message == "" {
 		message = what + " 没有给出回答"
