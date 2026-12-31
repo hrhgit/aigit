@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) use explain::{Introduced, Told};
-pub(super) use history::{followed, handoff};
+pub(super) use history::{behind, followed, handoff};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Origin {
@@ -76,6 +76,16 @@ impl Origin {
         self.paths
             .iter()
             .map(|(path, kind)| (path.as_str(), self.local || *kind == Kind::Added))
+    }
+
+    pub(super) fn short(&self) -> &str {
+        short_id(&self.id)
+    }
+
+    /// `1234abcd“提交标题”`, when the title is known.
+    pub(super) fn title(&self) -> Option<String> {
+        let subject = self.subject.as_deref()?;
+        Some(format!("{}“{subject}”", short_id(&self.id)))
     }
 
     pub(super) fn describe(&self) -> String {

@@ -1,12 +1,12 @@
-//! `BeforeTool` whole-file overwrite guard, hold pre-acquisition,
-//! verification-start version snapshots, and unified cross-directory visitor
-//! hold/write handling.
+//! `BeforeTool` hold pre-acquisition, verification-start version snapshots,
+//! source notes for planned writes, and unified cross-directory visitor
+//! hold/write handling. A write is never refused here: what a whole-file
+//! write drops is said in its result (`overwrite`).
 
-use super::caught_up;
 use super::config::Config;
 use super::conflict;
 use super::delivery;
-use super::delivery::note::{CORE, agent_of, path_matches, recipient_of};
+use super::delivery::note::{agent_of, recipient_of};
 use super::hold::{self, BgSource};
 use super::hook::{Call, record_agent_head, snapshot_now_at};
 use super::place::Place;
@@ -14,9 +14,7 @@ use super::record;
 use super::run::now;
 use super::session;
 use super::state::{self, DirState};
-use super::texts;
 use crate::contract::{HookEvent, HookInput, HookResolvers, Reply, Tool};
-use std::collections::BTreeMap;
 
 /// Deterministic agent id under which a cross-directory visitor's holds are
 /// stored in the target directory's `DirState`.
@@ -36,8 +34,8 @@ pub(super) fn visitor_agent(event: &HookEvent) -> String {
     }
 }
 
-/// A planned write may trigger a context note without taking a hold. Check
-/// stale whole-file writes first: denied tools consume no notes or holds.
+/// A planned write may trigger a context note without taking a hold. A
+/// refused command consumes no notes or holds.
 pub(super) fn before_tool(
     call: &Call,
     input: &HookInput,
@@ -65,12 +63,7 @@ pub(super) fn before_tool(
         Vec::new()
     };
     let run_on_write = !write_paths.is_empty() && !Config::load_for(place).on_write.is_empty();
-    let existing = if !visitor && input.replies.deny {
-        existing_whole_file_writes(place, tool)
-    } else {
-        Vec::new()
-    };
-    if !needs_hold && existing.is_empty() && !preview && !run_on_write && queued.is_none() {
+    if !needs_hold && !preview && !run_on_write && queued.is_none() {
         return Ok(Reply::Nothing);
     }
     if visitor && (!needs_hold || runner_holds || queued.is_some()) {
@@ -102,15 +95,9 @@ pub(super) fn before_tool(
         return Ok(reply);
     }
     let agent = locked.state.session.actor(event);
-    if !existing.is_empty() {
-        locked.ensure_seen_loaded()?;
-    }
-    let refresh_guard =
-        !existing.is_empty() && needs_snapshot(&locked.state, place, &agent, &existing);
-    if needs_hold || refresh_guard {
+    if needs_hold {
         hold::expire_stale(&mut locked.state, at);
-        let Some(next) = session::enter(locked, place, input, resolvers, at, !existing.is_empty())?
-        else {
+        let Some(next) = session::enter(locked, place, input, resolvers, at)? else {
             return Ok(Reply::Nothing);
         };
         locked = next;
@@ -122,22 +109,11 @@ pub(super) fn before_tool(
         && (locked.state.inbox.stirred.is_some()
             || (repo.head.is_some() && place.head_fast() != repo.head)
             || (repo.main.is_some() && place.main_fast() != repo.main));
-    if refresh_files || refresh_guard {
+    if refresh_files {
         locked.ensure_seen_loaded()?;
         snapshot_now_at(place, &call.aigit, &mut locked.state);
     }
-    let mut save = needs_hold || refresh_guard || refresh_files;
-    if !existing.is_empty() {
-        let before = locked.state.inbox.notes.len();
-        locked.state.prune_missing_note_paths();
-        save |= before != locked.state.inbox.notes.len();
-        if let Some(reason) = caught_up_block_reason(&locked.state, &agent, &existing) {
-            if save {
-                locked.save(false)?;
-            }
-            return Ok(Reply::Deny { reason });
-        }
-    }
+    let mut save = needs_hold || refresh_files;
     if needs_hold {
         if let Some(head) = place.head_fast() {
             record_agent_head(&mut locked.state, &agent, Some(&head));
@@ -206,52 +182,6 @@ fn planned_write_paths(place: &Place, tool: &Tool) -> Vec<String> {
         }
     }
     paths
-}
-
-fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {
-    let mut existing = Vec::new();
-    for path in &tool.whole_file_writes {
-        if let Some(rel) = place.relative(path)
-            && std::fs::symlink_metadata(place.root.join(&rel)).is_ok()
-            && !existing.contains(&rel)
-        {
-            existing.push(rel);
-        }
-    }
-    existing
-}
-
-fn needs_snapshot(state: &DirState, place: &Place, agent: &str, writes: &[String]) -> bool {
-    state.inbox.stirred.is_some()
-        || place.head_fast().as_deref().is_none_or(|head| {
-            state.seen_at_other_head(agent, head, writes.iter().map(String::as_str))
-        })
-}
-
-fn caught_up_block_reason(
-    state: &DirState,
-    agent: &str,
-    existing_writes: &[String],
-) -> Option<String> {
-    let key = caught_up::key_for(agent);
-    let note = state.note(CORE, &key)?;
-    if note.finished() {
-        return None;
-    }
-    let hit: Vec<String> = note
-        .paths
-        .iter()
-        .filter(|target| {
-            !note.told.contains(target) && existing_writes.iter().any(|f| path_matches(f, target))
-        })
-        .cloned()
-        .collect();
-    if hit.is_empty() {
-        return None;
-    }
-    let empty = BTreeMap::new();
-    let spots = note.per_file.as_ref().map_or(&empty, |pf| &pf.spots);
-    Some(texts::whole_file_write_blocked(&hit, spots))
 }
 
 fn acquire_before_tool_hold(

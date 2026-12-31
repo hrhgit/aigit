@@ -33,7 +33,7 @@ Bundle 转发的事件如下：
 - `session/disposed` → `session-end`（仅观察）
 - `agent/pre-step`（`step == 1` → `turn-start`，`step >= 2` → `before-model`；`Context` 追加到 `messages`）
 - `tools/pre-execute` → `before-tool`（桥把可改文件的操作事实交给`aigit-agent`，由它按路径决定是否送话；只读操作不转发。收到 `{"action":"deny","reason":"..."}` 时返回
-  `{ kind: 'deny', reason }`，拦下未读整文件覆写，包括 `write` 与 `apply_patch` 的 `*** Add File:`）
+  `{ kind: 'deny', reason }`。`write` 与 `apply_patch` 的 `*** Add File:` 整文件覆写不拦，盖掉了没读过的内容时在 `tools/post-execute` 说）
 - `bash` 命中[直接测试和编译](../README.md#直接测试和编译)时，桥用已有的 `deny` 和 `reason` 给出同目录重跑命令。桥只传决定和消息，`pwsh` 的语法和 `terminal_send` 所处的终端状态无法按 Bash 确认，放行。
 - `tools/post-execute` → `after-tool`（不绑 `exec.signal`；`Context` 追加到 `additionalContexts`）
 - `agent/turn-stopping` / 未经前者上报的 `turn/end` / 未去重的 `subagent/end` → `turn-end`

@@ -1,11 +1,12 @@
-//! Pre-tool guard for whole-file overwrites before reading main's caught-up
-//! version (agentfix16 #4), verified across all four hosts: Claude Code, Codex,
-//! agy, and dsh.
+//! A whole-file write over main's new content the agent has not read, on all
+//! four hosts: Claude Code, Codex, agy, and dsh. It goes through, its result
+//! says what was dropped and whose it was, and what is still missing at the
+//! end of the turn is handed over once more.
 
 use crate::common;
 
-use common::wake::agy_hook;
-use common::{Scene, base, kernel_holds, wait_caught_up};
+use common::wake::{agy_hook, agy_stop};
+use common::{Scene, Sub, base, kernel_holds, post_tool, wait_caught_up};
 use serde_json::{Value, json};
 
 fn hook_json(scene: &Scene, host: &str, hook: &str, payload: &Value) -> Value {
@@ -19,90 +20,234 @@ fn hook_json(scene: &Scene, host: &str, hook: &str, payload: &Value) -> Value {
     }
 }
 
-fn assert_block_reason(reason: &str, file: &str, line_hint: &str) {
-    assert!(reason.contains(file), "missing file {file}: {reason}");
-    assert!(
-        reason.contains(line_hint),
-        "missing line number {line_hint}: {reason}"
-    );
-    assert!(
-        reason.contains("上次读"),
-        "missing prior-read explanation: {reason}"
-    );
-    assert!(
-        reason.contains("读"),
-        "missing instruction to read first: {reason}"
-    );
-    for forbidden in ["改动", "版本", "队列"] {
-        assert!(
-            !reason.contains(forbidden),
-            "forbidden word {forbidden}: {reason}"
-        );
+/// b lands `text` as `f.txt` and it reaches a.
+fn arrives(scene: &Scene, text: &str) {
+    scene.edit("b", "sb", "f.txt", text);
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    wait_caught_up(scene, "a", "f.txt", text);
+}
+
+/// The landing on main that brought `f.txt` to what it is.
+fn landing(scene: &Scene) -> String {
+    scene.git(
+        &scene.repo,
+        &[
+            "log",
+            "-1",
+            "--format=%h",
+            "--abbrev=8",
+            "aigit/main",
+            "--",
+            "f.txt",
+        ],
+    )
+}
+
+fn assert_plain(text: &str) {
+    for forbidden in ["改动", "版本", "队列", "已拦下"] {
+        assert!(!text.contains(forbidden), "{forbidden}: {text}");
     }
 }
 
-fn assert_pre_tool_denied(reply: &Value, file: &str, line_hint: &str) {
-    assert_eq!(
-        reply["hookSpecificOutput"]["hookEventName"], "PreToolUse",
-        "{reply}"
-    );
-    assert_eq!(
-        reply["hookSpecificOutput"]["permissionDecision"], "deny",
-        "{reply}"
-    );
-    let reason = reply["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap_or("");
-    assert_block_reason(reason, file, line_hint);
+/// Said in the result of the write: where, which commit, which lines, whose.
+fn assert_dropped(text: &str, id: &str, spot: &str, line: &str) {
+    for part in [
+        "你刚才整份写入 `f.txt`",
+        spot,
+        &format!("来自提交 {id}"),
+        &format!("\n+{line}"),
+        "有意改掉的不用处理",
+        "提交标题“",
+        "来源记录 claude/sb",
+    ] {
+        assert!(text.contains(part), "missing {part}: {text}");
+    }
+    assert!(!text.contains("刚被主干的新内容改过"), "{text}");
+    assert_plain(text);
 }
 
-#[test]
-fn claude_write_blocks_unread_caught_up_then_allows_after_read_and_new_file() {
-    let scene = Scene::new("wf-guard-claude", &["a", "b"]);
+fn assert_asked_again(text: &str, id: &str, line: &str) {
+    for part in [
+        "你整份写入 `f.txt` 时盖掉的主干内容，现在还不在文件里",
+        &format!("来自提交 {id}"),
+        &format!("\n+{line}"),
+        "有意改掉的不用处理",
+        "不会再提",
+    ] {
+        assert!(text.contains(part), "missing {part}: {text}");
+    }
+    assert_plain(text);
+}
+
+/// Claude's `Write` of `file` in a: allowed before, then the words after it.
+fn claude_write(scene: &Scene, file: &str, text: &str) -> String {
     let a = scene.dir("a");
+    let mut pre = base(&a, "sa", "PreToolUse");
+    pre["tool_name"] = json!("Write");
+    pre["tool_use_id"] = json!("w1");
+    pre["tool_input"] = json!({"file_path": a.join(file), "content": text});
+    assert_eq!(scene.hook(&pre), Value::Null, "the write goes through");
+    let path = scene.write("a", file, text);
+    let input = json!({"file_path": path, "content": text});
+    Scene::said(&scene.hook(&post_tool(&a, "sa", "Write", input)))
+}
+
+/// a has read `f.txt`, then main brings `one\nfrom b\nthree\n`.
+fn unread(label: &str) -> Scene {
+    let scene = Scene::new(label, &["a", "b"]);
     scene.session_start("a", "sa");
     scene.read_file("a", "sa", "f.txt");
-
-    scene.edit("b", "sb", "f.txt", "one\nfrom b claude\nthree\n");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_caught_up(&scene, "a", "f.txt", "one\nfrom b claude\nthree\n");
-
-    let mut pre_write = base(&a, "sa", "PreToolUse");
-    pre_write["tool_name"] = json!("Write");
-    pre_write["tool_use_id"] = json!("w1");
-    pre_write["tool_input"] = json!({"file_path": a.join("f.txt"), "content": "stale\n"});
-
-    let denied = hook_json(&scene, "claude", "PreToolUse", &pre_write);
-    assert_pre_tool_denied(&denied, "f.txt", "第 2 行");
-    assert!(!kernel_holds(&scene, "a"));
-
-    // Retrying without reading is still denied.
-    assert_pre_tool_denied(
-        &hook_json(&scene, "claude", "PreToolUse", &pre_write),
-        "f.txt",
-        "第 2 行",
-    );
-
-    // Creating a new file is allowed.
-    let mut pre_new = base(&a, "sa", "PreToolUse");
-    pre_new["tool_name"] = json!("Write");
-    pre_new["tool_use_id"] = json!("w-new");
-    pre_new["tool_input"] = json!({"file_path": a.join("brand_new.txt"), "content": "new\n"});
-    assert_eq!(
-        hook_json(&scene, "claude", "PreToolUse", &pre_new),
-        Value::Null
-    );
-
-    // After reading f.txt whole, Write is allowed.
-    scene.read_file("a", "sa", "f.txt");
-    assert_eq!(
-        hook_json(&scene, "claude", "PreToolUse", &pre_write),
-        Value::Null
-    );
+    arrives(&scene, "one\nfrom b\nthree\n");
+    scene
 }
 
 #[test]
-fn reading_one_file_settles_a_group_note_but_keeps_the_other_file_protected() {
+fn claude_write_goes_through_and_its_result_says_what_was_dropped() {
+    let scene = unread("wf-claude");
+    let id = landing(&scene);
+    let said = claude_write(&scene, "f.txt", "one\ntwo\nthree\nmine\n");
+    assert!(said.starts_with("（aigit 附注）"), "{said}");
+    assert_dropped(&said, &id, "第 2 行", "from b");
+    assert!(!said.contains("+mine") && !said.contains("+one"), "{said}");
+    let shown = scene.git(&scene.dir("a"), &["show", &format!("{id}:f.txt")]);
+    assert_eq!(shown, "one\nfrom b\nthree", "the command given works");
+
+    // Said once; a new file is nobody's.
+    assert_eq!(
+        claude_write(&scene, "f.txt", "one\ntwo\nthree\nmine 2\n"),
+        ""
+    );
+    assert_eq!(claude_write(&scene, "brand_new.txt", "new\n"), "");
+}
+
+#[test]
+fn still_missing_at_the_end_of_the_turn_is_handed_over_once() {
+    let scene = unread("wf-again");
+    let id = landing(&scene);
+    claude_write(&scene, "f.txt", "one\ntwo\nthree\nmine\n");
+    let asked = scene.stop("a", "sa", Some(0), false);
+    assert_eq!(asked["decision"], "block", "{asked}");
+    let text = asked["reason"].as_str().unwrap();
+    assert!(text.starts_with("aigit："), "{text}");
+    assert_asked_again(text, &id, "from b");
+    assert!(text.contains(&format!("来自提交 {id}“")), "{text}");
+    // Landing did not wait for it.
+    scene.settle();
+    assert_eq!(
+        scene.on_main("f.txt").as_deref(),
+        Some("one\ntwo\nthree\nmine\n")
+    );
+
+    // Dropped on purpose: neither this turn nor a later one asks again.
+    assert!(scene.stop("a", "sa", Some(0), true).is_null());
+    assert_eq!(Scene::said(&scene.prompt("a", "sa")), "");
+    scene.edit("a", "sa", "f.txt", "one\ntwo\nthree\nmine 2\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+}
+
+#[test]
+fn put_back_before_the_end_of_the_turn_is_not_handed_over() {
+    let scene = unread("wf-put-back");
+    let said = claude_write(&scene, "f.txt", "one\ntwo\nthree\nmine\n");
+    assert!(said.contains("+from b"), "{said}");
+    // Moved and indented, still there.
+    scene.edit("a", "sa", "f.txt", "one\nthree\nmine\n  from b\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+}
+
+#[test]
+fn only_what_is_still_missing_is_handed_over() {
+    let scene = Scene::new("wf-partly", &["a", "b"]);
+    scene.session_start("a", "sa");
+    scene.read_file("a", "sa", "f.txt");
+    arrives(&scene, "top b\none\nthree\nend b\n");
+    let said = claude_write(&scene, "f.txt", "one\ntwo\nthree\nmine\n");
+    for part in ["+top b", "-two", "+end b"] {
+        assert!(said.contains(part), "missing {part}: {said}");
+    }
+    scene.edit("a", "sa", "f.txt", "top b\none\nthree\nmine\n");
+    let text = Scene::said(&scene.stop("a", "sa", Some(0), false));
+    assert!(text.contains("+end b"), "{text}");
+    assert!(!text.contains("+top b") && !text.contains("-two"), "{text}");
+}
+
+#[test]
+fn nothing_dropped_or_already_read_says_nothing() {
+    let scene = unread("wf-silent");
+    // The new content is in what it wrote.
+    assert_eq!(
+        claude_write(&scene, "f.txt", "one\nfrom b\nthree\nmine\n"),
+        ""
+    );
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
+    wait_caught_up(&scene, "b", "f.txt", "one\nfrom b\nthree\nmine\n");
+
+    // Read first: replacing it is a decision, not an accident.
+    arrives(&scene, "one\nfrom b again\nthree\nmine\n");
+    scene.read_file("a", "sa", "f.txt");
+    assert_eq!(claude_write(&scene, "f.txt", "all mine\n"), "");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+}
+
+#[test]
+fn several_landings_are_named_by_what_was_dropped() {
+    let scene = Scene::new("wf-several", &["a", "b", "c"]);
+    scene.session_start("a", "sa");
+    scene.read_file("a", "sa", "f.txt");
+    arrives(&scene, "from b\none\ntwo\nthree\n");
+    let first = landing(&scene);
+    wait_caught_up(&scene, "c", "f.txt", "from b\none\ntwo\nthree\n");
+    let both = "from b\none\ntwo\nthree\nfrom c\n";
+    scene.edit("c", "sc", "f.txt", both);
+    assert!(scene.stop("c", "sc", Some(0), false).is_null());
+    wait_caught_up(&scene, "a", "f.txt", both);
+    let second = landing(&scene);
+
+    let said = claude_write(&scene, "f.txt", "one\ntwo\nthree\nmine\n");
+    assert!(
+        said.contains(&format!("来自提交 {first}、{second}")),
+        "{said}"
+    );
+    assert!(
+        said.contains("claude/sb") && said.contains("claude/sc"),
+        "{said}"
+    );
+    assert!(said.contains(&format!("\n提交 {second}：")), "{said}");
+
+    // Only c's line is gone now: only c's landing is named.
+    scene.edit("a", "sa", "f.txt", "from b\none\ntwo\nthree\nmine\n");
+    let text = Scene::said(&scene.stop("a", "sa", Some(0), false));
+    assert!(
+        text.contains("+from c") && !text.contains("+from b"),
+        "{text}"
+    );
+    assert!(text.contains(&second) && !text.contains(&first), "{text}");
+}
+
+#[test]
+fn the_agent_that_wrote_it_is_the_one_told() {
+    let scene = Scene::new("wf-child", &["a", "b"]);
+    scene.session_start("a", "sa");
+    let child = Sub {
+        id: "child",
+        parent: None,
+    };
+    scene.read_file("a", "sa", "f.txt");
+    scene.sub_read("a", "sa", child, "f.txt");
+    arrives(&scene, "one\nfrom b\nthree\n");
+    let path = scene.write("a", "f.txt", "one\ntwo\nthree\nchild\n");
+    let wrote = post_tool(&scene.dir("a"), "sa", "Write", json!({"file_path": path}));
+    let said = Scene::said(&scene.hook(&scene.sent_by(wrote, child)));
+    assert!(said.contains("+from b"), "{said}");
+    // The main agent wrote nothing; the child's own end asks the child.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    let asked = Scene::said(&scene.sub_stop("a", "sa", child, false));
+    assert_asked_again(&asked, &landing(&scene), "from b");
+}
+
+#[test]
+fn reading_one_file_settles_a_group_note_but_keeps_the_other_file_unread() {
     let scene = Scene::new("group-note-guard", &["a", "b"]);
     scene.session_start("a", "sa");
     for file in ["f.txt", "g.txt"] {
@@ -140,297 +285,188 @@ fn reading_one_file_settles_a_group_note_but_keeps_the_other_file_protected() {
     );
 
     // Receiving the group message did not show us the new contents of g.txt.
-    let mut pre = base(&scene.dir("a"), "sa", "PreToolUse");
-    pre["tool_name"] = json!("Write");
-    pre["tool_use_id"] = json!("write-g");
-    pre["tool_input"] = json!({"file_path": scene.dir("a").join("g.txt"), "content": "old g\n"});
-    assert_pre_tool_denied(&scene.hook(&pre), "g.txt", "第 1 行");
-    assert!(!Scene::said(&scene.read_file("a", "sa", "g.txt")).contains("both changed"));
-    assert!(scene.hook(&pre).is_null());
-}
-
-fn codex_pre(scene: &Scene, s: &str, id: &str, name: &str, input: Value) -> Value {
-    hook_json(
-        scene,
-        "codex",
-        "PreToolUse",
-        &json!({
-            "hook_event_name": "PreToolUse",
-            "session_id": s,
-            "cwd": scene.dir("a"),
-            "tool_name": name,
-            "tool_use_id": id,
-            "tool_input": input,
-        }),
-    )
-}
-
-fn codex_post(scene: &Scene, s: &str, id: &str, name: &str, input: Value, ok: bool) {
-    hook_json(
-        scene,
-        "codex",
-        "PostToolUse",
-        &json!({
-            "hook_event_name": "PostToolUse",
-            "session_id": s,
-            "cwd": scene.dir("a"),
-            "tool_name": name,
-            "tool_use_id": id,
-            "tool_input": input,
-            "tool_response": {"success": ok},
-        }),
+    let said = claude_write(&scene, "g.txt", "old g\n");
+    assert!(
+        said.contains("`g.txt`") && said.contains("+new contents"),
+        "{said}"
     );
+    assert_eq!(claude_write(&scene, "f.txt", "old f\n"), "");
+}
+
+fn codex(scene: &Scene, hook: &str, id: &str, name: &str, input: &Value) -> Value {
+    let mut payload = json!({
+        "hook_event_name": hook,
+        "session_id": "codex-s1",
+        "cwd": scene.dir("a"),
+        "tool_name": name,
+        "tool_use_id": id,
+        "tool_input": input,
+    });
+    if hook == "PostToolUse" {
+        payload["tool_response"] = json!({"success": true});
+    }
+    hook_json(scene, "codex", hook, &payload)
 }
 
 #[test]
-fn codex_apply_patch_add_and_write_block_unread_caught_up_and_allow_after_read() {
-    let scene = Scene::new("wf-guard-codex", &["a", "b"]);
+fn codex_add_file_and_write_go_through_and_say_what_was_dropped() {
+    let scene = Scene::new("wf-codex", &["a", "b"]);
     let a = scene.dir("a");
-    let s = "codex-s1";
-
     hook_json(
         &scene,
         "codex",
         "SessionStart",
-        &json!({"hook_event_name": "SessionStart", "session_id": s, "cwd": a}),
+        &json!({"hook_event_name": "SessionStart", "session_id": "codex-s1", "cwd": a}),
     );
-    codex_post(
-        &scene,
-        s,
-        "r1",
-        "read_file",
-        json!({"file_path": a.join("f.txt")}),
-        true,
-    );
-    scene.edit("b", "sb", "f.txt", "one\nfrom b codex\nthree\n");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_caught_up(&scene, "a", "f.txt", "one\nfrom b codex\nthree\n");
-
-    let add_old = json!({"patch": "*** Begin Patch\n*** Add File: f.txt\n+stale\n*** End Patch\n"});
-    let denied_patch = codex_pre(&scene, s, "p1", "apply_patch", add_old.clone());
-    assert_pre_tool_denied(&denied_patch, "f.txt", "第 2 行");
-    assert!(
-        !kernel_holds(&scene, "a"),
-        "denied apply_patch must not hold"
-    );
-
-    let write_old = json!({"file_path": a.join("f.txt"), "content": "stale\n"});
-    let denied_write = codex_pre(&scene, s, "w1", "Write", write_old.clone());
-    assert_pre_tool_denied(&denied_write, "f.txt", "第 2 行");
-
-    let add_new =
-        json!({"patch": "*** Begin Patch\n*** Add File: new_codex.txt\n+fresh\n*** End Patch\n"});
-    assert_eq!(
-        codex_pre(&scene, s, "p-new", "apply_patch", add_new.clone()),
-        Value::Null
-    );
-    codex_post(&scene, s, "p-new", "apply_patch", add_new, true);
-
-    let upd = json!({"patch": "*** Begin Patch\n*** Update File: f.txt\n@@\n one\n-from b codex\n+updated\n*** End Patch\n"});
-    assert_eq!(
-        codex_pre(&scene, s, "p-upd", "apply_patch", upd.clone()),
-        Value::Null
-    );
-    codex_post(&scene, s, "p-upd", "apply_patch", upd, false);
-
-    codex_post(
-        &scene,
-        s,
-        "r2",
-        "read_file",
-        json!({"file_path": a.join("f.txt")}),
-        true,
-    );
-    assert_eq!(
-        codex_pre(&scene, s, "p2", "apply_patch", add_old),
-        Value::Null
-    );
-    assert_eq!(codex_pre(&scene, s, "w2", "Write", write_old), Value::Null);
-}
-
-fn agy_pre(scene: &Scene, c: &str, id: &str, name: &str, args: Value) -> Value {
-    agy_hook(
-        scene,
-        "PreToolUse",
-        &json!({
-            "hookEventName": "PreToolUse",
-            "conversationId": c,
-            "rootConversationId": c,
-            "cwd": scene.dir("a"),
-            "toolCall": {"id": id, "name": name, "args": args},
-        }),
-    )
-}
-
-fn agy_read(scene: &Scene, c: &str, id: &str, result: &str) {
-    agy_hook(
-        scene,
-        "PostToolUse",
-        &json!({
-            "hookEventName": "PostToolUse",
-            "conversationId": c,
-            "rootConversationId": c,
-            "cwd": scene.dir("a"),
-            "toolCall": {"id": id, "name": "read_file", "args": {"Path": scene.dir("a").join("f.txt")}},
-            "result": result,
-            "error": "",
-        }),
-    );
+    let read = json!({"file_path": a.join("f.txt")});
+    let add = json!({"patch": "*** Begin Patch\n*** Add File: f.txt\n+stale\n*** End Patch\n"});
+    let write = json!({"file_path": a.join("f.txt"), "content": "stale\n"});
+    for (turn, (name, input)) in [("apply_patch", add), ("Write", write)].iter().enumerate() {
+        codex(&scene, "PostToolUse", "r", "read_file", &read);
+        let line = format!("from b codex {turn}");
+        arrives(&scene, &format!("one\n{line}\nthree\n"));
+        let id = landing(&scene);
+        assert_eq!(codex(&scene, "PreToolUse", "w", name, input), Value::Null);
+        assert!(!kernel_holds(&scene, "a"), "{name}");
+        scene.write("a", "f.txt", "stale\n");
+        let said = Scene::said(&codex(&scene, "PostToolUse", "w", name, input));
+        assert_dropped(&said, &id, "第 1–3 行", &line);
+        let stop = json!({
+            "hook_event_name": "Stop", "session_id": "codex-s1", "cwd": a,
+            "stop_hook_active": false,
+        });
+        let asked = hook_json(&scene, "codex", "Stop", &stop);
+        assert_eq!(asked["decision"], "block", "{asked}");
+        assert_asked_again(asked["reason"].as_str().unwrap(), &id, &line);
+        assert_eq!(hook_json(&scene, "codex", "Stop", &stop), Value::Null);
+        scene.settle();
+        wait_caught_up(&scene, "b", "f.txt", "stale\n");
+    }
 }
 
 #[test]
-fn agy_write_file_and_write_to_file_block_unread_caught_up_and_allow_after_read() {
-    let scene = Scene::new("wf-guard-agy", &["a", "b"]);
+fn agy_says_it_before_the_next_model_call_and_again_at_the_end() {
+    let scene = Scene::new("wf-agy", &["a", "b"]);
     let a = scene.dir("a");
     let c = "conv-agy-wf";
-
-    agy_hook(
-        &scene,
-        "SessionStart",
-        &json!({"hookEventName": "SessionStart", "conversationId": c, "rootConversationId": c, "cwd": a}),
-    );
-    agy_read(
-        &scene,
-        c,
-        "r1",
-        "Showing lines 1-3 of 3\n1: one\n2: two\n3: three\n",
-    );
-    scene.edit("b", "sb", "f.txt", "one\nfrom b agy\nthree\n");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_caught_up(&scene, "a", "f.txt", "one\nfrom b agy\nthree\n");
-
-    // PreInvocation updates repo.head via head_fast() without calling snapshot_now.
-    agy_hook(
-        &scene,
-        "PreInvocation",
-        &json!({"hookEventName": "PreInvocation", "conversationId": c, "rootConversationId": c, "cwd": a, "invocationNum": 2}),
-    );
-
-    let wt = json!({"TargetFile": a.join("f.txt"), "Overwrite": true, "CodeContent": "stale\n"});
-    let d1 = agy_pre(&scene, c, "wt1", "write_to_file", wt.clone());
-    assert_eq!(d1["decision"], "deny", "{d1}");
-    assert_block_reason(d1["reason"].as_str().unwrap_or(""), "f.txt", "第 2 行");
-
-    let wf = json!({"Path": a.join("f.txt"), "Overwrite": true, "Content": "stale\n"});
-    let d2 = agy_pre(&scene, c, "wf1", "write_file", wf.clone());
-    assert_eq!(d2["decision"], "deny", "{d2}");
-    assert_block_reason(d2["reason"].as_str().unwrap_or(""), "f.txt", "第 2 行");
-
-    let app = json!({"Path": a.join("f.txt"), "Append": true, "Content": "four\n"});
-    assert_eq!(
-        agy_pre(&scene, c, "wa1", "write_file", app)["decision"],
-        "allow"
-    );
-    let new_f = json!({"TargetFile": a.join("new_agy.txt"), "CodeContent": "fresh\n"});
-    assert_eq!(
-        agy_pre(&scene, c, "wn1", "write_to_file", new_f)["decision"],
-        "allow"
-    );
-
-    agy_read(
-        &scene,
-        c,
-        "r2",
-        "Showing lines 1-3 of 3\n1: one\n2: from b agy\n3: three\n",
-    );
-    assert_eq!(
-        agy_pre(&scene, c, "wt2", "write_to_file", wt)["decision"],
-        "allow"
-    );
-    assert_eq!(
-        agy_pre(&scene, c, "wf2", "write_file", wf)["decision"],
-        "allow"
-    );
+    let call = |hook: &str, extra: Value| {
+        let mut payload = json!({
+            "hookEventName": hook, "conversationId": c, "rootConversationId": c, "cwd": a,
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        agy_hook(&scene, hook, &payload)
+    };
+    call("SessionStart", json!({}));
+    let tools = [
+        (
+            "write_to_file",
+            json!({"TargetFile": a.join("f.txt"), "Overwrite": true, "CodeContent": "stale\n"}),
+        ),
+        (
+            "write_file",
+            json!({"Path": a.join("f.txt"), "Overwrite": true, "Content": "stale\n"}),
+        ),
+    ];
+    for (turn, (name, args)) in tools.iter().enumerate() {
+        let read = json!({"id": "r", "name": "read_file", "args": {"Path": a.join("f.txt")}});
+        let shown = "Showing lines 1-3 of 3\n1: one\n2: two\n3: three\n";
+        call(
+            "PostToolUse",
+            json!({"toolCall": read, "result": shown, "error": ""}),
+        );
+        let line = format!("from b agy {turn}");
+        arrives(&scene, &format!("one\n{line}\nthree\n"));
+        let id = landing(&scene);
+        let tool = json!({"id": "w", "name": name, "args": args});
+        let pre = call("PreToolUse", json!({"toolCall": tool}));
+        assert_eq!(pre["decision"], "allow", "{pre}");
+        scene.write("a", "f.txt", "stale\n");
+        let post = call("PostToolUse", json!({"toolCall": tool, "error": ""}));
+        assert!(!post.to_string().contains("f.txt"), "{post}");
+        let next = call("PreInvocation", json!({"invocationNum": 2}));
+        let said = next["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{next}"));
+        assert_dropped(said, &id, "第 1–3 行", &line);
+        let asked = agy_stop(&scene, "a", c, true, false);
+        assert_eq!(asked["decision"], "continue", "{asked}");
+        assert_asked_again(asked["reason"].as_str().unwrap(), &id, &line);
+        let done = agy_stop(&scene, "a", c, true, false);
+        assert_ne!(done["decision"], "continue", "{done}");
+        scene.settle();
+        wait_caught_up(&scene, "b", "f.txt", "stale\n");
+    }
 }
 
 #[test]
-fn dsh_write_and_apply_patch_add_block_unread_caught_up_and_allow_after_read() {
-    let scene = Scene::new("wf-guard-dsh", &["a", "b"]);
+fn dsh_says_it_in_the_result_and_again_when_the_turn_stops() {
+    let scene = Scene::new("wf-dsh", &["a", "b"]);
     let a = scene.dir("a");
-    let sess = "dsh-s1";
-
-    hook_json(
-        &scene,
-        "dsh",
-        "agent/created",
-        &json!({"hook": "agent/created", "session_id": sess, "cwd": a}),
-    );
-    hook_json(
-        &scene,
-        "dsh",
-        "tools/post-execute",
-        &json!({
-            "hook": "tools/post-execute",
-            "session_id": sess,
-            "cwd": a,
-            "tool_name": "read",
-            "call_id": "r1",
-            "tool_input": {"file_path": a.join("f.txt")},
-            "tool_result": {"is_error": false},
-        }),
-    );
-    scene.edit("b", "sb", "f.txt", "one\nfrom b dsh\nthree\n");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_caught_up(&scene, "a", "f.txt", "one\nfrom b dsh\nthree\n");
-
-    let pre_write = json!({
-        "hook": "tools/pre-execute",
-        "session_id": sess,
-        "cwd": a,
-        "tool_name": "write",
-        "call_id": "w1",
-        "tool_input": {"file_path": a.join("f.txt"), "content": "stale\n"},
-    });
-    let denied = hook_json(&scene, "dsh", "tools/pre-execute", &pre_write);
-    assert_eq!(denied["action"], "deny", "{denied}");
-    assert_block_reason(denied["reason"].as_str().unwrap_or(""), "f.txt", "第 2 行");
-
-    let pre_patch_add = json!({
-        "hook": "tools/pre-execute",
-        "session_id": sess,
-        "cwd": a,
-        "tool_name": "apply_patch",
-        "call_id": "p1",
-        "tool_input": {"patch": "*** Begin Patch\n*** Add File: f.txt\n+stale\n*** End Patch\n"},
-    });
-    let denied_patch = hook_json(&scene, "dsh", "tools/pre-execute", &pre_patch_add);
-    assert_eq!(denied_patch["action"], "deny", "{denied_patch}");
-    assert_block_reason(
-        denied_patch["reason"].as_str().unwrap_or(""),
-        "f.txt",
-        "第 2 行",
-    );
-    assert!(!kernel_holds(&scene, "a"));
-
-    let pre_new = json!({
-        "hook": "tools/pre-execute",
-        "session_id": sess,
-        "cwd": a,
-        "tool_name": "write",
-        "call_id": "w-new",
-        "tool_input": {"file_path": a.join("new_dsh.txt"), "content": "fresh\n"},
-    });
-    assert_eq!(
-        hook_json(&scene, "dsh", "tools/pre-execute", &pre_new),
-        Value::Null
-    );
-
-    hook_json(
-        &scene,
-        "dsh",
-        "tools/post-execute",
-        &json!({
-            "hook": "tools/post-execute",
-            "session_id": sess,
-            "cwd": a,
-            "tool_name": "read",
-            "call_id": "r2",
-            "tool_input": {"file_path": a.join("f.txt")},
-            "tool_result": {"is_error": false},
-        }),
-    );
-    assert_eq!(
-        hook_json(&scene, "dsh", "tools/pre-execute", &pre_write),
-        Value::Null
-    );
+    let call = |hook: &str, extra: Value| {
+        let mut payload = json!({"hook": hook, "session_id": "dsh-s1", "cwd": a});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        hook_json(&scene, "dsh", hook, &payload)
+    };
+    call("agent/created", json!({}));
+    let tools = [
+        (
+            "write",
+            json!({"file_path": a.join("f.txt"), "content": "stale\n"}),
+        ),
+        (
+            "apply_patch",
+            json!({"patch": "*** Begin Patch\n*** Add File: f.txt\n+stale\n*** End Patch\n"}),
+        ),
+    ];
+    for (turn, (name, input)) in tools.iter().enumerate() {
+        call(
+            "tools/post-execute",
+            json!({
+                "tool_name": "read", "call_id": "r",
+                "tool_input": {"file_path": a.join("f.txt")},
+                "tool_result": {"is_error": false},
+            }),
+        );
+        let line = format!("from b dsh {turn}");
+        arrives(&scene, &format!("one\n{line}\nthree\n"));
+        let id = landing(&scene);
+        let tool = json!({"tool_name": name, "call_id": "w", "tool_input": input});
+        assert_eq!(call("tools/pre-execute", tool.clone()), Value::Null);
+        assert!(!kernel_holds(&scene, "a"), "{name}");
+        scene.write("a", "f.txt", "stale\n");
+        let mut post = tool;
+        post["tool_result"] = json!({"is_error": false});
+        let said = call("tools/post-execute", post);
+        assert_eq!(said["action"], "context", "{said}");
+        assert_dropped(said["text"].as_str().unwrap(), &id, "第 1–3 行", &line);
+        if turn == 0 {
+            let stop = |continued: bool| {
+                json!({
+                    "dsh_event": "agent/turn-stopping",
+                    "continued": continued,
+                    "stop_reason": "completed",
+                    "has_background_work": false, "active_jobs": 0, "active_subagents": 0,
+                })
+            };
+            let asked = call("agent/turn-stopping", stop(false));
+            assert_eq!(asked["action"], "continue", "{asked}");
+            assert_asked_again(asked["reason"].as_str().unwrap(), &id, &line);
+            assert_eq!(call("agent/turn-stopping", stop(true)), Value::Null);
+        } else {
+            // A turn that just ended cannot be kept going: the next one starts with it.
+            let end = json!({"dsh_event": "turn/end", "stop_reason": "completed"});
+            assert_eq!(call("turn/end", end), Value::Null);
+            let next = call("agent/pre-step", json!({"step": 1}));
+            let text = next["text"].as_str().unwrap_or_else(|| panic!("{next}"));
+            assert_asked_again(text, &id, &line);
+        }
+        scene.settle();
+        wait_caught_up(&scene, "b", "f.txt", "stale\n");
+    }
 }

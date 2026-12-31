@@ -104,6 +104,7 @@ fn apply_step_shifts_earlier_hunks_and_unions_disjoint_and_overlapping_edits() {
             removed: 1,
             heading: None,
         }],
+        ..Default::default()
     };
     let insert_top = StepSpot {
         spot: FileSpot {
@@ -114,6 +115,7 @@ fn apply_step_shifts_earlier_hunks_and_unions_disjoint_and_overlapping_edits() {
                 removed: 0,
                 heading: None,
             }],
+            ..Default::default()
         },
         edits: vec![kit_git::DiffHunk {
             old_start: 0,
@@ -143,6 +145,7 @@ fn apply_step_shifts_earlier_hunks_and_unions_disjoint_and_overlapping_edits() {
                 removed: 3,
                 heading: None,
             }],
+            ..Default::default()
         },
         edits: vec![kit_git::DiffHunk {
             old_start: 5,

@@ -36,7 +36,7 @@
   - `PreToolUse` 的 `Bash` 命中[直接测试和编译](README.md#直接测试和编译)时，`hookSpecificOutput.updatedInput` 复制原输入，只替换 `command`，保留描述和其他工具参数。需要支持独立 `updatedInput` 的 Claude Code。PowerShell 的语法不同，直接放行。
   - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure`
     带回 `Reply::Context` 时输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`；
-    `PreToolUse` 拦下未读整文件覆写（`Reply::Deny`）时输出
+    `PreToolUse` 带回 `Reply::Deny` 时输出
     `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}`。
   - `Stop` / `SubagentStop`（超时 630 秒）带回 `Reply::Continue` 时输出
     `{"decision":"block","reason":...}`；`StopFailure` 与 `SessionEnd` 只观察不回话。
@@ -46,7 +46,7 @@
 - **前台与后台占位工具（`ToolHoldSpec`）**：
   - 后台启动：`Monitor` 或 `tool_input.run_in_background == true`；
   - 前台占位：`Bash`、`PowerShell`、`MultiEdit`、`REPL`；
-  - 整文件覆写检查：`Write`（不占 `hold`，仅在目标文件已存在且挂着未读 `caught-up` 时拦下）；
+  - 整文件覆写：`Write`（不占 `hold`，不拦；盖掉了没读过的内容时在 `PostToolUse` 说）；
   - `BeforeTool` 仍只给前台占位工具建立 `hold`；宿主报告的写入路径由 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
 - **`writes`**：
   - `Edit`、`Write`、`MultiEdit` 取 `tool_input.file_path`（`MultiEdit` 另扫 `edits`）；

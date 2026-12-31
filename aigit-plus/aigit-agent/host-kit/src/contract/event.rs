@@ -145,7 +145,7 @@ pub struct Tool {
     pub writes: Option<Vec<PathBuf>>,
     /// Files this call overwrites as a whole (e.g. Claude `Write`, agy
     /// `write_file`/`write_to_file`, dsh `write`, `apply_patch` `Add File`),
-    /// checked at `BeforeTool` against unread `caught-up` notes.
+    /// compared at `AfterTool` with what main brought in and was not read yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub whole_file_writes: Vec<PathBuf>,
     /// Files this call reads whole, as the host gave them, for tools whose

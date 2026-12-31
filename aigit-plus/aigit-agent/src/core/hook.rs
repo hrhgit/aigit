@@ -9,6 +9,7 @@ use super::hold;
 use super::hook_after::after_tool;
 use super::hook_before::{before_tool, visitor_after_tool};
 use super::landing;
+use super::overwrite;
 use super::place::Place;
 use super::record;
 use super::run::now;
@@ -139,7 +140,7 @@ fn decide_in_place(
     }
     call.ticket.bind(&call.place);
     hold::expire_stale(&mut locked.state, at);
-    let Some(locked) = session::enter(locked, &call.place, input, resolvers, at, false)? else {
+    let Some(locked) = session::enter(locked, &call.place, input, resolvers, at)? else {
         return Ok(Reply::Nothing);
     };
     let Some((locked, freed)) =
@@ -326,7 +327,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<delivery::access::Co
         .inbox
         .notes
         .iter()
-        .any(|note| note.access.is_some() && !note.finished())
+        .any(|note| (note.access.is_some() || overwrite::is_first(note)) && !note.finished())
     {
         locked.ensure_seen_loaded()?;
     }

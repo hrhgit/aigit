@@ -10,6 +10,7 @@ use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::landing;
 use super::looklog;
+use super::overwrite;
 use super::record;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
@@ -142,6 +143,8 @@ pub(super) fn after_tool(
         current,
         moved,
     );
+    // Landing may move the files next: compare what this write left behind now.
+    overwrite::observe(state, &call.place, &agent, tool, &step.files);
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
         .or_else(|| fast_head.clone());

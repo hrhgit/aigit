@@ -10,7 +10,6 @@ use crate::contract::{
 use crate::core::hold;
 use crate::core::place::Place;
 use crate::core::state::{self, DirState, Locked};
-use std::path::Path;
 
 /// Snapshot of session ownership captured before releasing the directory lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,14 +79,6 @@ impl SessionGuard {
     }
 }
 
-fn relock(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
-    if load_seen {
-        state::lock(data, dir)
-    } else {
-        state::lock_light(data, dir)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelockPolicy {
     /// Silently drop on any ownership change.
@@ -98,7 +89,6 @@ enum RelockPolicy {
 
 struct OutsideLock {
     at: u64,
-    keep_seen_loaded: bool,
     save_before: bool,
     policy: RelockPolicy,
 }
@@ -122,7 +112,7 @@ fn resolve_outside_lock<T>(
     let allow_attach = opts.policy == RelockPolicy::AllowAttach;
     drop(locked);
     let value = resolve();
-    let mut locked = relock(&place.data(), &dir, opts.keep_seen_loaded)?;
+    let mut locked = state::lock_light(&place.data(), &dir)?;
     locked.state.session.select_event(event);
     hold::expire_stale(&mut locked.state, opts.at);
     if intercept_late_after_end(&mut locked, place, event, opts.at) {
@@ -153,7 +143,6 @@ pub(super) fn resolve_deferred_lineage(
     event: &HookEvent,
     resolvers: &dyn HookResolvers,
     at: u64,
-    keep_seen_loaded: bool,
 ) -> Result<Option<(Locked, LineageLookup)>, String> {
     if !needs_deferred_lineage(&locked.state, event) || !resolvers.can_resolve_lineage() {
         return Ok(Some((locked, LineageLookup::NotRun)));
@@ -165,7 +154,6 @@ pub(super) fn resolve_deferred_lineage(
         resolvers.binding(),
         OutsideLock {
             at,
-            keep_seen_loaded,
             save_before: false,
             policy: RelockPolicy::AllowAttach,
         },
@@ -186,7 +174,6 @@ pub(super) fn apply_wake_witness(
     input: &HookInput,
     resolvers: &dyn HookResolvers,
     at: u64,
-    keep_seen_loaded: bool,
 ) -> Result<Option<Locked>, String> {
     match &input.wake_witness {
         WakeWitness::Keep => Ok(Some(locked)),
@@ -211,7 +198,6 @@ pub(super) fn apply_wake_witness(
                 resolvers.binding(),
                 OutsideLock {
                     at,
-                    keep_seen_loaded,
                     save_before: true,
                     policy: RelockPolicy::Strict,
                 },
@@ -259,7 +245,6 @@ pub(in crate::core) fn settle_ended_tools(
         resolvers.binding(),
         OutsideLock {
             at,
-            keep_seen_loaded: false,
             save_before: true,
             policy: RelockPolicy::Strict,
         },

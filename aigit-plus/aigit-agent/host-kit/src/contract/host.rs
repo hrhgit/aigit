@@ -37,8 +37,8 @@ pub struct ToolHoldSpec {
     pub background_tools: &'static [&'static str],
     /// Boolean `tool_input` / `args` keys that declare background work when `true`.
     pub background_bool_keys: &'static [&'static str],
-    /// Tool names that overwrite whole files and must be checked against unread
-    /// `caught-up` notes at `BeforeTool` (without acquiring a foreground hold).
+    /// Tool names that overwrite whole files. They take no hold, and are parsed
+    /// in full at `BeforeTool` so notes on the files about to be written get out.
     pub whole_file_write_tools: &'static [&'static str],
 }
 

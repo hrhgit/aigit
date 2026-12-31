@@ -214,6 +214,9 @@ pub struct Session {
     /// Work whose purpose each receiver already knows, stored with seen paths.
     #[serde(skip)]
     pub(super) introduced: super::origin::Introduced,
+    /// Main's content dropped by whole-file writes and not checked off yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) overwrites: Vec<super::overwrite::Overwrite>,
     /// Cursor into the session roster. Selecting another root only swaps records.
     #[serde(flatten)]
     pub current: Root,
@@ -360,6 +363,7 @@ impl Session {
             .retain(|h| super::hold::is_visitor_agent(&h.agent));
         self.reset_file_context(Vec::new(), true);
         self.agents.clear();
+        self.overwrites.clear();
         self.writing.clear();
 
         self.agent_heads.clear();

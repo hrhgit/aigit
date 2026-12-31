@@ -16,6 +16,7 @@ use crate::contract::{HookEvent, HostBinding, Moment, Reply, ReplyCapabilities};
 use crate::core::caught_up::{clear_read_paths, clear_read_ranges};
 use crate::core::hook::Call;
 use crate::core::origin::Told;
+use crate::core::overwrite;
 use crate::core::peer;
 use crate::core::place::Place;
 use crate::core::run::now;
@@ -191,6 +192,11 @@ fn compose(
             continue;
         }
         let line = message.notes.len();
+        let sources = if overwrite::is_first(w) {
+            overwrite::sources(state, w)
+        } else {
+            Vec::new()
+        };
         deliver_path_note(
             state,
             i,
@@ -205,11 +211,13 @@ fn compose(
             &mut wait,
             message,
         );
-        if message.notes.len() > line
-            && let Some(id) = &state.inbox.notes[i].access
-            && let Some(group) = state.session.origins.iter().find(|group| &group.id == id)
-        {
-            context.details.push((line, group.clone()));
+        if message.notes.len() > line {
+            let group = state.inbox.notes[i].access.as_ref().and_then(|id| {
+                let mut groups = state.session.origins.iter();
+                groups.find(|group| &group.id == id).cloned()
+            });
+            let sources = group.into_iter().chain(sources);
+            context.details.extend(sources.map(|group| (line, group)));
         }
     }
     flush_peer_hits(state, &peer_hits, carry.ticket, agent, at, message);

@@ -8,7 +8,7 @@ use super::caught_up_diff::{
     FileSpot, StepSpot, caught_up_spots, subtract_read_range, where_text_for_file_hunks,
 };
 use super::config::Config;
-use super::delivery::note::{CORE, MAIN, Note, PerFile, path_matches};
+use super::delivery::note::{Arrived, CORE, FileHunk, MAIN, Note, PerFile, path_matches};
 use super::place::Place;
 use super::run::now;
 use super::snapshot::Snapshot;
@@ -125,7 +125,11 @@ pub fn plan_caught_up(
             continue;
         }
         match caught_up_spots(place, old_tree, new_tree, &paths) {
-            Ok(spots) => {
+            Ok(mut spots) => {
+                for step in spots.values_mut() {
+                    step.spot.arrived.base = old_main.to_owned();
+                    step.spot.arrived.main = new_main.to_owned();
+                }
                 for (agent, seen) in &state.session.seen {
                     for (path, spot) in &spots {
                         if let Some(head) = seen.get(path)
@@ -238,6 +242,10 @@ fn upsert_agent_caught_up(
                     .and_then(|pf| pf.hunks.get(p))
                     .cloned()
                     .unwrap_or_default(),
+                arrived: old_pf
+                    .and_then(|pf| pf.arrived.get(p))
+                    .cloned()
+                    .unwrap_or_default(),
             };
             let steps = step_map.remove(p).unwrap_or_default();
             if let Some(merged) = fold_steps(Some(prior), steps) {
@@ -249,13 +257,13 @@ fn upsert_agent_caught_up(
                 file_spots.insert(p, merged);
             }
         }
-        let (spots, hunks) = split_file_spots(file_spots);
+        let per_file = per_file(file_spots);
         let old_told = std::mem::take(&mut note.told);
-        let files: Vec<String> = spots.keys().cloned().collect();
-        note.text = texts::caught_up(&files, &spots);
+        let files: Vec<String> = per_file.spots.keys().cloned().collect();
+        note.text = texts::caught_up(&files, &per_file.spots);
         note.paths = files;
         note.due
-            .retain(|p| !old_told.contains(p) && spots.contains_key(p));
+            .retain(|p| !old_told.contains(p) && per_file.spots.contains_key(p));
         note.said = None;
         note.waking_until = None;
         note.pending = None;
@@ -264,11 +272,7 @@ fn upsert_agent_caught_up(
         }
 
         note.read_clears = true;
-        note.per_file = Some(PerFile {
-            template: texts::CAUGHT_UP_TEMPLATE.into(),
-            spots,
-            hunks,
-        });
+        note.per_file = Some(per_file);
 
         return;
     }
@@ -276,9 +280,9 @@ fn upsert_agent_caught_up(
         .into_iter()
         .filter_map(|(p, steps)| Some((p, fold_steps(None, steps)?)))
         .collect();
-    let (spots, hunks) = split_file_spots(file_spots);
-    let files: Vec<String> = spots.keys().cloned().collect();
-    let text = texts::caught_up(&files, &spots);
+    let per_file = per_file(file_spots);
+    let files: Vec<String> = per_file.spots.keys().cloned().collect();
+    let text = texts::caught_up(&files, &per_file.spots);
     let mut note = Note::new(
         crate::core::delivery::note::RecipientSpec::one(
             state.session.recipient(agent).unwrap_or(agent),
@@ -292,29 +296,57 @@ fn upsert_agent_caught_up(
 
     note.slot = Some(crate::core::state::Session::actor_slot(agent));
     note.read_clears = true;
-    note.per_file = Some(PerFile {
-        template: texts::CAUGHT_UP_TEMPLATE.into(),
-        spots,
-        hunks,
-    });
+    note.per_file = Some(per_file);
     state.put(note, false);
 }
 
-fn split_file_spots(
-    file_spots: BTreeMap<String, FileSpot>,
-) -> (
-    BTreeMap<String, String>,
-    BTreeMap<String, Vec<super::delivery::note::FileHunk>>,
-) {
-    let mut spots = BTreeMap::new();
-    let mut hunks = BTreeMap::new();
-    for (path, fs) in file_spots {
-        spots.insert(path.clone(), fs.text);
-        if !fs.hunks.is_empty() {
-            hunks.insert(path, fs.hunks);
+fn per_file(file_spots: BTreeMap<String, FileSpot>) -> PerFile {
+    let mut all = PerFile {
+        template: texts::CAUGHT_UP_TEMPLATE.into(),
+        ..PerFile::default()
+    };
+    for (path, spot) in file_spots {
+        all.spots.insert(path.clone(), spot.text);
+        if !spot.hunks.is_empty() {
+            all.hunks.insert(path.clone(), spot.hunks);
         }
+        all.arrived.insert(path, spot.arrived);
     }
-    (spots, hunks)
+    all
+}
+
+/// What main brought into those of `files` that `agent` has neither read nor
+/// changed since, with the stretches still unread. Files main deleted are
+/// left out: there is nothing to compare with.
+pub(super) fn unread(
+    state: &DirState,
+    agent: &str,
+    files: &[String],
+) -> Vec<(String, Arrived, Vec<FileHunk>)> {
+    let Some(note) = state.note(CORE, &key_for(agent)) else {
+        return Vec::new();
+    };
+    let Some(pf) = &note.per_file else {
+        return Vec::new();
+    };
+    note.paths
+        .iter()
+        .filter(|path| files.contains(path) && !note.told.contains(path))
+        .filter_map(|path| {
+            let arrived = pf.arrived.get(path)?;
+            let hunks = pf.hunks.get(path).cloned().unwrap_or_default();
+            // Without the blob before, main's lines cannot be told from the rest.
+            let known = !arrived.old.is_empty() && arrived.new.bytes().any(|b| b != b'0');
+            known.then(|| (path.clone(), arrived.clone(), hunks))
+        })
+        .collect()
+}
+
+/// `path` needs no caught-up words any more.
+pub(super) fn settle_path(state: &mut DirState, agent: &str, path: &str) {
+    if let Some(i) = state.find(CORE, &key_for(agent)) {
+        clear_read_paths(&mut state.inbox.notes[i], &[path.to_owned()], &[]);
+    }
 }
 
 /// Silently clear files from a `read_clears` (`caught-up`) note when read whole.
@@ -367,6 +399,7 @@ pub fn clear_read_ranges(w: &mut Note, ranges: &[(String, usize, usize)], change
         if hunks.is_empty() {
             pf.hunks.remove(target);
             pf.spots.remove(target);
+            pf.arrived.remove(target);
             cleared.push(target.clone());
         } else {
             pf.spots

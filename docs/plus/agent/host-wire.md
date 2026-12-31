@@ -68,7 +68,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 | `tool` | `object\|null` | `before_tool`/`after_tool` **必填** | 见下 |
 | `turn_end` | `object\|null` | `null` | 见下（`turn_end` 省略时按 `Unverified` 处理） |
 
-- **`event.tool`**：`name`（**必填**）；可选字段及默认：`id: null`、`writes: null`（`null`=未知、整目录 `publish`；`[]`=已知不写、跳过 `publish`；`[路径]`=精确 `publish --path`，相对 `cwd` 或绝对）、`whole_file_writes: []`（`before_tool` 且 `replies.deny:true` 时拦未读 `caught-up` 已有文件）、`reads: []`、`read_ranges: []`（`{path,start,end}` 1-based 闭区间；仅 `ok:true` 清 `caught-up`）、`looks: []`（`ok!=false` 记 `looklog`）、`command: null`、`ok: null`、`background: null`（`before_tool` 上 `false`=同步、`true`=后台占位、`null`=未知且默认视作可异步升格占位）、`task_id: null`。
+- **`event.tool`**：`name`（**必填**）；可选字段及默认：`id: null`、`writes: null`（`null`=未知、整目录 `publish`；`[]`=已知不写、跳过 `publish`；`[路径]`=精确 `publish --path`，相对 `cwd` 或绝对）、`whole_file_writes: []`（整份写入的路径，也要列进 `writes`；`after_tool` 上据此说明盖掉了哪些没读过的内容，不拦）、`reads: []`、`read_ranges: []`（`{path,start,end}` 1-based 闭区间；仅 `ok:true` 清 `caught-up`）、`looks: []`（`ok!=false` 记 `looklog`）、`command: null`、`ok: null`、`background: null`（`before_tool` 上 `false`=同步、`true`=后台占位、`null`=未知且默认视作可异步升格占位）、`task_id: null`。
 - **`event.turn_end`**：默认 `{outcome:"unknown",background:null,can_continue:false,continued:false}`。`outcome` 为 `"normal"|"failed"|"unknown"`；是否允许返回 `continue` 由顶层 **`replies.continue`** 决定（`turn_end.can_continue` 仅作可选元信息）；`continued:true` 抑制再次续行。
 
 ### 按需查询（可选）
@@ -113,7 +113,7 @@ aigit-agent host hook <id> <已登记的绝对路径>
 |---|---|---|
 | `{"kind":"nothing"}` | 无话，输出宿主空回复并退出 `0` | 总是允许 |
 | `{"kind":"context","text":"..."}` | 本次 hook 注入上下文 | 请求 `replies.context:true` |
-| `{"kind":"deny","reason":"..."}` | `before_tool` 阻止整文件覆写或提示重跑命令 | 请求 `replies.deny:true` |
+| `{"kind":"deny","reason":"..."}` | `before_tool` 提示改用排队命令重跑 | 请求 `replies.deny:true` |
 | `{"kind":"rewrite","command":"..."}` | `before_tool` 只替换命令原文，沿用宿主权限判断 | 请求 `replies.shell:"rewrite"` |
 | `{"kind":"continue","reason":"..."}` | `turn_end` 要求继续本轮 | 请求 `replies.continue:true` 且未失败/非续行（主会话和子 agent 有后台任务时都可以） |
 

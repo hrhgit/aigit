@@ -59,6 +59,7 @@ fn first_touch_delivers_all_files_in_a_per_file_note() {
         template: template.into(),
         spots: Default::default(),
         hunks: Default::default(),
+        ..Default::default()
     });
     s.put(w, false);
 
@@ -315,6 +316,7 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
         template: texts::CAUGHT_UP_TEMPLATE.into(),
         spots: Default::default(),
         hunks: Default::default(),
+        ..Default::default()
     });
     s.put(w, false);
     let other = Note::new(

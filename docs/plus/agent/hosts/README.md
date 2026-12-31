@@ -1,6 +1,6 @@
 # `aigit-agent` 四家宿主唯一对照表
 
-适配程序按本次事件声明 replies。四家都能在 BeforeTool 拒绝调用。Claude 和 Codex 输出 permissionDecision，agy 输出 decision，dsh 返回 action，由宿主包转为 deny 决策。拒绝整文件覆盖在为本次工具登记占位之前完成。
+适配程序按本次事件声明 replies。四家都能在 BeforeTool 拒绝调用。Claude 和 Codex 输出 permissionDecision，agy 输出 decision，dsh 返回 action，由宿主包转为 deny 决策。现在只有[直接测试和编译](#直接测试和编译)会用到它，写文件从不拦。
 
 本文是四家随包宿主（Claude Code、Codex、`agy`、dsh）唯一的支持对照表。
 四家均已迁出为独立适配程序（`aigit-agent-claude`、`aigit-agent-codex`、`aigit-agent-agy`、`aigit-agent-dsh`），经 [host-wire v1](../host-wire.md) 接入 `aigit-agent`。各家原生包使用宿主自己的登记方式。
@@ -79,7 +79,7 @@
 ## 时刻与回话能力
 
 `N` = `Reply::Nothing`，`C` = `Reply::Context`，`D` = `Reply::Deny`，`K` = `Reply::Continue`。
-**核心在 `BeforeTool` 对未读 `caught-up` 的整文件覆写回 `D`，并可按已报告的写入路径回 `C`**。
+**核心在 `BeforeTool` 按已报告的写入路径回 `C`，只在让宿主改用排队命令时回 `D`**。整文件覆写盖掉了什么，在 `AfterTool` 说（`agy` 留到下次 `BeforeModel`），见[送话](../delivery.md)。
 此处不由某个宿主的占位清单决定是否交付；无写入路径的普通调用仍可快速跳过，
 `aigit-agent hosts --emit-matchers` 从同目录四家随包适配程序的 `metadata` 子命令读取过滤清单
 （`agy` 的 `hooks.json` `matcher` 与 `aigit_host_agy::pre_tool_matcher()`、`dsh` 的 `hosts/dsh/src/index.ts` 工具表均据此对齐）。

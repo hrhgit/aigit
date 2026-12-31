@@ -2,6 +2,8 @@
 //! when another session takes over an unfinished change in the same directory.
 
 use super::{Kind, Origin};
+use crate::core::delivery::note::Arrived;
+use crate::core::overwrite::{Lost, edits_in};
 use crate::core::place::Place;
 use crate::core::snapshot::{CaughtUpStep, Snapshot};
 use crate::core::state::DirState;
@@ -62,6 +64,65 @@ pub(in crate::core) fn followed(
     }
 }
 
+/// The landings that brought `lost` into `path`, oldest first. Empty when
+/// history does not say.
+pub(in crate::core) fn behind(
+    place: &Place,
+    arrived: &Arrived,
+    path: &str,
+    lost: &Lost,
+) -> Vec<Origin> {
+    let range = format!("{}..{}", arrived.base, arrived.main);
+    let log = match place.git(&[
+        "--literal-pathspecs",
+        "log",
+        "--reverse",
+        "--first-parent",
+        "--diff-merges=first-parent",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-show-signature",
+        "--no-notes",
+        "--inter-hunk-context=0",
+        "-U0",
+        "--format=%x00%H%x00%B%x00",
+        &range,
+        "--",
+        path,
+    ]) {
+        Ok(log) => log,
+        Err(error) => {
+            aigit_plugin_kit::warn!("aigit-agent: 查不到是哪个提交改了 {path}：{error}");
+            return Vec::new();
+        }
+    };
+    let fields: Vec<&str> = log.split('\0').skip(1).collect();
+    fields
+        .chunks_exact(3)
+        .filter(|commit| {
+            lost.hunks.is_empty() || edits_in(commit[2]).iter().any(|e| lost.came_with(e))
+        })
+        .map(|commit| source(commit[0], commit[1], [(path.into(), Kind::Modified)].into()))
+        .collect()
+}
+
+fn source(id: &str, message: &str, paths: BTreeMap<String, Kind>) -> Origin {
+    Origin {
+        id: id.into(),
+        local: false,
+        agent: git::trailers(message, "Aigit-Agent").into_iter().next(),
+        subject: message
+            .lines()
+            .next()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string),
+        paths,
+        read_by: BTreeSet::new(),
+    }
+}
+
 fn parse(log: &str, mut visible: BTreeSet<String>) -> Vec<Origin> {
     let mut groups = Vec::new();
     let mut fields = log.split_terminator('\0').peekable();
@@ -84,18 +145,7 @@ fn parse(log: &str, mut visible: BTreeSet<String>) -> Vec<Origin> {
             }
         }
         if !paths.is_empty() {
-            groups.push(Origin {
-                id: id.into(),
-                local: false,
-                agent: git::trailers(message, "Aigit-Agent").into_iter().next(),
-                subject: message
-                    .lines()
-                    .next()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string),
-                paths,
-                read_by: BTreeSet::new(),
-            });
+            groups.push(source(id, message, paths));
         }
     }
     groups.reverse();

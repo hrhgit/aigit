@@ -42,7 +42,7 @@
 |---|---|---|---|
 | `SessionStart` | 新会话首次调模型前 | 公共字段 | `{"injectSteps":[...]}` 或 `{}` |
 | `PreInvocation` | 每次调模型前 | `invocationNum`、`initialNumSteps` | `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` 或 `{}` |
-| `PreToolUse` | 工具执行前（按 `matcher` 过滤） | `toolCall: {id, name, args}`、`stepIdx` | **必填 `decision`**，放行回 `{"decision":"allow"}`，整文件未读拦下回 `{"decision":"deny","reason":...}` |
+| `PreToolUse` | 工具执行前（按 `matcher` 过滤） | `toolCall: {id, name, args}`、`stepIdx` | **必填 `decision`**，放行回 `{"decision":"allow"}`，让它改用排队命令时回 `{"decision":"deny","reason":...}` |
 | `PostToolUse` | 工具执行后（`matcher: "*"`） | `toolCall`、`stepIdx`、`error`、`result`（`1.5.23+`） | `{}`（不用 `overwriteResult`） |
 | `Stop` | 前台执行循环退出（超时 630 秒） | `executionNum`、`terminationReason`、`error`、`fullyIdle`、`continuationActive` | `{"decision":"continue","reason":...}` 或 `{}` |
 
@@ -79,6 +79,7 @@
     供 `manage_task` 译成的 `Moment::TaskUpdate` 精确释放。
   - `PreToolUse` 过滤 `matcher` 由 `aigit_host_agy::pre_tool_matcher()` 与 `ToolHoldSpec` 对齐
     （含整文件覆写工具 `write_file`、`write_to_file`；`write_file` 带 `Append: true` 不算整文件覆写）。
+    整文件覆写不拦，盖掉了没读过的内容时在下一次 `PreInvocation` 说。
   - `PostToolUse` 先看 `error`（非空即 `ok = Some(false), background = Some(false)`）；
     `run_command` 仅从 `result` 头部扫描退出码与 `Duration:`，不读命令输出正文；
     无退出码时 `ok = None`。

@@ -42,7 +42,7 @@
   - `PreToolUse` 的字符串命令（含实际由 `exec_command` 上报的 `Bash`）命中[直接测试和编译](README.md#直接测试和编译)时，使用已接入的 `deny` 和 `permissionDecisionReason` 给出同目录重跑命令。当前接口没有已确认可用的命令改写回路。原生 Windows 默认 shell 语法、非 sh/bash/zsh 的显式 shell、命令数组及同时含 `cmd` 和 `command` 的输入无法可靠还原，放行。
   - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` 回 `Reply::Context`
     输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`；`PreToolUse`
-    拦下未读整文件覆写（`Reply::Deny`）输出
+    回 `Reply::Deny`（只用于让它改用排队命令）输出
     `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}`。
   - `Stop` / `SubagentStop`（超时 630 秒）回 `Reply::Continue` 输出平铺
     `{"decision":"block","reason":...}`（`Stop` 拒绝 `hookSpecificOutput`）；
@@ -54,8 +54,8 @@
   - 后台启动：`tool_input.run_in_background == true` 或 `tool_input.background == true`；
   - 前台占位：`Bash`、`bash`、`shell`、`shell_command`、`exec_command`、`local_shell`、
     `apply_patch`、`MultiEdit`；
-  - 整文件覆写检查：`Write` 及 `apply_patch` 的 `*** Add File:`（`Add File` 会静默覆写已有文件，
-    命中未读 `caught-up` 时在 `PreToolUse` 拦下且不占 `hold`；`Update File` 不拦）；
+  - 整文件覆写：`Write` 及 `apply_patch` 的 `*** Add File:`（`Add File` 会静默覆写已有文件）。
+    都不拦，盖掉了没读过的内容时在 `PostToolUse` 说；
   - `BeforeTool` 仍只给 shell / 多文件工具建立 `hold`；宿主报告的写入路径由 `aigit-agent` 统一查找来源，并按回复能力送出附注。其余无写入路径的工具快速短路返回。
 - **`writes`**：
   - `apply_patch`：从 `tool_input.input`/`patch`/`command` 或纯字符串解析 `Add`/`Update`/

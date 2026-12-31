@@ -239,12 +239,15 @@ impl Context {
                     .filter_map(|(_, group)| group.agent.as_deref())
                     .collect(),
             );
+            let lines: Vec<usize> = self.details.iter().map(|(line, _)| *line).collect();
             for (line, group) in self.details {
                 let work = told.describe(&group);
-                if self
-                    .message
-                    .extend_note(line, &group.details(place, work, &titles))
-                {
+                let mut details = group.details(place, work, &titles);
+                // Several commits behind one note: say which one is meant.
+                if !details.is_empty() && lines.iter().filter(|l| **l == line).count() > 1 {
+                    details = format!("\n提交 {}：{details}", group.short());
+                }
+                if self.message.extend_note(line, &details) {
                     told.mark(&group);
                 }
             }

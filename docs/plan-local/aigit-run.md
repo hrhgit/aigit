@@ -49,7 +49,7 @@ aigit run --as trunk --needs <名字> -- <命令>
 
 ## 谁来把 `cargo test` 换成 `aigit run`
 
-- **现在：** 旧底座的 `test_queue.rs` 只改命令名。Claude Code 仍由程序直接换好，Codex、`agy`、`dsh` 仍拦下重跑，[负责人定先留着](agent-moments-best.md#现在的程序有两处会拦)。
+- **现在：** 旧底座的 `test_queue.rs` 只改命令名。Claude Code 仍由程序直接换好，Codex、`agy`、`dsh` 仍拦下重跑，[负责人定先留着](agent-moments-best.md#现在的程序只剩一处会拦)。
 - **新底座好了以后：** 由 `aigit-run` 自己登记这条规则，底座里不再有它的名字。
 
 旧底座有两处要认出占位是 `aigit run` 的（`turn.rs`、`landing/decide.rs`），改共用库里的一处判断即可。

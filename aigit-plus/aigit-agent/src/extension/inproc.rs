@@ -68,7 +68,7 @@ pub fn run_bundled_hook(host: &dyn Host, event: &HookEvent) -> Result<Option<i32
         && event
             .tool
             .as_ref()
-            .is_some_and(|tool| tool.background == Some(false) && tool.whole_file_writes.is_empty())
+            .is_some_and(|tool| tool.background == Some(false))
         && core::place::Place::locate(&cwd).is_none_or(|place| {
             !core::state::state_path(&place.data(), &place.root.to_string_lossy()).exists()
                 && core::config::Config::load_for(&place).on_write.is_empty()

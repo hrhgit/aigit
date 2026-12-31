@@ -14,6 +14,7 @@ use super::delivery::{refresh::refresh, turn as delivery_turn};
 use super::hold;
 use super::hook::{Call, confirm_wait, record_agent_head};
 use super::landing::{self, SettleAt};
+use super::overwrite;
 use super::record;
 use super::run::now;
 use super::snapshot::{LandingView, Snapshot};
@@ -352,6 +353,8 @@ fn hand_over_turn<'a>(
     // a fresh `main-conflict-again` todo that would trigger a wake loop (M-02).
     if !continued {
         conflict::at_turn_end(&mut locked.state, mine);
+        let agent = standalone_agent.map_or_else(|| locked.state.session.scoped(MAIN), Into::into);
+        overwrite::at_turn_end(&mut locked.state, &call.place, &agent);
     }
     let wait = if locked
         .state

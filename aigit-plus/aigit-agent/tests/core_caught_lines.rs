@@ -364,12 +364,13 @@ fn own_landing_after_unrelated_catch_up_excludes_own_lines_and_names_only_peer()
     );
 }
 
-fn assert_partial_read_keeps_write_blocked(
+fn assert_unread_part_is_reported(
     scene: &Scene,
     offset: usize,
     limit: usize,
     total: usize,
     expected_line: &str,
+    dropped: &str,
 ) {
     let f_path = scene.dir("a").join("f.txt");
     let partial = serde_json::json!({
@@ -379,31 +380,28 @@ fn assert_partial_read_keeps_write_blocked(
         "tool_response": {"file": {"startLine": offset, "numLines": limit, "totalLines": total}},
     });
     assert!(scene.hook_raw(&partial).status.success());
-    let pre_write = serde_json::json!({
-        "hook_event_name": "PreToolUse", "session_id": "sa", "cwd": scene.dir("a"),
-        "tool_name": "Write",
-        "tool_input": {"file_path": f_path, "content": "overwrite\n"},
-    });
-    let reply: serde_json::Value =
-        serde_json::from_slice(&scene.hook_raw(&pre_write).stdout).unwrap();
-    assert_eq!(
-        reply["hookSpecificOutput"]["permissionDecision"], "deny",
-        "{reply}"
+    scene.write("a", "f.txt", "overwrite\n");
+    let wrote = common::post_tool(
+        &scene.dir("a"),
+        "sa",
+        "Write",
+        serde_json::json!({"file_path": f_path}),
     );
-    let reason = reply["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap();
-    assert!(reason.contains(expected_line), "{reply}");
+    let said = Scene::said(&scene.hook(&wrote));
+    assert!(
+        said.contains(&format!("主干那份的{expected_line}，")) && said.contains(dropped),
+        "{said}"
+    );
 }
 
 /// V07: Cross-refresh hunk preservation AND within/cross-refresh line-shift tracking
-/// keep `BeforeTool Write` whole-file guard active after partial reads.
+/// name exactly the unread part a whole-file `Write` dropped after partial reads.
 #[test]
-fn v07_cross_refresh_and_line_shift_keep_whole_file_write_blocked() {
+fn v07_cross_refresh_and_line_shift_name_the_unread_part_a_write_dropped() {
     let lines: String = (1..=20).map(|i| format!("line-{i}\n")).collect();
 
     // Part A: Two separate hook refreshes (line 2 then line 18); partial read 15..=20
-    // must keep line 2 unread and deny whole-file Write.
+    // must keep line 2 unread and report it as dropped.
     let scene = Scene::new("v07-cross-refresh", &["a", "b", "c"]);
     scene.edit("b", "sb", "f.txt", &lines);
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
@@ -424,7 +422,7 @@ fn v07_cross_refresh_and_line_shift_keep_whole_file_write_blocked() {
     assert!(scene.stop("c", "sc", Some(0), false).is_null());
     wait_caught_up(&scene, "a", "f.txt", &step2);
     scene.prompt("a", "sa");
-    assert_partial_read_keeps_write_blocked(&scene, 15, 6, 20, "第 2 行");
+    assert_unread_part_is_reported(&scene, 15, 6, 20, "第 2 行", "+peer-b-line2");
 
     // Part B: Step 1 edits line 18, Step 2 inserts 5 lines at top -> shifted to line 23;
     // partial read 1..=20 must NOT clear shifted line 23.
@@ -447,5 +445,5 @@ fn v07_cross_refresh_and_line_shift_keep_whole_file_write_blocked() {
     assert!(s2.stop("c", "sc", Some(0), false).is_null());
     wait_caught_up(&s2, "a", "f.txt", &m2);
     s2.prompt("a", "sa");
-    assert_partial_read_keeps_write_blocked(&s2, 1, 20, 25, "第 23 行");
+    assert_unread_part_is_reported(&s2, 1, 20, 25, "第 23 行", "+from-b-18");
 }

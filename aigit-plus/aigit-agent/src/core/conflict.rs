@@ -259,8 +259,7 @@ fn put_peer_notes(state: &mut DirState, active_notes: Vec<(String, Vec<String>, 
             note.peer = Some(meta.clone());
             note.per_file = Some(PerFile {
                 template,
-                spots: BTreeMap::new(),
-                hunks: BTreeMap::new(),
+                ..PerFile::default()
             });
             note
         })

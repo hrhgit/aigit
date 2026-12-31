@@ -217,7 +217,6 @@ pub(super) fn enter(
     input: &HookInput,
     resolvers: &dyn HookResolvers,
     at: u64,
-    keep_seen_loaded: bool,
 ) -> Result<Option<Locked>, String> {
     let event = &input.event;
     locked.state.session.select_event(event);
@@ -230,7 +229,7 @@ pub(super) fn enter(
         return Ok(None);
     };
     if event.subagent.is_some() {
-        return enter_subagent(locked, place, event, resolvers, at, keep_seen_loaded);
+        return enter_subagent(locked, place, event, resolvers, at);
     }
     if is_named_session_start(event) && locked.state.session.id.is_some() {
         let state = &mut locked.state;
@@ -262,7 +261,7 @@ pub(super) fn enter(
     locked.state.session.host = Some(event.host.clone());
     locked.state.session.binding = binding.cloned();
     locked.state.session.ended = None;
-    apply_wake_witness(locked, place, input, resolvers, at, keep_seen_loaded)
+    apply_wake_witness(locked, place, input, resolvers, at)
 }
 
 fn touch_hook(state: &mut DirState, at: u64) {
@@ -283,10 +282,9 @@ fn enter_subagent(
     event: &HookEvent,
     resolvers: &dyn HookResolvers,
     at: u64,
-    keep_seen_loaded: bool,
 ) -> Result<Option<Locked>, String> {
     let Some((mut locked, lineage)) =
-        resolve_deferred_lineage(locked, place, event, resolvers, at, keep_seen_loaded)?
+        resolve_deferred_lineage(locked, place, event, resolvers, at)?
     else {
         return Ok(None);
     };

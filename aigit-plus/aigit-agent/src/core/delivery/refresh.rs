@@ -7,6 +7,7 @@ use super::note::{CORE, Note};
 use crate::core::caught_up::caught_up;
 use crate::core::conflict;
 use crate::core::landing::{self, SettleAt};
+use crate::core::overwrite;
 use crate::core::place::Place;
 use crate::core::record;
 use crate::core::snapshot::{LandingView, Snapshot};
@@ -148,5 +149,6 @@ pub(in crate::core) fn refresh(
     }
     maybe_withdraw_publish_failed(state, place, snap);
     caught_up(state, place, snap);
+    overwrite::refresh(state, place);
     state.inbox.stirred = None;
 }

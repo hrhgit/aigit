@@ -1,7 +1,7 @@
 //! What main caught up into the directory, file by file, and where in each
 //! file, using the two trees recorded by the worktree performing the follow.
 
-use super::delivery::note::FileHunk;
+use super::delivery::note::{Arrived, FileHunk};
 use super::place::Place;
 use aigit_plugin_kit::git as kit_git;
 use std::collections::BTreeMap;
@@ -14,6 +14,7 @@ const MAX_STRETCHES: usize = 4;
 pub struct FileSpot {
     pub text: String,
     pub hunks: Vec<FileHunk>,
+    pub arrived: Arrived,
 }
 
 /// One follow step's diff on one file: the rendered post-step spot plus the
@@ -29,6 +30,16 @@ impl FileSpot {
     /// hunks across `next`'s line insertions and deletions, then union and
     /// coalesce with `next`'s own hunks.
     pub(super) fn apply_step(&mut self, next: &StepSpot) {
+        let first = std::mem::take(&mut self.arrived);
+        self.fold_spot(next);
+        self.arrived = Arrived {
+            old: first.old,
+            base: first.base,
+            ..next.spot.arrived.clone()
+        };
+    }
+
+    fn fold_spot(&mut self, next: &StepSpot) {
         if next.spot.hunks.is_empty() {
             // Mode-only step (`chmod +x`): keep prior hunks/text intact (W20).
             if next.spot.text.is_empty() && next.edits.is_empty() {
@@ -234,7 +245,14 @@ pub fn caught_up_spots(
 
     let (mut found, in_place, md_oids) = collect_diff_entries(entries);
     let md_blobs = fetch_md_blobs(&dirs, &md_oids)?;
-    for (path, edits, hunks, md_oid) in in_place {
+    for InPlace {
+        path,
+        edits,
+        hunks,
+        md_oid,
+        arrived,
+    } in in_place
+    {
         let per_hunk_headings = md_oid
             .as_deref()
             .and_then(|oid| md_blobs.get(oid))
@@ -259,6 +277,7 @@ pub fn caught_up_spots(
                 spot: FileSpot {
                     text,
                     hunks: file_hunks,
+                    arrived,
                 },
                 edits,
             },
@@ -267,11 +286,17 @@ pub fn caught_up_spots(
     Ok(found)
 }
 
-type InPlaceEntry = (String, Vec<kit_git::DiffHunk>, Vec<Hunk>, Option<String>);
+struct InPlace {
+    path: String,
+    edits: Vec<kit_git::DiffHunk>,
+    hunks: Vec<Hunk>,
+    md_oid: Option<String>,
+    arrived: Arrived,
+}
 
 fn collect_diff_entries(
     entries: Vec<kit_git::DiffEntry>,
-) -> (BTreeMap<String, StepSpot>, Vec<InPlaceEntry>, Vec<String>) {
+) -> (BTreeMap<String, StepSpot>, Vec<InPlace>, Vec<String>) {
     let mut found = BTreeMap::new();
     let mut in_place = Vec::new();
     let mut md_oids = Vec::new();
@@ -279,6 +304,11 @@ fn collect_diff_entries(
         if entry.path.is_empty() {
             continue;
         }
+        let arrived = Arrived {
+            old: entry.old_oid.clone(),
+            new: entry.new_oid.clone(),
+            ..Arrived::default()
+        };
         match entry.status {
             'A' => {
                 found.insert(
@@ -287,6 +317,7 @@ fn collect_diff_entries(
                         spot: FileSpot {
                             text: "新加的文件".to_string(),
                             hunks: Vec::new(),
+                            arrived,
                         },
                         edits: Vec::new(),
                     },
@@ -299,6 +330,7 @@ fn collect_diff_entries(
                         spot: FileSpot {
                             text: "删掉了".to_string(),
                             hunks: Vec::new(),
+                            arrived,
                         },
                         edits: Vec::new(),
                     },
@@ -311,6 +343,7 @@ fn collect_diff_entries(
                         spot: FileSpot {
                             text: "变成了符号链接".to_string(),
                             hunks: Vec::new(),
+                            arrived,
                         },
                         edits: Vec::new(),
                     },
@@ -336,7 +369,13 @@ fn collect_diff_entries(
                 } else {
                     None
                 };
-                in_place.push((entry.path, edits, hunks, md_oid));
+                in_place.push(InPlace {
+                    path: entry.path,
+                    edits,
+                    hunks,
+                    md_oid,
+                    arrived,
+                });
             }
         }
     }

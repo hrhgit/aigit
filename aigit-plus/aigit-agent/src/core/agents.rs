@@ -203,6 +203,7 @@ impl DirState {
             self.session.seen_dirty = true;
         }
 
+        self.session.overwrites.retain(|w| w.agent != agent);
         self.session.holds.retain(|h| h.agent != agent);
         self.session.agent_heads.remove(agent);
     }

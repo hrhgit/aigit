@@ -6,6 +6,7 @@
 //! quoted material.
 
 use super::delivery::note::Note;
+use super::overwrite::Lost;
 use aigit_plugin_kit::aigit::MERGE_MAIN;
 use std::collections::BTreeMap;
 
@@ -114,10 +115,68 @@ pub fn caught_up(paths: &[String], spots: &BTreeMap<String, String>) -> String {
     fill_at(CAUGHT_UP_TEMPLATE, paths, spots)
 }
 
-pub const WHOLE_FILE_WRITE_BLOCKED_TEMPLATE: &str = "已拦下这次整文件写入：{files} 刚被主干的新内容改过，你上次读是在那之前。请先重新读一遍，确认主干的新内容后再写，以免把主干的修改覆盖掉。";
+/// The most characters of dropped content quoted for one file.
+const MAX_DROPPED: usize = 1200;
 
-pub fn whole_file_write_blocked(paths: &[String], spots: &BTreeMap<String, String>) -> String {
-    fill_at(WHOLE_FILE_WRITE_BLOCKED_TEMPLATE, paths, spots)
+fn commit_list(commits: &[String]) -> String {
+    commits
+        .iter()
+        .map(|id| aigit_plugin_kit::short_id(id))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// The dropped lines, as material. `titles` name the commits they came with.
+fn dropped(lost: &Lost, titles: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !titles.is_empty() {
+        parts.push(format!("来自提交 {}。", titles.join("、")));
+    }
+    if !lost.shown.is_empty() {
+        parts.push("`+` 是主干加上、现在没有了的，`-` 是主干删掉、现在又有了的：".into());
+        let mut size = 0;
+        for (i, line) in lost.shown.iter().enumerate() {
+            size += line.chars().count() + 1;
+            if size > MAX_DROPPED {
+                parts.push(format!("……还有 {} 行", lost.shown.len() - i));
+                break;
+            }
+            parts.push(line.clone());
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", quoted(&parts.join("\n")))
+    }
+}
+
+/// Said in the result of a whole-file write that dropped main's new content.
+pub fn overwrote(path: &str, lost: &Lost, commits: &[String], main: &str) -> String {
+    format!(
+        "你刚才整份写入 `{path}`，盖掉了主干新进来、你还没读过的内容：主干那份的{}，来自提交 {}。请把还需要的补回去，有意改掉的不用处理。主干那份用 `git show {}:{path}` 看。{}",
+        lost.spot(),
+        commit_list(commits),
+        aigit_plugin_kit::short_id(main),
+        dropped(lost, &[])
+    )
+}
+
+/// The same, once more when the turn ends and it is still missing.
+pub fn overwrote_again(
+    path: &str,
+    lost: &Lost,
+    commits: &[String],
+    main: &str,
+    titles: &[String],
+) -> String {
+    format!(
+        "你整份写入 `{path}` 时盖掉的主干内容，现在还不在文件里：主干那份的{}，来自提交 {}。还需要的请补回去，有意改掉的不用处理，这件事不会再提。主干那份用 `git show {}:{path}` 看。{}",
+        lost.spot(),
+        commit_list(commits),
+        aigit_plugin_kit::short_id(main),
+        dropped(lost, titles)
+    )
 }
 
 /// Warning when a tool writes outside the session's `cwd` into the main checkout.

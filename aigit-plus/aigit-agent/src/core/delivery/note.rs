@@ -68,6 +68,17 @@ pub struct FileHunk {
     pub heading: Option<String>,
 }
 
+/// Main's modification to one file as it came into the directory: the file's
+/// blobs before and after, and the stretch of main that brought it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Arrived {
+    pub old: String,
+    pub new: String,
+    pub base: String,
+    pub main: String,
+}
+
 /// Per-file template rendering for words like `caught-up` and `peer:*`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -81,6 +92,9 @@ pub struct PerFile {
     /// only the hunks covered by the lines read.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hunks: BTreeMap<String, Vec<FileHunk>>,
+    /// The git objects behind them, to tell what a whole-file write dropped.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub arrived: BTreeMap<String, Arrived>,
 }
 
 /// Who receives a note. This is a routing choice, not an ownership or
@@ -490,6 +504,7 @@ impl Note {
             };
             pf.spots.retain(|p, _| has(p));
             pf.hunks.retain(|p, _| has(p));
+            pf.arrived.retain(|p, _| has(p));
             self.refresh_unread_text();
         }
         true

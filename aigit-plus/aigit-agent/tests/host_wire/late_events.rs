@@ -21,13 +21,13 @@ fn whole_file_before_tool(host: &Host, session: &str) -> Value {
             }
         },
         "wake": {"can_wake": true, "checks_idle": true},
-        "replies": {"deny": true},
+        "replies": {"deny": true, "context": true},
         "foreground_hold": false
     })
 }
 
 #[test]
-fn before_tool_whole_file_guard_rejects_foreign_or_stale_host_and_allows_owner() {
+fn before_tool_whole_file_write_rejects_foreign_or_stale_host_and_allows_owner() {
     let scene = Scene::new("wire-before-tool-guard", &["a", "b"]);
     let alpha = Host::new(&scene, "a", "alpha");
     let beta = Host::new(&scene, "a", "beta");
@@ -44,7 +44,7 @@ fn before_tool_whole_file_guard_rejects_foreign_or_stale_host_and_allows_owner()
     alpha.response(&whole_file_before_tool(&alpha, "stale"), false);
 
     // Prepare an unread caught-up note on f.txt whose seen HEAD already matches HEAD
-    // (simulating an AfterTool without Context capability, so needs_snapshot is false).
+    // (simulating an AfterTool without Context capability).
     let path = scene.dir("a").join("f.txt");
     let mut read_ev = alpha.request("after_tool");
     read_ev["replies"] = json!({});
@@ -56,10 +56,10 @@ fn before_tool_whole_file_guard_rejects_foreign_or_stale_host_and_allows_owner()
     scene.edit("b", "sb", "f.txt", "one\npeer update\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     common::wait_caught_up(&scene, "a", "f.txt", "one\npeer update\nthree\n");
-    // Refresh once via owner's BeforeTool (creates caught-up note) and verify owner is denied.
-    let denied = alpha.response(&owner_req, true);
-    assert_eq!(denied["reply"]["kind"], "deny", "{denied}");
-    // Foreign host and stale session still must be rejected (ok=false), not receive owner's Deny.
+    // An unread caught-up note never stops the owner's write.
+    let allowed = alpha.response(&owner_req, true);
+    assert_eq!(allowed["reply"]["kind"], "nothing", "{allowed}");
+    // Foreign host and stale session still must be rejected (ok=false).
     let mut after_edit = alpha.request("after_tool");
     after_edit["replies"] = json!({});
     after_edit["event"]["tool"] = json!({
