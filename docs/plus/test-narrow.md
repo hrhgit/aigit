@@ -10,11 +10,11 @@ git config aigit-test.narrow false   # 关掉，默认开
 
 ## 怎么处理
 
-只看 `cargo test`。改动取[本目录对基线的差异](test-local.md#选块依据)，包之间的关系沿用[按包选](test-local.md#按包选)的判断。
+支持 `cargo test` 和在仓库根运行的 `go test ./...`。改动取[本目录对基线的差异](test-local.md#选块依据)，包之间的关系沿用[按包选](test-local.md#按包选)的判断。
 
 | 命令要测的 | 怎么办 |
 | --- | --- |
-| 全仓，或超过 5 个包 | 只测改到的包 |
+| 全仓，或超过 5 个包 | 测改到的包。Cargo 还会选中启动受影响 Go 程序的测试所在包 |
 | 点名的包没改到，但可能受影响 | 照跑 |
 | 点名的包和改动没关系 | 不跑，说明原因 |
 | 按名字挑的测试，如 `cargo test -p api create` | 照跑 |
@@ -23,6 +23,9 @@ git config aigit-test.narrow false   # 关掉，默认开
 | 看不出要测哪些包，如 `sh -c`、`cargo nextest`、`--manifest-path` | 照跑，记一条日志 |
 
 - `--test`、`--lib` 这类只挑一类目标的，先看哪些包有这类目标，再按上表算。改写后没有包用得上的 `--lib` 会去掉，否则 Cargo 会报错。
+- 只改 Go 程序时，点名运行它的 Rust 黑盒测试照跑。全仓命令按 Cargo 包缩小，一个包里可能有多项测试。
+- 改了 Go 源码时，`go test ./... -run TestA -count=1` 只把 `./...` 换成改到的包的导入路径，保留其他参数。没有 Go 源码改动时照跑，因为 Go 测试也可能编译 Rust 程序。指定其他包范围、使用 `-tags` 等无法确认范围的选项时照跑。
+- 目录根没有 `go.mod` 时跳过 Go 查询。缺少 Go 或 `go list` 失败时，原命令照跑，日志代码为 `go_list`。
 - 带 `--features` 又需要缩小时照跑，因为功能可能属于被去掉的包。
 - `cargo check`、`cargo build`、`cargo clippy`、`--no-run` 不管。`--compare` 对照的就是原命令，也不缩小。
 - 测试里再启动的 `exec` 不再缩小。取不到基线、读不到包关系时照跑，原因记在日志里。
@@ -35,7 +38,7 @@ git config aigit-test.narrow false   # 关掉，默认开
 
 ## 结果怎么说
 
-结束时最后一行写明测了哪些、哪些可能受影响的没测。什么都没跑时退出码是 0，并写明没有跑测试。
+结束时最后一行写明测了哪些、哪些可能受影响的没测。什么都没跑时退出码是 0，并写明没有跑测试。改到 Go 包而这次只请求了无关的 Cargo 包时，说明会给出可直接运行的 `go test` 命令。
 
 `--json` 在缩小时多一项 `narrowed`，含 `changed`（改到的包）、`tested`、`left`（受影响没测的，带 `why` 和 `of`）、`unrelated`。没有跑测试时 `passed` 和 `exit_code` 为空。
 

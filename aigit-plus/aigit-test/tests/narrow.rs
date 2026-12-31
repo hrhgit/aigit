@@ -147,3 +147,83 @@ fn what_is_smaller_unreadable_explained_or_switched_off_runs_as_asked() {
     same(&[], "test --workspace");
     assert_eq!(scene.receipt()["ran"], Value::Null);
 }
+
+#[test]
+fn go_changes_reach_external_cargo_tests_and_go_test_keeps_its_flags() {
+    let scene = scene("narrow-go");
+    let write = |path, contents| scene.lab.write(&scene.dir, path, contents);
+    write("go.mod", "module example.org/demo\n");
+    write("tool/main.go", "package main\nfunc main() {}\n");
+    write("other/lib.go", "package other\n");
+    write(
+        "tool/tests/all.rs",
+        r#"#[test] fn starts() {
+            std::fs::write("ran", "tool").unwrap();
+        }"#,
+    );
+    write(
+        "p/one/Cargo.toml",
+        concat!(
+            "[package]\nname = \"one\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+            "[[test]]\nname = \"external\"\npath = \"../../tool/tests/all.rs\"\n"
+        ),
+    );
+    write(
+        "p/two/Cargo.toml",
+        concat!(
+            "[package]\nname = \"two\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+            "[dev-dependencies]\none.path = \"../one\"\n"
+        ),
+    );
+    scene.lab.land_file(&scene.dir, "guide.md", "");
+    write("tool/main.go", "package main\nfunc main() {} // changed\n");
+
+    let named = "test -p one --test external";
+    assert_eq!(scene.ran(&[], named).0, named);
+    let real = scene.lab.aigit_raw(
+        &scene.dir,
+        &[
+            "test", "exec", "--", "cargo", "test", "-p", "one", "--test", "external",
+        ],
+        &[("AIGIT_TEST_PARENT_JOB", "")],
+        None,
+    );
+    assert_eq!(real.code, 0, "{real:?}");
+    assert_eq!(
+        fs::read_to_string(scene.dir.join("p/one/ran")).unwrap(),
+        "tool"
+    );
+    fs::remove_file(scene.dir.join("p/one/ran")).unwrap();
+    fs::remove_file(scene.dir.join("Cargo.lock")).unwrap();
+    let (ran, said) = scene.ran(&[], "test --workspace");
+    assert_eq!(ran, "test -p one");
+    assert_eq!(
+        said["narrowed"]["changed"],
+        json!(["example.org/demo/tool"])
+    );
+    assert_eq!(said["narrowed"]["tested"], json!(["one"]));
+    let skipped = scene.exec(&[], "test -p alone");
+    assert!(
+        skipped.out.contains("go test example.org/demo/tool"),
+        "{skipped:?}"
+    );
+
+    let go = Path::new(&scene.cargo).with_file_name("go");
+    fs::copy(&scene.cargo, &go).unwrap();
+    let cargo = scene.cargo.clone();
+    let scene = Scene {
+        cargo: go.to_string_lossy().into_owned(),
+        ..scene
+    };
+    let line = "test -run TestA ./... -count=1";
+    assert_eq!(
+        scene.ran(&[], line).0,
+        "test -run TestA example.org/demo/tool -count=1"
+    );
+    scene.lab.write(&scene.dir, "go.mod", "invalid module\n");
+    let (ran, said) = scene.ran(&[], line);
+    assert_eq!(ran, line);
+    assert_eq!(said["narrowed"], Value::Null);
+    let scene = Scene { cargo, ..scene };
+    assert_eq!(scene.ran(&[], "test --workspace").0, "test --workspace");
+}

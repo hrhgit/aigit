@@ -257,3 +257,68 @@ fn without_blocks_a_cargo_workspace_is_narrowed_to_the_changed_packages() {
     lab.write(&w, "guide.md", "more");
     assert_eq!(plan(&lab, &w)["reason"], "ignored");
 }
+
+#[test]
+fn go_library_changes_reach_importers_and_their_rust_tests() {
+    let lab = Lab::new("local-go");
+    let w = lab.connect("local");
+    let write = |path, contents| lab.write(&w, path, contents);
+    write("go.mod", "module example.org/demo\n");
+    write("kit/kit.go", "package kit\n");
+    write(
+        "middle/lib.go",
+        "package middle\nimport _ \"example.org/demo/kit\"\n",
+    );
+    write(
+        "tool/main.go",
+        "package main\nimport _ \"example.org/demo/middle\"\nfunc main() {}\n",
+    );
+    write(
+        "other/lib_test.go",
+        "package other_test\nimport _ \"example.org/demo/kit\"\n",
+    );
+    write(
+        "Cargo.toml",
+        concat!(
+            "[package]\nname = \"suite\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+            "[[test]]\nname = \"external\"\npath = \"tool/tests/all.rs\"\n"
+        ),
+    );
+    write("src/lib.rs", "");
+    write("tool/tests/all.rs", "fn start() { run(\"tool\") }");
+    lab.land_file(&w, "guide.md", "");
+    write("kit/kit.go", "package kit\n// changed\n");
+    let p = plan(&lab, &w);
+    assert_eq!(
+        p["packages"]["changed"],
+        json!(["example.org/demo/kit"]),
+        "{p}"
+    );
+    assert_eq!(
+        p["packages"]["affected"],
+        json!([
+            {"package":"example.org/demo/middle","why":"depends_on","of":"example.org/demo/kit"},
+            {"package":"example.org/demo/other","why":"depends_on","of":"example.org/demo/kit"},
+            {"package":"example.org/demo/tool","why":"depends_on","of":"example.org/demo/middle"},
+            {"package":"suite","why":"starts","of":"tool"}
+        ]),
+        "{p}"
+    );
+    assert_eq!(p["units"][0]["cmd"], "go test example.org/demo/kit", "{p}");
+    let all = lab.aigit_raw(
+        &w,
+        &["test", "local", "--plan", "--affected", "--json"],
+        &[],
+        None,
+    );
+    assert_eq!(
+        all.json["units"][1]["cmd"], "cargo test -p suite",
+        "{all:?}"
+    );
+    write("kit/kit.go", "package kit\n");
+    write(
+        "tool/tests/all.rs",
+        "fn start() { run(\"tool\") } // changed",
+    );
+    assert_eq!(plan(&lab, &w)["packages"]["changed"], json!(["suite"]));
+}

@@ -8,7 +8,7 @@ use crate::config::{Config, TestUnit};
 use crate::git::{Repo, short_id};
 use crate::packages::{self, Scope};
 use crate::{Result, owned, platform};
-use aigit_plugin_kit::{fsutil, test_env};
+use aigit_plugin_kit::{fsutil, note, test_env};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -132,21 +132,38 @@ impl Report {
     }
 }
 
-/// Blocks say nothing smaller than everything. The packages of a Cargo
-/// workspace often do.
+/// Blocks say nothing smaller than everything. Packages often do.
 fn by_package(
     config: &Config,
     view: &workspace::Changes,
     affected: bool,
     reason: Reason,
 ) -> Result<(Vec<Unit>, Option<Reason>, Option<Scope>)> {
-    let Some(scope) = packages::scope(&view.root, &view.paths)? else {
-        return Ok((vec![], Some(reason), None));
+    let scope = match packages::scope(&view.root, &view.paths) {
+        Ok(Some(scope)) => scope,
+        Ok(None) => return Ok((vec![], Some(reason), None)),
+        Err(e) if e.is_code("go_list") => {
+            note!(e.code, "没法缩小测试范围，照原样跑：{e}");
+            let mut units = vec![package_unit("go-packages", "go test ./...".into())];
+            if view.root.join("Cargo.toml").is_file() {
+                units.push(package_unit("packages", "cargo test --workspace".into()));
+            }
+            return Ok((units, None, None));
+        }
+        Err(e) => return Err(e),
     };
     let mut names: Vec<&str> = scope.changed.iter().map(String::as_str).collect();
-    if affected {
-        names.extend(scope.affected.iter().map(|a| a.package.as_str()));
-    }
+    names.extend(
+        scope
+            .affected
+            .iter()
+            .filter(|a| {
+                affected
+                    || scope.runners.contains(&a.package)
+                    || (scope.go.contains(&a.package) && a.why == packages::Why::Workspace)
+            })
+            .map(|a| a.package.as_str()),
+    );
     if names.is_empty() {
         let reason = if scope.affected.is_empty() {
             Reason::Ignored
@@ -155,17 +172,33 @@ fn by_package(
         };
         return Ok((vec![], Some(reason), Some(scope)));
     }
-    let selected: Vec<String> = names.iter().map(|name| format!("-p {name}")).collect();
-    let unit = Unit {
-        block: "packages".into(),
-        cmd: config
+    let (go, cargo): (Vec<_>, Vec<_>) =
+        names.into_iter().partition(|name| scope.go.contains(*name));
+    let mut units = Vec::new();
+    if !go.is_empty() {
+        units.push(package_unit(
+            "go-packages",
+            format!("go test {}", go.join(" ")),
+        ));
+    }
+    if !cargo.is_empty() {
+        let selected: Vec<String> = cargo.iter().map(|name| format!("-p {name}")).collect();
+        let cmd = config
             .packages_cmd
-            .replace("{packages}", &selected.join(" ")),
+            .replace("{packages}", &selected.join(" "));
+        units.push(package_unit("packages", cmd));
+    }
+    Ok((units, None, Some(scope)))
+}
+
+fn package_unit(block: &str, cmd: String) -> Unit {
+    Unit {
+        block: block.into(),
+        cmd,
         passed: None,
         exit_code: None,
         system: None,
-    };
-    Ok((vec![unit], None, Some(scope)))
+    }
 }
 
 pub fn run(start: &Path, plan: bool, affected: bool, json: bool) -> Result<Report> {

@@ -5,9 +5,10 @@
 //! left out. Everything in doubt runs as it was asked for.
 
 mod cargo;
+mod go;
 
 use crate::local::workspace::Changes;
-use crate::packages::{Affected, Scope, Why, Workspace};
+use crate::packages::{Affected, Language, Scope, Why, Workspace};
 use crate::{Result, err, git::Repo, schedule};
 use aigit_plugin_kit::{fsutil, git::Git, note};
 use serde::Serialize;
@@ -39,6 +40,62 @@ pub struct Cut {
     left: Vec<Affected>,
     /// Asked for, with nothing to do with the changes.
     unrelated: Vec<String>,
+    #[serde(skip)]
+    go: Vec<String>,
+}
+
+enum Tests {
+    Cargo(cargo::Tests),
+    Go(usize),
+}
+
+enum Asked {
+    NoTests,
+    Unreadable,
+    Tests(Tests),
+}
+
+fn read(argv: &[OsString]) -> Asked {
+    let program = argv.first().map(Path::new).and_then(Path::file_stem);
+    if program.is_some_and(|name| name == "go") {
+        return go::read(argv);
+    }
+    match cargo::read(argv) {
+        cargo::Asked::NoTests => Asked::NoTests,
+        cargo::Asked::Unreadable => Asked::Unreadable,
+        cargo::Asked::Tests(tests) if tests.named => Asked::NoTests,
+        cargo::Asked::Tests(tests) => Asked::Tests(Tests::Cargo(tests)),
+    }
+}
+
+impl Tests {
+    fn language(&self) -> Language {
+        match self {
+            Self::Cargo(_) => Language::Cargo,
+            Self::Go(_) => Language::Go,
+        }
+    }
+
+    fn packages(&self, workspace: &Workspace, dir: &Path) -> Option<Vec<String>> {
+        match self {
+            Self::Cargo(tests) => Some(tests.packages(workspace, dir)?.into_iter().collect()),
+            Self::Go(_) if dir.canonicalize().ok()? == workspace.root().canonicalize().ok()? => {
+                Some(workspace.names(Language::Go).map(str::to_owned).collect())
+            }
+            Self::Go(_) => None,
+        }
+    }
+
+    fn only(&self, workspace: &Workspace, argv: &[OsString], packages: &[String]) -> Vec<OsString> {
+        match self {
+            Self::Cargo(tests) => tests.only(workspace, packages),
+            Self::Go(index) => {
+                let mut args = argv.to_vec();
+                args.splice(*index..=*index, packages.iter().map(OsString::from));
+                args
+            }
+        }
+    }
 }
 
 /// Lets the agent plugin tell what a command really covered. Its words alone
@@ -67,11 +124,10 @@ pub fn plan(dir: &Path, argv: &[OsString], full: Option<&str>) -> Result<Plan> {
         note!("narrow_full", "照原样跑，理由：{reason}");
         return Ok(Plan::AsAsked);
     }
-    let tests = match cargo::read(argv) {
-        cargo::Asked::NoTests => return Ok(Plan::AsAsked),
-        cargo::Asked::Tests(tests) if tests.named => return Ok(Plan::AsAsked),
-        cargo::Asked::Tests(tests) => tests,
-        cargo::Asked::Unreadable => {
+    let tests = match read(argv) {
+        Asked::NoTests => return Ok(Plan::AsAsked),
+        Asked::Tests(tests) => tests,
+        Asked::Unreadable => {
             let program = argv.first().map(Path::new).and_then(Path::file_name);
             let program = program.unwrap_or_default().to_string_lossy();
             note!("narrow_unreadable", "看不出要测哪些包，照原样跑：{program}");
@@ -87,7 +143,7 @@ pub fn plan(dir: &Path, argv: &[OsString], full: Option<&str>) -> Result<Plan> {
     }
 }
 
-fn narrow(dir: &Path, argv: &[OsString], tests: &cargo::Tests) -> Result<Plan> {
+fn narrow(dir: &Path, argv: &[OsString], tests: &Tests) -> Result<Plan> {
     let repo = Repo::discover(dir)?;
     if let Ok(card) = std::env::var("AIGIT_CARD_ID")
         && crate::repair::works_on(&repo, &card)?
@@ -96,27 +152,36 @@ fn narrow(dir: &Path, argv: &[OsString], tests: &cargo::Tests) -> Result<Plan> {
         return Ok(Plan::AsAsked);
     }
     let changes = Changes::load(&repo, dir)?;
-    let Some(mut workspace) = Workspace::load(&changes.root)? else {
-        return err("no_workspace", "工作目录根不是 Cargo 工作区");
+    let language = tests.language();
+    // A Go test can build a Rust program. With no Go source change, the
+    // import graph alone cannot rule that out.
+    if language == Language::Go && !changes.paths.iter().any(|path| path.ends_with(".go")) {
+        return Ok(Plan::AsAsked);
+    }
+    let Some(mut workspace) = Workspace::load(&changes.root, &changes.paths, language)? else {
+        return err("no_workspace", "工作目录根没有可识别的包");
     };
-    // Cargo itself explains a package that does not exist.
+    // Let the test program explain a package that does not exist.
     let Some(asked) = tests.packages(&workspace, dir) else {
         return Ok(Plan::AsAsked);
     };
-    let asked: Vec<String> = asked.into_iter().collect();
-    let all = asked.len() == workspace.names().count() && !tests.picks_targets();
-    let wide = asked.len() > MANY || (all && asked.len() > 1);
+    if asked.is_empty() {
+        return Ok(Plan::AsAsked);
+    }
+    let all = asked.len() == workspace.names(language).count()
+        && !matches!(tests, Tests::Cargo(cargo) if cargo.picks_targets());
+    let wide = language == Language::Go || asked.len() > MANY || (all && asked.len() > 1);
     let scope = workspace.scope(&changes.paths)?;
     let Some(cut) = cut(asked, wide, scope) else {
         return Ok(Plan::AsAsked);
     };
     let instead = if cut.tested.is_empty() {
         None
-    } else if tests.features {
+    } else if matches!(tests, Tests::Cargo(cargo) if cargo.features) {
         note!("narrow_unreadable", "指定了 --features，照原样跑");
         return Ok(Plan::AsAsked);
     } else {
-        Some(tests.only(&workspace, &cut.tested))
+        Some(tests.only(&workspace, argv, &cut.tested))
     };
     let text = |argv: &[OsString]| -> Vec<String> {
         let words = argv.iter().map(|arg| arg.to_string_lossy().into_owned());
@@ -146,7 +211,9 @@ fn narrow(dir: &Path, argv: &[OsString], tests: &cargo::Tests) -> Result<Plan> {
 /// `None` when everything asked for is worth running.
 fn cut(asked: Vec<String>, wide: bool, scope: Scope) -> Option<Cut> {
     // A change to how everything is built concerns no package in particular.
-    if scope.changed.is_empty() && scope.affected.iter().any(|a| a.why == Why::Workspace) {
+    if scope.affected.iter().any(|a| {
+        a.why == Why::Workspace && (scope.changed.is_empty() || scope.go.contains(&a.package))
+    }) {
         return None;
     }
     let mut affected: BTreeMap<String, Affected> = scope
@@ -155,6 +222,12 @@ fn cut(asked: Vec<String>, wide: bool, scope: Scope) -> Option<Cut> {
         .map(|a| (a.package.clone(), a))
         .collect();
     let mut cut = Cut {
+        go: scope
+            .changed
+            .iter()
+            .filter(|name| scope.go.contains(*name))
+            .cloned()
+            .collect(),
         changed: scope.changed,
         tested: Vec::new(),
         left: Vec::new(),
@@ -164,7 +237,7 @@ fn cut(asked: Vec<String>, wide: bool, scope: Scope) -> Option<Cut> {
         if cut.changed.contains(&package) {
             cut.tested.push(package);
         } else if let Some(why) = affected.remove(&package) {
-            if wide {
+            if wide && !scope.runners.contains(&package) {
                 cut.left.push(why);
             } else {
                 cut.tested.push(package);
@@ -218,6 +291,12 @@ impl Cut {
 
     fn rest(&self) -> String {
         let mut text = String::new();
+        if !self.go.is_empty() && !self.go.iter().any(|name| self.tested.contains(name)) {
+            text.push_str(&format!(
+                "改到的 Go 包可用 go test {} 测。",
+                self.go.join(" ")
+            ));
+        }
         if !self.left.is_empty() {
             text.push_str(&format!(
                 "还可能受影响的 {} 个包这次没测：{}。",

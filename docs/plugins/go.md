@@ -67,7 +67,7 @@ release/package.sh --plugin logs                      # 打成独立的包
 - 主干的 `go` 块先跑上面三项检查，再用 `go tool gotestsum` 跑测试，把 JUnit 报告写到 `target/go/junit.xml`。gotestsum 也锁在 `go.mod` 里。没装 Go 时记成“没跑起来”，编译或检查失败时记成整块失败。
 - `aigit test status` 按完整包路径和测试名报错，如 `github.com/hrhgit/aigit/aigit-plus/aigit-logs::TestDurationsNeedANumberAndAUnit`。子测试失败时，主干命令用 Python 3 从报告里去掉同时报错的父测试，免得重跑同组的其他用例。重跑按 `/` 逐段精确匹配名字，转义特殊字符。整块测试和单条重跑都用 `-count=1`，让 Go 每次都实际执行。
 - 按改动选块时，改动 Go 源码、`go.mod`、`go.sum`、共用样例、打包脚本或插件清单会选中 `go`。测试还会编译 `aigit`、`aigit-multi`、`aigit-versions`，所以改到这三个程序、它们在仓库里的依赖或 Cargo 工作区配置也会选中。只改无关的 Rust 插件时跳过 `go`。Nextest 和 Windows 仍覆盖全仓。
-- `aigit test exec` 自动缩小范围只认 Cargo 的包，Go 命令照原样跑，测哪个包要自己写明。
+- `aigit test exec` 用 `go list` 认 Go 包和依赖。改了 Go 源码时，上面的 `go test ./...` 只测改到的包，Cargo 也能选中启动 Go 程序的 Rust 黑盒测试。要跑全部 Go 测试，用 `aigit test exec --full "整套验收" -- go test ./...`。见[自动缩小范围](../plus/test-narrow.md)。
 
 ## 要装什么
 

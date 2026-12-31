@@ -1,7 +1,7 @@
 //! What a `cargo test` command selects, and the same command for fewer packages.
 
 use crate::glob;
-use crate::packages::{Target, Workspace};
+use crate::packages::{Language, Target, Workspace};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
@@ -225,7 +225,7 @@ impl Tests {
         let matching = |spec: &str| -> Option<Vec<String>> {
             let name = spec.split_once('@').map_or(spec, |(name, _)| name);
             let found: Vec<String> = workspace
-                .names()
+                .names(Language::Cargo)
                 .filter(|package| glob::matches(name, package))
                 .map(str::to_owned)
                 .collect();
@@ -235,7 +235,9 @@ impl Tests {
         let mut any = false;
         for arg in &self.args {
             match &arg.kind {
-                Kind::Workspace => packages.extend(workspace.names().map(str::to_owned)),
+                Kind::Workspace => {
+                    packages.extend(workspace.names(Language::Cargo).map(str::to_owned))
+                }
                 Kind::Package(spec) => packages.extend(matching(spec)?),
                 _ => continue,
             }
@@ -357,7 +359,9 @@ mod tests {
         write("p/kit-b/src/lib.rs", "");
         write("p/kit-b/tests/all.rs", "");
         write("p/tool/src/main.rs", "fn main() {}");
-        let workspace = Workspace::load(root).unwrap().unwrap();
+        let workspace = Workspace::load(root, &[], Language::Cargo)
+            .unwrap()
+            .unwrap();
         let selected = |line: &str, dir: &str| {
             let packages = tests_of(line).packages(&workspace, &root.join(dir));
             packages.map(|p| p.into_iter().collect::<Vec<_>>().join(" "))
