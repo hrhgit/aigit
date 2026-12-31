@@ -1,8 +1,8 @@
 //! Three-way tree merges by `git merge-tree`: batched on `--stdin` when
 //! there are several merges in a group, and one command when there is one.
-//! Older git (before 2.45) is handled here, in one place (`version`).
+//! The oldest git allowed is checked here, in one place (`check_git`).
+use super::Git;
 use super::exec::{Out, names};
-use super::{Git, Ident};
 use crate::error::{Error, Result, err};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -69,10 +69,9 @@ impl Git {
     /// result is remembered. `--attr-source` is an option of the whole git,
     /// so one git is started per tree it names.
     pub fn merge_many(&self, asks: &[MergeAsk]) -> Vec<Result<Merge>> {
-        let trees = match version(self) {
-            Ok(trees) => trees,
-            Err(e) => return asks.iter().map(|_| Err(copy(&e))).collect(),
-        };
+        if let Err(e) = check_git(self) {
+            return asks.iter().map(|_| Err(copy(&e))).collect();
+        }
         let mut groups: Vec<(&str, Vec<usize>)> = vec![];
         let mut at: HashMap<&str, usize> = HashMap::new();
         for (i, a) in asks.iter().enumerate() {
@@ -87,7 +86,7 @@ impl Git {
         for (attrs, idx) in groups {
             let group: Vec<&MergeAsk> = idx.iter().map(|&i| &asks[i]).collect();
             let attr = format!("--attr-source={attrs}");
-            let results = self.merge_group(trees, &attr, &group);
+            let results = self.merge_group(&attr, &group);
             for (i, r) in idx.into_iter().zip(results) {
                 out[i] = Some(r);
             }
@@ -105,13 +104,9 @@ impl Git {
     /// side by side, each taking a share on its standard input. A large file
     /// costs git some milliseconds per merge, and a refresh can ask hundreds
     /// (docs/core/merge-check.md).
-    fn merge_group(&self, trees: bool, attr: &str, group: &[&MergeAsk]) -> Vec<Result<Merge>> {
-        let one_by_one = |chunk: &[&MergeAsk]| {
-            chunk
-                .iter()
-                .map(|a| self.merge_one(trees, attr, a))
-                .collect()
-        };
+    fn merge_group(&self, attr: &str, group: &[&MergeAsk]) -> Vec<Result<Merge>> {
+        let one_by_one =
+            |chunk: &[&MergeAsk]| chunk.iter().map(|a| self.merge_one(attr, a)).collect();
         if group.len() < 2 {
             return one_by_one(group);
         }
@@ -124,66 +119,25 @@ impl Git {
         let mut args = Vec::with_capacity(1 + BATCH_ARGS.len());
         args.push(attr);
         args.extend(BATCH_ARGS);
-        let (mut runs, mut which) = (vec![], vec![]);
-        for (k, chunk) in chunks.iter().enumerate() {
-            if let Ok(input) = self.batch_input(trees, chunk) {
-                runs.push((args.clone(), input.into_bytes()));
-                which.push(k);
-            }
-        }
-        let mut outs: Vec<Option<Out>> = chunks.iter().map(|_| None).collect();
-        for (k, out) in which
-            .into_iter()
-            .zip(self.at(&self.common).exec_many(&runs))
-        {
-            outs[k] = out.ok();
-        }
+        let runs: Vec<_> = chunks
+            .iter()
+            .map(|chunk| (args.clone(), batch_input(chunk).into_bytes()))
+            .collect();
+        let outs = self.at(&self.common).exec_many(&runs);
         // One that cannot be merged stops a whole batch: then each of it
         // is asked on its own, so only that one fails.
         chunks
             .iter()
             .zip(outs)
             .flat_map(|(chunk, out)| {
-                out.and_then(|out| self.read_batch(trees, attr, chunk, out).ok())
-                    .unwrap_or_else(|| one_by_one(chunk))
+                out.and_then(|out| self.read_batch(attr, chunk, out))
+                    .unwrap_or_else(|_| one_by_one(chunk))
             })
             .collect()
     }
 
-    /// The standard input of one `git merge-tree --stdin` for `asks`.
-    fn batch_input<'a>(&self, trees: bool, asks: &[&'a MergeAsk]) -> Result<String> {
-        let mut commits: HashMap<&'a str, String> = HashMap::new();
-        let mut input = String::new();
-        for a in asks {
-            if trees {
-                let _ = writeln!(input, "{} -- {} {}", a.base, a.ours, a.theirs);
-                continue;
-            }
-            // Before 2.45 the base and sides must be commits.
-            let mut commit = |tree: &'a str| -> Result<String> {
-                if let Some(c) = commits.get(tree) {
-                    return Ok(c.clone());
-                }
-                let c = self.synthetic(tree, None)?;
-                commits.insert(tree, c.clone());
-                Ok(c)
-            };
-            let b = commit(&a.base)?;
-            let o = commit(&a.ours)?;
-            let t = commit(&a.theirs)?;
-            let _ = writeln!(input, "{b} -- {o} {t}");
-        }
-        Ok(input)
-    }
-
     /// What one `git merge-tree --stdin` answered for `asks`.
-    fn read_batch(
-        &self,
-        trees: bool,
-        attr: &str,
-        asks: &[&MergeAsk],
-        out: Out,
-    ) -> Result<Vec<Result<Merge>>> {
+    fn read_batch(&self, attr: &str, asks: &[&MergeAsk], out: Out) -> Result<Vec<Result<Merge>>> {
         if out.code != 0 {
             return err("git", format!("合并失败：{}", out.stderr.trim()));
         }
@@ -207,7 +161,7 @@ impl Git {
             conflicts.sort();
             conflicts.dedup();
             results.push(match status {
-                "0" if conflicts.is_empty() => self.explain(trees, attr, a),
+                "0" if conflicts.is_empty() => self.explain(attr, a),
                 "0" | "1" => Ok(Merge {
                     tree: tree.to_string(),
                     conflicts,
@@ -219,8 +173,8 @@ impl Git {
     }
 
     /// One merge, given on the command line.
-    fn merge_one(&self, trees: bool, attr: &str, ask: &MergeAsk) -> Result<Merge> {
-        let out = self.merge_command(trees, attr, ask, false)?;
+    fn merge_one(&self, attr: &str, ask: &MergeAsk) -> Result<Merge> {
+        let out = self.merge_command(attr, ask, false)?;
         let mut fields = out.stdout.split('\0').filter(|p| !p.is_empty());
         let tree = fields
             .next()
@@ -230,7 +184,7 @@ impl Git {
         conflicts.sort();
         conflicts.dedup();
         if out.code == 1 && conflicts.is_empty() {
-            return self.explain(trees, attr, ask);
+            return self.explain(attr, ask);
         }
         Ok(Merge { tree, conflicts })
     }
@@ -238,8 +192,8 @@ impl Git {
     /// A merge git says conflicts with no file in conflict (a directory
     /// renamed to several places, say): it conflicts all the same, and
     /// where is what git's messages name. Asked again with them.
-    fn explain(&self, trees: bool, attr: &str, ask: &MergeAsk) -> Result<Merge> {
-        let out = self.merge_command(trees, attr, ask, true)?;
+    fn explain(&self, attr: &str, ask: &MergeAsk) -> Result<Merge> {
+        let out = self.merge_command(attr, ask, true)?;
         let mut fields = out.stdout.split('\0');
         let tree = fields.next().unwrap_or_default().trim().to_string();
         let mut files: Vec<String> = vec![];
@@ -274,30 +228,13 @@ impl Git {
     /// `git merge-tree` for one merge, `attr` (`--attr-source=<tree>`) saying
     /// whose `.gitattributes` count. Run in the shared git directory, so a
     /// relative path in the configuration means the same each time (`policy.rs`).
-    fn merge_command(
-        &self,
-        trees: bool,
-        attr: &str,
-        ask: &MergeAsk,
-        messages: bool,
-    ) -> Result<Out> {
+    fn merge_command(&self, attr: &str, ask: &MergeAsk, messages: bool) -> Result<Out> {
         let mut args = vec![attr, "merge-tree", "--write-tree", "--name-only", "-z"];
         if !messages {
             args.push("--no-messages");
         }
-        let mb;
-        let (o, t);
-        if trees {
-            mb = format!("--merge-base={}", ask.base);
-            args.extend([mb.as_str(), ask.ours.as_str(), ask.theirs.as_str()]);
-        } else {
-            // Older git (before 2.45) merges commits only: wrap the three trees in
-            // throwaway commits, the base the parent of both sides.
-            let b = self.synthetic(&ask.base, None)?;
-            o = self.synthetic(&ask.ours, Some(&b))?;
-            t = self.synthetic(&ask.theirs, Some(&b))?;
-            args.extend([o.as_str(), t.as_str()]);
-        }
+        let base = format!("--merge-base={}", ask.base);
+        args.extend([base.as_str(), ask.ours.as_str(), ask.theirs.as_str()]);
         let out = self.at(&self.common).exec(&args, &[], None)?;
         if out.code != 0 && out.code != 1 {
             return err("git", format!("合并失败：{}", out.stderr.trim()));
@@ -305,46 +242,42 @@ impl Git {
         names(&out)?;
         Ok(out)
     }
-
-    fn synthetic(&self, tree: &str, parent: Option<&str>) -> Result<String> {
-        let who = Ident {
-            name: "aigit".into(),
-            email: "aigit@aigit.local".into(),
-        };
-        let parents: Vec<&str> = parent.into_iter().collect();
-        self.commit_tree(tree, &parents, "aigit merge input\n", &who, 1_000_000_000)
-    }
 }
 
-/// Check the git version (minimum 2.43) and return whether `merge-tree`
-/// accepts plain trees directly (git 2.45+). Older git is handled in this
-/// file, and the fallback goes when the minimum requirement is raised to 2.45:
-/// - before 2.45 the base and sides must be commits: throwaway commits are
-///   made for the trees (`batch_input`, `merge_command`).
-fn version(git: &Git) -> Result<bool> {
-    static TREES: OnceLock<bool> = OnceLock::new();
-    if let Some(&trees) = TREES.get() {
-        return Ok(trees);
+/// The standard input of one `git merge-tree --stdin` for `asks`.
+fn batch_input(asks: &[&MergeAsk]) -> String {
+    asks.iter().fold(String::new(), |mut input, a| {
+        let _ = writeln!(input, "{} -- {} {}", a.base, a.ours, a.theirs);
+        input
+    })
+}
+
+/// Git 2.45 is the first whose `merge-tree` takes trees, not only commits.
+fn check_git(git: &Git) -> Result<()> {
+    static CHECKED: OnceLock<()> = OnceLock::new();
+    if CHECKED.get().is_some() {
+        return Ok(());
     }
     // Test hook: behave as with that version.
     let text = match std::env::var("AIGIT_TEST_GIT_VERSION") {
         Ok(text) => text,
         Err(_) => git.run(&["version"])?,
     };
-    let trees = check_version(&text)?;
-    Ok(*TREES.get_or_init(|| trees))
+    check_version(&text)?;
+    CHECKED.get_or_init(|| ());
+    Ok(())
 }
 
-fn check_version(text: &str) -> Result<bool> {
+fn check_version(text: &str) -> Result<()> {
     let mut nums = text
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .map(|s| s.parse::<u32>().unwrap_or(0));
     let v = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
-    if v < (2, 43) {
-        return err("git", format!("需要 git 2.43 以上，现在是 {text}"));
+    if v < (2, 45) {
+        return err("git", format!("需要 git 2.45 以上，现在是 {text}"));
     }
-    Ok(v >= (2, 45))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -352,17 +285,14 @@ mod tests {
     use super::check_version;
 
     #[test]
-    fn version_checks_minimum_and_trees_threshold() {
-        for old in ["2.42", "git version 2.42.4"] {
+    fn git_before_2_45_is_refused() {
+        for old in ["2.42", "git version 2.43.0", "git version 2.44.3"] {
             let err = check_version(old).unwrap_err();
             assert_eq!(err.code, "git");
-            assert_eq!(err.message, format!("需要 git 2.43 以上，现在是 {old}"));
+            assert_eq!(err.message, format!("需要 git 2.45 以上，现在是 {old}"));
         }
-        assert!(!check_version("2.43").unwrap());
-        assert!(!check_version("git version 2.43.0").unwrap());
-        assert!(!check_version("git version 2.44.3").unwrap());
-        assert!(check_version("2.45.0").unwrap());
-        assert!(check_version("git version 2.56.1").unwrap());
-        assert!(check_version("git version 3.0.0").unwrap());
+        for new in ["2.45.0", "git version 2.56.1", "git version 3.0.0"] {
+            check_version(new).unwrap();
+        }
     }
 }

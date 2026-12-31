@@ -47,32 +47,28 @@ fn a_merge_does_not_depend_on_where_the_command_runs() {
     );
 }
 
-// 不同 git 版本号下合并路径兼容（2.43–2.45 涵盖 2.45 接树与临时提交切换边界）。
+// 一方落地后，和它冲突的另一方停下等人解，不冲突的照常落地。
 #[test]
-fn merge_works_across_git_versions() {
-    for git_ver in ["2.43.0", "2.44.0", "2.45.0"] {
-        let mut lab = Lab::new(&format!("git-ver-{git_ver}"));
-        lab.env
-            .push(("AIGIT_TEST_GIT_VERSION".into(), git_ver.to_string()));
-        let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
-        lab.set_line(&w1, "f.txt", 2, "side-1");
-        lab.set_line(&w2, "f.txt", 2, "side-2");
-        lab.set_line(&w3, "f.txt", 9, "side-3");
-        lab.quiet(&w1, &["sync"]);
-        let seen = lab.quiet(&w2, &["sync"]);
-        assert_eq!(
-            seen["status"]["conflicts"].as_array().unwrap().len(),
-            1,
-            "git {git_ver}: {seen}"
-        );
-        lab.quiet(&w3, &["sync"]);
-        assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
-        assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
-        lab.settle();
-        assert_eq!(lab.main_line("f.txt", 2), "side-1");
-        assert_eq!(lab.main_line("f.txt", 9), "side-3");
-        let blocked = lab.run(&w2, &["sync"], &[], None);
-        assert_eq!(blocked.code, 1, "{} {}", blocked.out, blocked.err);
-        assert_eq!(strings(&blocked.json["pending"]), ["f.txt"]);
-    }
+fn only_the_conflicting_side_is_blocked() {
+    let lab = Lab::new("one-side-blocked");
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    lab.set_line(&w1, "f.txt", 2, "side-1");
+    lab.set_line(&w2, "f.txt", 2, "side-2");
+    lab.set_line(&w3, "f.txt", 9, "side-3");
+    lab.quiet(&w1, &["sync"]);
+    let seen = lab.quiet(&w2, &["sync"]);
+    assert_eq!(
+        seen["status"]["conflicts"].as_array().unwrap().len(),
+        1,
+        "{seen}"
+    );
+    lab.quiet(&w3, &["sync"]);
+    assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "side-1");
+    assert_eq!(lab.main_line("f.txt", 9), "side-3");
+    let blocked = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(blocked.code, 1, "{} {}", blocked.out, blocked.err);
+    assert_eq!(strings(&blocked.json["pending"]), ["f.txt"]);
 }

@@ -1,6 +1,5 @@
 //! Random differential test of batched merges (kfixcf2): `Git::merge_many`
-//! (one `git merge-tree --stdin` per `.gitattributes` group, or the pre-2.45
-//! commit fallback when run with `AIGIT_TEST_GIT_VERSION`) against one plain
+//! (one `git merge-tree --stdin` per `.gitattributes` group) against one plain
 //! `git merge-tree` per merge. Same merged tree, same conflicted paths.
 //! Up to 40 merges a case, so a group is split over several gits. Few
 //! cases by default, many with `AIGIT_TEST_LONG=1`. The oracle git is
@@ -312,8 +311,8 @@ fn check(cases: &[Case]) {
         } else {
             assert_eq!(paths, want, "merge {i}: {ask:?}");
         }
-        // With conflicts the tree's markers name the sides; before 2.45 they
-        // are throwaway commits, so only clean trees are compared.
+        // With conflicts the tree's markers name the sides, which the two
+        // commands may spell differently, so only clean trees are compared.
         if want.is_empty() {
             assert_eq!(got.tree, tree, "merge {i}: {ask:?}");
         }
@@ -323,7 +322,7 @@ fn check(cases: &[Case]) {
 proptest! {
     #![proptest_config(common::proptest_config(4, 16))]
 
-    // 随机三方合并成批交给 Git::merge_many（按 .gitattributes 分组的批量，或 2.45 以前的临时提交退路），
+    // 随机三方合并成批交给 Git::merge_many（按 .gitattributes 分组的批量），
     // 与逐个 git merge-tree 比：合并出的树和冲突路径都一样。
     #[test]
     fn batched_merges_match_one_git_merge_tree_each(

@@ -267,16 +267,13 @@ proptest! {
     }
 
     // B06：文件按哪份 .gitattributes 处理看对方树里的那份（merge.md“合并只有一条规则”），
-    // 和命令在哪个目录里运行、那里没提交的文件无关；跨 2.45 接树边界（2.43–2.45）都一样
+    // 和命令在哪个目录里运行、那里没提交的文件无关
     // （来源：2a42643 H5、W-20261207-002）。
     #[test]
-    fn b06_gitattributes_from_commit_and_git_version_compat(
-        git_ver in prop::sample::select(vec!["2.43.0", "2.44.0", "2.45.0"]),
+    fn b06_gitattributes_come_from_the_commit(
         line in 1usize..=8,
     ) {
-        let mut lab = Lab::new("prop-b06");
-        lab.env
-            .push(("AIGIT_TEST_GIT_VERSION".into(), git_ver.to_string()));
+        let lab = Lab::new("prop-b06");
         let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
         // 主仓库目录和两个工作目录里各放一个没提交的 .gitattributes（想把 f.txt 改成 union）。
         for dir in [lab.repo(), w1.clone(), w2.clone()] {
@@ -291,8 +288,7 @@ proptest! {
         prop_assert_eq!(
             seen["status"]["conflicts"].as_array().unwrap().len(),
             1,
-            "local uncommitted .gitattributes leaked or merge failed on git {}: {}",
-            git_ver,
+            "local uncommitted .gitattributes leaked: {}",
             seen
         );
     }

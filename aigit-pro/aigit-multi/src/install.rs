@@ -24,7 +24,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// 最低要求的 git 版本（与 `docs/core/platforms.md` 一致）。
-const MIN_GIT_VERSION: (u32, u32) = (2, 43);
+const MIN_GIT_VERSION: (u32, u32) = (2, 45);
 
 /// `aigit multi install` 的命令行参数。
 #[derive(Debug, Clone)]

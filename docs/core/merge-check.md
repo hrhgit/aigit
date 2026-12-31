@@ -70,22 +70,16 @@ git 说冲突、却没列出冲突的文件时（目录改名分到了几处，S
 
 有一项读不清时（布尔值写成 git 不认的样子、`merge.directoryRenames` 或 `core.attributesFile` 没有值、属性文件读不出来、找不到 git 程序），这份规则就算“读不清”：合并结果不记，上面的结构快路径和投影也都不走，每个合并都问 git，两个方向都问。
 
-## 旧版 git
+## 最低 git 版本
 
-最低要求是 git 2.43（已包含带基础树的 `merge-tree --stdin` 和可用的 `--attr-source`）。旧版退路只在 `git/merge.rs` 一处按版本号选：
-
-| 能力 | 从哪版起 | 之前怎么做 |
-|---|---|---|
-| `--merge-base` 和 `--stdin` 接树 | 2.45 | 给三棵树包临时提交（无父提交，按树缓存） |
-
-依据：用 `/home/user/wt/kfixcf2-scripts/bin/build-oldgit.sh` 编出的 2.44.3、2.48.2 实测（2.44 接树报“expected commit type”；批里一行出错时 2.44 退出码 1、2.48 起 128），和 git 发行说明一致。删除条件：最低要求提到 2.45 时删掉临时提交退路（`git/merge.rs` 的 `synthetic` 及相关分支）。
+最低要求是 git 2.45：从这一版起，`merge-tree` 的 `--merge-base` 和 `--stdin` 直接接树。合并前在 `git/merge.rs` 的 `check_git` 核对一次，低于 2.45 报 `git` 错并说明现在的版本。
 
 ## 测试
 
 - `crates/aigit/tests/conflict_review.rs`：S1–S9 各一个最小反例，两种模式都跑，结论和 `git merge-tree` 比。
 - `crates/aigit/tests/prop_conflict_oracle.rs`：随机两条基线上的改动（改行、插行、删、搬、加、整目录搬，一半只在小字母表的热点文件上改），内核的冲突和逐对、双向问 git 的结果全量对比。
 - `crates/aigit-core/tests/prop_merge_batch.rs`：`Git::merge_many`（分组、拆份、并排）和逐个 `git merge-tree` 比合出的树和冲突路径，含 CRLF、无结尾换行、改名、根目录和子目录的 `.gitattributes`。
-- 默认跑少量例子，`AIGIT_TEST_LONG=1` 跑多。旧版 git：`AIGIT_TEST_GIT_VERSION=2.44.0` 等模拟版本号（低于 2.43 时报错拒绝）；真旧版把它放进 `PATH`，同时设 `AIGIT_TEST_ORACLE_GIT=/usr/bin/git` 让测试用新 git 作对照。
+- 默认跑少量例子，`AIGIT_TEST_LONG=1` 跑多。`AIGIT_TEST_GIT_VERSION=2.44.3` 可模拟过旧的版本号。换一版 git 跑时把它放进 `PATH`，同时设 `AIGIT_TEST_ORACLE_GIT` 指向作对照的 git。
 
 ## 实测
 

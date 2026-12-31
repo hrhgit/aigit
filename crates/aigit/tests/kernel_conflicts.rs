@@ -211,13 +211,13 @@ fn events_are_read_in_order() {
     assert!(none["events"].as_array().unwrap().is_empty());
 }
 
-// 低于 2.43 的 git 合并时明确报错，不再走旧版退路。
+// 低于 2.45 的 git 合并时明确报错。
 #[test]
-fn git_below_2_43_is_rejected() {
+fn git_below_2_45_is_rejected() {
     let mut lab = Lab::new("old-git");
     lab.no_follow();
     lab.env
-        .push(("AIGIT_TEST_GIT_VERSION".into(), "2.42".into()));
+        .push(("AIGIT_TEST_GIT_VERSION".into(), "2.44.3".into()));
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "a");
     lab.set_line(&w2, "f.txt", 9, "b");
@@ -228,7 +228,7 @@ fn git_below_2_43_is_rejected() {
     assert_ne!(synced.code, 0, "{} {}", synced.out, synced.err);
     assert_eq!(synced.json["error"], "git", "{}", synced.out);
     assert_eq!(
-        synced.json["message"], "需要 git 2.43 以上，现在是 2.42",
+        synced.json["message"], "需要 git 2.45 以上，现在是 2.44.3",
         "{}",
         synced.out
     );

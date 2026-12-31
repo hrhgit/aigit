@@ -123,7 +123,7 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 ## 要内核知道的
 
-**内核记着合过的结果，按三棵树和合并规则认**（`../core/merge.md`）。`install`、`uninstall` 写的驱动配置以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核合并要求 git 2.43 以上并用 `git --attr-source` 读对方树的 `.gitattributes`，主干 `.gitattributes` 里写的 `merge` 属性与 `info/attributes` 都算数。
+**内核记着合过的结果，按三棵树和合并规则认**（`../core/merge.md`）。`install`、`uninstall` 写的驱动配置以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核合并要求 git 2.45 以上并用 `git --attr-source` 读对方树的 `.gitattributes`，主干 `.gitattributes` 里写的 `merge` 属性与 `info/attributes` 都算数。
 
 ## 以后
 
