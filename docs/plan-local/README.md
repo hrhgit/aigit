@@ -77,6 +77,7 @@ flowchart TB
 | [共用上下文试验](../plus/agent/context.md) | 现有 `aigit agent context` 的按键读写、条件更新和保护规则 |
 | [问题跟进收到一处](followup.md) | 设计稿。测试、交叉检查等插件只报问题，找谁处理、换人、超时和撤回收进一个插件 |
 | [多 agent 分工和交接](agent-scheduling.md) | 独立上下文插件与外部调度的边界、实测结果和下一轮对照设计 |
+| [多 agent 协作会遇到哪些问题](agent-problems.md) | 13 类 121 条的对照清单，标出现在管住了哪些，供调度设计查漏 |
 
 ## 范围
 
