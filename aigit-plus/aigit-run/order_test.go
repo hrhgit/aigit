@@ -162,6 +162,10 @@ func TestNextestAndCargoAgreeOnLiteralOutputs(t *testing.T) {
 		equal(t, p.scriptWrites(script), buildDir(filepath.Join(p.dir, "env")), script)
 	}
 	equal(t, p.scriptWrites("go test ./..."), workDir(p.dir))
+	for _, argv := range [][]string{{"sh", "-c", "go vet"}, {"aigit-readfs", "run", "--out", "x", "--", "/bin/sh", "-c", "go vet"}} {
+		script, _ := shellScript(argv)
+		equal(t, script, "go vet", argv)
+	}
 	equal(t, p.writes([]string{"make"}), workDir(p.dir))
 	for _, argv := range [][]string{{"sh", "-c", "cargo build"}, {"go", "vet"}, {"cargo", "--version"}} {
 		equal(t, p.writes(argv), "", argv)

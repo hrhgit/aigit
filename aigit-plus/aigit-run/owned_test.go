@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -66,12 +67,65 @@ func TestCallerMarksDoNotReachTheCommand(t *testing.T) {
 	equal(t, trimmed(out.Stdout), "kept=1"+strings.Repeat(" unset", len(names)))
 }
 
+// 别的插件靠它分清命令自己失败、超时、没启动成和被打断。
+func TestTheResultFileTellsHowItEndedAndLeavesTheOutputAlone(t *testing.T) {
+	l := newLab(t)
+	run := func(code int, options ...string) map[string]any {
+		t.Helper()
+		out := l.Run(l.Dir, "aigit-run", append([]string{"--result", l.at("result")}, options...)...)
+		equal(t, out.Code, code, out)
+		var said map[string]any
+		if err := kit.Decode([]byte(l.read("result")), &said); err != nil {
+			t.Fatal(err)
+		}
+		l.remove("result")
+		return said
+	}
+	said := run(7, "--", "sh", "-c", "sleep 0.1; exit 7")
+	equal(t, said["exit_code"], any(7.0))
+	equal(t, said["passed"], any(false))
+	equal(t, said["signal"], nil)
+	if said["run_ms"].(float64) < 100 {
+		t.Fatal(said)
+	}
+	said = run(137, "--", "sh", "-c", "kill -9 $$")
+	equal(t, said["signal"], any(9.0))
+	said = run(notRun, "--", "no-such-program")
+	equal(t, said["error"], any("exec"))
+	said = run(timedOut, "--timeout", "1", "--", "sh", "-c", "sleep 60 & echo $! > \"$HOME/late.pid\"; wait")
+	equal(t, said["timed_out"], any(true))
+	equal(t, said["exit_code"], nil)
+	equal(t, kit.ProcessAlive(l.pidIn("late.pid")), false)
+}
+
+func TestThePluginCanGiveTheWholeEnvironmentAndTheSubmissionTime(t *testing.T) {
+	l := newLab(t)
+	l.script("cargo", "[ \"$1\" = check ] && echo \"$CARGO_TARGET_DIR ${HOME-none} $AIGIT_AGENT\"\n")
+	l.Env = append(l.Env, "AIGIT_AGENT=mock/caller", "KEPT=1")
+	cmd := l.Command(l.Dir, "aigit-run", "--as", "plugin", "--submitted", "1700000000123", "--env-stdin", "--",
+		"sh", "-c", "cargo check; aigit-run jobs --json > \"$LOG\"")
+	cmd.Stdin = strings.NewReader("CARGO_TARGET_DIR=out\x00AIGIT_AGENT=mock/plugin\x00AIGIT_RUN_PARENT=stale\x00" +
+		"XDG_STATE_HOME=" + l.at(".local/state") + "\x00LOG=" + l.at("jobs") + "\x00PATH=" + l.at("bin") + ":/usr/bin:/bin\x00")
+	c := l.startCmd(cmd)
+	equal(t, c.code(), 0, c.err.String())
+	equal(t, c.out.String(), "out none mock/plugin\n")
+	var seen report
+	if err := json.Unmarshal([]byte(l.read("jobs")), &seen); err != nil || len(seen.Jobs) != 1 {
+		t.Fatal(l.read("jobs"), err)
+	}
+	job := seen.Jobs[0]
+	equal(t, *job.Agent, "mock/caller")
+	equal(t, job.SubmittedAtMS, 1700000000123)
+	equal(t, job.Resources[0], buildDir(filepath.Join(l.Dir, "out")))
+}
+
 func TestOwnErrorsUseTheirOwnExitCode(t *testing.T) {
 	l := newLab(t)
 	out := l.Run(l.Dir, "aigit-run", "--json", "--", "no-such-program")
 	equal(t, out.Code, notRun, out)
 	equal(t, out.Error(), "exec")
-	for _, args := range [][]string{{}, {"cargo", "test"}, {"--needs", "", "--", "true"}, {"jobs", "--as", "x"}, {"--recent", "3", "--", "true"}} {
+	for _, args := range [][]string{{}, {"cargo", "test"}, {"--needs", "", "--", "true"}, {"jobs", "--as", "x"}, {"--recent", "3", "--", "true"},
+		{"--full", " ", "--", "true"}, {"--timeout", "0", "--", "true"}, {"jobs", "--result", "x"}} {
 		out := l.Run(l.Dir, "aigit-run", append(args, "--json")...)
 		if out.Code != 2 || len(args) != 0 && args[len(args)-1] != "true" && out.Error() != "usage" {
 			t.Fatal(args, out)

@@ -146,7 +146,7 @@ func (p place) commandKey(source string, argv []string) string {
 	}
 	fields := append([]string{project, relative, source}, argv...)
 	for _, name := range workloadVars {
-		if value, set := os.LookupEnv(name); set {
+		if value, set := p.lookup(name); set {
 			fields = append(fields, name, value)
 		}
 	}

@@ -2,7 +2,9 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -19,6 +21,7 @@ func named(name string) string    { return "needs:" + name }
 type place struct {
 	dir string
 	git *kit.Git
+	env []string // 命令的整份环境，空的就看自己的
 }
 
 func placeOf(dir string) place {
@@ -27,7 +30,37 @@ func placeOf(dir string) place {
 	if err != nil {
 		git = nil
 	}
-	return place{dir, git}
+	return place{dir: dir, git: git}
+}
+
+func (p place) lookup(name string) (string, bool) {
+	if p.env == nil {
+		return os.LookupEnv(name)
+	}
+	for _, pair := range slices.Backward(p.env) {
+		key, value, _ := strings.Cut(pair, "=")
+		if key == name || runtime.GOOS == "windows" && strings.EqualFold(key, name) {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+// program 按命令自己的 PATH 找程序，找不到就原样交给系统去报错。
+func (p place) program(name string) string {
+	if filepath.Base(name) != name {
+		return name
+	}
+	path, _ := p.lookup("PATH")
+	for _, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(p.dir, dir)
+		}
+		if found, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+			return found
+		}
+	}
+	return name
 }
 
 func (p place) root() string {
@@ -64,7 +97,7 @@ func (p place) scriptWrites(script string) string {
 func (p place) cargoDir(argv []string, root string) string {
 	target, given := targetArg(argv)
 	if !given {
-		target, given = os.LookupEnv("CARGO_TARGET_DIR")
+		target, given = p.lookup("CARGO_TARGET_DIR")
 	}
 	switch {
 	case !given:
@@ -75,10 +108,10 @@ func (p place) cargoDir(argv []string, root string) string {
 	return buildDir(filepath.Join(p.dir, target))
 }
 
-// shellScript 给出 sh -c 后面的脚本。
+// shellScript 给出末尾的 sh -c 后面那段脚本，前面可以套着别的程序。
 func shellScript(argv []string) (string, bool) {
-	if len(argv) >= 3 && argv[1] == "-c" && slices.Contains([]string{"sh", "bash"}, program(argv[0])) {
-		return argv[2], true
+	if n := len(argv); n >= 3 && argv[n-2] == "-c" && slices.Contains([]string{"sh", "bash"}, program(argv[n-3])) {
+		return argv[n-1], true
 	}
 	return "", false
 }

@@ -3,6 +3,8 @@
 package main
 
 import (
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -52,6 +54,8 @@ func TestAListenerCanReplaceTheCommandAndIsToldWhenItRunsAndEnds(t *testing.T) {
 	}
 	equal(t, told[0].Command[2], "echo all")
 	equal(t, told[1].Command[2], "echo less; exit 3")
+	equal(t, told[0].CommandKey, nil)
+	equal(t, *told[1].CommandKey, l.recent()[0]["command_key"].(string))
 	equal(t, told[1].ExitCode, nil)
 	equal(t, *told[2].ExitCode, 3)
 	if told[2].RunMS == nil {
@@ -70,9 +74,26 @@ func TestAListenerCanSayThereIsNothingToRun(t *testing.T) {
 	equal(t, out.Code, 0, out)
 	equal(t, out.JSON["ok"], any(true))
 	equal(t, out.JSON["passed"], nil)
-	equal(t, trimmed(out.Stderr), "没有改到")
+	equal(t, out.JSON["exit_code"], nil)
+	equal(t, out.JSON["changed"].(map[string]any)["note"], any("没有改到"))
 	equal(t, l.has("ran"), false)
 	equal(t, len(l.notices("narrow")), 1)
+	out = l.Run(l.Dir, "aigit-run", "--", "sh", "-c", `touch "$HOME/ran"`)
+	equal(t, out.Stdout, "没有改到\n")
+	equal(t, out.Stderr, "")
+}
+
+// 换来的命令认不出目录，仍占原来那条要的。空的说明不出声，另写的字段原样带出来。
+func TestAReplacementKeepsTheOutputOfTheOriginalCommand(t *testing.T) {
+	l := newLab(t)
+	l.listener("wrap", `printf '{"ok":true,"do":"replace","command":["sh","-c","echo wrapped"],"note":"","cut":{"left":[1]}}'`)
+	out := l.Run(l.Dir, "aigit-run", "--json", "--", "cargo", "build", "--target-dir", "out")
+	equal(t, out.Code, 0, out)
+	equal(t, out.Stderr, "wrapped\n")
+	equal(t, fmt.Sprint(out.JSON["changed"].(map[string]any)["cut"]), "map[left:[1]]")
+	told := l.notices("wrap")
+	equal(t, len(told[0].Resources), 0)
+	equal(t, strings.Join(told[2].Resources, " "), buildDir(filepath.Join(l.Dir, "out")))
 }
 
 func TestTheCommandRunsAsAskedWhenListenersDisagreeOrFail(t *testing.T) {

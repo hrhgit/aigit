@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"os"
 	"slices"
@@ -40,20 +41,25 @@ type notice struct {
 	Requested []string `json:"requested"` // 当初要求的
 	Full      *string  `json:"full"`      // 要求照原样跑的理由
 	Nested    bool     `json:"nested"`    // 在另一次 aigit run 里面
-	ExitCode  *int     `json:"exit_code"`
-	RunMS     *uint64  `json:"run_ms"`
+	// 排好以后才有：占着的目录和名字，同一条命令在各工作目录都相同的键。写法同 jobs。
+	Resources  []string `json:"resources"`
+	CommandKey *string  `json:"command_key"`
+	ExitCode   *int     `json:"exit_code"`
+	RunMS      *uint64  `json:"run_ms"`
 }
 
-// change 是排队前的回答。By 由这边填。
+// change 是排队前的回答。By 由这边填。登记方另写的字段原样带进 --json 的 changed。
 type change struct {
 	By      string   `json:"by" kit:"optional"`
 	Do      string   `json:"do"`
 	Command []string `json:"command,omitempty" kit:"optional"`
-	Note    *string  `json:"note"`
+	Note    *string  `json:"note"` // 写空的就不出声
+
+	Rest map[string]jsontext.Value `json:",embed"`
 }
 
 func (c *change) said() string {
-	if c.Note != nil && *c.Note != "" {
+	if c.Note != nil {
 		return *c.Note
 	}
 	if c.Do == doSkip {
@@ -73,7 +79,7 @@ type listeners struct {
 func (r *run) listeners() *listeners {
 	l := &listeners{programs: map[string]string{}, dir: r.place.dir, at: kit.NowMS(), notice: notice{
 		ID: strings.ToLower(rand.Text()), Directory: r.place.dir, Source: r.source, Command: r.argv,
-		Requested: r.argv, Full: r.full, Nested: os.Getenv(parentEnv) != "",
+		Requested: r.requested, Full: r.full, Nested: os.Getenv(parentEnv) != "", Resources: []string{},
 	}}
 	if r.place.git == nil {
 		return l
