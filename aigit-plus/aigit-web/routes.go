@@ -1,22 +1,18 @@
 package main
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"crypto/subtle"
 	"embed"
-	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
-	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-web-kit/page"
 )
 
@@ -24,15 +20,12 @@ import (
 var assets embed.FS
 
 const tokenHeader = "X-Aigit-Web-Token"
-const localOnly = "只答本机的名字（127.0.0.1、localhost）"
-
-type resource struct{ mime, body string }
 
 type handler struct {
 	*hub
 	token string
 	stop  context.CancelFunc
-	pages map[string]resource
+	pages map[string]webkit.Resource
 }
 
 func newHandler(h *hub, token string, stop context.CancelFunc) handler {
@@ -43,32 +36,20 @@ func newHandler(h *hub, token string, stop context.CancelFunc) handler {
 		}
 		return string(b)
 	}
-	return handler{h, token, stop, map[string]resource{
-		"/": {"text/html", page.WorkHTML}, "/index.html": {"text/html", page.WorkHTML},
-		"/work.css": {"text/css", page.BaseCSS + page.WorkCSS}, "/work.js": {"text/javascript", page.WorkJS},
-		"/overview": {"text/html", strings.ReplaceAll(read("overview.html"), "{{TOKEN}}", token)},
-		"/issues":   {"text/html", read("issues.html")}, "/issues.js": {"text/javascript", read("issues.js")},
-		"/app.css": {"text/css", page.BaseCSS + read("app.css")}, "/app.js": {"text/javascript", read("app.js")},
-		"/act.js": {"text/javascript", read("act.js") + "\n" + read("machines.js")},
-	}}
-}
-
-func localHost(host string) bool {
-	name, port, err := net.SplitHostPort(host)
-	if err != nil {
-		name = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-		if name != host && host != "["+name+"]" {
-			return false
-		}
-	} else if port == "" || strings.Trim(port, "0123456789") != "" {
-		return false
-	}
-	return strings.EqualFold(name, "localhost") || name == "127.0.0.1" || name == "::1" && strings.HasPrefix(host, "[")
+	pages := webkit.WorkAssets()
+	pages["/index.html"] = pages["/"]
+	pages["/overview"] = webkit.Resource{Mime: "text/html", Body: strings.ReplaceAll(read("overview.html"), "{{TOKEN}}", token)}
+	pages["/issues"] = webkit.Resource{Mime: "text/html", Body: read("issues.html")}
+	pages["/issues.js"] = webkit.Resource{Mime: "text/javascript", Body: read("issues.js")}
+	pages["/app.css"] = webkit.Resource{Mime: "text/css", Body: page.BaseCSS + read("app.css")}
+	pages["/app.js"] = webkit.Resource{Mime: "text/javascript", Body: read("app.js")}
+	pages["/act.js"] = webkit.Resource{Mime: "text/javascript", Body: read("act.js") + "\n" + read("machines.js")}
+	return handler{h, token, stop, pages}
 }
 
 func checkToken(req *http.Request, token string, action bool) error {
-	if !localHost(req.Host) {
-		return kit.Errorf("host", localOnly)
+	if !webkit.LocalHost(req.Host) {
+		return kit.Errorf("host", webkit.LocalOnly)
 	}
 	origin := req.Header.Get("Origin")
 	if action && req.Header.Values("Origin") == nil {
@@ -93,50 +74,22 @@ func checkToken(req *http.Request, token string, action bool) error {
 	return nil
 }
 
-func respond(conn net.Conn, status int, mime, body string) {
-	_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %d\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nConnection: close\r\n\r\n%s", status, http.StatusText(status), mime, len(body), body)
-}
-
-func busy(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-	respond(conn, 503, "application/json", `{"ok":false,"error":"busy","message":"连接数已满"}`)
-	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	_, _ = conn.Read(make([]byte, 512))
-}
-
 func (h handler) handle(conn net.Conn) {
 	// 一个连接只接一个请求，SSE 保留这个连接直接写帧。
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	const maxHead, maxBody = 16 << 10, 64 << 10
-	limited := &io.LimitedReader{R: conn, N: maxHead}
-	req, err := http.ReadRequest(bufio.NewReader(limited))
+	req, body, err := webkit.ReadRequest(conn)
 	if err != nil {
 		return
 	}
-	if req.ContentLength < 0 || req.ContentLength > maxBody {
-		return
-	}
-	limited.N = maxBody
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		return
-	}
-	_ = req.Body.Close()
-	_ = conn.SetReadDeadline(time.Time{})
-	send := func(status int, mime, body string) {
-		_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		respond(conn, status, mime, body)
-	}
+	send := func(status int, mime, body string) { webkit.Send(conn, status, mime, body) }
 	jsonReply := func(status int, value object) { send(status, "application/json", encode(value)) }
-	if !localHost(req.Host) {
-		send(403, "text/plain", localOnly)
+	if !webkit.LocalHost(req.Host) {
+		send(403, "text/plain", webkit.LocalOnly)
 		return
 	}
 	path := req.URL.Path
-	page, static := h.pages[path]
+	res, static := h.pages[path]
 	if req.Method == "GET" && static {
-		send(200, page.mime, page.body)
+		send(200, res.Mime, res.Body)
 		return
 	}
 	switch path {
@@ -189,8 +142,6 @@ func (h handler) handle(conn net.Conn) {
 	}
 	jsonReply(405, object{"ok": false, "error": "method"})
 }
-
-func parseInt(s string) (int64, error) { return strconv.ParseInt(strings.TrimSpace(s), 10, 64) }
 
 func (h handler) lookup(path string, q url.Values) (int, object) {
 	switch path {

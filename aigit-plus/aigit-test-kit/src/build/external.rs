@@ -218,8 +218,11 @@ pub(super) fn is_go_bin_fresh(exe: &Path, workspace_root: &Path, go_dir: &str) -
     if go_dir.starts_with("aigit-pro/") {
         inputs.push(workspace_root.join("aigit-pro/aigit-multi-kit"));
     }
-    if go_dir == "aigit-plus/aigit-web" {
-        inputs.push(workspace_root.join("aigit-plus/aigit-web-kit/page"));
+    if go_dir == "aigit-plus/aigit-web" || go_dir == "aigit-pro/aigit-site" {
+        inputs.push(workspace_root.join("aigit-plus/aigit-web-kit"));
+    }
+    if go_dir == "aigit-pro/aigit-site" {
+        inputs.push(workspace_root.join("aigit-pro/aigit-max/aigit-max-kit"));
     }
     for dir in inputs {
         if let Ok(meta) = fs::metadata(&dir)

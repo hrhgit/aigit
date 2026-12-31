@@ -3,30 +3,15 @@ package main
 import (
 	"fmt"
 	"maps"
-	"slices"
-	"strings"
 	"sync"
 	"time"
+
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
-
-type landing struct {
-	commit, agent string
-	at, made      int64
-}
-
-type change struct {
-	title, machine, agent string
-	start, last           int64
-	open                  bool
-	conflict              []string
-	conflicts, rejected   int
-	versions              map[string]int64
-	landings              []landing
-}
 
 type history struct {
 	seq     int64
-	changes map[string]*change
+	changes map[string]*webkit.Change
 }
 
 func (log *history) apply(event object) {
@@ -40,49 +25,49 @@ func (log *history) apply(event object) {
 	who := obj(d["who"])
 	c := log.changes[id]
 	if c == nil {
-		c = &change{start: at, last: at, open: true, versions: map[string]int64{}}
+		c = &webkit.Change{Start: at, Last: at, Open: true, Versions: map[string]int64{}}
 		log.changes[id] = c
 	}
 	if kind == "opened" || kind == "version" || kind == "landed" {
 		if agent := str(who["agent"]); agent != "" {
-			c.agent = agent
+			c.Agent = agent
 		}
 		if machine := str(who["machine_id"]); machine != "" {
-			c.machine = machine
+			c.Machine = &machine
 		}
 	}
 	switch kind {
 	case "opened":
-		c.title = str(d["title"])
+		c.Title = str(d["title"])
 	case "version":
 		if version := str(d["version"]); version != "" {
-			c.versions[version] = at
+			c.Versions[version] = at
 		}
 	case "conflict_found":
-		c.conflicts++
+		c.Conflicts++
 		if d["with"] == nil {
-			c.conflict = stringsOf(d["paths"])
+			c.Conflict = stringsOf(d["paths"])
 		}
 		return
 	case "conflict_cleared":
 		if d["with"] == nil {
-			c.conflict = nil
+			c.Conflict = nil
 		}
 		return
 	case "rejected":
-		c.rejected++
+		c.Rejected++
 	case "landed":
 		if commit := str(d["main"]); commit != "" {
-			made, found := c.versions[str(d["version"])]
+			made, found := c.Versions[str(d["version"])]
 			if !found {
 				made = at
 			}
-			c.landings = append(c.landings, landing{commit, c.agent, at, made})
+			c.Landings = append(c.Landings, webkit.Landing{Commit: commit, Agent: c.Agent, At: at, Made: made})
 		}
 	case "closed":
-		c.open = false
+		c.Open = false
 	}
-	c.last = max(c.last, at)
+	c.Last = max(c.Last, at)
 }
 
 func (log *history) read(s source, from int64, events []object) error {
@@ -100,7 +85,7 @@ func (log *history) read(s source, from int64, events []object) error {
 }
 
 func (log *history) forgetBefore(since int64) {
-	maps.DeleteFunc(log.changes, func(_ string, c *change) bool { return !c.open && c.last < since })
+	maps.DeleteFunc(log.changes, func(_ string, c *webkit.Change) bool { return !c.Open && c.Last < since })
 }
 
 type revisionRows struct {
@@ -145,7 +130,7 @@ type workCache struct {
 }
 
 func newWorkCache() workCache {
-	return workCache{history: history{changes: map[string]*change{}}, commits: map[string]object{}}
+	return workCache{history: history{changes: map[string]*webkit.Change{}}, commits: map[string]object{}}
 }
 
 func (s source) workSnapshot(cache *workCache, r *raw, state object, now, from int64, events []object) object {
@@ -184,42 +169,24 @@ func (s source) workSnapshot(cache *workCache, r *raw, state object, now, from i
 	cache.forgetBefore(since)
 	multi := r.plugins["multi"].value
 	shared := str(obj(multi["trunk"])["shared"])
-	in := workInput{
-		now: now, since: since, repo: state["repo"], decisions: state["decisions"],
-		errors: append(errors, rows(state["errors"])...), local: r.machine,
-		turns: cache.turns.value, titles: cache.titles, cards: cache.cards.value,
-		reported: cache.reported.value, machines: rows(multi["machines"]),
-		names: object{}, changes: cache.changes, commits: cache.commits, shared: shared,
+	in := webkit.WorkInput{
+		Now: now, Since: since, Repo: state["repo"], Decisions: state["decisions"],
+		Errors: append(errors, rows(state["errors"])...), Local: r.machine,
+		Turns: cache.turns.value, Titles: cache.titles, Cards: cache.cards.value,
+		Reported: cache.reported.value, Machines: rows(multi["machines"]),
+		Names: object{}, Changes: cache.changes, Commits: cache.commits, Shared: shared,
 	}
-	// 工作记录按 local 的有无区分 web 和只读 site。web 缺本机号时仍显示总览入口。
-	if in.local == nil {
-		in.local = new(string)
+	// 工作记录按 Local 的有无区分 web 和只读 site。web 缺本机号时仍显示总览入口。
+	if in.Local == nil {
+		in.Local = new(string)
 	}
 	for _, m := range rows(state["machines"]) {
-		in.names[str(m["machine"])] = m["name"]
+		in.Names[str(m["machine"])] = m["name"]
 	}
-	group.Go(func() { s.loadCommits(cache) })
-	if shared != "" {
-		group.Go(func() {
-			if out, err := s.git.Run(nil, "rev-list", shared+".."+mainRef); err == nil {
-				in.unshared = map[string]bool{}
-				for _, id := range strings.Fields(string(out)) {
-					in.unshared[id] = true
-				}
-			}
-		})
-		in.distance = s.measure(in.machines, shared, cache.distance)
-	}
-	cache.distance = in.distance
-	group.Wait()
-	return in.build()
-}
-
-func (s source) loadCommits(cache *workCache) {
 	wanted := map[string]bool{}
 	for _, c := range cache.changes {
-		for _, l := range c.landings {
-			wanted[l.commit] = true
+		for _, l := range c.Landings {
+			wanted[l.Commit] = true
 		}
 	}
 	for _, card := range cache.cards.value {
@@ -227,59 +194,12 @@ func (s source) loadCommits(cache *workCache) {
 			wanted[id] = true
 		}
 	}
-	for id := range cache.commits {
-		if !wanted[id] {
-			delete(cache.commits, id)
-		}
-		delete(wanted, id)
+	group.Go(func() { webkit.LoadCommits(s.git, cache.commits, wanted) })
+	if shared != "" {
+		group.Go(func() { in.Unshared = webkit.UnsharedCommits(s.git, shared, mainRef) })
+		in.Distance = webkit.MeasureDistance(s.git, in.Machines, shared, cache.distance)
 	}
-	for batch := range slices.Chunk(sortedKeys(wanted), 200) {
-		args := []string{"log", "--no-walk=unsorted", "--ignore-missing", "--diff-merges=first-parent", "--name-only", "-z", "--format=%x1e%H%x1f%s%x1f"}
-		out, err := s.git.Run(nil, append(args, batch...)...)
-		if err != nil {
-			continue
-		}
-		for rec := range strings.SplitSeq(string(out), "\x1e") {
-			id, tail, _ := strings.Cut(rec, "\x1f")
-			subject, paths, ok := strings.Cut(tail, "\x1f")
-			if !ok {
-				continue
-			}
-			var names []string
-			total := 0
-			for f := range strings.SplitSeq(paths, "\x00") {
-				if name := strings.TrimLeft(f, "\n"); name != "" {
-					if total < maxFiles {
-						names = append(names, name)
-					}
-					total++
-				}
-			}
-			cache.commits[id] = object{"subject": subject, "files": names, "files_total": total}
-		}
-	}
-}
-
-func (s source) measure(machines []object, shared string, known map[string]object) map[string]object {
-	next := map[string]object{}
-	for _, m := range machines {
-		main := str(m["main"])
-		key := main + "\x00" + shared
-		if _, seen := next[key]; seen || main == "" {
-			continue
-		}
-		next[key] = known[key]
-		if next[key] != nil {
-			continue
-		}
-		out, err := s.git.Run(nil, "rev-list", "--left-right", "--count", main+"..."+shared)
-		if err != nil {
-			continue
-		}
-		var ahead, behind uint64
-		if _, err := fmt.Sscan(string(out), &ahead, &behind); err == nil {
-			next[key] = object{"ahead": ahead, "behind": behind}
-		}
-	}
-	return next
+	cache.distance = in.Distance
+	group.Wait()
+	return in.Build()
 }

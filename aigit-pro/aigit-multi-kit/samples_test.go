@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -165,4 +166,52 @@ func mustJSON(t *testing.T, v any) jsontext.Value {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestGitBlobOID(t *testing.T) {
+	if got := GitBlobOID(nil, false); got != "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" {
+		t.Fatalf("empty sha1: %s", got)
+	}
+	if got := GitBlobOID([]byte("hello\n"), false); got != "ce013625030ba8dba906f756967f9e9ca394464a" {
+		t.Fatalf("hello sha1: %s", got)
+	}
+	if got := GitBlobOID(nil, true); got != "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813" {
+		t.Fatalf("empty sha256: %s", got)
+	}
+}
+
+func TestRefWatchDetectsRefDirAndPackedRefsUpdates(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "refs/heads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	watch := NewRefWatch(dir, "refs/heads/")
+	if watch.Changed() {
+		t.Fatal("fresh watch should not be dirty")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "packed-refs"), []byte("# pack\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !watch.Changed() {
+		t.Fatal("packed-refs creation should mark watch dirty")
+	}
+	if watch.Changed() {
+		t.Fatal("second check should be clean")
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "refs/heads/team"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !watch.Changed() {
+		t.Fatal("nested dir creation should mark watch dirty")
+	}
+	watch.AddParents("refs/heads/team/main")
+	if watch.Changed() {
+		t.Fatal("watch should be clean after adding parent")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "refs/heads/team/main"), []byte("abc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !watch.Changed() {
+		t.Fatal("nested ref write should mark watch dirty")
+	}
 }

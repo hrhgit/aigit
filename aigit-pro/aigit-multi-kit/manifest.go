@@ -3,7 +3,11 @@ package multi
 
 import (
 	"bytes"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -197,6 +201,45 @@ func ReadParts(commits [][]byte) ([]byte, error) {
 		}
 	}
 	return out.Bytes(), nil
+}
+
+// GitBlobOID 按 Git blob 格式计算 SHA-1（40 位）或 SHA-256（64 位）对象号。
+func GitBlobOID(data []byte, useSHA256 bool) string {
+	header := fmt.Sprintf("blob %d\x00", len(data))
+	if useSHA256 {
+		h := sha256.New()
+		h.Write([]byte(header))
+		h.Write(data)
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	h := sha1.New()
+	h.Write([]byte(header))
+	h.Write(data)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ReadFact 从现状单记录的分块提交重组事实字节，并核对与原始 Git 对象号一致。
+func (m *Manifest) ReadFact(g *kit.Git, name string) ([]byte, error) {
+	partIDs, ok := m.FactParts[name]
+	if !ok {
+		return nil, kit.Errorf("manifest", "缺少事实 %s 的分块", name)
+	}
+	expected, ok := m.Facts[name]
+	if !ok || !kit.ValidOID(expected) {
+		return nil, kit.Errorf("manifest", "事实 %s 的内容与对象号不一致", name)
+	}
+	objects, err := g.Objects(partIDs)
+	if err != nil {
+		return nil, err
+	}
+	data, err := ReadParts(objects)
+	if err != nil {
+		return nil, err
+	}
+	if GitBlobOID(data, len(expected) == 64) != strings.ToLower(expected) {
+		return nil, kit.Errorf("manifest", "事实 %s 的内容与对象号不一致", name)
+	}
+	return data, nil
 }
 
 type Sheets struct {

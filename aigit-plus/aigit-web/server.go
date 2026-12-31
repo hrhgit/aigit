@@ -9,6 +9,7 @@ import (
 	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
 
 func (s service) serve(nonce string) error {
@@ -111,7 +112,7 @@ func (s service) runServer(nonce string) (*kit.ExeWatch, error) {
 		case slots <- struct{}{}:
 			tasks.Go(func() { defer func() { <-slots; _ = conn.Close() }(); handler.handle(conn) })
 		default:
-			tasks.Go(func() { busy(conn) })
+			tasks.Go(func() { webkit.Busy(conn) })
 		}
 	}
 	cancel()

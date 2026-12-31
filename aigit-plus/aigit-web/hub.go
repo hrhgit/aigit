@@ -1,12 +1,12 @@
 package main
 
 import (
-	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"sync"
 	"time"
+
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
 
 // 只有 refresh 写采集缓存。锁只管交给页面的结果与订阅，跑命令时不持锁。
@@ -195,7 +195,7 @@ func (h *hub) round(cache *fetchCache, full bool) {
 	err := h.src.visitEvents(from, nil, func(e object) {
 		events = append(events, e)
 		seq := number(e["seq"])
-		frame := eventFrame(seq, e)
+		frame := webkit.EventFrame(seq, e)
 		h.mu.Lock()
 		h.seq = seq
 		h.broadcast(frame)
@@ -236,20 +236,12 @@ func (h *hub) publish(value object, previous *string, turns []object, work bool)
 	if work {
 		h.work = text
 		h.rev++
-		h.broadcast(workFrame(h.rev))
+		h.broadcast(webkit.WorkFrame(h.rev))
 	} else {
 		h.state = text
-		h.broadcast(stateFrame(text))
+		h.broadcast(webkit.StateFrame(text))
 	}
 }
-
-func eventFrame(seq int64, e object) string {
-	return fmt.Sprintf("id: %d\nevent: aigit\ndata: %s\n\n", seq, encode(e))
-}
-
-func stateFrame(text string) string { return "event: state\ndata: " + text + "\n\n" }
-
-func workFrame(rev int64) string { return fmt.Sprintf("event: work\ndata: {\"rev\":%d}\n\n", rev) }
 
 func (h *hub) stream(conn net.Conn, req *http.Request) {
 	// 取序号和登记放在同一把锁里，补历史期间来的事件已经排进 pending。
@@ -264,14 +256,9 @@ func (h *hub) stream(conn net.Conn, req *http.Request) {
 	}
 	h.mu.Unlock()
 	defer func() { h.mu.Lock(); delete(h.clients, client); h.mu.Unlock() }()
-	closed := make(chan struct{})
-	go func() { _, _ = io.Copy(io.Discard, conn); close(closed) }()
-	send := func(frame string) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(time.Minute))
-		_, err := io.WriteString(conn, frame)
-		return err == nil
-	}
-	if !send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\nretry: 2000\n\n") {
+	closed := webkit.WatchClose(conn)
+	send := func(frame string) bool { return webkit.WriteSSE(conn, time.Minute, frame) }
+	if !send(webkit.SSEStart) {
 		return
 	}
 	since, err := parseInt(req.Header.Get("Last-Event-ID"))
@@ -281,12 +268,12 @@ func (h *hub) stream(conn net.Conn, req *http.Request) {
 	sent := seq
 	if err == nil && since < seq {
 		sent = since
-		err = h.src.visitEvents(since, &seq, func(e object) { sent = number(e["seq"]); send(eventFrame(sent, e)) })
+		err = h.src.visitEvents(since, &seq, func(e object) { sent = number(e["seq"]); send(webkit.EventFrame(sent, e)) })
 		if err != nil {
-			send("event: gap\ndata: " + encode(object{"since": sent, "message": err.Error()}) + "\n\n")
+			send(webkit.GapFrame(sent, err.Error()))
 		}
 	}
-	if !send(fmt.Sprintf("id: %d\nevent: hello\ndata: {\"seq\":%d}\n\n", sent, sent) + stateFrame(state) + workFrame(rev)) {
+	if !send(webkit.HelloSeqFrame(sent) + webkit.StateFrame(state) + webkit.WorkFrame(rev)) {
 		return
 	}
 	for {
@@ -295,8 +282,8 @@ func (h *hub) stream(conn net.Conn, req *http.Request) {
 			return
 		case <-h.src.ctx.Done():
 			return
-		case <-time.After(15 * time.Second):
-			if !send(": ping\n\n") {
+		case <-time.After(webkit.SSEKeepalive):
+			if !send(webkit.SSEPing) {
 				return
 			}
 		case <-client.wake:

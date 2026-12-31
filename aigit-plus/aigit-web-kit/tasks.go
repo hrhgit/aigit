@@ -1,4 +1,4 @@
-package main
+package webkit
 
 import (
 	"cmp"
@@ -9,9 +9,9 @@ import (
 func clipCard(value any) any {
 	switch v := value.(type) {
 	case string:
-		return clip(v, 1000)
-	case object:
-		out := object{}
+		return Clip(v, 1000)
+	case Object:
+		out := Object{}
 		for k, item := range v {
 			out[k] = clipCard(item)
 		}
@@ -22,16 +22,16 @@ func clipCard(value any) any {
 			out[i] = clipCard(item)
 		}
 		return out
-	case []object:
-		out := make([]object, len(v))
+	case []Object:
+		out := make([]Object, len(v))
 		for i, item := range v {
-			out[i] = obj(clipCard(item))
+			out[i] = Obj(clipCard(item))
 		}
 		return out
 	case []string:
 		out := make([]string, len(v))
 		for i, item := range v {
-			out[i] = clip(item, 1000)
+			out[i] = Clip(item, 1000)
 		}
 		return out
 	}
@@ -52,7 +52,7 @@ func activeFirst(a, b bool) int {
 
 func firstTime(values ...any) int64 {
 	for _, v := range values {
-		if n, ok := integer(v); ok {
+		if n, ok := Integer(v); ok {
 			return n
 		}
 	}
@@ -60,23 +60,26 @@ func firstTime(values ...any) int64 {
 }
 
 type cardItem struct {
-	card        object
+	card        Object
 	machine, id string
 	lane        *lane
 	start       int64
-	turns       []object
+	turns       []Object
 }
 
 func (it *cardItem) overlaps(start, stop int64) bool {
-	end, ok := integer(it.card["end"])
+	end, ok := Integer(it.card["end"])
 	return it.start <= stop && (!ok || end >= start)
 }
 
-func (in *workInput) collectCards(lanes lanes, local string) []*cardItem {
+func (in *WorkInput) collectCards(lanes lanes, local string) []*cardItem {
 	var items []*cardItem
 	seen := map[string]bool{}
 	byLane := map[*lane][]*cardItem{}
-	for _, card := range in.cards {
+	for _, card := range in.Cards {
+		if card == nil {
+			continue
+		}
 		machine, ok := card["machine"].(string)
 		if !ok {
 			machine = local
@@ -85,21 +88,21 @@ func (in *workInput) collectCards(lanes lanes, local string) []*cardItem {
 		if l != nil {
 			l.addCard(card)
 		}
-		id := str(card["id"])
+		id := Str(card["id"])
 		key := machine + "\x00" + id
 		if id == "" || seen[key] {
 			continue
 		}
 		seen[key] = true
-		start := number(card["start"])
+		start := Number(card["start"])
 		if start <= 0 {
-			start = number(card["published"])
+			start = Number(card["published"])
 		}
 		last := firstTime(card["last"], card["end"], start)
-		if start <= 0 || !active(card["state"]) && max(last, start) < in.since {
+		if start <= 0 || !active(card["state"]) && max(last, start) < in.Since {
 			continue
 		}
-		it := &cardItem{card: card, id: id, machine: machine, lane: l, start: start}
+		it := &cardItem{card: card, id: id, machine: machine, lane: l, start: start, turns: []Object{}}
 		items = append(items, it)
 		if l != nil {
 			byLane[l] = append(byLane[l], it)
@@ -108,14 +111,14 @@ func (in *workInput) collectCards(lanes lanes, local string) []*cardItem {
 	for l, group := range byLane {
 		slices.SortFunc(group, func(a, b *cardItem) int { return cmp.Or(cmp.Compare(b.start, a.start), cmp.Compare(b.id, a.id)) })
 		for i, t := range l.turns {
-			start, ok := integer(t["start"])
+			start, ok := Integer(t["start"])
 			if !ok {
 				continue
 			}
-			stop, ok := integer(t["end"])
+			stop, ok := Integer(t["end"])
 			if !ok {
 				if t["state"] == "running" {
-					stop = in.now
+					stop = in.Now
 				} else {
 					stop = firstTime(t["last_seen"], start)
 					if i+1 < len(l.turns) {
@@ -137,16 +140,22 @@ func (in *workInput) collectCards(lanes lanes, local string) []*cardItem {
 
 type claims struct{ changes, commits map[string]bool }
 
-func taskFields(card object) object {
-	row := selectFields(card, "id", "goal", "state", "reason", "wait", "dir", "end", "published", "minutes", "done_when", "plan", "follows", "to", "model", "effort", "on", "order", "result", "result_from", "replaced_by")
+func taskFields(card Object) Object {
+	row := SelectFields(card, "id", "goal", "state", "reason", "wait", "dir", "end", "published", "minutes", "done_when", "plan", "follows", "to", "model", "effort", "on", "order", "result", "result_from", "replaced_by")
 	for _, key := range []string{"bounds", "alters", "tests", "after", "lessons", "files", "left"} {
-		list, _ := card[key].([]any)
-		row[key] = list
+		switch list := card[key].(type) {
+		case []any:
+			row[key] = list
+		case []string:
+			row[key] = list
+		default:
+			row[key] = []any{}
+		}
 	}
 	return row
 }
 
-func actualFiles(row object, declared []string, total int64, conflict []string, landings []object) {
+func actualFiles(row Object, declared []string, total int64, conflict []string, landings []Object) {
 	set := map[string]bool{}
 	for _, f := range declared {
 		set[f] = true
@@ -155,58 +164,64 @@ func actualFiles(row object, declared []string, total int64, conflict []string, 
 		set[f] = true
 	}
 	for _, l := range landings {
-		for _, f := range stringsOf(l["files"]) {
+		for _, f := range StringsOf(l["files"]) {
 			set[f] = true
 		}
 	}
-	actual := sortedKeys(set)
-	row["actual"], row["actual_total"] = actual[:min(len(actual), maxFiles)], max(total, int64(len(actual)))
+	actual := SortedKeys(set)
+	if actual == nil {
+		actual = []string{}
+	}
+	if conflict == nil {
+		conflict = []string{}
+	}
+	row["actual"], row["actual_total"] = actual[:min(len(actual), MaxFiles)], max(total, int64(len(actual)))
 	row["conflict"], row["landings"] = conflict, landings
 }
 
-func (in *workInput) cardTask(it *cardItem, commits map[string]object, claimed claims) object {
+func (in *WorkInput) cardTask(it *cardItem, commits map[string]Object, claimed claims) Object {
 	card := it.card
-	byCommit := map[string]object{}
-	for _, id := range stringsOf(card["landed"]) {
+	byCommit := map[string]Object{}
+	for _, id := range StringsOf(card["landed"]) {
 		claimed.commits[id] = true
 		byCommit[id] = commits[id]
 		if byCommit[id] == nil {
-			byCommit[id] = in.landingRow(landing{commit: id, at: firstTime(card["end"], it.start)}, &change{})
+			byCommit[id] = in.landingRow(Landing{Commit: id, At: firstTime(card["end"], it.start)}, &Change{})
 		}
 	}
-	last := max(it.start, number(card["last"]), number(card["end"]))
+	last := max(it.start, Number(card["last"]), Number(card["end"]))
 	for _, t := range it.turns {
 		last = max(last, firstTime(t["end"], t["last_seen"], t["start"]))
-		for _, l := range rows(t["landings"]) {
-			id := str(l["commit"])
+		for _, l := range Rows(t["landings"]) {
+			id := Str(l["commit"])
 			claimed.commits[id] = true
 			if byCommit[id] == nil {
 				byCommit[id] = l
 			}
 		}
 	}
-	var landings, changes []object
-	for _, id := range sortedKeys(byCommit) {
+	landings, changes := []Object{}, []Object{}
+	for _, id := range SortedKeys(byCommit) {
 		l := byCommit[id]
 		landings = append(landings, l)
-		last = max(last, number(l["time"]))
+		last = max(last, Number(l["time"]))
 	}
-	slices.SortStableFunc(landings, byTime("time"))
+	slices.SortStableFunc(landings, ByTime("time"))
 	seen, conflicts := map[string]bool{}, map[string]bool{}
-	add := func(c object) {
-		id := str(c["change"])
+	add := func(c Object) {
+		id := Str(c["change"])
 		if seen[id] {
 			return
 		}
 		seen[id], claimed.changes[id] = true, true
 		changes = append(changes, c)
-		for _, file := range stringsOf(c["conflict"]) {
+		for _, file := range StringsOf(c["conflict"]) {
 			conflicts[file] = true
 		}
 	}
-	for _, id := range stringsOf(card["pending"]) {
+	for _, id := range StringsOf(card["pending"]) {
 		claimed.changes[id] = true
-		if c := in.changes[id]; c != nil {
+		if c := in.Changes[id]; c != nil {
 			add(c.row(id))
 		}
 	}
@@ -214,14 +229,14 @@ func (in *workInput) cardTask(it *cardItem, commits map[string]object, claimed c
 	if it.lane != nil {
 		address = it.lane.agent
 		for _, c := range it.lane.changes {
-			if it.overlaps(number(c["start"]), number(c["end"])) {
+			if it.overlaps(Number(c["start"]), Number(c["end"])) {
 				add(c)
 			}
 		}
 	}
-	agent, session, _ := strings.Cut(cmp.Or(str(card["agent"]), address), "/")
+	agent, session, _ := strings.Cut(cmp.Or(Str(card["agent"]), address), "/")
 	if agent == "" {
-		agent = str(card["to"])
+		agent = Str(card["to"])
 	}
 	row := taskFields(card)
 	row["auto"], row["machine"], row["agent"], row["session"] = card["auto"] == true, it.machine, agent, session
@@ -229,56 +244,56 @@ func (in *workInput) cardTask(it *cardItem, commits map[string]object, claimed c
 	for _, k := range []string{"waiting_for", "confirmed", "live_landings"} {
 		row[k] = card[k]
 	}
-	actualFiles(row, stringsOf(card["actual"]), number(card["actual_total"]), sortedKeys(conflicts), landings)
-	return obj(clipCard(row))
+	actualFiles(row, StringsOf(card["actual"]), Number(card["actual_total"]), SortedKeys(conflicts), landings)
+	return Obj(clipCard(row))
 }
 
-func (in *workInput) unclaimed(id, local string, lanes lanes, claimed claims) object {
-	c := in.changes[id]
-	if claimed.changes[id] || !c.open && (len(c.landings) == 0 || c.last < in.since) {
+func (in *WorkInput) unclaimed(id, local string, lanes lanes, claimed claims) Object {
+	c := in.Changes[id]
+	if claimed.changes[id] || !c.Open && (len(c.Landings) == 0 || c.Last < in.Since) {
 		return nil
 	}
-	var landings, turns, changes []object
-	for _, l := range c.landings {
-		if !claimed.commits[l.commit] {
+	landings, turns, changes := []Object{}, []Object{}, []Object{}
+	for _, l := range c.Landings {
+		if !claimed.commits[l.Commit] {
 			landings = append(landings, in.landingRow(l, c))
 		}
 	}
-	if len(c.landings) > 0 && len(landings) == 0 {
+	if len(c.Landings) > 0 && len(landings) == 0 {
 		return nil
 	}
-	slices.SortStableFunc(landings, byTime("time"))
-	machine := cmp.Or(c.machine, local)
-	agent, session, _ := strings.Cut(c.agent, "/")
-	l := lanes[machine+"\x00"+c.agent]
+	slices.SortStableFunc(landings, ByTime("time"))
+	machine := c.machineID(local)
+	agent, session, _ := strings.Cut(c.Agent, "/")
+	l := lanes[machine+"\x00"+c.Agent]
 	row := taskFields(nil)
 	var goal string
 	if l != nil {
 		row["dir"] = l.dir
 		if i, t := l.turnAt(c.made()); t != nil && !l.claimed[i] {
 			turns = append(turns, t)
-			goal = strings.TrimSpace(strings.SplitN(strings.TrimSpace(str(t["text"])), "\n", 2)[0])
+			goal = strings.TrimSpace(strings.SplitN(strings.TrimSpace(Str(t["text"])), "\n", 2)[0])
 		}
 	}
 	if goal == "" && len(landings) > 0 {
-		goal = str(landings[0]["subject"])
+		goal = Str(landings[0]["subject"])
 	}
-	row["id"], row["auto"], row["goal"] = "chg-"+clip(id, 8), true, cmp.Or(goal, c.title, "未建卡改动")
+	row["id"], row["auto"], row["goal"] = "chg-"+Clip(id, 8), true, cmp.Or(goal, c.Title, "未建卡改动")
 	row["machine"], row["agent"], row["session"] = machine, agent, session
-	if c.open {
+	if c.Open {
 		row["state"] = "active"
 		changes = append(changes, c.row(id))
 	} else {
-		row["state"], row["reason"], row["end"] = "closed", "done", c.last
+		row["state"], row["reason"], row["end"] = "closed", "done", c.Last
 	}
-	row["start"], row["last"], row["turns"], row["changes"] = c.start, c.last, turns, changes
-	actualFiles(row, nil, 0, c.conflict, landings)
-	return obj(clipCard(row))
+	row["start"], row["last"], row["turns"], row["changes"] = c.Start, c.Last, turns, changes
+	actualFiles(row, nil, 0, c.Conflict, landings)
+	return Obj(clipCard(row))
 }
 
-func (in *workInput) tasks(lanes lanes, local string, ids []string, commits map[string]object) []object {
+func (in *WorkInput) tasks(lanes lanes, local string, ids []string, commits map[string]Object) []Object {
 	claimed := claims{map[string]bool{}, map[string]bool{}}
-	var tasks []object
+	tasks := []Object{}
 	for _, it := range in.collectCards(lanes, local) {
 		tasks = append(tasks, in.cardTask(it, commits, claimed))
 	}
@@ -287,8 +302,8 @@ func (in *workInput) tasks(lanes lanes, local string, ids []string, commits map[
 			tasks = append(tasks, row)
 		}
 	}
-	slices.SortStableFunc(tasks, func(a, b object) int {
-		return cmp.Or(activeFirst(active(a["state"]), active(b["state"])), byTime("last")(b, a), byTime("start")(b, a), cmp.Compare(str(a["id"]), str(b["id"])))
+	slices.SortStableFunc(tasks, func(a, b Object) int {
+		return cmp.Or(activeFirst(active(a["state"]), active(b["state"])), ByTime("last")(b, a), ByTime("start")(b, a), cmp.Compare(Str(a["id"]), Str(b["id"])))
 	})
 	return tasks
 }

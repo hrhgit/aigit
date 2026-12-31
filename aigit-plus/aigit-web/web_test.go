@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
 
 func TestListenAndHost(t *testing.T) {
@@ -22,7 +23,7 @@ func TestListenAndHost(t *testing.T) {
 		}
 	}
 	for host, want := range map[string]bool{"127.0.0.1:7171": true, "localhost:9000": true, "LOCALHOST": true, "[::1]:7171": true, "evil.example:7171": false, "127.0.0.1.evil.example": false, "": false} {
-		if localHost(host) != want {
+		if webkit.LocalHost(host) != want {
 			t.Error(host)
 		}
 	}
@@ -123,7 +124,7 @@ func TestPluginStateAndCulprits(t *testing.T) {
 }
 
 func TestLandedVersion(t *testing.T) {
-	log := history{changes: map[string]*change{}}
+	log := history{changes: map[string]*webkit.Change{}}
 	apply := func(kind string, at int, data object) {
 		log.apply(object{"change": "c1", "kind": kind, "time": at, "data": data})
 	}
@@ -131,13 +132,13 @@ func TestLandedVersion(t *testing.T) {
 	apply("version", 11, object{"version": "v1", "who": object{"agent": "codex/s1", "machine_id": "m1"}})
 	apply("conflict_found", 50, object{"with": nil, "paths": []string{"a"}})
 	c := log.changes["c1"]
-	if c.last != 11 || !slices.Equal(c.conflict, []string{"a"}) {
+	if c.Last != 11 || !slices.Equal(c.Conflict, []string{"a"}) {
 		t.Fatal(c)
 	}
 	apply("conflict_cleared", 60, object{"with": nil})
 	apply("landed", 70, object{"version": "v1", "main": "m", "who": object{"agent": nil}})
 	apply("closed", 71, object{"reason": "landed"})
-	if c.open || c.conflict != nil || c.conflicts != 1 || !slices.Equal(c.landings, []landing{{"m", "codex/s1", 70, 11}}) {
+	if c.Open || c.Conflict != nil || c.Conflicts != 1 || !slices.Equal(c.Landings, []webkit.Landing{{Commit: "m", Agent: "codex/s1", At: 70, Made: 11}}) {
 		t.Fatal(c)
 	}
 	log.forgetBefore(72)

@@ -5,10 +5,12 @@ import (
 	"maps"
 	"strings"
 	"sync"
+
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
 
 const mainRef = "refs/aigit/main"
-const maxFiles = 200
+const maxFiles = webkit.MaxFiles
 
 type files struct {
 	names []string

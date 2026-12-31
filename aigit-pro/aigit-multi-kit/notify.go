@@ -113,39 +113,61 @@ func pack(repo *kit.Git, previous map[string]string, delta map[string]RefChange)
 
 // 文件戳只决定何时再问 Git。子目录在第一次列出引用后才加入，需要立即复查一次。
 type stamp struct {
+	exists   bool
 	modified time.Time
 	size     int64
 }
-
-type watch map[string]stamp
 
 func stat(path string) stamp {
 	info, err := os.Stat(path)
 	if err != nil {
 		return stamp{}
 	}
-	return stamp{info.ModTime(), info.Size()}
+	return stamp{true, info.ModTime(), info.Size()}
 }
 
-func (w watch) parents(dir, name string) {
-	for parent := filepath.Dir(filepath.Join(dir, name)); parent != dir && parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
-		if _, ok := w[parent]; ok {
-			break
+// RefWatch 监视引用目录、打包引用和 reftable 的文件戳，只用于决定要不要再问 Git。
+type RefWatch struct {
+	dir   string
+	files map[string]stamp
+}
+
+// NewRefWatch 登记 packed-refs、reftable 与指定引用根目录的初始文件戳。
+func NewRefWatch(dir string, roots ...string) *RefWatch {
+	w := &RefWatch{dir: filepath.Clean(dir), files: map[string]stamp{}}
+	for _, name := range append([]string{"packed-refs", "reftable/tables.list"}, roots...) {
+		path := filepath.Join(w.dir, name)
+		w.files[path] = stat(path)
+	}
+	return w
+}
+
+// AddParents 补充引用所在各级子目录的监视，覆盖带目录分隔的分支或版本引用。
+func (w *RefWatch) AddParents(names ...string) {
+	for _, name := range names {
+		for parent := filepath.Dir(filepath.Join(w.dir, name)); parent != w.dir && parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+			if _, ok := w.files[parent]; ok {
+				break
+			}
+			w.files[parent] = stat(parent)
 		}
-		w[parent] = stat(parent)
 	}
 }
 
-func (w watch) changed() bool {
+// Changed 核对并更新所有已登记路径的文件戳，有任意变化时返回 true。
+func (w *RefWatch) Changed() bool {
 	changed := false
-	for path, before := range w {
+	for path, before := range w.files {
 		if after := stat(path); after != before {
-			w[path] = after
+			w.files[path] = after
 			changed = true
 		}
 	}
 	return changed
 }
+
+// Count 返回当前已监视的路径数，用于判断本轮是否新增了引用父目录。
+func (w *RefWatch) Count() int { return len(w.files) }
 
 func emitBatch(repo *kit.Git, out io.Writer, previous, current map[string]string) error {
 	delta := changes(previous, current)
@@ -214,28 +236,23 @@ func Serve(path string, in io.Reader, out io.Writer) error {
 		}
 	}()
 	roots := want.roots()
-	dir := repo.CommonDir
-	files := watch{}
-	for _, name := range append([]string{"packed-refs", "reftable/tables.list"}, roots...) {
-		path := filepath.Join(dir, name)
-		files[path] = stat(path)
-	}
-	files.parents(dir, Branch(want.Branch))
+	files := NewRefWatch(repo.CommonDir, roots...)
+	files.AddParents(Branch(want.Branch))
 	if want.Candidate != nil {
-		files.parents(dir, Branch(*want.Candidate))
+		files.AddParents(Branch(*want.Candidate))
 	}
 	for first := true; ; first = false {
 		current, err := repo.ListRefs(roots...)
 		if err != nil {
 			return err
 		}
-		observed := len(files)
+		observed := files.Count()
 		for name := range current {
 			if !want.includes(name) {
 				delete(current, name)
 				continue
 			}
-			files.parents(dir, name)
+			files.AddParents(name)
 		}
 		if first || !maps.Equal(current, previous) {
 			if err = emitBatch(repo, out, previous, current); err != nil {
@@ -246,7 +263,7 @@ func Serve(path string, in io.Reader, out io.Writer) error {
 				return nil
 			}
 		}
-		for observed == len(files) && !files.changed() {
+		for observed == files.Count() && !files.Changed() {
 			select {
 			case _, ok := <-received:
 				if !ok {

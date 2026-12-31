@@ -4,120 +4,34 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json/v2"
 	"fmt"
-	"maps"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
 
 // 插件的扩展字段要原样转交。只有用于索引、比较的字段才取成具体类型。
-type object = map[string]any
+type object = webkit.Object
 
-func decodeObject(data []byte) (object, error) {
-	var value any
-	if err := kit.Decode(data, &value); err != nil {
-		return nil, err
-	}
-	if m, ok := value.(object); ok {
-		return m, nil
-	}
-	return nil, kit.Errorf("json", "回答要是一个 JSON 对象")
-}
+var (
+	decodeObject = webkit.DecodeObject
+	encode       = webkit.Encode
+	obj          = webkit.Obj
+	str          = webkit.Str
+	integer      = webkit.Integer
+	number       = webkit.Number
+	decimal      = webkit.Decimal
+	parseInt     = webkit.ParseInt
+	rows         = webkit.Rows
+	stringsOf    = webkit.StringsOf
+	selectFields = webkit.SelectFields
+	clip         = webkit.Clip
+	byTime       = webkit.ByTime
+)
 
-func encode(value any) string {
-	data, err := json.Marshal(value, json.Deterministic(true))
-	if err != nil {
-		panic(err)
-	}
-	return string(data)
-}
-
-func obj(v any) object { m, _ := v.(object); return m }
-
-func str(v any) string { s, _ := v.(string); return s }
-
-func integer(v any) (int64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return int64(n), float64(int64(n)) == n
-	case int64:
-		return n, true
-	case int:
-		return int64(n), true
-	}
-	return 0, false
-}
-
-func number(v any) int64 { n, _ := integer(v); return n }
-
-func decimal(n int64) string { return strconv.FormatInt(n, 10) }
-
-func rows(v any) []object {
-	if list, ok := v.([]object); ok {
-		return list
-	}
-	raw, _ := v.([]any)
-	result := make([]object, 0, len(raw))
-	for _, item := range raw {
-		if m := obj(item); m != nil {
-			result = append(result, m)
-		}
-	}
-	return result
-}
-
-func stringsOf(v any) []string {
-	if list, ok := v.([]string); ok {
-		return list
-	}
-	raw, _ := v.([]any)
-	result := make([]string, 0, len(raw))
-	for _, item := range raw {
-		if s, ok := item.(string); ok {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-func selectFields(m object, keys ...string) object {
-	out := make(object, len(keys))
-	for _, key := range keys {
-		out[key] = m[key]
-	}
-	return out
-}
-
-func sortedKeys[T any](m map[string]T) []string { return slices.Sorted(maps.Keys(m)) }
-
-func clip(s string, limit int) string {
-	for pos := range s {
-		if limit == 0 {
-			return s[:pos]
-		}
-		limit--
-	}
-	return s
-}
-
-func byTime(field string) func(object, object) int {
-	return func(a, b object) int {
-		x, knownX := integer(a[field])
-		y, knownY := integer(b[field])
-		if knownX != knownY {
-			if knownX {
-				return 1
-			}
-			return -1
-		}
-		return cmp.Compare(x, y)
-	}
-}
+func sortedKeys[T any](m map[string]T) []string { return webkit.SortedKeys(m) }
 
 type source struct {
 	ctx context.Context
