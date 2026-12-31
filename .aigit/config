@@ -3,6 +3,8 @@
 	# ruihuas-MacBook-Air，测完一轮至少歇 6 小时，期间的落地攒在一起测。
 	runner = 3e028f729c195290c32fbeb3d4991c38
 	restHours = 6
+	# 卡住的单条测试由 .config/nextest.toml 掐掉。这里是整条命令最后的保险，2 小时。
+	timeout = 7200
 	shareFast = true
 	# 只记录，不跳过测试。看汇总用 aigit test repeats，见 docs/plus/test-shadow.md。
 	shadow = true

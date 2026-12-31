@@ -55,7 +55,7 @@ git config aigit-test.block.nextest.rerun "cargo-nextest nextest run --workspace
 git config aigit-test.block.windows.cmd 'target=x86_64-pc-windows-gnu; libs=$(rustc --print target-libdir --target "$target") || exit 127; set -- "$libs"/libstd-*.rlib; test -f "$1" || exit 127; exec cargo check --workspace --all-targets --target "$target" --keep-going --message-format=json'
 ```
 
-把本仓库的 `.config/nextest.toml` 放在 Rust 工作区根目录。它要求 Nextest 0.9.154 或更新的版本，收集所有失败，并在 Cargo 默认构建目录下写出 `target/nextest/ci/junit.xml`。直接调用 `cargo-nextest nextest run`，缺少可执行文件时 shell 返回 `127`，于是 aigit-test 记为“没跑起来”。`--no-tests=pass` 允许在较早提交上重跑一个尚不存在的用例。
+把本仓库的 `.config/nextest.toml` 放在 Rust 工作区根目录。它要求 Nextest 0.9.154 或更新的版本，收集所有失败。单条测试满 10 分钟就掐掉，在报告里记成这一条失败，其余接着跑。整条命令另受 `aigit-test.timeout` 限制，本仓库设为 2 小时。它在 Cargo 默认构建目录下写出 `target/nextest/ci/junit.xml`。直接调用 `cargo-nextest nextest run`，缺少可执行文件时 shell 返回 `127`，于是 aigit-test 记为“没跑起来”。`--no-tests=pass` 允许在较早提交上重跑一个尚不存在的用例。
 
 要补查某版主干的快速编译，用 `aigit test fast --commit <完整提交号> --block block:nextest`。Nextest 的测试前检查与停放判定复用同一次全仓快编。Windows 块先核对目标标准库，缺失时记为 `not_run`。目标库齐全时凭 Cargo JSON 判断编译条目，运行机需要 `x86_64-pc-windows-gnu` 目标和对应的 C 编译工具。使用 rustup 的机器可以用 `rustup target add x86_64-pc-windows-gnu` 安装目标。
 

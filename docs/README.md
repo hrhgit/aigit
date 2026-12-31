@@ -29,7 +29,7 @@
 | `parallel-engine.md` | 脱离 Git 线性主干的资源分片并行引擎 |
 | `names.md` | 名字：主人、机器、agent 三段，存在哪、在哪里看到 |
 | `merge.md` | 合并只有一条规则；收版本、发现冲突、排队和落地、落地前看结论 |
-| `merge-check.md` | 冲突检测怎么算：批量交给 git、结构快路径的条件、合并规则和缓存键、旧版 git |
+| `merge-check.md` | 冲突检测怎么算：批量交给 git、结构快路径的条件、合并规则和缓存键、最低 git 版本 |
 | `workdir.md` | 工作目录这一边：改动什么时候开始和结束、并入主干、跟上主干 |
 | [record-check.md](core/record-check.md) | 核对未记改动、状态与自动补记 |
 | `main-branch.md` | `main` 分支和主干自动对齐 |

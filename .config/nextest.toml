@@ -2,6 +2,8 @@ nextest-version = { required = "0.9.154" }
 
 [profile.ci]
 fail-fast = false
+# 一条测试满 10 分钟就掐掉、记成失败，其余接着跑。
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [profile.ci.junit]
 path = "junit.xml"

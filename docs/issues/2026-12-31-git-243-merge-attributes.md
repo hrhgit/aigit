@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit
 seen: 2026-12-31 claude-code-dev ed135a7a
 ---
@@ -18,3 +18,5 @@ seen: 2026-12-31 claude-code-dev ed135a7a
 **影响：** 用旧 git 又给文件指定了合并方式的人，合并时只看到一句看不懂的 git 报错。diff3 冲突标记里的基线提交号是临时的，在仓库里没有意义。装 2.45 以上的 git 可以绕过。Ubuntu 24.04 自带的正是 2.43。
 
 **已知原因：** crates/aigit-core/src/git/merge_verify.rs 的 driven 用 git --bare check-attr 读属性，2.43 仍要求有工作目录，14a557c7c 引入。prop_merge_batch 的对照命令把树直接交给 git merge-tree，2.45 之前只收提交。其余几条没有逐条查，只核对了换 git 后通过。可以修好 2.43，也可以把最低版本提到 2.45，后者还能删掉 merge.rs 里为旧版写的绕路。
+
+**修复：** 最低版本提到 git 2.45，低于它时合并直接报需要的版本，为旧版包临时提交的退路已删。
