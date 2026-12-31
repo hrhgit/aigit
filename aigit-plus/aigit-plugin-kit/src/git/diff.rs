@@ -291,6 +291,10 @@ fn parse_range(text: &str) -> Option<(usize, usize)> {
 /// 一次 `git cat-file --batch` 批量读取多个对象内容；结果与 `specs` 一一对应，
 /// 对象缺失或歧义时对应位置为 `None`。
 pub fn cat_file_batch(dir: &Path, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    if specs.iter().all(|name| super::objects::fixed(name)) {
+        let dirs = super::discover_dirs(dir, false)?;
+        return cat_file_batch_at(&dirs, specs);
+    }
     if super::read::IN_PROCESS.get().is_some()
         && let Ok(dirs) = super::discover_dirs(dir, false)
         && let Some(objects) = cat_file_in_process(&dirs, specs)
@@ -302,6 +306,11 @@ pub fn cat_file_batch(dir: &Path, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>
 
 /// 同 [`cat_file_batch`]，显式绑定到已发现的 [`RepoDirs`]。
 pub fn cat_file_batch_at(dirs: &RepoDirs, specs: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    if specs.iter().all(|name| super::objects::fixed(name))
+        && (dirs.common_dir == dirs.git_dir || dirs.git_dir.join("commondir").is_file())
+    {
+        return super::objects::bodies(&dirs.common_dir, specs, false);
+    }
     if let Some(objects) = cat_file_in_process(dirs, specs) {
         return Ok(objects);
     }

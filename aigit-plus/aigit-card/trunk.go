@@ -1,7 +1,6 @@
 package main
 
 import (
-	"slices"
 	"strings"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -12,6 +11,7 @@ type trunk struct {
 	Reverted         []string            `json:"reverted"`
 	Parks            map[string][]string `json:"active_parks"`
 	parked, reverted map[string]bool
+	graph            *ancestry
 	statuses         map[string]string
 	relanded         map[string]bool
 }
@@ -80,7 +80,6 @@ func (r repository) readTrunk(main string) (*trunk, error) {
 	t.reverted = map[string]bool{}
 	t.parked = map[string]bool{}
 	t.statuses = map[string]string{}
-	t.relanded = map[string]bool{}
 	for _, id := range t.Reverted {
 		t.reverted[id] = true
 	}
@@ -104,7 +103,7 @@ func (t *trunk) status(r repository, id string) string {
 	if st, ok := t.statuses[id]; ok {
 		return st
 	}
-	if !r.ancestor(id, *t.Main) {
+	if !t.contains(r, id, *t.Main) {
 		t.statuses[id] = "waiting"
 		return "waiting"
 	}
@@ -127,27 +126,24 @@ func (t *trunk) hasRelanding(r repository, version string) bool {
 	if t == nil || t.Main == nil {
 		return false
 	}
-	if ok, seen := t.relanded[version]; seen {
-		return ok
+	if t.relanded != nil {
+		return t.relanded[version]
 	}
-	data, err := r.gitText("log", "-z", "--format=%H%n%B", "--fixed-strings", "--grep", "Aigit-Version: "+version, *t.Main)
+	data, err := r.gitText("log", "-z", "--format=%H%n%B", "--fixed-strings", "--grep", "Aigit-Version: ", *t.Main)
 	if err != nil {
 		return false
 	}
+	t.relanded = map[string]bool{}
 	for entry := range strings.SplitSeq(data, "\x00") {
 		id, msg, ok := strings.Cut(entry, "\n")
-		if ok &&
-			!t.reverted[id] &&
-			!t.parked[id] &&
+		versions := kit.Trailers(msg, "Aigit-Version")
+		if ok && len(versions) == 1 && !t.reverted[id] && !t.parked[id] &&
 			len(kit.Trailers(msg, "Aigit-Change")) > 0 &&
-			slices.Equal(kit.Trailers(msg, "Aigit-Version"), []string{version}) &&
 			len(kit.Trailers(msg, "Aigit-Revert")) == 0 &&
 			len(kit.Trailers(msg, "Aigit-Rollback")) == 0 &&
 			len(kit.Trailers(msg, "Aigit-Rollback-Upto")) == 0 {
-			t.relanded[version] = true
-			return true
+			t.relanded[versions[0]] = true
 		}
 	}
-	t.relanded[version] = false
-	return false
+	return t.relanded[version]
 }

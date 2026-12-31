@@ -369,25 +369,98 @@ impl Repo {
             MAIN_REF,
         ])?;
         let steps = parse_main_commits(&text);
-        let side_n = format!("-n{}", limit.max(256));
+        let side_limit = limit.max(256);
+        let mut sides = self.side_history(&steps, side_limit)?;
         let mut out = Vec::with_capacity(steps.len());
-        for (commit, parents) in steps {
+        for (commit, _) in steps {
+            let group = sides.remove(&commit.commit);
             out.push(commit);
-            if parents.len() > 1 {
-                let mut args: Vec<&str> = vec![
-                    "log",
-                    "--topo-order",
-                    &side_n,
-                    "--notes=aigit",
-                    MAIN_LOG_FORMAT,
-                ];
-                args.extend(parents[1..].iter().map(String::as_str));
-                args.extend(["--not", &parents[0]]);
-                let side_text = self.ok(&args)?;
-                out.extend(parse_main_commits(&side_text).into_iter().map(|(c, _)| c));
+            if let Some(group) = group {
+                out.extend(group);
             }
         }
         Ok(out)
+    }
+
+    // 最早一次合并的第一父提交之前的历史，不属于任何一步的新增提交。
+    // 从旧向新认领侧边历史，已经出现过的提交在下一步就不再计入。
+    fn side_history(
+        &self,
+        steps: &[(MainCommit, Vec<String>)],
+        limit: usize,
+    ) -> Result<std::collections::HashMap<String, Vec<MainCommit>>> {
+        use std::collections::HashMap;
+        let mut groups = HashMap::new();
+        let merges: Vec<_> = steps.iter().rev().filter(|(_, p)| p.len() > 1).collect();
+        let Some((_, oldest)) = merges.first() else {
+            return Ok(groups);
+        };
+        if let [(step, parents)] = merges.as_slice() {
+            let side = self.side_log(&parents[1..], &parents[0], Some(limit))?;
+            groups.insert(
+                step.commit.clone(),
+                side.into_iter().map(|(c, _)| c).collect(),
+            );
+            return Ok(groups);
+        }
+        let mut tips = Vec::new();
+        for (_, parents) in &merges {
+            tips.extend_from_slice(&parents[1..]);
+        }
+        let mut remaining: HashMap<_, _> = self
+            .side_log(&tips, &oldest[0], None)?
+            .into_iter()
+            .map(|(c, p)| (c.commit.clone(), (c, p)))
+            .collect();
+        for (step, parents) in steps.iter().rev() {
+            remaining.remove(&step.commit);
+            if parents.len() < 2 {
+                continue;
+            }
+            let mut side = Vec::new();
+            let mut pending = parents[1..].to_vec();
+            let mut branches = false;
+            while let Some(id) = pending.pop() {
+                let Some((commit, previous)) = remaining.remove(&id) else {
+                    continue;
+                };
+                // 有多条可选父链时，仍让 Git 按这一步原有的起点排序。
+                branches |= pending.iter().any(|p| remaining.contains_key(p));
+                pending.extend(previous);
+                if side.len() < limit {
+                    side.push(commit);
+                }
+            }
+            if branches {
+                side = self
+                    .side_log(&parents[1..], &parents[0], Some(limit))?
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect();
+            }
+            groups.insert(step.commit.clone(), side);
+        }
+        Ok(groups)
+    }
+
+    fn side_log(
+        &self,
+        tips: &[String],
+        exclude: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<(MainCommit, Vec<String>)>> {
+        let mut args = vec!["log", "--topo-order", "--notes=aigit", MAIN_LOG_FORMAT];
+        let count;
+        if let Some(n) = limit {
+            count = format!("-n{n}");
+            args.push(&count);
+        }
+        args.push("--stdin");
+        let revisions = format!("{}\n^{exclude}\n", tips.join("\n"));
+        let out = self
+            .run_input(&args, Some(revisions.as_bytes()))?
+            .checked(|| "读取合并带进来的历史".to_owned())?;
+        Ok(parse_main_commits(&out.text()))
     }
 }
 

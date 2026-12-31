@@ -48,6 +48,17 @@ func Trailers(message, key string) []string {
 }
 
 func (g *Git) ConfigAll(key string, local bool) ([]string, error) {
+	if entries, ok := g.configValues(key, local); ok {
+		var values []string
+		for _, v := range entries {
+			if !local && strings.TrimSpace(v.Value) == "" {
+				values = nil
+			} else if v.Value != "" {
+				values = append(values, v.Value)
+			}
+		}
+		return values, nil
+	}
 	args := []string{"config", "--null"}
 	if local {
 		args = append(args, "--local")
@@ -73,6 +84,20 @@ func (g *Git) ConfigAll(key string, local bool) ([]string, error) {
 	return values, nil
 }
 func (g *Git) ConfigBool(key string, defaultValue bool) (bool, error) {
+	if entries, ok := g.configValues(key, false); ok {
+		if len(entries) == 0 {
+			return defaultValue, nil
+		}
+		last := entries[len(entries)-1]
+		switch strings.ToLower(last.Value) {
+		case "":
+			return last.bare, nil
+		case "1", "on", "true", "yes":
+			return true, nil
+		case "0", "off", "false", "no":
+			return false, nil
+		}
+	}
 	out, err := g.run(nil, "config", "--type=bool", "--get", key)
 	if err != nil {
 		return false, err

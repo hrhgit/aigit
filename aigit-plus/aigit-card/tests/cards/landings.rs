@@ -4,6 +4,35 @@ use aigit_test_kit::wait_for;
 use serde_json::json;
 
 #[test]
+fn pending_result_rechecks_new_edits_before_reporting_clean_or_closing() {
+    let lab = Lab::new();
+    let id = lab.card("codex/a", &["new", "--goal", "先交接口"])["card"]["id"].clone();
+    lab.repo.write(&lab.a, "file", "recorded");
+    let call = |args: &[&str]| {
+        let out = lab
+            .repo
+            .aigit_raw(&lab.a, args, &[("AIGIT_AGENT", "codex/a")], None);
+        assert_eq!(out.code, 0, "{out:?}");
+        out.json
+    };
+    call(&["publish"]);
+    let wrote = lab.card("codex/a", &["done", "--result", "已写好"]);
+    assert_eq!(wrote["card"]["manual_record_clean"], true, "{wrote}");
+    lab.repo.write(&lab.a, "file", "another edit");
+    let list = call(&["card", "ls"]);
+    assert_eq!(list["cards"][0]["manual_record_clean"], false, "{list}");
+    lab.repo.write(&lab.a, "file", "recorded");
+    assert_eq!(lab.show(&id)["manual_record_clean"], true);
+    call(&["land", "-m", "recorded"]);
+    lab.repo.write(&lab.a, "file", "after landing");
+    let shown = lab.show(&id);
+    assert_eq!(shown["state"], "active", "{shown}");
+    assert_eq!(shown["manual_record_clean"], false);
+    lab.repo.write(&lab.a, "file", "recorded");
+    assert_eq!(lab.show(&id)["reason"], "done");
+}
+
+#[test]
 fn done_waits_for_work_that_has_not_been_recorded() {
     let lab = Lab::new();
     let prev = lab.card("codex/a", &["new", "--goal", "先交付接口"]);

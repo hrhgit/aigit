@@ -5,16 +5,20 @@ import (
 	"strings"
 )
 
-// DiffNamesBatch 传入一批 [版本, 基线]，按原顺序返回文件名。双 NUL 分隔提交，空差异也有提交头。
+// DiffNamesBatch 传入一批 [版本, 基线]，按原顺序返回文件名。基线为空时和第一父提交比，根提交和空树比。
 func (g *Git) DiffNamesBatch(versions [][2]string) ([][]string, error) {
 	if len(versions) == 0 {
 		return nil, nil
 	}
 	var input bytes.Buffer
 	for _, v := range versions {
-		input.WriteString(v[0] + " " + v[1] + "\n")
+		input.WriteString(v[0])
+		if v[1] != "" {
+			input.WriteString(" " + v[1])
+		}
+		input.WriteByte('\n')
 	}
-	data, err := g.Run(input.Bytes(), "diff-tree", "--stdin", "--always", "--format=%x00%H", "--name-only", "--no-ext-diff", "--no-relative", "--no-renames", "-r", "-z")
+	data, err := g.Run(input.Bytes(), "diff-tree", "--stdin", "--root", "--diff-merges=first-parent", "--always", "--format=%x00%H", "--name-only", "--no-ext-diff", "--no-relative", "--no-renames", "-r", "-z")
 	if err != nil {
 		return nil, err
 	}

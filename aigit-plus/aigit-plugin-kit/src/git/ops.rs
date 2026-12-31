@@ -1,6 +1,6 @@
 //! 通用 git 引用、祖先关系、提交对象、本地配置写入与 `%x1e` 日志记录原语。
 
-use super::{Git, read::IN_PROCESS};
+use super::{Git, discover::is_oid, objects, read::IN_PROCESS};
 use crate::{Error, Result, err};
 use std::collections::BTreeMap;
 
@@ -155,7 +155,11 @@ impl Git {
     /// 读一个提交对象的树号。
     pub fn tree_of(&self, commit: &str) -> Result<String> {
         let spec = format!("{commit}^{{tree}}");
-        if let Some(oid) = self.verify_in_process(&spec) {
+        if is_oid(commit) {
+            if let Some(oid) = objects::tree(&self.common_dir, &spec)? {
+                return Ok(oid);
+            }
+        } else if let Some(oid) = self.verify_in_process(&spec) {
             return Ok(oid);
         }
         self.ok(&["rev-parse", "--verify", &spec])
@@ -176,6 +180,9 @@ impl Git {
             .and_then(|backend| (backend.missing_commits)(&self.common_dir, oids))
         {
             return Ok(missing);
+        }
+        if oids.iter().all(|id| is_oid(id)) {
+            return objects::missing_commits(&self.common_dir, oids);
         }
         let mut input = String::new();
         for oid in oids {
@@ -206,7 +213,14 @@ impl Git {
 
     /// 读取提交的父提交列表（直接读提交头，哪怕父提交对象不在本机库里也能拿到 SHA）。
     pub fn commit_parents(&self, oid: &str) -> Result<Vec<String>> {
-        if let Some(mut objects) = IN_PROCESS
+        if is_oid(oid) {
+            if let Some(raw) = objects::bodies(&self.common_dir, &[oid], true)?
+                .pop()
+                .flatten()
+            {
+                return Ok(commit_parents_from_bytes(&raw));
+            }
+        } else if let Some(mut objects) = IN_PROCESS
             .get()
             .and_then(|backend| (backend.objects)(&self.common_dir, &[oid], true))
             && let Some(bytes) = objects.pop().flatten()
@@ -222,12 +236,16 @@ impl Git {
 
     /// 一次读一批完整对象号的父提交。对象不存在或不是提交时，对应位置为 None。
     pub fn commit_parents_batch(&self, ids: &[&str]) -> Result<Vec<Option<Vec<String>>>> {
-        let objects = match IN_PROCESS
-            .get()
-            .and_then(|backend| (backend.objects)(&self.common_dir, ids, true))
-        {
-            Some(objects) => objects,
-            None => super::diff::cat_file_batch_filtered(self.command(), ids, Some("commit"))?,
+        let objects = if ids.iter().all(|id| is_oid(id)) {
+            objects::bodies(&self.common_dir, ids, true)?
+        } else {
+            match IN_PROCESS
+                .get()
+                .and_then(|backend| (backend.objects)(&self.common_dir, ids, true))
+            {
+                Some(objects) => objects,
+                None => super::diff::cat_file_batch_filtered(self.command(), ids, Some("commit"))?,
+            }
         };
         Ok(objects
             .iter()

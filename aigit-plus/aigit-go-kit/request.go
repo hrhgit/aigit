@@ -50,6 +50,8 @@ func Request(dir string, request map[string]any, into any) error {
 }
 
 func closeRequests() {
+	closeObjectReaders()
+	configTables.Clear()
 	requestsMu.Lock()
 	if len(requests) == 0 {
 		requestsMu.Unlock()

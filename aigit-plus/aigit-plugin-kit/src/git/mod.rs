@@ -6,6 +6,7 @@ mod discover;
 mod ignored;
 #[cfg(feature = "git-lib")]
 mod inside;
+mod objects;
 mod ops;
 mod read;
 mod watch;

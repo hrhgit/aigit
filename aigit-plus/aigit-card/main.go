@@ -120,7 +120,7 @@ func (cs *cards) answerBase(h *history) object {
 }
 
 func (r repository) read(app *kit.App, a *action, h *history) error {
-	cs, err := r.checked(h, true)
+	cs, err := r.checkCards(h, true, true)
 	if err != nil {
 		return err
 	}

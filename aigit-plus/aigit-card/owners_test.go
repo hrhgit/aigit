@@ -22,7 +22,8 @@ func TestSameSecondAttribution(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &history{snap: &snapshot{Main: ptr("base")}}
-			cs := &cards{trunk: &trunk{}, localCards: &localCards{}}
+			base := &trunk{Main: h.snap.Main, statuses: map[string]string{}}
+			cs := &cards{trunk: base, localCards: &localCards{}}
 			open := func(id string) *card {
 				c := newCard(id, plan{Goal: &id}, agent, dir, "base", at)
 				c.OpenedAt = h.snap.boundary(c, at)

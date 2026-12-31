@@ -341,7 +341,7 @@ pub fn is_reftable(git_dir: &Path, common_dir: &Path) -> bool {
     git_dir.join("reftable").is_dir() || common_dir.join("reftable").is_dir()
 }
 
-fn is_oid(s: &str) -> bool {
+pub(super) fn is_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

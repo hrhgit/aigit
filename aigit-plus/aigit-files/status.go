@@ -97,7 +97,7 @@ func check(git *kit.Git, dir string, main bool, m *matcher) ([]exposure, error) 
 		if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 			return nil, err
 		}
-		other, err := kit.Discover(dir)
+		other, err := kit.DiscoverLocal(dir)
 		if err != nil {
 			return nil, err
 		}

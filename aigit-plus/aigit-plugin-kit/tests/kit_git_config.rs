@@ -499,10 +499,16 @@ fn object_queries_match_git_across_reference_updates() {
             assert_eq!(records.len(), expected);
             println!("result={records:?}");
         }
-        let refname = "refs/aigit/moving";
+        let refname = "refs/aigit/main";
         for commit in [&first, &second] {
             git.update_ref(refname, commit).unwrap();
-            let rev = git.commit(refname).unwrap();
+            let rev = git.main_commit().unwrap();
+            git.update_ref("refs/aigit/observed", rev.as_deref().unwrap())
+                .unwrap();
+            assert_eq!(
+                git.read_ref("refs/aigit/observed").unwrap().as_ref(),
+                Some(commit)
+            );
             assert_eq!(rev.as_ref(), Some(commit));
             let tree = git.tree_of(commit).unwrap();
             let refs = git
@@ -566,6 +572,14 @@ fn object_queries_match_git_across_reference_updates() {
             .filter(|row| row["event"] == "start")
             .filter_map(|row| row["argv"].as_array().cloned())
             .collect();
+        assert!(
+            starts
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "cat-file"))
+                .count()
+                <= 1,
+            "{starts:?}"
+        );
         for command in ["rev-parse", "for-each-ref", "cat-file", "log"] {
             assert_eq!(
                 starts

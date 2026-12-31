@@ -104,7 +104,7 @@ func (r repository) list(app *kit.App, all, summary bool, token *string) error {
 		return nil
 	}
 	defer h.invalidate()
-	cs, err := r.checked(h, true)
+	cs, err := r.checkCards(h, true, app.JSON)
 	if err != nil {
 		return err
 	}
@@ -146,6 +146,9 @@ func (r repository) list(app *kit.App, all, summary bool, token *string) error {
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("%s %s %s %s%s%s%s", c.ID, c.label(), *first(c.Agent, c.To, ptr("会话未知")), headline(c.Goal, c.Auto), cs.effectiveWait(c).tag(at), c.leftTag(), location(c.machine)))
+		if !app.JSON {
+			continue
+		}
 		var row object
 		if summary {
 			row = c.summary()

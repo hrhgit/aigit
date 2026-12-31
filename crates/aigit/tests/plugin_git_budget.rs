@@ -308,6 +308,30 @@ struct Starts {
 }
 
 fn count(repo: &TestRepo, id: &str, args: &str, size: usize) -> Starts {
+    measure_starts(repo, id, args, |row| {
+        if id == "card" && args == "ls" {
+            let cards = row["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), size);
+            assert!(
+                cards
+                    .iter()
+                    .all(|c| c["actual_total"] == 1 && c["landed"] == json!([]))
+            );
+        }
+    })
+}
+
+fn measure_starts(repo: &TestRepo, id: &str, args: &str, verify: impl FnOnce(&Value)) -> Starts {
+    measure_output(repo, id, args, true, |row, _| verify(row))
+}
+
+fn measure_output(
+    repo: &TestRepo,
+    id: &str,
+    args: &str,
+    json: bool,
+    verify: impl FnOnce(&Value, &str),
+) -> Starts {
     let git = repo.root.join("git.jsonl");
     let trace = repo.root.join("aigit.log");
     fs::write(&git, "").unwrap();
@@ -320,7 +344,7 @@ fn count(repo: &TestRepo, id: &str, args: &str, size: usize) -> Starts {
     ];
     if args == "_tick" {
         cwd.push(".git");
-    } else {
+    } else if json {
         argv.push("--json");
         if args == "status" {
             env.push(("AIGIT_IN_PLUGIN_STATUS", "1"));
@@ -335,15 +359,7 @@ fn count(repo: &TestRepo, id: &str, args: &str, size: usize) -> Starts {
         None,
     );
     assert_eq!(run.code, 0, "{id} {args}: {run:?}");
-    if id == "card" && args == "ls" {
-        let cards = run.json["cards"].as_array().unwrap();
-        assert_eq!(cards.len(), size);
-        assert!(
-            cards
-                .iter()
-                .all(|c| c["actual_total"] == 1 && c["landed"] == json!([]))
-        );
-    }
+    verify(&run.json, &run.out);
     let calls = fs::read_to_string(trace).unwrap();
     assert_eq!(
         calls.lines().next(),
@@ -408,13 +424,7 @@ fn data_growth_does_not_start_more_processes() {
     let mut failures = vec![];
     for ((id, args), (one, many)) in cases.iter().zip(small.into_iter().zip(large)) {
         eprintln!("{id} {args}: {one:?} -> {many:?}");
-        // docs/issues/2026-12-31-line-history-diff-tree-per-commit.md
-        let extra_git = if id == "line" && args.is_empty() {
-            18
-        } else {
-            0
-        };
-        if many.aigit > one.aigit || many.git > one.git + extra_git {
+        if many.aigit > one.aigit || many.git > one.git {
             failures.push(format!("{id} {args}: {one:?} -> {many:?}"));
         }
     }
@@ -465,6 +475,158 @@ fn crosscheck_status_with_merged_branches() {
     let one = measure(1..=1);
     let many = measure(2..=20);
     eprintln!("crosscheck status (merges): {one:?} -> {many:?}");
-    // docs/issues/2026-12-31-crosscheck-log-per-merge.md: one extra log per merge.
-    assert!(many.aigit <= one.aigit && many.git <= one.git + 19);
+    assert_constant(one, many);
+}
+
+fn growth_repo(name: &str, plugins: &[&str]) -> TestRepo {
+    let cli = Path::new(aigit_test_kit::cargo_bin!("aigit"));
+    let mut repo = TestRepo::new("git-budget", name, cli);
+    let cases = plugins
+        .iter()
+        .map(|id| (id.to_string(), "status"))
+        .collect::<Vec<_>>();
+    install_counter(&repo, &cases);
+    repo.set_env("BUDGET_BIN", cli.parent().unwrap().to_str().unwrap());
+    repo.set_env("AIGIT_NO_RUNNER", "1");
+    repo.git(&repo.repo, &["commit", "--allow-empty", "-qm", "seed"]);
+    repo.init_aigit();
+    repo
+}
+
+fn assert_constant(one: Starts, many: Starts) {
+    eprintln!("{one:?} -> {many:?}");
+    assert!(
+        many.aigit <= one.aigit && many.git <= one.git,
+        "{one:?} -> {many:?}"
+    );
+}
+
+#[test]
+fn growth_connected_directories() {
+    let repo = growth_repo("directories", &["files"]);
+    let measure = || {
+        measure_starts(&repo, "files", "status", |row| {
+            assert_eq!(row["alarms"], json!([]))
+        })
+    };
+    repo.connect("one");
+    let one = measure();
+    for n in 2..=5 {
+        repo.connect(&format!("work{n}"));
+    }
+    assert_constant(one, measure());
+}
+
+#[test]
+fn growth_manual_results_waiting_for_landing() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let repo = growth_repo("results", &["agent", "card"]);
+    let add = |n| {
+        let dir = repo.connect(&format!("work{n}"));
+        let agent = format!("codex/manual{n}");
+        let call = |args: &[&str]| {
+            let run = repo.aigit_raw(&dir, args, &[("AIGIT_AGENT", &agent)], None);
+            assert_eq!(run.code, 0, "{run:?}");
+            run.json
+        };
+        call(&["card", "new", "--goal", "deliver"]);
+        repo.write(&dir, &format!("file{n}"), "pending");
+        call(&["publish"]);
+        assert_eq!(
+            call(&["card", "done", "--result", "written"])["card"]["state"],
+            "active"
+        );
+    };
+    let measure = |size: usize| {
+        let status = measure_starts(&repo, "card", "status", |row| assert_eq!(row["open"], size));
+        // JSON exposes manual_record_clean, which needs a live file check in each
+        // directory. The text list and status only need to know if work is pending.
+        let list = measure_output(&repo, "card", "ls", false, |_, text| {
+            assert_eq!(text.lines().count(), size, "{text}");
+        });
+        let row = repo.aigit(&repo.repo, &["card", "ls"]);
+        let cards = row["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), size);
+        assert!(cards.iter().all(|c| c["state"] == "active"
+            && c["result"] == "written"
+            && c["manual_record_clean"] == true
+            && c["pending"].as_array().unwrap().len() == 1));
+        [status, list]
+    };
+    add(1);
+    let one = measure(1);
+    for n in 2..=4 {
+        add(n);
+    }
+    for (one, many) in one.into_iter().zip(measure(4)) {
+        assert_constant(one, many);
+    }
+}
+
+#[test]
+fn growth_remote_landings_and_redelivery() {
+    let mut repo = growth_repo("remote", &["agent", "card"]);
+    repo.set_env("AIGIT_AGENT", "codex/remote");
+    let git = |args: &[&str]| repo.git(&repo.repo, args);
+
+    let template = repo.aigit(&repo.repo, &["card", "new", "--goal", "source"]);
+    let id = template["card"]["id"].as_str().unwrap();
+    repo.aigit(&repo.repo, &["card", "done", id, "--result", "done"]);
+    let mut facts: Value =
+        serde_json::from_str(&git(&["cat-file", "blob", "refs/aigit/facts/card"])).unwrap();
+    let remote = "feedface";
+    facts["cards"][0]["id"] = json!(remote);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let mut deliveries = vec![];
+    let mut main = repo.main_commit();
+    let mut receive = |range: std::ops::RangeInclusive<usize>| {
+        // The foreign commits are not on this branch. The same versions were
+        // delivered here later. A final missing delivery keeps the card waiting.
+        for i in range {
+            let version = git(&["commit-tree", &tree, "-m", &format!("version {i}")]);
+            let other = git(&["commit-tree", &tree, "-m", &format!("foreign {i}")]);
+            let msg = format!("land {i}\n\nAigit-Change: c{i}\nAigit-Version: {version}");
+            main = git(&["commit-tree", &tree, "-p", &main, "-m", &msg]);
+            deliveries.push(json!({"commit":other, "version":version}));
+        }
+        git(&["update-ref", "refs/aigit/main", &main]);
+        let mut pending = deliveries.clone();
+        pending.push(json!({"commit":"f".repeat(40)}));
+        facts["revision"] = json!(pending.len());
+        facts["cards"][0]["delivery"] = json!(pending);
+        repo.write(&repo.root, "facts", &facts.to_string());
+        let oid = git(&[
+            "hash-object",
+            "-w",
+            repo.root.join("facts").to_str().unwrap(),
+        ]);
+        let input =
+            json!({"protocol":1,"op":"receive","sources":{"11111111111111111111111111111111":oid}});
+        let run = repo.aigit_raw(
+            &repo.repo,
+            &["card", "multi-facts"],
+            &[],
+            Some(input.to_string().as_bytes()),
+        );
+        assert_eq!(run.code, 0, "{run:?}");
+        assert_eq!(run.json["result"]["peer_errors"], json!([]));
+    };
+    receive(1..=1);
+    let next = repo.aigit(
+        &repo.repo,
+        &["card", "new", "--goal", "next", "--after", remote],
+    );
+    assert_eq!(next["card"]["state"], "waiting", "{next}");
+    let measure = || {
+        repo.aigit(&repo.repo, &["card", "ls"]);
+        measure_starts(&repo, "card", "ls", |row| {
+            assert_eq!(row["errors"], json!([]));
+            assert_eq!(row["cards"][0]["waiting_for"], json!([remote]), "{row}");
+        })
+    };
+    let one = measure();
+    receive(2..=8);
+    assert_constant(one, measure());
 }

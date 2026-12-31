@@ -9,12 +9,19 @@ import (
 // DiscoverLocal 供每次工具调用都会经过的命令使用。按 Rust 的 discover_dirs
 // 直接识别普通仓库和链接工作目录。遇到自定义工作目录等布局再交给 git 解析。
 func DiscoverLocal(start string) (*Git, error) {
+	return discoverLocal(start, true)
+}
+
+func discoverLocal(start string, allowFile bool) (*Git, error) {
 	path, err := filepath.Abs(start)
 	if err == nil {
 		path, err = filepath.EvalSymlinks(path)
 	}
-	if err == nil && os.Getenv("GIT_CEILING_DIRECTORIES") == "" {
+	if err == nil && start != "" && os.Getenv("GIT_CEILING_DIRECTORIES") == "" {
 		if info, e := os.Stat(path); e == nil && info.Mode().IsRegular() {
+			if !allowFile {
+				return discover(start, false)
+			}
 			path = filepath.Dir(path)
 		}
 		for dir := path; ; dir = filepath.Dir(dir) {
@@ -48,11 +55,11 @@ func DiscoverLocal(start string) (*Git, error) {
 				break
 			}
 			if filepath.Dir(dir) == dir {
-				return nil, Errorf("not_a_repo", "%s 不在 git 仓库里", start)
+				break
 			}
 		}
 	}
-	return DiscoverWorktree(start)
+	return discover(start, allowFile)
 }
 
 func regular(path string) bool {
@@ -76,6 +83,9 @@ func localGit(work, dot string) *Git {
 			return nil
 		}
 	} else if !os.IsNotExist(err) {
+		return nil
+	}
+	if !isDir(filepath.Join(common, "objects")) || !isDir(filepath.Join(common, "refs")) {
 		return nil
 	}
 	if work != "" && (mentionsWorktree(filepath.Join(common, "config")) || mentionsWorktree(filepath.Join(gitDir, "config.worktree"))) {

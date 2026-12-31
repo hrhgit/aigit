@@ -1,11 +1,13 @@
 package kit
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 )
 
 // MissingField 让调用方能按字段名处理缺项，无需解析错误说明。
@@ -25,85 +27,147 @@ func Decode(data []byte, into any) error {
 	if err := json.Unmarshal(data, into); err != nil {
 		return Errorf("json", "%v", err)
 	}
-	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	want := reflect.TypeOf(into).Elem()
+	// 类型和语法已由 Unmarshal 验过。第二遍只查必填字段，不再构造一棵 map[string]any。
+	if (want.Kind() == reflect.Map || want.Kind() == reflect.Slice) && want.Elem().Kind() == reflect.Interface && !bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	d := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true))
+	field, err := checkValue(d, want)
+	if err != nil {
 		return Errorf("json", "%v", err)
 	}
-	if at := missing(raw, reflect.TypeOf(into).Elem(), ""); at != "" {
-		field := strings.TrimPrefix(at, ".")
+	if field != "" {
+		field = strings.TrimSuffix(strings.TrimPrefix(field, "."), ".")
 		return &MissingField{cause: &Error{Code: "json", Message: "缺少字段 " + field}, Field: field}
 	}
 	return nil
 }
 
-// missing 给出第一个没写的必填字段在哪，都有时是空的。
-func missing(raw any, want reflect.Type, at string) string {
-	if want.Kind() == reflect.Pointer {
-		if raw == nil {
-			return ""
-		}
-		return missing(raw, want.Elem(), at)
+// 只保留类型的字段约定。递归类型在实际读到子对象时才查它的字段。
+type fieldRule struct {
+	name     string
+	typ      reflect.Type
+	mode     string
+	index    int
+	required bool
+}
+
+type shape struct {
+	fields []fieldRule
+	byName map[string]fieldRule
+}
+
+var shapes sync.Map
+
+func fieldsOf(t reflect.Type) *shape {
+	if cached, ok := shapes.Load(t); ok {
+		return cached.(*shape)
 	}
-	if want == reflect.TypeFor[jsontext.Value]() {
-		return ""
-	}
-	if raw == nil {
-		if at == "" {
-			return "."
-		}
-		return at
-	}
-	// 只有这几种里面还有字段。
-	//exhaustive:ignore
-	switch want.Kind() {
-	case reflect.Struct:
-		object, ok := raw.(map[string]any)
-		if !ok {
-			return "" // 类型自己定义了读法，如写成字符串的枚举
-		}
-		for field := range want.Fields() {
-			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-			if field.Anonymous && name == "" && field.Type.Kind() == reflect.Struct {
-				if found := missing(raw, field.Type, at); found != "" {
-					return found
-				}
-				continue
-			}
-			if name == "" || name == "-" {
-				continue
-			}
-			value, exists := object[name]
-			mode := field.Tag.Get("kit")
-			if !exists && mode == "nullable" {
-				return at + "." + name
-			}
-			if !exists && mode == "default" || value == nil && mode == "optional" {
-				continue
-			}
-			if found := missing(value, field.Type, at+"."+name); found != "" {
-				return found
-			}
-		}
-	case reflect.Map:
-		if want.Elem().Kind() == reflect.Interface {
-			return ""
-		} // 动态 JSON 对象的值允许为 null
-		object, _ := raw.(map[string]any)
-		for key, value := range object {
-			if found := missing(value, want.Elem(), at+"."+key); found != "" {
-				return found
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		if want.Elem().Kind() == reflect.Interface {
-			return ""
-		}
-		items, _ := raw.([]any)
-		for i, value := range items {
-			if found := missing(value, want.Elem(), fmt.Sprintf("%s[%d]", at, i)); found != "" {
-				return found
-			}
+	s := &shape{byName: map[string]fieldRule{}}
+	for field := range t.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if field.Anonymous && name == "" && field.Type.Kind() == reflect.Struct {
+			s.fields = append(s.fields, fieldsOf(field.Type).fields...)
+		} else if name != "" && name != "-" {
+			s.fields = append(s.fields, fieldRule{name: name, typ: field.Type, mode: field.Tag.Get("kit")})
 		}
 	}
-	return ""
+	for i, f := range s.fields {
+		f.index = i
+		f.required = f.mode == "nullable" || f.mode == "" && f.typ.Kind() != reflect.Pointer && f.typ != reflect.TypeFor[jsontext.Value]()
+		s.fields[i] = f
+		s.byName[f.name] = f
+	}
+	shapes.Store(t, s)
+	return s
+}
+
+func checkValue(d *jsontext.Decoder, t reflect.Type) (string, error) {
+	kind := d.PeekKind()
+	if kind == 'n' {
+		if t.Kind() != reflect.Pointer && t != reflect.TypeFor[jsontext.Value]() {
+			return ".", d.SkipValue()
+		}
+		return "", d.SkipValue()
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if kind == '{' && t.Kind() == reflect.Struct {
+		return checkFields(d, fieldsOf(t))
+	}
+	isMap := kind == '{' && t.Kind() == reflect.Map
+	isList := kind == '[' && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array)
+	if !isMap && !isList || t.Elem().Kind() == reflect.Interface || t == reflect.TypeFor[jsontext.Value]() {
+		return "", d.SkipValue()
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return "", err
+	}
+	var missing string
+	for i := 0; d.PeekKind() != '}' && d.PeekKind() != ']'; i++ {
+		var key string
+		if kind == '{' {
+			name, err := d.ReadToken()
+			if err != nil {
+				return "", err
+			}
+			key = name.String()
+		}
+		sub, err := checkValue(d, t.Elem())
+		if err != nil {
+			return "", err
+		}
+		if sub != "" && missing == "" {
+			if kind == '{' {
+				missing = "." + key + sub
+			} else {
+				missing = fmt.Sprintf("[%d]%s", i, sub)
+			}
+		}
+	}
+	_, err := d.ReadToken()
+	return missing, err
+}
+
+// 同一对象中有多处缺项时，按结构声明顺序报第一处，和 JSON 键的排列无关。
+func checkFields(d *jsontext.Decoder, s *shape) (string, error) {
+	if _, err := d.ReadToken(); err != nil {
+		return "", err
+	}
+	seen := make([]bool, len(s.fields))
+	first := len(s.fields)
+	var missing string
+	for d.PeekKind() != '}' {
+		key, err := d.ReadToken()
+		if err != nil {
+			return "", err
+		}
+		rule, ok := s.byName[key.String()]
+		if !ok || rule.mode == "optional" && d.PeekKind() == 'n' {
+			if err := d.SkipValue(); err != nil {
+				return "", err
+			}
+			continue
+		}
+		seen[rule.index] = true
+		sub, err := checkValue(d, rule.typ)
+		if err != nil {
+			return "", err
+		}
+		if sub != "" && rule.index < first {
+			first = rule.index
+			missing = "." + rule.name + sub
+		}
+	}
+	if _, err := d.ReadToken(); err != nil {
+		return "", err
+	}
+	for i, f := range s.fields[:first] {
+		if !seen[i] && f.required {
+			return "." + f.name, nil
+		}
+	}
+	return missing, nil
 }

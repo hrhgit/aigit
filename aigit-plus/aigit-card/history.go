@@ -75,7 +75,7 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 	if err != nil {
 		return err
 	}
-	if start == nil && cs.trunk == nil && snap.Main != nil && slices.ContainsFunc(snap.Changes, func(ch change) bool { return len(ch.Landings) > 0 }) {
+	if start == nil && snap.Main != nil && (cs.trunk == nil || !equal(cs.trunk.Main, snap.Main)) && slices.ContainsFunc(snap.Changes, func(ch change) bool { return len(ch.Landings) > 0 }) {
 		cs.trunk, err = h.readTrunk(*snap.Main)
 		if err != nil {
 			return err
@@ -132,7 +132,7 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 		}
 	}
 	for _, m := range missing {
-		if !m.recovered(checks) {
+		if !m.recovered(checks, cs.trunk) {
 			m.owner.localDelivery = nil
 		}
 	}
@@ -188,9 +188,9 @@ func (h *landingChecks) checkLatest(c *card, ch change, pos int) *missingWork {
 	return nil
 }
 
-func (m missingWork) recovered(r *landingChecks) bool {
+func (m missingWork) recovered(r *landingChecks, t *trunk) bool {
 	return len(m.successors) > 0 && slices.ContainsFunc(m.owner.landed, func(id string) bool {
-		return !slices.ContainsFunc(m.successors, func(prior string) bool { return prior == id || !r.ancestor(prior, id) }) &&
+		return !slices.ContainsFunc(m.successors, func(prior string) bool { return prior == id || !t.contains(r.repository, prior, id) }) &&
 			r.inLanding(m.version.Base, m.version.Commit, id)
 	})
 }

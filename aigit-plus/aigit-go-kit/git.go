@@ -31,7 +31,7 @@ func gitCommand(dir string, args []string, env ...string) *exec.Cmd {
 
 // Discover 从 start 找仓库。
 func Discover(start string) (*Git, error) {
-	return discover(start, false)
+	return discoverLocal(start, false)
 }
 
 // DiscoverCommon 供只用公共目录的短命令使用。底座在公共目录调用，
@@ -86,7 +86,7 @@ func joinGitPath(base, value string) string {
 
 // DiscoverWorktree 也接受工作目录内的文件，和 Rust 插件的目录查找一致。
 func DiscoverWorktree(start string) (*Git, error) {
-	return discover(start, true)
+	return discoverLocal(start, true)
 }
 
 func discover(start string, allowFile bool) (*Git, error) {
@@ -179,6 +179,16 @@ func (g *Git) ReadRef(name string) (*string, error) {
 
 // Config 读一项配置，没设或设成空的是 nil。
 func (g *Git) Config(key string) (*string, error) {
+	if entries, ok := g.configValues(key, false); ok {
+		if len(entries) == 0 {
+			return nil, nil
+		}
+		value := strings.TrimRight(entries[len(entries)-1].Value, " \t\r\n")
+		if value == "" {
+			return nil, nil
+		}
+		return &value, nil
+	}
 	return g.optional("读配置 "+key, "config", "--get", key)
 }
 
@@ -244,10 +254,18 @@ func (g *Git) ObjectSpecs(ids []string) ([][]byte, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
+	fixed := true
 	for _, spec := range ids {
+		id, path, _ := strings.Cut(spec, ":")
+		if !ValidOID(id) || strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") || strings.ContainsRune(path, 0) {
+			fixed = false
+		}
 		if strings.ContainsAny(spec, "\n\r") {
 			return nil, Errorf("git", "对象名无效：%s", spec)
 		}
+	}
+	if fixed {
+		return g.fixedObjects(ids)
 	}
 	rest, err := g.Run([]byte(strings.Join(ids, "\n")+"\n"), "cat-file", "--batch")
 	if err != nil {

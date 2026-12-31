@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -12,6 +13,20 @@ type ConfigEntry struct{ Key, Value string }
 
 // ConfigRegexp 一次取齐匹配的配置，保留重复项和顺序。
 func (g *Git) ConfigRegexp(pattern string, local bool) ([]ConfigEntry, error) {
+	// 插件使用的锚定键名和前缀。其他表达式保留 Git 的匹配规则。
+	if strings.HasPrefix(pattern, "^") && !strings.ContainsAny(pattern, "[]{}") {
+		if re, err := regexp.CompilePOSIX(pattern); err == nil {
+			if table := g.configTable(); table != nil {
+				var entries []ConfigEntry
+				for _, v := range table.entries {
+					if (!local || v.local) && re.MatchString(v.Key) {
+						entries = append(entries, v.ConfigEntry)
+					}
+				}
+				return entries, nil
+			}
+		}
+	}
 	args := []string{"config", "--null"}
 	if local {
 		args = append(args, "--local")

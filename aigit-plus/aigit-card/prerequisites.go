@@ -16,10 +16,8 @@ func clean(dir string) bool {
 	return kit.Aigit(dir, &row, "status", "--record-only", "--json") == nil && row.Record.State == "clean"
 }
 
-func (cs *cards) finishManual(h *history) error {
-	if !slices.ContainsFunc(cs.items, (*card).awaiting) {
-		return nil
-	}
+// 同一个目录可能有几张等待中的卡。只为这一轮读取共用核对结果。
+func (cs *cards) manualRecords() map[string]*bool {
 	checked := map[string]*bool{}
 	for _, c := range cs.items {
 		if !c.awaiting() {
@@ -32,6 +30,20 @@ func (cs *cards) finishManual(h *history) error {
 			}
 			checked[c.Dir] = recorded
 		}
+	}
+	return checked
+}
+
+func (cs *cards) finishManual(h *history) error {
+	if !slices.ContainsFunc(cs.items, (*card).awaiting) {
+		return nil
+	}
+	checked := cs.manualRecords()
+	for _, c := range cs.items {
+		if !c.awaiting() {
+			continue
+		}
+		recorded := checked[c.Dir]
 		if recorded != nil && !equal(recorded, c.ManualRecordClean) {
 			c.ManualRecordClean = recorded
 			if err := c.save(cs.root); err != nil {
@@ -178,6 +190,10 @@ func (cs *cards) settle(h *history) (bool, error) {
 }
 
 func (r repository) checked(h *history, remote bool) (*cards, error) {
+	return r.checkCards(h, remote, false)
+}
+
+func (r repository) checkCards(h *history, remote, reportRecords bool) (*cards, error) {
 	cs, err := r.load(false)
 	if err != nil {
 		return nil, err
@@ -187,6 +203,26 @@ func (r repository) checked(h *history, remote bool) (*cards, error) {
 	if remote || hasDeps {
 		if err := cs.loadFacts(); err != nil {
 			return nil, err
+		}
+	}
+	// 还有未落地的版本时，查文件也不能收尾。但列表和详情的 JSON
+	// 需要当前 manual_record_clean。核对结果有变化时仍在写锁下复查。
+	if need {
+		if h == nil {
+			h = r.history()
+		}
+		if err = h.changes(cs, true, nil); err != nil {
+			return nil, err
+		}
+		need = slices.ContainsFunc(cs.items, func(c *card) bool {
+			return c.awaiting() && (c.ManualRecordClean == nil || c.localDelivery != nil && len(c.pending) == 0)
+		})
+		if !need && reportRecords {
+			checked := cs.manualRecords()
+			need = slices.ContainsFunc(cs.items, func(c *card) bool {
+				record := checked[c.Dir]
+				return c.awaiting() && record != nil && !equal(record, c.ManualRecordClean)
+			})
 		}
 	}
 	if !need && hasDeps {

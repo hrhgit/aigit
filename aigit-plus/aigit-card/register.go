@@ -164,6 +164,16 @@ func (r repository) waitHint(c *card, row object, daemon func() bool) {
 }
 
 func (r repository) status(app *kit.App, all bool) error {
+	// 插件登记只用于显示，与卡和前置交付的核对独立。
+	registration := sync.OnceValues(func() (kit.Registration, error) {
+		keys, err := r.keys(false)
+		if err != nil {
+			return kit.Registration{}, err
+		}
+		return r.git.CheckPoints("card", []kit.Point{kit.Status}, "aigit card install", keys...)
+	})
+	go registration()
+	defer registration()
 	cs, err := r.checked(nil, all)
 	if err != nil {
 		return err
@@ -176,11 +186,7 @@ func (r repository) status(app *kit.App, all bool) error {
 	if err = cs.prepare(nil); err != nil {
 		return err
 	}
-	keys, err := r.keys(false)
-	if err != nil {
-		return err
-	}
-	reg, err := r.git.CheckPoints("card", []kit.Point{kit.Status}, "aigit card install", keys...)
+	reg, err := registration()
 	if err != nil {
 		return err
 	}

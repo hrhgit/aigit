@@ -2,54 +2,185 @@ package kit
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 )
 
-// TreeReader 用一个 git cat-file 按需查多个提交的树。调用方用完后关闭。
-type TreeReader struct {
-	cmd *exec.Cmd
-	in  io.WriteCloser
-	out *bufio.Reader
+// 同一次命令按公共目录共享读取器。缺失的对象可能在下一次 fetch 到达，
+// 引用也可能移动，两者都不能记住。
+var objectReaders sync.Map // common dir -> *objectReader
+
+type objectReader struct {
+	sync.Mutex
+	cmd    *exec.Cmd
+	in     io.WriteCloser
+	out    *bufio.Reader
+	bodies map[string][]byte
+	trees  map[string]string
 }
 
-func (g *Git) OpenTrees() (*TreeReader, error) {
-	cmd := gitCommand(g.CommonDir, []string{"cat-file", "--batch-check=%(objectname)"}, "GIT_DIR="+g.CommonDir)
+func (g *Git) reader() *objectReader {
+	r, _ := objectReaders.LoadOrStore(g.CommonDir, &objectReader{})
+	return r.(*objectReader)
+}
+
+func (r *objectReader) start(dir string) error {
+	if r.cmd != nil {
+		return nil
+	}
+	cmd := gitCommand(dir, []string{"cat-file", "--batch-command", "--buffer"}, "GIT_DIR="+dir)
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = in.Close()
-		return nil, err
+		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return err
 	}
-	return &TreeReader{cmd, in, bufio.NewReader(out)}, nil
+	r.in, r.out, r.cmd = in, bufio.NewReader(out), cmd
+	if r.bodies == nil {
+		r.bodies = make(map[string][]byte)
+		r.trees = make(map[string]string)
+	}
+	return nil
 }
 
-func (r *TreeReader) Tree(commit string) (string, error) {
+func (r *objectReader) stop() {
+	if r.cmd != nil {
+		_ = r.in.Close()
+		_ = r.cmd.Wait()
+		r.cmd = nil
+	}
+}
+
+func closeObjectReaders() {
+	objectReaders.Range(func(key, value any) bool {
+		objectReaders.Delete(key)
+		r := value.(*objectReader)
+		r.Lock()
+		r.stop()
+		r.Unlock()
+		return true
+	})
+}
+
+// 一批只 flush 一次。Git 在读到 flush 以后才输出，管道两端不会互等。
+func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
+	if len(names) == 0 {
+		return nil
+	}
+	if err = r.start(dir); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = r.cmd.Process.Kill()
+			r.stop()
+			err = Errorf("git", "git cat-file 失败：%v", err)
+		}
+	}()
+	var input strings.Builder
+	for _, name := range names {
+		if trees {
+			input.WriteString("info " + name + "^{tree}\n")
+		} else {
+			input.WriteString("contents " + name + "\n")
+		}
+	}
+	input.WriteString("flush\n")
+	if _, err = io.WriteString(r.in, input.String()); err != nil {
+		return err
+	}
+	for _, name := range names {
+		head, err := r.out.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		if strings.HasSuffix(head, " missing\n") {
+			continue
+		}
+		fields := strings.Fields(head)
+		if len(fields) != 3 || !ValidOID(fields[0]) {
+			return Errorf("git", "无法解读对象头 %s", head)
+		}
+		if trees {
+			r.trees[name] = fields[0]
+			continue
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 {
+			return Errorf("git", "无法解读对象长度 %s", head)
+		}
+		data := make([]byte, size)
+		if _, err = io.ReadFull(r.out, data); err != nil {
+			return err
+		}
+		if end, err := r.out.ReadByte(); err != nil || end != '\n' {
+			return io.ErrUnexpectedEOF
+		}
+		r.bodies[name] = data
+	}
+	return nil
+}
+
+func (g *Git) fixedObjects(names []string) ([][]byte, error) {
+	r := g.reader()
+	r.Lock()
+	defer r.Unlock()
+	seen := map[string]bool{}
+	var need []string
+	for _, name := range names {
+		if _, ok := r.bodies[name]; !ok && !seen[name] {
+			seen[name] = true
+			need = append(need, name)
+		}
+	}
+	if err := r.ask(g.CommonDir, need, false); err != nil {
+		return nil, err
+	}
+	result := make([][]byte, len(names))
+	for i, name := range names {
+		result[i] = bytes.Clone(r.bodies[name])
+	}
+	return result, nil
+}
+
+// TreeReader 和 ObjectSpecs 共用进程，插件退出时一并关闭。
+type TreeReader struct{ git *Git }
+
+func (g *Git) OpenTrees() (*TreeReader, error) {
+	r := g.reader()
+	r.Lock()
+	defer r.Unlock()
+	if err := r.start(g.CommonDir); err != nil {
+		return nil, err
+	}
+	return &TreeReader{g}, nil
+}
+func (t *TreeReader) Tree(commit string) (string, error) {
 	if !ValidOID(commit) {
 		return "", Errorf("git", "提交号无效：%s", commit)
 	}
-	if _, err := io.WriteString(r.in, commit+"^{tree}\n"); err != nil {
+	r := t.git.reader()
+	r.Lock()
+	defer r.Unlock()
+	if tree, ok := r.trees[commit]; ok {
+		return tree, nil
+	}
+	if err := r.ask(t.git.CommonDir, []string{commit}, true); err != nil {
 		return "", err
 	}
-	line, err := r.out.ReadString('\n')
-	if err != nil {
-		return "", err
+	if tree, ok := r.trees[commit]; ok {
+		return tree, nil
 	}
-	tree := strings.TrimSpace(line)
-	if !ValidOID(tree) {
-		return "", Errorf("git", "无法读取 %s 的树：%s", commit, tree)
-	}
-	return tree, nil
+	return "", Errorf("git", "无法读取 %s 的树：%s^{tree} missing", commit, commit)
 }
-
-func (r *TreeReader) Close() {
-	_ = r.in.Close()
-	_ = r.cmd.Wait()
-}
+func (t *TreeReader) Close() { t.git = nil }

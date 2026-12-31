@@ -22,7 +22,7 @@ func TestDiscoverLocalMatchesGit(t *testing.T) {
 		}
 	}
 	for _, path := range []string{repo, filepath.Join(repo, ".git"), linked, filepath.Join(linked, ".git"), bare} {
-		want, err := DiscoverWorktree(path)
+		want, err := discover(path, true)
 		if err != nil {
 			t.Fatal(err)
 		}

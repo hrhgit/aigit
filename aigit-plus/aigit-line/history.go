@@ -57,6 +57,16 @@ func (r *repo) history(path string, limit uint64) error {
 		return err
 	}
 	fields := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+	var versions [][2]string
+	for row := range slices.Chunk(fields, 4) {
+		if len(row) == 4 {
+			versions = append(versions, [2]string{row[0], ""})
+		}
+	}
+	files, err := r.DiffNamesBatch(versions)
+	if err != nil {
+		return err
+	}
 	var entries []entry
 	for row := range slices.Chunk(fields, 4) {
 		if len(row) < 4 {
@@ -70,10 +80,7 @@ func (r *repo) history(path string, limit uint64) error {
 		if ids := kit.Trailers(display(row[3]), "Aigit-Change"); len(ids) > 0 {
 			e.Change = &ids[0]
 		}
-		paths, err := r.changed(e.Commit)
-		if err != nil {
-			return err
-		}
+		paths := files[len(entries)]
 		for _, name := range paths {
 			if inScope(name, scope) {
 				e.Files++
