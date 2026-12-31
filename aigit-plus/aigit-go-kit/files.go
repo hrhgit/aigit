@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 )
 
@@ -89,7 +89,7 @@ func openLock(path string) (*os.File, error) {
 
 // WriteAtomic 先写旁边的临时文件再换上去，别人读不到写了一半的内容。不等落盘。
 func WriteAtomic(path string, data []byte) error {
-	return writeAtomic(path, data, 0o666)
+	return writeAtomic(path, data, 0o666, false)
 }
 
 // WritePrivateAtomic 供仅当前用户可读写的派工记录使用。
@@ -98,23 +98,56 @@ func WritePrivateAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(parent, 0o777); err != nil {
 		return err
 	}
-	if err := writeAtomic(path, data, 0o600); err != nil {
+	if err := writeAtomic(path, data, 0o600, false); err != nil {
 		return err
 	}
+	syncParent(parent)
+	return nil
+}
+
+func syncParent(parent string) {
 	if dir, err := os.Open(parent); err == nil {
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
+}
+
+// WriteFileAtomic 和 Rust 的 fsutil::write_atomic 共用写入顺序。
+// 交接等需要持久化的写入先同步文件，替换成功后再尽力同步父目录。
+func WriteFileAtomic(path string, data []byte, durable bool) error {
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0777); err != nil {
+		return err
+	}
+	if err := writeAtomic(path, data, 0666, durable); err != nil {
+		return err
+	}
+	if durable {
+		syncParent(parent)
+	}
 	return nil
 }
 
-func writeAtomic(path string, data []byte, mode fs.FileMode) error {
-	temp := fmt.Sprintf("%s.%d.%x.tmp", path, os.Getpid(), rand.Uint64())
+// WriteCacheAtomic 用于能重算的私有记录。
+func WriteCacheAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0777); err != nil {
+		return err
+	}
+	return writeAtomic(path, data, 0600, false)
+}
+
+var tempSequence atomic.Uint64
+
+func writeAtomic(path string, data []byte, mode fs.FileMode, durable bool) error {
+	temp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), tempSequence.Add(1)-1)
 	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(data)
+	if err == nil && durable {
+		err = file.Sync()
+	}
 	if err = errors.Join(err, file.Close()); err == nil {
 		err = rename(temp, path)
 	}

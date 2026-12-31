@@ -1,0 +1,8 @@
+[
+  ["codex", "  A/b  ", "codex/A/b"],
+  ["a.B-_9", "123", "a.B-_9/123"],
+  ["-host", "session", null],
+  ["host", " ", null],
+  ["host", "a\nb", null],
+  ["中文", "session", null]
+]

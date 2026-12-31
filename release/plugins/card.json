@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "card",
   "entrypoints": ["aigit-card"],
+  "go": {"aigit-card": "aigit-plus/aigit-card"},
   "interfaces": {"kernel_request": 2},
   "capabilities": {"commands": ["card"], "points": ["status"]}
 }

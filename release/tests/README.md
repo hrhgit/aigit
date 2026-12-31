@@ -12,11 +12,13 @@ export CARGO_TARGET_DIR=/path/to/target
 export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4
 
 cargo build --offline --locked \
-  -p aigit -p aigit-agent -p aigit-host-agy -p aigit-host-claude -p aigit-host-codex -p aigit-host-dsh -p aigit-card -p aigit-bigfile -p aigit-crosscheck -p aigit-disk \
+  -p aigit -p aigit-agent -p aigit-host-agy -p aigit-host-claude -p aigit-host-codex -p aigit-host-dsh -p aigit-bigfile -p aigit-crosscheck -p aigit-disk \
   -p aigit-graph -p aigit-mergedriver -p aigit-parallel -p aigit-review -p aigit-setup -p aigit-test -p aigit-web
 version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "aigit"))')
 CGO_ENABLED=0 go build -ldflags "-X github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.Version=$version" \
   -o "$CARGO_TARGET_DIR/debug/aigit-platform" ./aigit-plus/aigit-platform
+CGO_ENABLED=0 go build -ldflags "-X github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.Version=$version" \
+  -o "$CARGO_TARGET_DIR/debug/aigit-card" ./aigit-plus/aigit-card
 ```
 
 ## 运行方式

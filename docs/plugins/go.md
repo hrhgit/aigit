@@ -14,7 +14,7 @@
 
 负责人 2026-12-30 点名迁移的插件中，files、platform、issue、line、github、daemon、dispatch、card、versions、server、multi、board、message 迁 Go。2026-12-31 调整，web 后端迁 Go，site 继续用 TypeScript。其余已有插件不动。
 
-已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue`、`aigit-line`、`aigit-github`、`aigit-daemon`、`aigit-dispatch`、`aigit-web`、`aigit-versions` 和 `aigit-server`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
+已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue`、`aigit-line`、`aigit-github`、`aigit-daemon`、`aigit-dispatch`、`aigit-card`、`aigit-web`、`aigit-versions` 和 `aigit-server`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
 
 ## 放在哪
 
@@ -55,6 +55,7 @@ func main() {
 
 ```sh
 aigit test exec -- cargo test -p aigit-test-kit --test files --test platform --test issue --test history --test undo --test trials --test github --test daemon --test dispatch --test join
+env -u AIGIT_CARD_ID -u AIGIT_CARD_EXECUTION aigit test exec -- cargo test -p aigit-test-kit --test cards --test change --test facts --test handoff --test origin --test relay --test wait
 aigit test exec -- cargo test -p aigit-multi --test all -- versions_sync:: server::
 aigit test exec -- go test ./...                      # 改了 Go 源码时只测改到的包
 aigit test exec -- go test ./aigit-plus/aigit-logs    # 只测一个插件

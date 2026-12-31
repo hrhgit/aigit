@@ -137,8 +137,8 @@
 [ext]: ../../aigit-plus/aigit-agent/src/extension/launch.rs
 [dispatch]: ../plus/dispatch.md#自动接着做
 [run]: ../../aigit-plus/aigit-dispatch/run.go
-[card]: ../../aigit-plus/aigit-card/src/main.rs
-[state]: ../../aigit-plus/aigit-card/src/state.rs
+[card]: ../../aigit-plus/aigit-card/write.go
+[state]: ../../aigit-plus/aigit-card/state.go
 [slot]: ../../aigit-plus/aigit-dispatch/slot.go
 [test]: ../../aigit-plus/aigit-dispatch/tests/dispatch.rs
 [daemon]: ../plugins/daemon.md

@@ -63,6 +63,12 @@ func missing(raw any, want reflect.Type, at string) string {
 		}
 		for field := range want.Fields() {
 			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if field.Anonymous && name == "" && field.Type.Kind() == reflect.Struct {
+				if found := missing(raw, field.Type, at); found != "" {
+					return found
+				}
+				continue
+			}
 			if name == "" || name == "-" {
 				continue
 			}
@@ -79,6 +85,9 @@ func missing(raw any, want reflect.Type, at string) string {
 			}
 		}
 	case reflect.Map:
+		if want.Elem().Kind() == reflect.Interface {
+			return ""
+		} // 动态 JSON 对象的值允许为 null
 		object, _ := raw.(map[string]any)
 		for key, value := range object {
 			if found := missing(value, want.Elem(), at+"."+key); found != "" {
@@ -86,6 +95,9 @@ func missing(raw any, want reflect.Type, at string) string {
 			}
 		}
 	case reflect.Slice, reflect.Array:
+		if want.Elem().Kind() == reflect.Interface {
+			return ""
+		}
 		items, _ := raw.([]any)
 		for i, value := range items {
 			if found := missing(value, want.Elem(), fmt.Sprintf("%s[%d]", at, i)); found != "" {

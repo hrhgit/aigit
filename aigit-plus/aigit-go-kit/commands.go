@@ -24,9 +24,7 @@ func (a *App) Command(commands map[string]string, hidden ...string) (string, []s
 
 // RequireCommand 按声明顺序列出必选子命令。隐藏命令只从帮助中隐去，参数错误仍按 --json 输出。
 func (a *App) RequireCommand(commands map[string]string, order []string, hidden ...string) (string, []string) {
-	a.RequiredCommand = true
-	a.StrictOptions = true
-	a.checkOptions(nil, true)
+	a.CheckOptions()
 	return a.command(commands, order, hidden)
 }
 
@@ -143,6 +141,13 @@ func (a *App) OptionsUsed(cmd string) string {
 	return options
 }
 
+// CheckOptions 供自己处理多级子命令的插件在 Parse 前核对重复选项、缺值和开关。
+func (a *App) CheckOptions() {
+	a.RequiredCommand = true
+	a.StrictOptions = true
+	a.checkOptions(nil, true)
+}
+
 func (a *App) checkOptions(hidden []string, detailed bool) {
 	args := os.Args[1:]
 	cmd, used := "", ""
@@ -186,7 +191,7 @@ func (a *App) checkOptions(hidden []string, detailed bool) {
 				a.JSON = wantsJSON(args)
 				a.UsageError("unexpected argument '"+key+"' found\n\n  tip: '"+FirstCommand()+" "+key+"' exists", usage)
 			}
-			if assigned && flag.NoOptDefVal != "" {
+			if assigned && flag.Value.Type() == "bool" {
 				a.JSON = wantsJSON(args)
 				pendingDir := i >= 2 && args[i-2] == "-C"
 				usage = a.invalidValueUsage(cmd, key, seen, pendingDir, committedArg)
@@ -196,7 +201,7 @@ func (a *App) checkOptions(hidden []string, detailed bool) {
 		if a.RequiredCommand && (cmd == "" && name != "json" && name != "C" || key == "--C" || key == "-json") {
 			flag = nil
 		}
-		if flag == nil || flag.Hidden && !slices.Contains(hidden, cmd) || assigned && flag.NoOptDefVal != "" {
+		if flag == nil || flag.Hidden && !slices.Contains(hidden, cmd) || assigned && flag.Value.Type() == "bool" {
 			a.JSON = wantsJSON(args) && !(a.RequiredCommand && slices.Contains(hidden, cmd))
 			a.unexpectedOption(cmd, arg, usage, hasArg)
 		}

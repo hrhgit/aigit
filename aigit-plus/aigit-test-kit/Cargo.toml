@@ -29,6 +29,34 @@ name = "dispatch"
 path = "../aigit-dispatch/tests/dispatch.rs"
 
 [[test]]
+name = "cards"
+path = "../aigit-card/tests/cards.rs"
+
+[[test]]
+name = "change"
+path = "../aigit-card/tests/change.rs"
+
+[[test]]
+name = "facts"
+path = "../aigit-card/tests/facts.rs"
+
+[[test]]
+name = "handoff"
+path = "../aigit-card/tests/handoff.rs"
+
+[[test]]
+name = "origin"
+path = "../aigit-card/tests/origin.rs"
+
+[[test]]
+name = "relay"
+path = "../aigit-card/tests/relay.rs"
+
+[[test]]
+name = "wait"
+path = "../aigit-card/tests/wait.rs"
+
+[[test]]
 name = "files"
 path = "../aigit-files/tests/all.rs"
 

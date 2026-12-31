@@ -73,11 +73,15 @@ func DiscoverCommon(start string) (*Git, error) {
 }
 
 func gitPath(base, value string) string {
+	return realPath(joinGitPath(base, value))
+}
+
+func joinGitPath(base, value string) string {
 	path := strings.TrimRight(value, "\r\n")
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(base, path)
 	}
-	return realPath(path)
+	return path
 }
 
 // DiscoverWorktree 也接受工作目录内的文件，和 Rust 插件的目录查找一致。

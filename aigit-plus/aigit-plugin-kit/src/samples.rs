@@ -238,3 +238,25 @@ fn paths_hashes_and_trailers_match_the_samples() {
         assert_eq!(serde_json::json!(values), row[1]);
     }
 }
+
+#[test]
+fn agent_addresses_match_the_samples() {
+    let cases: Vec<(String, String, Option<String>)> =
+        serde_json::from_str(include_str!("../samples/agent.json")).unwrap();
+    for (host, session, expected) in cases {
+        assert_eq!(crate::aigit::identity::host_agent(&host, &session), expected);
+    }
+}
+
+#[test]
+fn file_stamp_matches_the_sample() {
+    let stamp = crate::platform::FileStamp {
+        id: crate::platform::FileIdentity::new(11, 42),
+        len: 107,
+        modified: 1_798_569_900_123_456_789,
+    };
+    assert_eq!(
+        serde_json::to_string(&stamp).unwrap(),
+        include_str!("../samples/file-stamp.json").trim()
+    );
+}

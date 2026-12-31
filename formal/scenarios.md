@@ -43,7 +43,7 @@ cargo test -p aigit-core --test all shared_r3_core::golden::
 cargo test -p aigit --test main_recovery workdir_golden::
 cargo test -p aigit-park --test all golden::
 cargo test -p aigit-store --test store_golden
-cargo test -p aigit-card --test handoff delivery_golden
+cargo test -p aigit-test-kit --test handoff delivery_golden
 cargo test -p aigit-agent --test all delivery_golden
 ```
 
