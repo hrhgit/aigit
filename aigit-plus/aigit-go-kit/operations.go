@@ -85,14 +85,18 @@ func (g *Git) ConfigBool(key string, defaultValue bool) (bool, error) {
 	}
 	return out.text() == "true", nil
 }
+
+const DaemonPrefix = "aigit.daemon."
+const DaemonProtocol = "v1"
+
 func (g *Git) Daemon(name string, enabled bool) (bool, error) {
-	key := "aigit.daemon." + name
+	key := DaemonPrefix + name
 	if enabled {
 		registered, err := g.DaemonRegistered(name)
 		if err != nil || registered {
 			return false, err
 		}
-		return true, g.SetConfig(key, "v1")
+		return true, g.SetConfig(key, DaemonProtocol)
 	}
 	return g.UnsetLocalConfig(key)
 }
@@ -109,8 +113,8 @@ func (g *Git) UnsetLocalConfig(key string) (bool, error) {
 	return true, nil
 }
 func (g *Git) DaemonRegistered(name string) (bool, error) {
-	values, err := g.ConfigAll("aigit.daemon."+name, true)
-	return len(values) > 0 && values[len(values)-1] == "v1", err
+	values, err := g.ConfigAll(DaemonPrefix+name, true)
+	return len(values) > 0 && values[len(values)-1] == DaemonProtocol, err
 }
 func (g *Git) Commit(name string) (string, error) {
 	out, err := g.run(nil, "rev-parse", "--verify", "--quiet", name+"^{commit}")

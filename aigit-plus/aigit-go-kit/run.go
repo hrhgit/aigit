@@ -74,13 +74,21 @@ func aigitProgram() string {
 	return "aigit"
 }
 
-func aigit(dir string, input []byte, args ...string) (output, error) {
-	program := aigitProgram()
+// Command 为需要自管子进程或管道的调用方准备 aigit 命令，program 为空就找 aigit。
+func Command(dir, program string, args ...string) *exec.Cmd {
+	if program == "" {
+		program = aigitProgram()
+	}
 	cmd := exec.Command(program, args...)
 	cmd.Dir, cmd.Env = dir, cleanEnv()
+	return cmd
+}
+
+func aigit(dir string, input []byte, args ...string) (output, error) {
+	cmd := Command(dir, "", args...)
 	out, err := run(cmd, input)
 	if err != nil {
-		return out, Errorf("aigit", "无法启动 %s：%v", program, err)
+		return out, Errorf("aigit", "无法启动 %s：%v", cmd.Args[0], err)
 	}
 	return out, nil
 }
@@ -107,6 +115,11 @@ func Request(dir string, request map[string]any, into any) error {
 		return err
 	}
 	return answer(out, into, "aigit request")
+}
+
+// Checked 和 Aigit 一样检查来自标准输入或一批回答中一项的 ok 和错误码。
+func Checked(data []byte, into any, what string) error {
+	return answer(output{stdout: data}, into, what)
 }
 
 func answer(out output, into any, what string) error {

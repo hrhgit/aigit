@@ -12,7 +12,7 @@
 
 负责人 2026-12-29 已确认下面的范围和做法。
 
-**派工进度（2026-12-30）。** 已接入 `agent stop-reason`、`agent quota` 和 `card retry --wait quota`。无重置时间时默认每 300 秒复查，可用 `aigit-dispatch.quotaInterval` 调整。假宿主已覆盖原会话续做、派工重启、手动停止、继续等待、未知时按重置点试一次、首次无会话、断网重试、同轮合并查询和缺少底座的提示。真实宿主的额度耗尽与恢复仍待验证。[派工说明][dispatch]
+**派工进度（2026-12-31）。** 已接入 `agent stop-reason`、`agent quota` 和 `card retry --wait quota`。无重置时间时默认每 300 秒复查，可用 `aigit-dispatch.quotaInterval` 调整。假宿主已覆盖原会话续做、派工重启、手动停止、继续等待、未知时按重置点试一次、首次无会话、断网重试、同轮合并查询和缺少底座的提示。Go 迁移保留原黑盒测试。真实宿主的额度耗尽与恢复仍待验证。[派工说明][dispatch]
 
 - **范围。** 做统一查询入口，以及因额度中断后自动在原会话续做。先接 Codex（直连和经 Magpie）与 Claude Code。agy、dsh 答“不支持”，照旧走现有重试。开工前不查，没额度的新卡会先跑一次再进入等待。
 - **联网。** 经 Magpie 时只读它的缓存接口。直连时用宿主官方入口，登录续期由宿主自己做。aigit 不换账号、不购买、不用重置券，也不改 Magpie 的付费回退设置。
@@ -136,9 +136,9 @@
 [kit]: ../../aigit-plus/aigit-agent/host-kit/src/adapter.rs
 [ext]: ../../aigit-plus/aigit-agent/src/extension/launch.rs
 [dispatch]: ../plus/dispatch.md#自动接着做
-[run]: ../../aigit-plus/aigit-dispatch/src/run.rs
+[run]: ../../aigit-plus/aigit-dispatch/run.go
 [card]: ../../aigit-plus/aigit-card/src/main.rs
 [state]: ../../aigit-plus/aigit-card/src/state.rs
-[slot]: ../../aigit-plus/aigit-dispatch/src/slot.rs
+[slot]: ../../aigit-plus/aigit-dispatch/slot.go
 [test]: ../../aigit-plus/aigit-dispatch/tests/dispatch.rs
 [daemon]: ../plugins/daemon.md

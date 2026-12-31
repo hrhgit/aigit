@@ -1,0 +1,17 @@
+{
+  "daemon": ["aigit.daemon.card", "v1"],
+  "program": ["aigit.sample.program", "sample"],
+  "clear": ["AIGIT_DIR", "AIGIT_HOOK", "AIGIT_NESTED", "AIGIT_IN_PLUGIN_STATUS", "AIGIT_LOCKS"],
+  "registration": [
+    {
+      "pairs": [["aigit.status", "dispatch"], ["aigit-card.ready.dispatch", "v2"], ["aigit-card.ready.dispatch", "v1"]],
+      "result": {"any": true, "complete": true, "present": ["aigit.status", "aigit-card.ready.dispatch"], "missing": [], "fix": "aigit dispatch install"}
+    },
+    {
+      "pairs": [["aigit.status", "dispatch"], ["aigit-card.ready.dispatch", "v1"], ["aigit-card.ready.dispatch", "v2"]],
+      "result": {"any": true, "complete": false, "present": ["aigit.status"], "missing": ["aigit-card.ready.dispatch"], "fix": "aigit dispatch install"}
+    }
+  ],
+  "initial": "version1",
+  "replacements": [["version1", false], ["version2", true], ["different size", true], [null, false]]
+}

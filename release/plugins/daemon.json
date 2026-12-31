@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "daemon",
   "entrypoints": ["aigit-daemon"],
+  "go": {"aigit-daemon": "aigit-plus/aigit-daemon"},
   "interfaces": {"kernel_request": 2},
   "capabilities": {"commands": ["daemon"], "points": []}
 }

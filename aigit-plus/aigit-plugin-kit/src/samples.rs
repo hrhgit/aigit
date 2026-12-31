@@ -14,6 +14,63 @@ fn json_in(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(samples().join(name)).unwrap()).unwrap()
 }
 
+#[test]
+fn background_samples() {
+    use crate::aigit::{HOOK_ENV_VARS, Point, RegistrationItem, RegistrationSpec};
+    use crate::{daemon, git::Git, platform::ExeWatch, registration};
+
+    let all = json_in("background.json");
+    assert_eq!(json!(HOOK_ENV_VARS), all["clear"]);
+    let dir = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let git = Git::discover(dir.path(), false).unwrap();
+    assert!(daemon::register(&git, "card", true).unwrap());
+    let registered = git.config_local(text(&all["daemon"][0])).unwrap();
+    assert_eq!(json!(registered), all["daemon"][1]);
+    let spec = RegistrationSpec {
+        plugin: "dispatch",
+        items: &[
+            RegistrationItem::Point(Point::Status),
+            RegistrationItem::ConfigEquals {
+                key: "aigit-card.ready.dispatch",
+                value: "v1",
+            },
+        ],
+        fix: "aigit dispatch install",
+    };
+    for case in list(&all["registration"]) {
+        let pairs: Vec<_> = serde_json::from_value(case["pairs"].clone()).unwrap();
+        let report = registration::check_registration_from_pairs(&git, &spec, &pairs);
+        assert_eq!(report.to_json(), case["result"]);
+    }
+    let path = dir.path().join("program");
+    std::fs::write(&path, text(&all["initial"])).unwrap();
+    let program = &all["program"];
+    let configured = std::process::Command::new("git")
+        .current_dir(dir.path())
+        .args(["config", "--local", text(&program[0])])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(configured.success());
+    let locator = crate::aigit::PluginLocator::load(&git);
+    assert_eq!(locator.find(text(&program[1])), Some(path.clone()));
+    let watch = ExeWatch::from_path(path.clone()).unwrap();
+    for row in list(&all["replacements"]) {
+        if let Some(content) = row[0].as_str() {
+            crate::fsutil::write_atomic(&path, content.as_bytes(), false, false).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(json!(watch.has_changed()), row[1]);
+    }
+}
+
 fn list(value: &Value) -> &[Value] {
     value.as_array().unwrap()
 }

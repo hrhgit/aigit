@@ -19,6 +19,33 @@ func (l *FileLock) Unlock() {
 	_ = l.file.Close()
 }
 
+// TryLock 只试一次。别人已持有锁时返回 nil, nil。
+func TryLock(path string) (*FileLock, error) { return tryLock(path, 0) }
+
+// LockBusy 只探测已有锁，查状态不留下新文件。
+func LockBusy(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return false, fmt.Errorf("锁路径不能是符号链接：%s", path)
+	}
+	f, err := os.OpenFile(path, probeMode, 0)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	held, err := lock(f, false)
+	return !held && err == nil, err
+}
+
 // Lock 等到拿住这个文件的排他锁。
 func Lock(path string) (*FileLock, error) {
 	file, err := openLock(path)
@@ -62,8 +89,28 @@ func openLock(path string) (*os.File, error) {
 
 // WriteAtomic 先写旁边的临时文件再换上去，别人读不到写了一半的内容。不等落盘。
 func WriteAtomic(path string, data []byte) error {
+	return writeAtomic(path, data, 0o666)
+}
+
+// WritePrivateAtomic 供仅当前用户可读写的派工记录使用。
+func WritePrivateAtomic(path string, data []byte) error {
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0o777); err != nil {
+		return err
+	}
+	if err := writeAtomic(path, data, 0o600); err != nil {
+		return err
+	}
+	if dir, err := os.Open(parent); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
+}
+
+func writeAtomic(path string, data []byte, mode fs.FileMode) error {
 	temp := fmt.Sprintf("%s.%d.%x.tmp", path, os.Getpid(), rand.Uint64())
-	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}

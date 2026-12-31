@@ -116,16 +116,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-daemon"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "aigit-test-kit",
- "clap",
- "serde_json",
-]
-
-[[package]]
 name = "aigit-diagnostics-kit"
 version = "0.4.0"
 dependencies = [
@@ -136,17 +126,6 @@ dependencies = [
 
 [[package]]
 name = "aigit-disk"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "aigit-test-kit",
- "clap",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aigit-dispatch"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",

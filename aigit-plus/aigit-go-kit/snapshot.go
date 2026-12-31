@@ -4,7 +4,6 @@ import (
 	"encoding/json/jsontext"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,31 +26,6 @@ type snapshot struct {
 	} `json:"basis"`
 }
 
-func (g *Git) pluginPath(name string) string {
-	for _, key := range []string{"program", "registered"} {
-		value, err := g.Config("aigit." + name + "." + key)
-		if err == nil && value != nil {
-			return *value
-		}
-	}
-	root := os.Getenv("AIGIT_INSTALL_ROOT")
-	if root == "" {
-		home, _ := os.UserHomeDir()
-		root = filepath.Join(home, ".local", "aigit")
-	}
-	dirs, _ := g.ConfigAll("aigit.pluginPath", false)
-	program := "aigit-" + name
-	for _, dir := range append([]string{filepath.Join(root, "bin")}, dirs...) {
-		if !filepath.IsAbs(dir) {
-			continue
-		}
-		if file, err := exec.LookPath(filepath.Join(dir, program)); err == nil {
-			return file
-		}
-	}
-	file, _ := exec.LookPath(program)
-	return file
-}
 func matchesFile(path string, want *stamp) bool {
 	if !filepath.IsAbs(path) {
 		return false
@@ -118,7 +92,7 @@ func (g *Git) StatusSnapshot(name string) jsontext.Value {
 	if Decode(basis.Program[0], &file) != nil || Decode(basis.Program[1], &info) != nil {
 		return nil
 	}
-	program, err := filepath.EvalSymlinks(g.pluginPath(name))
+	program, err := filepath.EvalSymlinks(g.Plugins().Find(name))
 	if err != nil || program != file || !matchesFile(file, &info) {
 		return nil
 	}

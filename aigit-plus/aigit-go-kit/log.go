@@ -139,12 +139,26 @@ func logFailed(e *Error) {
 
 // Log 记到当前目录所在的仓库。没有中心就不记，写不进去就算了，不影响正事。
 func Log(level Level, code, text string) {
-	start := cmp.Or(logRun.start, ".")
+	LogIn(cmp.Or(logRun.start, "."), level, code, text)
+}
+
+var fallbackLog string
+
+// SetLogFallback 常驻程序启动时设置，找不到仓库时把日志写在这里。
+func SetLogFallback(home string) { fallbackLog = filepath.Join(home, logDir) }
+
+func LogIn(start string, level Level, code, text string) {
 	git, err := Discover(start)
-	if logRun.program == "" || err != nil || !isDir(git.DataDir()) {
+	dir, dest := start, fallbackLog
+	if err == nil {
+		dir = cmp.Or(git.WorkTree, git.CommonDir)
+		if isDir(git.DataDir()) {
+			dest = filepath.Join(git.DataDir(), logDir)
+		}
+	}
+	if logRun.program == "" || dest == "" {
 		return
 	}
-	dir := cmp.Or(git.WorkTree, git.CommonDir)
 	row := Row{
 		TimeMS: NowMS(), Level: level, Program: logRun.program, Text: tidy(text),
 		Cmd: logRun.cmd, Dir: &dir,
@@ -156,7 +170,7 @@ func Log(level Level, code, text string) {
 	if agent := os.Getenv("AIGIT_AGENT"); strings.TrimSpace(agent) != "" {
 		row.Agent = &agent
 	}
-	_ = appendLog(filepath.Join(git.DataDir(), logDir), row)
+	_ = appendLog(dest, row)
 }
 
 // tidy 去掉开头的程序名（另有一栏），过长的截断。

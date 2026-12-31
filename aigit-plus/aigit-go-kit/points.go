@@ -69,26 +69,45 @@ func (g *Git) SetPoints(name string, points []Point, install bool, events ...str
 }
 
 // CheckPoints 一次读出各层生效配置，按插件声明次序报告。
-func (g *Git) CheckPoints(name string, points []Point, fix string) (Registration, error) {
-	keys := make([]string, len(points))
-	for i, p := range points {
-		keys[i] = regexp.QuoteMeta(strings.ToLower(string(p)))
+func (g *Git) CheckPoints(name string, points []Point, fix string, configs ...ConfigEntry) (Registration, error) {
+	var keys []string
+	for _, p := range points {
+		keys = append(keys, regexp.QuoteMeta(strings.ToLower(string(p))))
 	}
-	out, err := g.run(nil, "config", "--null", "--get-regexp", "^("+strings.Join(keys, "|")+")$")
+	for _, c := range configs {
+		keys = append(keys, regexp.QuoteMeta(c.Key), regexp.QuoteMeta(strings.ToLower(c.Key)))
+	}
+	entries, err := g.ConfigRegexp("^("+strings.Join(keys, "|")+")$", false)
 	if err != nil {
+		if len(configs) == 0 && IsCode(err, "config") {
+			return Registration{}, Errorf("git", "%s", err)
+		}
 		return Registration{}, err
 	}
-	if out.code != 0 && out.code != 1 {
-		return Registration{}, Errorf("git", "读配置失败：%s", out.stderr)
-	}
+	return checkRegistration(name, points, fix, configs, entries), nil
+}
+
+func checkRegistration(name string, points []Point, fix string, configs, entries []ConfigEntry) Registration {
 	var present []string
-	for record := range strings.SplitSeq(string(out.stdout), "\x00") {
-		key, value, _ := strings.Cut(record, "\n")
-		if strings.TrimSpace(value) == name {
-			present = append(present, key)
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Value) == name {
+			present = append(present, entry.Key)
 		}
 	}
-	return checkPoints(points, fix, present), nil
+	r := checkPoints(points, fix, present)
+	for _, c := range configs {
+		i := len(entries) - 1
+		for i >= 0 && !strings.EqualFold(entries[i].Key, c.Key) {
+			i--
+		}
+		if i >= 0 && strings.TrimSpace(entries[i].Value) == c.Value {
+			r.Present = append(r.Present, c.Key)
+		} else {
+			r.Missing = append(r.Missing, c.Key)
+		}
+	}
+	r.Any, r.Complete = len(r.Present) > 0, len(r.Missing) == 0
+	return r
 }
 
 func checkPoints(points []Point, fix string, keys []string) Registration {

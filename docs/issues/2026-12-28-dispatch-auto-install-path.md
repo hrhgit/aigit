@@ -12,6 +12,6 @@ seen: 2026-12-28 windows-wsl f1af7df9
 
 **影响：** 派给这台机器的卡可能启动不了 agent。在平常的终端里重跑一次 aigit dispatch install 就好。
 
-**已知原因：** register 每次都用当前进程的 PATH 覆盖（aigit-plus/aigit-dispatch/src/main.rs）。
+**已知原因：** register 每次都用当前进程的 PATH 覆盖（aigit-plus/aigit-dispatch/main.go）。
 
 **处理：** 启用和重装派工时合并当前与已保存的搜索路径。回归让服务在没有用户工具目录的环境里重装，再由实际派工调用该工具。

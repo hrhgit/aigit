@@ -17,4 +17,4 @@ cargo test -p aigit-test --test all repair::a_repair_times_out_and_is_reported_b
 
 **影响：** 当派工启动前的准备耗时较长时，测试无法验证运行中的派工超时，可能使整轮检查报失败。
 
-**已知原因：** `aigit-plus/aigit-test/tests/repair.rs` 在解除派工暂停前把期限改成 `now() + 5`。`aigit-plus/aigit-dispatch/src/repair.rs` 在启动前也检查期限。准备超过五秒时派工先到期，测试仍等待模拟 agent 写启动标记。
+**已知原因：** `aigit-plus/aigit-test/tests/repair.rs` 在解除派工暂停前把期限改成 `now() + 5`。`aigit-plus/aigit-dispatch/repair.go` 在启动前也检查期限。准备超过五秒时派工先到期，测试仍等待模拟 agent 写启动标记。
