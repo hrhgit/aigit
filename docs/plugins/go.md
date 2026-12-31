@@ -14,7 +14,7 @@
 
 负责人 2026-12-30 点名迁移的插件中，files、platform、issue、line、github、daemon、dispatch、card、versions、server、multi、board、message 迁 Go，web、site 迁 TypeScript。其余已有插件不动。
 
-已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue`、`aigit-line`、`aigit-github`、`aigit-daemon` 和 `aigit-dispatch`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
+已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue`、`aigit-line`、`aigit-github`、`aigit-daemon`、`aigit-dispatch`、`aigit-versions` 和 `aigit-server`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
 
 ## 放在哪
 
@@ -47,14 +47,15 @@ func main() {
 
 ## 三条规矩
 
-1. **读 JSON 用 `kit.Decode`，不直接用 `json.Unmarshal`。** Go 会把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。`kit.Decode` 把不是指针的字段都当必填，缺了就报错。可能没有的写成指针，用 `kit.Says` 问开关是不是明确写了真。确实可以当成零值的才标 `kit:"optional"`。
+1. **读 JSON 用 `kit.Decode`，不直接用 `json.Unmarshal`。** Go 会把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。`kit.Decode` 把不是指针的字段都当必填，缺了就报错。可能没有的写成指针，用 `kit.Says` 问开关是不是明确写了真。缺字段和 `null` 都能当成零值时才标 `kit:"optional"`。只允许省略、明确写 `null` 要报错的非指针字段标 `kit:"default"`。必须有键、值可以是 `null` 的指针字段标 `kit:"nullable"`。
 2. **错误带错误码。** 用 `kit.Errorf("错误码", …)`，判断时用 `kit.IsCode`，不比对说明文字。`no_prose_match` 测试只查 Rust，Go 这边靠评审。
 3. **共同的格式改了，两边一起改。** Rust 和 Go 的共用库读同一批[样例](../../aigit-plus/aigit-plugin-kit/samples/README.md)，只改一边，另一边的测试会失败。
 
 ## 编译、测试、检查
 
 ```sh
-aigit test exec -- cargo test -p aigit-test-kit --test files --test platform --test issue --test history --test undo --test trials --test github --test daemon --test dispatch
+aigit test exec -- cargo test -p aigit-test-kit --test files --test platform --test issue --test history --test undo --test trials --test github --test daemon --test dispatch --test join
+aigit test exec -- cargo test -p aigit-multi --test all -- versions_sync:: server::
 aigit test exec -- go test ./...                      # 改了 Go 源码时只测改到的包
 aigit test exec -- go test ./aigit-plus/aigit-logs    # 只测一个插件
 go vet ./... && go tool errcheck ./... && go tool exhaustive ./...

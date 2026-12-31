@@ -234,3 +234,105 @@ fn identity_binds_the_machine_sheet_versions_landings_and_cleanup() {
     assert!(!c.remote_refs().contains_key(draft));
     c.stop_and_assert_clean();
 }
+
+#[test]
+fn identity_checks_each_ref_and_the_whole_introduced_history() {
+    let c = Cluster::new("server-policy", &["one"]);
+    let m = &c.machines[0];
+    let env = [
+        ("AIGIT_PUSH_MACHINE", "alpha"),
+        ("AIGIT_PUSH_NAME", "tester"),
+        ("AIGIT_PUSH_EMAIL", "tester@example.invalid"),
+    ];
+    let policy = r#"{"protocol":1,"branch":"trunk","identity":true,"checks":[]}"#;
+    let gate = |input: &str| {
+        m.inner.exec(
+            server(),
+            m.repo(),
+            &["pre-receive", policy],
+            &env,
+            Some(input.as_bytes()),
+        )
+    };
+    let zero = "0".repeat(40);
+    let base = m.main_commit();
+    let tree = m.inner.git(m.repo(), &["rev-parse", "HEAD^{tree}"]);
+    let write = |parent: &str, message: &str| {
+        m.inner.git(
+            m.repo(),
+            &["commit-tree", &tree, "-p", parent, "-m", message],
+        )
+    };
+    let version = write(&base, "draft\n\nAigit-Machine: alpha box\nAigit-Change: c");
+    let plain = write(&base, "plain git");
+    let nested = write(&version, "plain after a draft");
+    let duplicate = write(
+        &base,
+        "bad\n\nAigit-Machine: alpha box\nAigit-Machine: alpha box",
+    );
+    for input in [
+        format!("{zero} {version} refs/aigit/v/c/{version}"),
+        format!("{version} {zero} refs/aigit/v/c/{version}"),
+        format!("{base} {plain} refs/heads/trunk"),
+        format!("{zero} {duplicate} refs/heads/main"),
+    ] {
+        let out = gate(&input);
+        assert_eq!(out.code, 0, "{input}: {out:?}");
+    }
+    for input in [
+        format!("{base} {nested} refs/heads/trunk"),
+        format!("{base} {duplicate} refs/heads/trunk"),
+        format!("{zero} {plain} refs/aigit/v/c/{plain}"),
+        format!("{zero} {version} refs/aigit/v/d/{version}"),
+        format!("{zero} {version} refs/aigit/v/c/{base}"),
+        format!("{base} {version} refs/aigit/v/c/{version}"),
+        format!(
+            "{zero} {version} refs/aigit/v/c/{version}\n{zero} {version} refs/aigit/v/d/{version}"
+        ),
+        format!("{zero} {version} refs/aigit/v/malformed"),
+        format!("{base} {zero} refs/aigit/machines/alpha"),
+        format!("{zero} {version} refs/aigit/other"),
+    ] {
+        let out = gate(&input);
+        assert_eq!(out.code, 1, "{input}: {out:?}");
+        let rejection: serde_json::Value =
+            serde_json::from_str(out.err.trim().strip_prefix("AIGIT-REJECT ").unwrap()).unwrap();
+        assert_eq!(rejection["error"], "identity", "{input}: {out:?}");
+    }
+}
+
+#[test]
+fn setup_and_forced_command_reject_invalid_inputs() {
+    let c = Cluster::new("server-invalid", &["one"]);
+    let m = &c.machines[0];
+    assert_eq!(setup(m, m.repo(), &[]).json["error"], "not_bare");
+    assert_eq!(
+        setup(m, &c.remote, &["--main", "bad..branch"]).json["error"],
+        "branch"
+    );
+    assert_eq!(
+        setup(m, &c.remote, &["--check", "missing"]).json["error"],
+        "check"
+    );
+    let serve = m.inner.exec(
+        server(),
+        m.repo(),
+        &[
+            "serve",
+            ".",
+            "--machine",
+            "alpha",
+            "--name",
+            "tester",
+            "--email",
+            "tester@example.invalid",
+            "--json",
+        ],
+        &[("SSH_ORIGINAL_COMMAND", "git other")],
+        None,
+    );
+    assert_eq!(serve.json["error"], "usage");
+    m.inner
+        .git(&c.remote, &["config", "core.hooksPath", "elsewhere"]);
+    assert_eq!(setup(m, &c.remote, &[]).json["error"], "hooks_path");
+}

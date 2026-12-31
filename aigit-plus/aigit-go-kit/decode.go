@@ -19,7 +19,8 @@ func (e *MissingField) Unwrap() error { return e.cause }
 
 // Decode 读 JSON。Go 自带的读法把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。
 // 这里不是指针的字段都必须写，缺了或是 null 就报错；可以没有的写成指针，
-// 或者标上 `kit:"optional"`，表示缺了就用零值。不认识的字段照旧忽略。
+// kit:"optional" 允许缺失或 null，kit:"default" 只允许缺失，kit:"nullable" 要求键存在。
+// 不认识的字段照旧忽略。
 func Decode(data []byte, into any) error {
 	if err := json.Unmarshal(data, into); err != nil {
 		return Errorf("json", "%v", err)
@@ -65,13 +66,12 @@ func missing(raw any, want reflect.Type, at string) string {
 			if name == "" || name == "-" {
 				continue
 			}
-			value := object[name]
-			if field.Tag.Get("kit") == "nullable" {
-				if _, ok := object[name]; !ok {
-					return at + "." + name
-				}
+			value, exists := object[name]
+			mode := field.Tag.Get("kit")
+			if !exists && mode == "nullable" {
+				return at + "." + name
 			}
-			if value == nil && field.Tag.Get("kit") == "optional" {
+			if !exists && mode == "default" || value == nil && mode == "optional" {
 				continue
 			}
 			if found := missing(value, field.Type, at+"."+name); found != "" {

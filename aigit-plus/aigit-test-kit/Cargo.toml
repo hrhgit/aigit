@@ -59,3 +59,7 @@ path = "../aigit-web/tests/all.rs"
 [[test]]
 name = "site"
 path = "../../aigit-pro/aigit-site/tests/site.rs"
+
+[[test]]
+name = "join"
+path = "../../aigit-pro/aigit-versions/tests/join.rs"

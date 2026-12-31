@@ -1,6 +1,6 @@
 # 多机插件接口 v1
 
-`aigit-multi` 负责向 Git 远端问、拉、推，维护现状单并推进主干。版本、通用事实、主干检查和本机推进前的准备通过本机程序交接。接口只用命令和 JSON，Rust 实现可复用 `aigit-pro/aigit-multi-kit`。安装包从工作区选择可执行程序，新增提供方无须重编 `aigit-multi`。
+`aigit-multi` 负责向 Git 远端问、拉、推，维护现状单并推进主干。版本、通用事实、主干检查和本机推进前的准备通过本机程序交接。接口只用命令和 JSON，Rust 和 Go 实现可复用 `aigit-pro/aigit-multi-kit` 中各自的库。`aigit-versions` 和 `aigit-server` 用 Go 编译，`aigit-multi` 使用 Rust 库。安装包从工作区选择可执行程序，新增提供方无须重编 `aigit-multi`。
 
 本机命令用 v1，机器间现状单用[格式 2](remote.md#现状单)。升级时所有机器和读单子的服务一起切换。旧单报 `format`，保留原数据。
 

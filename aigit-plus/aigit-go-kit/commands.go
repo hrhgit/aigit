@@ -100,7 +100,7 @@ func (a *App) UsageError(message, usage string) {
 		message += "\n\nUsage: " + usage
 	}
 	message += "\n\nFor more information, try '--help'."
-	if a.JSON {
+	if a.JSON && !a.StreamCommand {
 		a.exit(&Error{Code: "usage", Message: message}, 2)
 	}
 	complain("%s", message)

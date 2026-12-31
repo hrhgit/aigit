@@ -28,8 +28,6 @@ members = [
     "aigit-pro/aigit-max/aigit-message",
     "aigit-pro/aigit-max/aigit-max-kit",
     "aigit-pro/aigit-multi-kit",
-    "aigit-pro/aigit-versions",
-    "aigit-pro/aigit-server",
     "aigit-pro/aigit-multi",
 ]
 # 旧的多机插件，已停用，见 docs/plus/upstream/

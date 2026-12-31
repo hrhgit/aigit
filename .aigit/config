@@ -64,6 +64,7 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = aigit-pro/aigit-multi/
 	paths = aigit-pro/aigit-multi-kit/
 	paths = aigit-pro/aigit-versions/
+	paths = aigit-pro/aigit-max/aigit-max-kit/samples/
 	# aigit-logs 的打包和源码安装测试。
 	paths = release/package.sh
 	paths = release/plugin_package.py

@@ -147,6 +147,12 @@ var fallbackLog string
 // SetLogFallback 常驻程序启动时设置，找不到仓库时把日志写在这里。
 func SetLogFallback(home string) { fallbackLog = filepath.Join(home, logDir) }
 
+// LogBare 将传输和收件错误记在裸仓库下。
+func LogBare(dir string) {
+	logRun.start = dir
+	fallbackLog = filepath.Join(dir, bareLogDir)
+}
+
 func LogIn(start string, level Level, code, text string) {
 	git, err := Discover(start)
 	dir, dest := start, fallbackLog

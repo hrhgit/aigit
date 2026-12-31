@@ -1,0 +1,26 @@
+{
+  "offer": {
+    "changes": {"c1": {"latest": "v1", "dir": {"path": "/a", "id": "d1"}}, "c2": {}},
+    "landed": {"l1": {"change": "c3", "commit": "v3"}},
+    "pins": ["v2"]
+  },
+  "invalid_offer": {"changes": {}, "landed": {}, "pins": null},
+  "received": {
+    "applied_updates": [["m1", {"oid": "s1", "main": "tip", "complete": false}], ["m2", null]],
+    "published": [["c1", "v1"]],
+    "closed": ["c2"],
+    "waiting": 1,
+    "peer_errors": [{"machine": "m2", "text": "missing", "since": 123}]
+  },
+  "subscribe": {
+    "protocol": 3,
+    "want": {"branch": "team/main", "candidate": null, "machines": false, "facts": true, "drafts": true},
+    "have": {"refs/heads/team/main": "1111111111111111111111111111111111111111"}
+  },
+  "batch": {
+    "protocol": 3,
+    "changes": {"refs/heads/team/main": {"old": "1111111111111111111111111111111111111111", "new": null}},
+    "pack_bytes": 0
+  },
+  "staging": "refs/aigit/remote/origin/v/pin-m1/v2"
+}

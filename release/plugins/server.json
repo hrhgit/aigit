@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "server",
   "entrypoints": ["aigit-server"],
+  "go": {"aigit-server": "aigit-pro/aigit-server"},
   "interfaces": {"server_check": 1},
   "capabilities": {"commands": ["server"], "points": []}
 }

@@ -20,6 +20,8 @@ var (
 
 // App 是一个插件程序：名字、命令行，以及每个插件命令都有的 -C 和 --json。
 type App struct {
+	// StreamCommand 的标准输出只留给传输协议，参数错误写到标准错误。
+	StreamCommand   bool
 	RequiredCommand bool
 	StrictOptions   bool
 	UsageTail       string
@@ -112,7 +114,7 @@ func (a *App) Parse() []string {
 
 // Misused 说命令行写错了，以 2 退出。
 func (a *App) Misused(format string, args ...any) {
-	if a.JSON {
+	if a.JSON && !a.StreamCommand {
 		a.exit(&Error{Code: "usage", Message: fmt.Sprintf(format, args...)}, 2)
 	}
 	complain(format+"\n\n用 --help 看说明", args...)

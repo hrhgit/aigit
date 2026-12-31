@@ -186,13 +186,31 @@ func (g *Git) Objects(ids []string) ([][]byte, error) {
 			return nil, Errorf("git", "对象号无效：%s", id)
 		}
 	}
+	return g.ObjectSpecs(ids)
+}
+
+// ObjectSpecs 也接受 <提交>:<路径>，一行对应一个对象。
+func (g *Git) ObjectSpecs(ids []string) ([][]byte, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	for _, spec := range ids {
+		if strings.ContainsAny(spec, "\n\r") {
+			return nil, Errorf("git", "对象名无效：%s", spec)
+		}
+	}
 	rest, err := g.Run([]byte(strings.Join(ids, "\n")+"\n"), "cat-file", "--batch")
 	if err != nil {
 		return nil, err
 	}
+	return ParseObjects(rest, len(ids))
+}
+
+// ParseObjects 解读批量对象。收件钩子在 Git 临时对象目录下自行执行 cat-file。
+func ParseObjects(rest []byte, count int) ([][]byte, error) {
 	broken := Errorf("git", "git cat-file --batch 的输出读不懂")
-	objects := make([][]byte, 0, len(ids))
-	for range ids {
+	objects := make([][]byte, 0, count)
+	for range count {
 		head, after, found := bytes.Cut(rest, []byte("\n"))
 		if !found {
 			return nil, broken

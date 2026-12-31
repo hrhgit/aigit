@@ -15,9 +15,8 @@ const oldVersion = "AIGIT_TEST_OLD_LOGS"
 func machine(t *testing.T, name, remote string) *kittest.Repo {
 	t.Helper()
 	r := repo(t)
-	for _, program := range []string{"aigit-multi", "aigit-versions"} {
-		r.Install(program, kittest.Program(t, program, ""))
-	}
+	r.Install("aigit-multi", kittest.Program(t, "aigit-multi", ""))
+	r.Install("aigit-versions", kittest.Program(t, "aigit-versions", "aigit-pro/aigit-versions"))
 	r.Git("remote", "add", "origin", remote)
 	r.Git("fetch", "-q", "origin")
 	r.Git("reset", "-q", "--hard", "origin/main")

@@ -211,10 +211,14 @@ pub(super) fn is_go_bin_fresh(exe: &Path, workspace_root: &Path, go_dir: &str) -
     if let Some(t) = mtime(&workspace_root.join("go.sum")) {
         newest = newest.max(t);
     }
-    for dir in [
+    let mut inputs = vec![
         workspace_root.join(go_dir),
         workspace_root.join("aigit-plus/aigit-go-kit"),
-    ] {
+    ];
+    if go_dir.starts_with("aigit-pro/") {
+        inputs.push(workspace_root.join("aigit-pro/aigit-multi-kit"));
+    }
+    for dir in inputs {
         if let Ok(meta) = fs::metadata(&dir)
             && meta.is_dir()
         {

@@ -143,3 +143,24 @@ fn manifests_match_the_samples() {
         assert!(res.is_err(), "expected error for {}", case["about"]);
     }
 }
+
+#[test]
+fn exchange_formats_match_go() {
+    use crate::{notify, versions};
+    let all: Value = serde_json::from_str(include_str!("../samples/exchange.json")).unwrap();
+    fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(value: &Value) {
+        let parsed = serde_json::from_value::<T>(value.clone()).unwrap();
+        assert_eq!(json!(parsed), *value);
+    }
+    round_trip::<versions::Offer>(&all["offer"]);
+    assert!(serde_json::from_value::<versions::Offer>(all["invalid_offer"].clone()).is_err());
+    round_trip::<versions::TheirsResult>(&all["received"]);
+    round_trip::<notify::Subscribe>(&all["subscribe"]);
+    round_trip::<notify::Batch>(&all["batch"]);
+    assert_eq!(all["subscribe"]["protocol"], notify::PROTOCOL);
+    assert_eq!(all["batch"]["protocol"], notify::PROTOCOL);
+    assert_eq!(
+        refs::local_remote_version_ref("origin", &refs::pin_group("m1"), "v2"),
+        all["staging"]
+    );
+}
