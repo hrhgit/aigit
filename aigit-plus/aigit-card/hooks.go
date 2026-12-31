@@ -53,12 +53,16 @@ func (r repository) onWrite() error {
 		return nil
 	}
 	paths, at, goal := h.writeGoal(hook.Paths, hook.At, who, hook.Dir)
-	main, err := r.main()
+	snap, err := h.snapshot()
 	if err != nil {
 		return err
 	}
 	id := cs.id()
-	c := newCard(id, plan{Goal: &goal, Files: paths}, who, hook.Dir, main, at)
+	c := newCard(id, plan{Goal: &goal, Files: paths}, who, hook.Dir, value(snap.Main), at)
+	// 写后补开的卡和回溯到请求开头的卡按原来的请求时间归属。
+	if hook.Phase == "before" && at == hook.At {
+		c.OpenedAt = snap.boundary(c, at)
+	}
 	c.Auto = true
 	if err = c.save(r.root); err != nil {
 		return err

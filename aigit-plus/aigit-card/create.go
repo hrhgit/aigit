@@ -17,7 +17,7 @@ func goalHint(p plan, by *string) string {
 	return ""
 }
 
-func (cs *cards) create(p plan, by, replaces, appendTo, agent *string, dir string) (*card, string, error) {
+func (cs *cards) create(h *history, p plan, by, replaces, appendTo, agent *string, dir string) (*card, string, error) {
 	if p.Goal == nil {
 		return nil, "", kit.Errorf("usage", "需要 --goal")
 	}
@@ -50,7 +50,20 @@ func (cs *cards) create(p plan, by, replaces, appendTo, agent *string, dir strin
 		}
 	}
 	id := cs.id()
-	main, err := cs.main()
+	at := now()
+	var main string
+	var snap *snapshot
+	if h == nil && p.To != nil {
+		main, err = cs.main()
+	} else {
+		if h == nil {
+			h = &history{repository: r}
+		}
+		snap, err = h.snapshot()
+		if err == nil {
+			main = value(snap.Main)
+		}
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -59,12 +72,15 @@ func (cs *cards) create(p plan, by, replaces, appendTo, agent *string, dir strin
 		c = queue(id, p, first(by, agent), main)
 		c.ByDir = &dir
 	} else {
-		c = newCard(id, p, agent, dir, main, now())
+		c = newCard(id, p, agent, dir, main, at)
+		c.OpenedAt = snap.boundary(c, at)
 		if len(p.After) > 0 {
 			c.State = waiting
 		}
 		if prev := cs.current(agent, dir); prev != nil && prev != old && !prev.awaiting() {
 			prev.finish(replaced, nil, nil, nil)
+			prev.End = &at
+			prev.ClosedAt = snap.boundary(prev, at)
 			prev.ReplacedBy = &id
 			if err = prev.save(cs.root); err != nil {
 				return nil, "", err
@@ -92,6 +108,9 @@ func (cs *cards) create(p plan, by, replaces, appendTo, agent *string, dir strin
 	}
 	if _, err = cs.apply(prev, op, &caller{agent: agent, dir: dir, explicit: true}); err != nil {
 		return nil, "", err
+	}
+	if snap != nil && prev.End != nil {
+		prev.ClosedAt = snap.boundary(prev, *prev.End)
 	}
 	return c, fmt.Sprintf("旧卡 %s 已关闭，由这张接替", old.ID), prev.save(cs.root)
 }

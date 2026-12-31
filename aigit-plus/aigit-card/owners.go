@@ -49,9 +49,43 @@ func (h *history) owners(items []*card) owners {
 	return o
 }
 
+// 游标比较同一中心内的开卡顺序。同秒的版本用提交号判断是在界线前还是后。
+type versionBoundary struct {
+	Event int64    `json:"event"`
+	Seen  []string `json:"seen"`
+}
+
+func (s *snapshot) boundary(c *card, at int64) *versionBoundary {
+	b := &versionBoundary{Event: s.Last}
+	for _, ch := range s.Changes {
+		inDir := ch.path() == c.Dir
+		if !inDir && c.Agent == nil {
+			continue
+		}
+		for _, v := range ch.Versions {
+			if v.Created == at && (inDir || c.Agent != nil && equal(v.Who.Agent, c.Agent)) {
+				b.Seen = append(b.Seen, v.Commit)
+			}
+		}
+	}
+	return b
+}
+
+func (c *card) started(v version) bool {
+	return c.Start < v.Created || c.Start == v.Created && (c.OpenedAt == nil || !slices.Contains(c.OpenedAt.Seen, v.Commit))
+}
+
+func (c *card) openAt(v version) bool {
+	return c.started(v) && (c.End == nil || v.Created < *c.End ||
+		v.Created == *c.End && (c.ClosedAt == nil || slices.Contains(c.ClosedAt.Seen, v.Commit)))
+}
+
 func newer(a, b *card) bool {
 	if b == nil || a.Start != b.Start {
 		return b == nil || a.Start > b.Start
+	}
+	if a.OpenedAt != nil && b.OpenedAt != nil && a.OpenedAt.Event != b.OpenedAt.Event {
+		return a.OpenedAt.Event > b.OpenedAt.Event
 	}
 	if (a.End == nil) != (b.End == nil) {
 		return a.End == nil
@@ -79,28 +113,35 @@ func unique(items []*card, matches func(*card) bool) (*card, bool) {
 func (o owners) attribute(v version, dir string) (*card, bool) {
 	at := v.Created
 	items := o.dirs[dir]
+	matches := func(c *card) bool {
+		return at <= o.closes[c] && (c.openAt(v) || c.started(v) && c.End != nil && o.closes[c] > *c.End)
+	}
 	if v.Who.Agent != nil {
 		var best *card
 		for _, c := range o.sessions[*v.Who.Agent] {
-			if c.Start <= at && at <= o.closes[c] && newer(c, best) {
+			if matches(c) && newer(c, best) {
 				best = c
 			}
 		}
 		if best != nil {
 			return best, false
 		}
-		return unique(items, func(c *card) bool { return c.Agent == nil && c.Start <= at && at <= o.closes[c] })
+		return unique(items, func(c *card) bool {
+			return c.Agent == nil && matches(c)
+		})
 	}
-	open := func(c *card) bool { return c.Start <= at && (c.End == nil || at <= *c.End) }
+	open := func(c *card) bool { return c.openAt(v) }
 	if c, many := unique(items, open); many {
-		found, _ := unique(items, func(c *card) bool { return open(c) && !equal(c.End, &at) && !c.awaiting() })
+		found, _ := unique(items, func(c *card) bool {
+			return open(c) && (c.ClosedAt != nil || !equal(c.End, &at)) && !c.awaiting()
+		})
 		return found, found == nil
 	} else if c != nil {
 		return c, false
 	}
 	return unique(items, func(c *card) bool {
 		end, ok := o.sameTurn[c]
-		return c.Start <= at && c.End != nil && *c.End < at && ok && at <= end
+		return c.started(v) && !c.openAt(v) && ok && at <= end
 	})
 }
 

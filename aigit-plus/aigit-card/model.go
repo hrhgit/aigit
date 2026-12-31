@@ -120,6 +120,8 @@ type card struct {
 	Dir               string             `json:"dir"`
 	Main              string             `json:"main"`
 	Start             int64              `json:"start"`
+	OpenedAt          *versionBoundary   `json:"opened_at,omitzero" kit:"optional"`
+	ClosedAt          *versionBoundary   `json:"closed_at,omitzero" kit:"optional"`
 	End               *int64             `json:"end"`
 	State             state              `json:"state"`
 	Reason            reason             `json:"reason,omitzero" kit:"optional"`

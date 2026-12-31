@@ -52,6 +52,7 @@ func (cs *cards) finishManual(h *history) error {
 			continue
 		}
 		c.finish(done, c.Result, c.Lessons, c.Left)
+		c.ClosedAt = h.snap.boundary(c, *c.End)
 		c.ManualRecordClean = nil
 		if err := c.save(cs.root); err != nil {
 			return err

@@ -136,7 +136,7 @@ func (cs *cards) beforeStart(c *card, h *history) (bool, error) {
 
 func (cs *cards) change(a *action, h *history, by *caller, revision string) (*card, string, error) {
 	if a.name == "new" {
-		return cs.create(a.plan, a.by, a.replaces, a.appendTo, by.agent, cs.work)
+		return cs.create(h, a.plan, a.by, a.replaces, a.appendTo, by.agent, cs.work)
 	}
 	if a.name == "edit" {
 		if err := h.collect(cs); err != nil {
@@ -178,7 +178,7 @@ func (cs *cards) change(a *action, h *history, by *caller, revision string) (*ca
 			return nil, "", kit.Errorf("changed", "任务卡正在交接，请等执行机确认")
 		}
 	}
-	note, err := cs.writeOne(a, c, by)
+	note, err := cs.writeOne(h, a, c, by)
 	if err != nil && incoming && (received || kit.AsError(err).Code != "handoff_waiting") {
 		saved, e := cs.load(true)
 		if e != nil {
@@ -194,7 +194,7 @@ func (cs *cards) change(a *action, h *history, by *caller, revision string) (*ca
 	return c, note, err
 }
 
-func (cs *cards) writeOne(a *action, c *card, by *caller) (string, error) {
+func (cs *cards) writeOne(h *history, a *action, c *card, by *caller) (string, error) {
 	if c.machine != nil {
 		return "", kit.Errorf("remote", "任务卡在 %s 上，只能在来源机器修改", *c.machine)
 	}
@@ -243,6 +243,13 @@ func (cs *cards) writeOne(a *action, c *card, by *caller) (string, error) {
 	}
 	if err != nil {
 		return "", err
+	}
+	if c.End != nil && c.ClosedAt == nil {
+		snap, err := h.snapshot()
+		if err != nil {
+			return "", err
+		}
+		c.ClosedAt = snap.boundary(c, *c.End)
 	}
 	cs.collected = false
 	return note, c.save(cs.root)
