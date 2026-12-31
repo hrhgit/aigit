@@ -1,4 +1,4 @@
-// 对应 aigit-web-kit/src/http.rs 的单元测试。
+// 本机 HTTP 辅助的单元测试。
 
 import assert from "node:assert/strict";
 import {

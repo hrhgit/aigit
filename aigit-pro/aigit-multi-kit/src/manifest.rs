@@ -3,9 +3,9 @@
 mod parts;
 use crate::refs;
 use crate::{Error, MANIFEST_FORMAT, Repo, Result, err};
-pub use parts::{read_parts_with, write_active_commit, write_forgotten_commit};
 #[cfg(test)]
 pub(crate) use parts::decode_part_into;
+pub use parts::{read_parts_with, write_active_commit, write_forgotten_commit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

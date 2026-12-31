@@ -139,9 +139,7 @@ fn manifests_match_the_samples() {
     for case in list(&all["manifests"]["invalid"]) {
         let raw = text(&case["raw"]).as_bytes();
         let offer = case["versions_offer_raw"].as_str().map(str::as_bytes);
-        let res = manifest::parse(raw, |_| {
-            Ok(offer.unwrap_or_default().to_vec())
-        });
+        let res = manifest::parse(raw, |_| Ok(offer.unwrap_or_default().to_vec()));
         assert!(res.is_err(), "expected error for {}", case["about"]);
     }
 }

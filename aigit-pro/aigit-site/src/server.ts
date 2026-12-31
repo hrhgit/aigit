@@ -1,5 +1,4 @@
 // 连接只关心工作记录的版本。所有页面共用一次文件戳检查和一份总表。
-// 与 `aigit-pro/aigit-site/src/server.rs` 对齐。
 
 import {
   formatSocketAddr,
@@ -166,14 +165,6 @@ export async function serveSiteAsync(
   } catch (err) {
     throw toKitError(err, "listen");
   }
-  const bound = listener.addr;
-  const url = `http://${formatSocketAddr(bound.hostname, bound.port)}/`;
-  if (asJson) {
-    writeJsonLine({ ok: true, url });
-  } else {
-    writeLine(url);
-  }
-
   const pages = new Pages(site);
   const stopCtrl = new AbortController();
   const shutdown = () => {
@@ -196,22 +187,32 @@ export async function serveSiteAsync(
     }
   }
 
+  const bound = listener.addr;
+  const url = `http://${formatSocketAddr(bound.hostname, bound.port)}/`;
+  if (asJson) {
+    writeJsonLine({ ok: true, url });
+  } else {
+    writeLine(url);
+  }
+
   const inFlight = new Set<Promise<void>>();
   try {
-    for await (const conn of listener) {
-      if (stopCtrl.signal.aborted) {
-        try {
-          conn.close();
-        } catch {
-          // ignore
+    if (!stopCtrl.signal.aborted) {
+      for await (const conn of listener) {
+        if (stopCtrl.signal.aborted) {
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+          break;
         }
-        break;
+        const task = answerConnectionAsync(conn, pages, stopCtrl.signal).catch(
+          () => undefined,
+        );
+        inFlight.add(task);
+        task.finally(() => inFlight.delete(task));
       }
-      const task = answerConnectionAsync(conn, pages, stopCtrl.signal).catch(
-        () => undefined,
-      );
-      inFlight.add(task);
-      task.finally(() => inFlight.delete(task));
     }
   } catch {
     // listener closed on shutdown

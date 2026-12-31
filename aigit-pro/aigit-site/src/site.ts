@@ -1,5 +1,4 @@
 // 从裸仓库的引用整理工作记录。跨请求只在内存里留读过的对象和上一次结果。
-// 与 `aigit-pro/aigit-site/src/lib.rs` 对齐。
 
 import {
   type JsonObject,

@@ -1,4 +1,4 @@
-// 对应 aigit-web-kit/src/work/{mod,log,build/tests,tasks}.rs 的单元测试。
+// 工作记录整理、提交日志与任务卡构建的单元测试。
 
 import assert from "node:assert/strict";
 import type { JsonObject, JsonValue } from "../kit/error.ts";

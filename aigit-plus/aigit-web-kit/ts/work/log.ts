@@ -1,4 +1,4 @@
-// 改动的经过和落地提交的标题、文件（与 `aigit-web-kit/src/work/log.rs` 一致）。
+// 改动的经过和落地提交的标题、文件。
 
 import type { JsonObject, JsonValue } from "../kit/error.ts";
 import type { Git } from "../kit/git.ts";

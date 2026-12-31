@@ -1,5 +1,4 @@
 // 共有主干只走第一父。版本的提交时间决定落地挂在哪次请求下。
-// 与 `aigit-pro/aigit-site/src/history.rs` 对齐。
 
 import { isJsonObject } from "@aigit/web-kit/kit/decode.ts";
 import { cmpStr, isOid, type JsonValue } from "@aigit/web-kit/kit/error.ts";

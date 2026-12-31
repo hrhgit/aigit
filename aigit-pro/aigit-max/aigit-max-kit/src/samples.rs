@@ -41,7 +41,11 @@ fn message_state_and_directory_match_the_samples() {
     }
     for case in list(&all["invalid_parse"]) {
         let parsed = serde_json::from_str::<MessageState>(text(&case["raw"]));
-        assert!(parsed.is_err(), "expected parse error for {}", case["about"]);
+        assert!(
+            parsed.is_err(),
+            "expected parse error for {}",
+            case["about"]
+        );
     }
     for case in list(&all["invalid_validate"]) {
         let bytes = serde_json::to_vec(&case["state"]).unwrap();

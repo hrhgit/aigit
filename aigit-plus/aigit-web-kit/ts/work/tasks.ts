@@ -1,4 +1,4 @@
-// 把仓库里的任务卡整理成以“仓库任务”为主轴的列表（与 `aigit-web-kit/src/work/tasks.rs` 一致）。
+// 把仓库里的任务卡整理成以“仓库任务”为主轴的列表。
 
 import { cmpStr, type JsonObject, type JsonValue } from "../kit/error.ts";
 import { fieldOrNull, isJsonObject } from "../kit/decode.ts";

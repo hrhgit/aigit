@@ -1,5 +1,4 @@
 // 现状单按提交号缓存。消息只留单子所属机器的会话和请求。
-// 与 `aigit-pro/aigit-site/src/sheets.rs` 对齐。
 
 import { isJsonObject, parseJsonBytes } from "@aigit/web-kit/kit/decode.ts";
 import {
