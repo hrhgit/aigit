@@ -15,7 +15,7 @@ libc = "0.2"
 aigit-max-kit = { path = "../../aigit-pro/aigit-max/aigit-max-kit" }
 aigit-multi-kit = { path = "../../aigit-pro/aigit-multi-kit" }
 
-# Go / TypeScript 插件沿用原来的 Rust 黑盒测试，程序由 cargo_bin! 按清单编出。
+# Go 插件沿用原来的 Rust 黑盒测试，程序由 cargo_bin! 按清单编出。
 [[test]]
 name = "github"
 path = "../../aigit-integrations/aigit-github/tests/cli.rs"

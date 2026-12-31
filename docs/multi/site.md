@@ -34,9 +34,9 @@ aigit-site serve /srv/demo.git --listen 127.0.0.1:7172
 
 ### 和 `aigit-web` 共用什么
 
-共用库 `aigit-plus/aigit-web-kit` 提供工作记录页、HTTP 请求和回答、用 git 读落地提交和计算主干差距的代码。把请求、改动和落地对成一张表的 `work::build` 只做计算。两个程序共用 SSE 响应头、断线检测、保活间隔和 `work` 的写法。各自取数和安排推送。`aigit-web` 的 `hub` 负责中心事件补发和总览，站点的连接只看工作记录版本。
+共用 Go 包 `aigit-plus/aigit-web-kit` 提供工作记录页（`page/`）、HTTP 请求和回答、来源检查、用 git 读落地提交和计算主干差距的代码。把请求、改动和落地对成一张表的 `WorkInput.Build` 只做计算。两个程序共用 SSE 响应头、断线检测、保活间隔和 `work` 的写法。各自取数和安排推送。`aigit-web` 的 `hub` 负责中心事件补发和总览，站点的连接只看工作记录版本。任何动手操作的代码都留在 `aigit-web` 里，不进入共用包，也不编进 `aigit-site`。
 
-`aigit-site` 把 `Input.local_machine` 设为 `None`，每台机器都按别的机器处理。
+`aigit-site` 把 `WorkInput.Local` 设为 `nil`，每台机器都按别的机器处理。
 
 | | `aigit-web` | `aigit-site` |
 |---|---|---|
@@ -45,7 +45,7 @@ aigit-site serve /srv/demo.git --listen 127.0.0.1:7172
 | 谁能打开 | 本机 | 本机或 SSH 转发 |
 | 能不能动手 | 能 | 不能，没有动手的接口 |
 
-现状单和请求名单的格式与 `aigit-multi-kit`、`aigit-max-kit` 共用同一批样例核对，确保跨语言口径一致。
+现状单和请求名单的解析直接复用 Go 版 `aigit-multi-kit` 与 `aigit-max-kit`，与 Rust 实现共用同一批样例核对，确保跨语言口径一致。
 
 ## 数据从哪来
 
@@ -73,7 +73,7 @@ aigit-site serve /srv/demo.git --listen 127.0.0.1:7172
 
 ### 什么时候刷新
 
-有页面连着时，共用 `aigit-multi wait` 的 `RefWatch`，每 250 毫秒检查主干、机器和版本引用的文件戳，包括打包引用和 reftable。戳变了才用 Git 列引用，引用值变了才重算并推送。没有页面连着时服务等请求，取总表时再检查。现状单、提交时间、尾注、标题和文件留在内存里，重启后从仓库重算。
+有页面连着时，共用 `aigit-multi-kit` 的 `RefWatch`，每 250 毫秒检查主干、机器和版本引用的文件戳，包括打包引用和 reftable。戳变了才用 Git 列引用，引用值变了才重算并推送。没有页面连着时服务等请求，取总表时再检查。现状单、提交时间、尾注、标题和文件留在内存里，重启后从仓库重算。
 
 ## 第 3 步的计划
 

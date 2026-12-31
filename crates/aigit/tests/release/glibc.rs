@@ -99,25 +99,6 @@ printf '#!/bin/sh\necho stub\n' > "$2"
 chmod +x "$2""#,
         );
     }
-    if !skip.contains(&"deno") {
-        // 只认 `deno compile … --output <程序> <入口>`，写一个占位程序，把参数记在旁边。
-        write_exec_script(
-            &dir.join("deno"),
-            r#"printf '%s\n' "$*" >> "$(dirname "$0")/deno.log"
-out=""
-while [ $# -gt 0 ]; do
-    if [ "$1" = "--output" ]; then
-        out="$2"
-        shift 2
-    else
-        shift
-    fi
-done
-mkdir -p "$(dirname "$out")"
-printf '#!/bin/sh\necho stub\n' > "$out"
-chmod +x "$out""#,
-        );
-    }
     write_exec_script(
         &dir.join("rustup"),
         "printf '%s\\n' x86_64-unknown-linux-gnu",
@@ -497,58 +478,4 @@ fn go_plugins_are_built_for_every_target_without_the_rust_toolchain() {
     let (code, _, err) = package("x86_64-unknown-linux-gnu");
     assert_ne!(code, 0);
     assert!(err.contains("未找到 go"), "{err}");
-}
-
-/// 只有 TypeScript 程序的插件包不碰 cargo 编译，五个目标都走 deno compile。
-#[test]
-fn ts_plugins_are_built_for_every_target_without_the_rust_toolchain() {
-    let lab = Lab::empty("package-ts");
-    let (bin, target) = (lab.root.join("bin"), lab.root.join("target"));
-    make_isolated_bin(&bin, &["cargo", "objdump", "readelf"]);
-    let cargo = find_in_path("cargo").expect("cargo in PATH");
-    let cargo_log = lab.root.join("cargo.log");
-    install_fake_cargo(&bin, &cargo, &cargo_log, &target);
-    write_exec_script(
-        &bin.join("objdump"),
-        "printf '00000000 DF *UND* 0 GLIBC_2.27 foo\\n'",
-    );
-    let package = |triple: &str| {
-        let out = lab.root.join(triple);
-        run_package_sh(
-            &[
-                "--plugin",
-                "site",
-                "--target",
-                triple,
-                "--out",
-                out.to_str().unwrap(),
-            ],
-            &[
-                ("PATH", bin.to_str().unwrap()),
-                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
-            ],
-        )
-    };
-    for (triple, deno_target) in [
-        ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"),
-        ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"),
-        ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
-        ("aarch64-apple-darwin", "aarch64-apple-darwin"),
-        ("x86_64-apple-darwin", "x86_64-apple-darwin"),
-    ] {
-        let (code, out, err) = package(triple);
-        assert_eq!(code, 0, "{triple}: out={out} err={err}");
-        let log = fs::read_to_string(bin.join("deno.log")).unwrap();
-        let last = log.lines().last().unwrap();
-        assert!(
-            last.contains("compile ") && last.contains(&format!("--target {deno_target}")),
-            "{last}"
-        );
-    }
-    assert!(!cargo_log.exists(), "不该叫 cargo 编译");
-
-    fs::remove_file(bin.join("deno")).unwrap();
-    let (code, _, err) = package("aarch64-apple-darwin");
-    assert_ne!(code, 0);
-    assert!(err.contains("未找到 deno"), "{err}");
 }

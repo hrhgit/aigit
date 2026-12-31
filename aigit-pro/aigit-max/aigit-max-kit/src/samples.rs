@@ -1,4 +1,4 @@
-//! 和 TypeScript 版 `aigit-site` 对同一批消息和目录样例，见 `samples/README.md`。
+//! 和 Go 版 `aigit-max-kit` 对同一批消息和目录样例，见 `samples/README.md`。
 
 use crate::MessageState;
 use serde_json::{Value, json};

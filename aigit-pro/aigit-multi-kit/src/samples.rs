@@ -1,4 +1,4 @@
-//! 和 TypeScript 版 `aigit-site` 对同一批现状单样例，见 `samples/README.md`。
+//! 和 Go 版 `aigit-multi-kit` 对同一批现状单样例，见 `samples/README.md`。
 
 use crate::manifest::{self, ParsedManifest};
 use crate::refs;

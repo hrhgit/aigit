@@ -4,9 +4,7 @@
 mod external;
 
 use crate::workspace_root;
-use external::{
-    BinSource, go_build, is_go_bin_fresh, is_ts_bin_fresh, manifest_bin_source, ts_build,
-};
+use external::{BinSource, go_build, is_go_bin_fresh, manifest_bin_source};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,18 +95,6 @@ fn build_in(dir: &Path, package: &str, bin: &str, source: BinSource) -> PathBuf 
         std::env::var("AIGIT_TEST_REBUILD").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
     let ws = workspace_root();
     match source {
-        BinSource::Ts(ts_dir) => {
-            prepare_bin_with(
-                &exe,
-                bin,
-                force_rebuild,
-                || is_ts_bin_fresh(&exe, ws, &ts_dir),
-                || {
-                    ts_build(dir, &exe, bin, &ts_dir);
-                    assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
-                },
-            );
-        }
         BinSource::Go(go_dir) => {
             prepare_bin_with(
                 &exe,
