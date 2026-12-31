@@ -104,10 +104,16 @@ func (t *trunk) status(r repository, id string) string {
 	if st, ok := t.statuses[id]; ok {
 		return st
 	}
+	if !r.ancestor(id, *t.Main) {
+		t.statuses[id] = "waiting"
+		return "waiting"
+	}
+	return t.onTrunk(id)
+}
+
+func (t *trunk) onTrunk(id string) string {
 	status := "ready"
 	switch {
-	case !r.ancestor(id, *t.Main):
-		status = "waiting"
 	case t.reverted[id]:
 		status = "reverted"
 	case t.parked[id]:

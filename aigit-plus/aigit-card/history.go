@@ -81,11 +81,19 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 			return err
 		}
 	}
+	checks := &landingChecks{history: h}
+	defer checks.close()
 	owners := h.owners(cs.items)
 	batches := map[string]batch{}
 	auto := map[*turn]*card{}
 	var missing []missingWork
 	for _, ch := range snap.Changes {
+		// landings 已由中心按这条主干核对过。其他机器传来的提交仍需查 Git。
+		if cs.trunk != nil && snap.Main != nil && equal(cs.trunk.Main, snap.Main) {
+			for _, l := range ch.Landings {
+				cs.trunk.onTrunk(l.MainCommit)
+			}
+		}
 		latest := map[*card]int{}
 		path := ch.path()
 		for pos, v := range ch.Versions {
@@ -118,13 +126,13 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 			}
 		}
 		for c, pos := range latest {
-			if unresolved := h.checkLatest(c, ch, pos); unresolved != nil {
+			if unresolved := checks.checkLatest(c, ch, pos); unresolved != nil {
 				missing = append(missing, *unresolved)
 			}
 		}
 	}
 	for _, m := range missing {
-		if !m.recovered(h.repository) {
+		if !m.recovered(checks) {
 			m.owner.localDelivery = nil
 		}
 	}
@@ -140,8 +148,8 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 				c.Handoff != nil &&
 				c.Handoff.Version != nil &&
 				c.localDelivery != nil &&
-				!c.localDelivery.covers(h.repository, c.Handoff, c.landed) &&
-				!c.receivedLanding(h.repository, snap.Changes) {
+				!c.localDelivery.covers(checks, c.Handoff, c.landed) &&
+				!c.receivedLanding(checks, snap.Changes) {
 				c.localDelivery = nil
 			}
 		}
@@ -150,7 +158,7 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 	return nil
 }
 
-func (h *history) checkLatest(c *card, ch change, pos int) *missingWork {
+func (h *landingChecks) checkLatest(c *card, ch change, pos int) *missingWork {
 	v := ch.Versions[pos]
 	if slices.ContainsFunc(ch.Landings, func(l landedVersion) bool { return l.Version == v.Commit }) {
 		return nil
@@ -180,7 +188,7 @@ func (h *history) checkLatest(c *card, ch change, pos int) *missingWork {
 	return nil
 }
 
-func (m missingWork) recovered(r repository) bool {
+func (m missingWork) recovered(r *landingChecks) bool {
 	return len(m.successors) > 0 && slices.ContainsFunc(m.owner.landed, func(id string) bool {
 		return !slices.ContainsFunc(m.successors, func(prior string) bool { return prior == id || !r.ancestor(prior, id) }) &&
 			r.inLanding(m.version.Base, m.version.Commit, id)

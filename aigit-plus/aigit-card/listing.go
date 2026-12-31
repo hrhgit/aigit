@@ -58,14 +58,11 @@ func (r repository) refresh(name, stamp string, token *string) (*history, error)
 	if value(answer.Revision) != p.Turns || answer.Updates == nil || len(*answer.Updates) > 0 {
 		return r.fromSessions(answer), nil
 	}
-	stream := &kit.Stream{Dir: r.work}
 	var head probe
-	if err := stream.Ask(probeRequest(p.Event), &head); err != nil {
-		stream.Close()
+	if err := kit.Request(r.work, probeRequest(p.Event), &head); err != nil {
 		return nil, err
 	}
 	if head.Last >= p.Event && len(head.Events) == 0 && digest(encode([]any{head.Main, head.paths()})) == p.Changes {
-		stream.Close()
 		if p.Event != head.Last {
 			p.Event = head.Last
 			r.cacheValue(name, p)
@@ -73,7 +70,6 @@ func (r repository) refresh(name, stamp string, token *string) (*history, error)
 		return nil, nil
 	}
 	h := r.fromSessions(answer)
-	h.stream = stream
 	h.probe = &head
 	h.start = p.Relevant
 	h.end = p.Event

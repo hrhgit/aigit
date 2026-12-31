@@ -23,7 +23,7 @@ type history struct {
 	snap             *snapshot
 	probe            *probe
 	start, end       int64
-	stream           *kit.Stream
+	included         map[landingMerge]bool
 }
 
 func (t *turn) identity() string      { return t.Agent + "/" + t.Session }

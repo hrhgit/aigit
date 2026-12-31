@@ -9,17 +9,59 @@ import (
 )
 
 func (r repository) tree(id string) (string, error) { return r.gitText("rev-parse", id+"^{tree}") }
-func (r repository) inLanding(base, version, commit string) bool {
-	tree, err := r.tree(commit)
-	if err != nil {
-		return false
+
+// 只在确有前版需要核对时开 Git。树和合并结果只在本轮查询内复用。
+type landingChecks struct {
+	*history
+	reader *kit.TreeReader
+	trees  map[string]string
+}
+
+type landingMerge struct{ base, version, tree string }
+
+func (r *landingChecks) close() {
+	if r.reader != nil {
+		r.reader.Close()
 	}
+}
+
+func (r *landingChecks) inLanding(base, version, commit string) bool {
+	if r.reader == nil {
+		reader, err := r.git.OpenTrees()
+		if err != nil {
+			return false
+		}
+		r.reader = reader
+		r.trees = map[string]string{}
+	}
+	tree, ok := r.trees[commit]
+	if !ok {
+		var err error
+		tree, err = r.reader.Tree(commit)
+		if err != nil {
+			return false
+		}
+		r.trees[commit] = tree
+	}
+	key := landingMerge{base, version, tree}
+	if included, ok := r.included[key]; ok {
+		return included
+	}
+	// 后一版可以删掉前一版的内容。把前版合到落地树上，树不变才算带上了。
 	var answer struct {
 		Tree      *string  `json:"tree"`
 		Conflicts []string `json:"conflicts"`
 	}
-	err = kit.Request(r.work, object{"op": "merge", "base": base, "tree": tree, "theirs": version, "on_disk": true}, &answer)
-	return err == nil && equal(answer.Tree, &tree) && len(answer.Conflicts) == 0
+	err := kit.Request(r.work, object{"op": "merge", "base": base, "tree": tree, "theirs": version, "on_disk": true}, &answer)
+	if err != nil {
+		return false
+	}
+	if r.included == nil {
+		r.included = map[landingMerge]bool{}
+	}
+	included := equal(answer.Tree, &tree) && len(answer.Conflicts) == 0
+	r.included[key] = included
+	return included
 }
 
 func (r repository) diffNames(from, to string) ([]string, error) {
@@ -36,7 +78,7 @@ func (d *delivery) add(l landedVersion) {
 	}
 }
 
-func (d delivery) covers(r repository, tr *transfer, landed []string) bool {
+func (d delivery) covers(r *landingChecks, tr *transfer, landed []string) bool {
 	for _, l := range d {
 		if r.inLanding(tr.Base, *tr.Version, l.Commit) {
 			return true
@@ -158,7 +200,7 @@ func (ch change) follows(r repository, anchor int, v string) bool {
 	return at == anchor
 }
 
-func (c *card) receivedLanding(r repository, changes []change) bool {
+func (c *card) receivedLanding(r *landingChecks, changes []change) bool {
 	tr := c.Handoff
 	if tr.Received == nil {
 		return false
@@ -172,7 +214,7 @@ func (c *card) receivedLanding(r repository, changes []change) bool {
 			return false
 		}
 		for _, l := range slices.Backward(ch.Landings) {
-			if ch.follows(r, anchor, l.Version) && r.inLanding(tr.Base, *tr.Version, l.MainCommit) {
+			if ch.follows(r.repository, anchor, l.Version) && r.inLanding(tr.Base, *tr.Version, l.MainCommit) {
 				c.localDelivery.add(l)
 				return true
 			}

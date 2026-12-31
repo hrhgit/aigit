@@ -408,14 +408,13 @@ fn data_growth_does_not_start_more_processes() {
     let mut failures = vec![];
     for ((id, args), (one, many)) in cases.iter().zip(small.into_iter().zip(large)) {
         eprintln!("{id} {args}: {one:?} -> {many:?}");
-        // Only these measured deltas are outstanding. See docs/issues/2026-12-31-
-        // card-ls-repeats-landing-merges and line-history-diff-tree-per-commit.
-        let (extra_aigit, extra_git) = match (id.as_str(), *args) {
-            ("card", "ls" | "ls --all --summary") => (0, 19),
-            ("line", "") => (0, 18),
-            _ => (0, 0),
+        // docs/issues/2026-12-31-line-history-diff-tree-per-commit.md
+        let extra_git = if id == "line" && args.is_empty() {
+            18
+        } else {
+            0
         };
-        if many.aigit > one.aigit + extra_aigit || many.git > one.git + extra_git {
+        if many.aigit > one.aigit || many.git > one.git + extra_git {
             failures.push(format!("{id} {args}: {one:?} -> {many:?}"));
         }
     }

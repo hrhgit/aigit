@@ -205,27 +205,22 @@ func (h *history) snapshot() (*snapshot, error) {
 	if h.snap != nil {
 		return h.snap, nil
 	}
-	stream := h.stream
-	h.stream = nil
-	if stream == nil {
-		stream = &kit.Stream{Dir: h.work}
-	}
-	defer stream.Close()
+	ask := func(req object, into any) error { return kit.Request(h.work, req, into) }
 	var s snapshot
 	if readJSON(h.cache("changes"), &s) == nil {
 		previous := s.Last
-		ask := stream.Ask
+		update := ask
 		if h.probe != nil && h.start <= s.Last && s.Last <= h.end {
-			ask = func(req object, into any) error {
+			update = func(req object, into any) error {
 				if req["open"] == true {
 					*into.(*probe) = *h.probe
 					return nil
 				}
-				return stream.Ask(req, into)
+				return ask(req, into)
 			}
 		}
 
-		valid, changed, err := s.update(ask)
+		valid, changed, err := s.update(update)
 		h.probe = nil
 		if err != nil {
 			return nil, err
@@ -239,7 +234,7 @@ func (h *history) snapshot() (*snapshot, error) {
 		}
 	}
 	s = snapshot{}
-	if err := stream.Ask(object{"op": "changes", "all": true, "with": changeFields}, &s); err != nil {
+	if err := ask(object{"op": "changes", "all": true, "with": changeFields}, &s); err != nil {
 		return nil, err
 	}
 	h.cacheValue("changes", s)
@@ -248,10 +243,7 @@ func (h *history) snapshot() (*snapshot, error) {
 }
 
 func (h *history) invalidate() {
-	if h.stream != nil {
-		h.stream.Close()
-	}
-	h.stream = nil
+	h.included = nil
 	h.snap = nil
 	h.probe = nil
 }
