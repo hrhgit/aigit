@@ -7,23 +7,14 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import re
-import resource
 import subprocess
 import sys
 import time
 
+from warm_cargo_units import compose, plan_units
 from warm_inputs import affected, differences, digest, index, settings, sources, synchronize, target_stamp
-
-
-def clock():
-    children = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return time.process_time() + children.ru_utime + children.ru_stime, time.monotonic()
-
-
-def elapsed(start):
-    cpu, wall = clock()
-    return dict(cpu=cpu - start[0], wall=wall - start[1])
+from warm_sparse import sparse_clone
+from warm_units import clock, elapsed, named
 
 
 def build_env(work):
@@ -64,11 +55,18 @@ def run_cargo(work, package):
     return artifacts, timing
 
 
-def clone(tree, work):
+def clone_path(tree, work):
     lib = ctypes.CDLL(None, use_errno=True)
     if lib.clonefile(os.fsencode(tree), os.fsencode(work), 0):
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), tree)
+
+
+def clone(tree, work, *, sparse=None, wanted=None):
+    if sparse is not None:
+        sparse_clone(tree, work, sparse, wanted, clone_path)
+    else:
+        clone_path(tree, work)
     # clonefile preserves regular-file times but refreshes directories. Cargo
     # watches whole source directories too (e.g. host-kit watches ../adapters).
     for parent, dirs, _ in os.walk(tree):
@@ -100,16 +98,7 @@ def estimate(cache, changes, own):
                 packages=sorted({u['package'] for u in dirty}))
 
 
-def named(root, name):
-    if not re.fullmatch('[a-z0-9][a-z0-9_-]*', name) or name == 'work':
-        raise ValueError(f'invalid cache name: {name}')
-    path = root / name
-    if path.is_symlink() or (path / 'tree').is_symlink():
-        raise ValueError(f'unexpected symlink: {path}')
-    return path
-
-
-def choose(root, own, candidates, config, wanted):
+def choose(root, own, candidates, config, wanted, per_unit):
     if candidates is None:
         candidates = sorted(p.parent.name for p in root.glob('*/record.json')
                             if not p.parent.name.startswith('.'))
@@ -117,21 +106,32 @@ def choose(root, own, candidates, config, wanted):
     scores = {}
     excluded = []
     best = None
-    selected = None
+    records = {}
     for name in dict.fromkeys(names):
         path = named(root, name)
         cache = json.loads((path / 'record.json').read_text())
         if cache['config'] != config:
             excluded.append(name)
             continue
+        records[name] = cache
         changes = differences(cache['files'], wanted)
         scores[name] = estimate(cache, changes, name == own)
         if best is None or scores[name]['score'] < scores[best]['score']:
             best = name
-            selected = cache
+    selection = None
+    if per_unit and records:
+        selection = plan_units(records, wanted)
+        # When a single tree covers all hits, take its coherent set of
+        # dependencies. Materialize only what the pending build needs.
+        best = next((name for name, count in selection.costs.items()
+                     if count == len(selection.rebuild)), next(iter(records)))
+        if selection.costs[best] == len(selection.rebuild):
+            selection.donors.clear()
     plan = dict(scores=scores, incompatible=excluded, selected=best)
+    if selection:
+        plan['units'] = selection.summary()
     print(json.dumps(plan), flush=True)
-    return plan, selected
+    return plan, records, selection
 
 
 def prepare(work, cache, source, wanted):
@@ -160,7 +160,7 @@ def report(artifacts):
                 tests=len(tests), fresh_tests=sum(a['fresh'] for a in tests))
 
 
-def build(root, source, save, *, own=None, candidates=None, package=None):
+def build(root, source, save, *, own=None, candidates=None, package=None, per_unit=False):
     """Save a successful build under a fresh name. Only an own cache is consumed."""
     root = root.resolve()
     source = source.resolve()
@@ -178,8 +178,9 @@ def build(root, source, save, *, own=None, candidates=None, package=None):
             raise FileExistsError(f'check output {output} or interrupted build {work}')
         wanted = sources(source)
         config = settings(work, build_env(work), command(package), wanted)
-        plan, cache = choose(root, own, candidates, config, wanted)
+        plan, records, selection = choose(root, own, candidates, config, wanted, per_unit)
         selected = plan['selected']
+        cache = records.get(selected)
         stages = dict(plan=elapsed(start))
         try:
             step = clock()
@@ -194,11 +195,16 @@ def build(root, source, save, *, own=None, candidates=None, package=None):
                     (path / 'record.json').unlink()
                     path.rmdir()
                 else:
-                    clone(path / 'tree', work)
+                    clone(path / 'tree', work, sparse=cache if per_unit else None, wanted=wanted)
             stages['copy'] = elapsed(step)
             step = clock()
             markers = prepare(work, cache, source, wanted)
             stages['sync'] = elapsed(step)
+            if selection and selection.donors:
+                step = clock()
+                compose(work, records, selection, wanted, clone_path)
+                markers = {work / key: markers[work / key] for key in selection.rebuild}
+                stages['compose'] = elapsed(step)
             artifacts, stages['cargo'] = run_cargo(work, package)
             for path, before in markers.items():
                 if path.stat().st_mtime_ns == before:
@@ -228,6 +234,7 @@ def main():
     parser.add_argument('root', type=Path, help='dedicated APFS cache directory')
     parser.add_argument('source', type=Path, help='source export without .git or target')
     parser.add_argument('save', help='new cache name')
+    parser.add_argument('--per-unit', action='store_true', help='fill misses in --own from donors')
     parser.add_argument('--own', help='private cache to consume if selected')
     parser.add_argument('--candidates', nargs='*', help='copy candidates (default: all saved)')
     parser.add_argument('-p', '--package', help='single package (default: whole workspace)')

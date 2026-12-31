@@ -32,7 +32,7 @@ def run_test(root, saved, artifacts, package, target, case, expect_failure):
         raise AssertionError(f'{case}: unexpected reuse of test binary')
 
 
-def check(root, clean, scratch, label, path, edit, *test):
+def check(root, clean, scratch, label, path, edit, *test, per_unit=False):
     broken = scratch / label
     shutil.copytree(clean, broken)
     file = broken / path
@@ -41,7 +41,7 @@ def check(root, clean, scratch, label, path, edit, *test):
     os.utime(file, ns=(previous.st_atime_ns, previous.st_mtime_ns))
     bad = label + '-broken'
     good = label + '-restored'
-    plan, _, artifacts = build(root, broken, bad, candidates=['main'])
+    plan, _, artifacts = build(root, broken, bad, candidates=['main'], per_unit=per_unit)
     if plan['selected'] != 'main':
         raise AssertionError('the workspace donor must be reusable')
     run_test(root, bad, artifacts, *test, expect_failure=True)
@@ -59,7 +59,7 @@ def break_version(text):
     }''', 1)
 
 
-def embedded_bytes(root, clean, scratch):
+def embedded_bytes(root, clean, scratch, *, per_unit=False):
     path = Path('aigit-plus/aigit-agent/hosts/agy/plugin.json')
     changed = scratch / 'bytes'
     shutil.copytree(clean, changed)
@@ -69,7 +69,7 @@ def embedded_bytes(root, clean, scratch):
         raise AssertionError('expected equal-length change to embedded template')
     (changed / path).write_bytes(edited)
     shutil.copystat(clean / path, changed / path)
-    plan, _, _ = build(root, changed, 'bytes-edited', candidates=['main'])
+    plan, _, _ = build(root, changed, 'bytes-edited', candidates=['main'], per_unit=per_unit)
     if plan['selected'] != 'main':
         raise AssertionError('expected an actual copy')
     binary = 'tree/target/debug/aigit-agent-agy'
@@ -115,6 +115,7 @@ def main():
     parser.add_argument('source', type=Path, help='original clean export')
     parser.add_argument('--compare-clean', type=Path, metavar='TASK',
                         help='compare workspace executables for a task export against a cold build')
+    parser.add_argument('--per-unit', action='store_true', help='run false-pass probes on sparse copies')
     args = parser.parse_args()
     root = args.root.resolve()
     clean = args.source.resolve()
@@ -128,12 +129,15 @@ def main():
         check(root, clean, scratch, 'doc', 'docs/plugins/environment.md',
               lambda text: text.replace('GIT_PREFIX', 'PROBE_WARM_COPY'),
               'aigit-plugin-kit', 'aigit_plugin_kit',
-              'git::tests::env_cleanup_lists_match_documented_single_source')
+              'git::tests::env_cleanup_lists_match_documented_single_source',
+              per_unit=args.per_unit)
         check(root, clean, scratch, 'version', 'aigit-plus/aigit-disk/src/main.rs',
-              break_version, 'aigit-disk', 'all', 'version::plugin_version_text_and_json_match_spec')
+              break_version, 'aigit-disk', 'all', 'version::plugin_version_text_and_json_match_spec',
+              per_unit=args.per_unit)
         check(root, clean, scratch, 'golden', 'formal/store-golden.json',
-              lambda _: 'PROBE_WARM_COPY', 'aigit-store', 'store_golden', 'journal_traces_match_lean')
-        embedded_bytes(root, clean, scratch)
+              lambda _: 'PROBE_WARM_COPY', 'aigit-store', 'store_golden', 'journal_traces_match_lean',
+              per_unit=args.per_unit)
+        embedded_bytes(root, clean, scratch, per_unit=args.per_unit)
 
 
 if __name__ == '__main__':
