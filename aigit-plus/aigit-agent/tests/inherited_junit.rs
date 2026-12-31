@@ -17,11 +17,13 @@ struct JunitScene(Scene);
 impl JunitScene {
     fn new(label: &str, block: bool, rerun: bool) -> Self {
         let scene = Scene::new(label, &["a", "b", "c"]);
-        aigit_test_kit::build_bin(
-            Path::new(aigit_test_kit::cargo_bin!("aigit-agent")),
-            "aigit-test",
-            "aigit-test",
-        );
+        for name in ["aigit-test", "aigit-run"] {
+            aigit_test_kit::build_bin(
+                Path::new(aigit_test_kit::cargo_bin!("aigit-agent")),
+                name,
+                name,
+            );
+        }
         scene.config("aigit.follow", "false");
         scene.config("aigit-agent.check", CHECK);
         let scope = if block {

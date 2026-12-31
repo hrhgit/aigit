@@ -15,7 +15,7 @@ import (
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/kittest"
 )
 
-// 断言照搬 aigit-test 的 tests/exec_holds.rs。
+// 跑的时候占住所在的工作目录。
 
 const untilRemoved = `touch "$HOME/$1"; while test -f "$HOME/$1"; do sleep 0.05; done`
 

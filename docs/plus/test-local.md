@@ -1,6 +1,6 @@
 # 在当前目录调试
 
-`aigit test local --plan` 列出基线、改动路径、命中的测试块和命令。`aigit test local` 重新计算一次，在工作目录根逐块运行。两者都支持 `-C` 和 `--json`。要自己指定命令，用 `aigit test exec -- cargo test -p api`，参数直接传给程序。两种入口都复用[进程组和临时目录收尾](test.md)。
+`aigit test local --plan` 列出基线、改动路径、命中的测试块和命令。`aigit test local` 重新计算一次，在工作目录根逐块运行。两者都支持 `-C` 和 `--json`。要自己指定命令，用 `aigit run -- cargo test -p api`。两种都[由 `aigit-run` 排队执行](test.md#和别的命令一起排队)。
 
 ## 选块依据
 

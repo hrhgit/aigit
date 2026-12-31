@@ -54,6 +54,7 @@ fn on_event_returns_immediately_and_runs_worker_in_background() {
 fn paused_worker_probe_does_not_consume_the_last_wakeup() {
     use aigit_plugin_kit::fsutil::lock_exclusive;
     use aigit_test_kit::{wait_child_output, write_stdin};
+    use std::os::unix::fs::MetadataExt;
     use std::process::Stdio;
 
     for cmd in ["on-event", "_worker", "status"] {
@@ -77,14 +78,17 @@ fn paused_worker_probe_does_not_consume_the_last_wakeup() {
         if cmd == "on-event" {
             write_stdin(child.stdin.take().unwrap(), b"{\"kind\":\"landed\"}\n");
         }
-        let pid = child.id().to_string();
+        // 等锁的可能是由 aigit-run 启动的那一个，按锁文件认。
+        let locks = ["worker.start.lock", "worker.lock"]
+            .map(|name| format!(":{}", dir.join(name).metadata().unwrap().ino()));
         lab.wait_until("command to wait for the paused probe", || {
             assert!(child.try_wait().unwrap().is_none(), "{cmd} exited early");
             fs::read_to_string("/proc/locks")
                 .unwrap()
                 .lines()
                 .any(|line| {
-                    line.contains("-> FLOCK") && line.split_whitespace().nth(5) == Some(&pid)
+                    let file = line.split_whitespace().nth(6).unwrap_or_default();
+                    line.contains("-> FLOCK") && locks.iter().any(|lock| file.ends_with(lock))
                 })
         });
         drop(probe);

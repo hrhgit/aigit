@@ -15,8 +15,7 @@ import (
 	"testing"
 )
 
-// 断言照搬 aigit-test 的 tests/scheduling.rs。那边经快检锁测的几条，这里换成 --needs，
-// 快检的复用和编号仍由那边测。
+// 谁先跑，嵌套的算在哪一项里。
 
 const waitForGo = "while [ ! -e \"$HOME/go\" ]; do sleep 0.05; done\n"
 

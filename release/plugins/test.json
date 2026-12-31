@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "test",
   "entrypoints": ["aigit-test"],
+  "requires": {"run": "^0.4.0"},
   "interfaces": {"kernel_request": 2, "multi_facts": 1},
   "capabilities": {"commands": ["test"], "points": ["on-event", "status"]}
 }

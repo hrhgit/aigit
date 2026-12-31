@@ -27,6 +27,7 @@ fn wait_landed(lab: &Lab, entry_id: i64) -> Value {
 fn real_aigit_test_culprit_object_populates_culprit_landing_and_fixer() {
     let lab = Lab::new("real-test");
     lab.real_plugin("aigit-test", "aigit-test");
+    lab.real_plugin("aigit-run", "aigit-run");
     let repo = lab.repo();
     lab.git(&repo, &["config", "aigit-test.readSet", "false"]);
     lab.git(&repo, &["config", "aigit-test.graphCheck", "false"]);

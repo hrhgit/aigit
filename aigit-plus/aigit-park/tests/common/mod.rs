@@ -15,6 +15,7 @@ pub const AFTER_B: &str = "value=broken\n\napi=new\n\nbeta=landed\n";
 
 pub fn plugin(name: &str) -> &'static Path {
     static TEST: OnceLock<PathBuf> = OnceLock::new();
+    static RUN: OnceLock<PathBuf> = OnceLock::new();
     static DAEMON: OnceLock<PathBuf> = OnceLock::new();
     static MULTI: OnceLock<PathBuf> = OnceLock::new();
     static VERSIONS: OnceLock<PathBuf> = OnceLock::new();
@@ -22,6 +23,7 @@ pub fn plugin(name: &str) -> &'static Path {
     static DISPATCH: OnceLock<PathBuf> = OnceLock::new();
     let bin = match name {
         "aigit-test" => &TEST,
+        "aigit-run" => &RUN,
         "aigit-daemon" => &DAEMON,
         "aigit-multi" => &MULTI,
         "aigit-versions" => &VERSIONS,
@@ -58,6 +60,7 @@ impl Lab {
     pub fn setup(mut lab: TestRepo) -> Self {
         lab.link_bin(park_bin(), "aigit-park");
         lab.link_bin(plugin("aigit-test"), "aigit-test");
+        lab.link_bin(plugin("aigit-run"), "aigit-run");
         lab.add_extra_lock(lab.data_dir().join("park/worker.lock"));
         lab.add_extra_lock(lab.data_dir().join("test/worker.lock"));
         lab.add_extra_lock(lab.data_dir().join("test/fast/worker.lock"));

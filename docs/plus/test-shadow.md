@@ -9,7 +9,7 @@ git config aigit-test.shadow false  # 默认开着，这样关掉
 aigit test repeats                  # 最近 14 天，--days 改天数，--json 给程序读
 ```
 
-每次最外层的 `aigit test exec` 都留一条。测试里再启动的那些不单独记，被中断的不记。
+用户每次用 `aigit run` 跑命令、每次 `aigit test compare` 都留一条。测试里再启动的那些不单独记，被中断的不记。
 
 `repeats` 分几种情形数：
 

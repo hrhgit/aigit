@@ -106,10 +106,13 @@ fn resume_runner(receiver: &Machine, runner: &Machine) {
 
 fn install(c: &Cluster) {
     static TESTS: OnceLock<PathBuf> = OnceLock::new();
+    static RUN: OnceLock<PathBuf> = OnceLock::new();
     let tests = plugin_bin(&TESTS, "aigit-test", "aigit-test");
+    let run = plugin_bin(&RUN, "aigit-run", "aigit-run");
     let runner = c.machines[0].machine_id();
     for (i, m) in c.machines.iter().enumerate() {
         m.inner.link_bin(&tests, "aigit-test");
+        m.inner.link_bin(&run, "aigit-run");
         m.config("aigit-test.cmd", "test ! -f broken.txt");
         m.config("aigit-test.readSet", "false");
         m.install_origin();

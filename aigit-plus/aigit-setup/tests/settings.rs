@@ -123,11 +123,10 @@ fn committed_settings_are_reinstalled_after_purge_and_checks_landing() {
     let env = Env::empty("settings-install");
     let repo = &env.repo;
     let dir = &repo.repo;
-    repo.link_bin(
-        build_bin(Path::new(setup_bin()), "aigit-test", "aigit-test"),
-        "aigit-test",
-    );
-    // 这里只有 aigit-test 的程序，别的插件关着。
+    for name in ["aigit-test", "aigit-run"] {
+        repo.link_bin(build_bin(Path::new(setup_bin()), name, name), name);
+    }
+    // 这里只有 aigit-test 和它用的 aigit-run 的程序，别的插件关着。
     let off: String = [&["crosscheck", "bigfile"], &NOT_LINKED[..]]
         .concat()
         .iter()

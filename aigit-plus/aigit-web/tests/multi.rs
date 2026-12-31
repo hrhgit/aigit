@@ -17,6 +17,7 @@ fn web_shows_both_centers_even_when_they_have_no_workdirs() {
     lab.real_plugin("aigit-multi", "aigit-multi");
     lab.real_plugin("aigit-versions", "aigit-versions");
     lab.real_plugin("aigit-test", "aigit-test");
+    lab.real_plugin("aigit-run", "aigit-run");
     let repo = lab.repo();
     let bare = lab.root.join("shared.git");
     let ci = lab.root.join("ci");

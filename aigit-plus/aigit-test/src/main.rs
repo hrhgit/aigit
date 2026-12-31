@@ -184,6 +184,10 @@ enum Cmd {
 fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let mut cli = Cli::parse();
+    if cli.queued.is_some() {
+        // SAFETY: 刚启动，还没有别的线程。
+        unsafe { launch::step_out() };
+    }
     // 后台跑的命令出错只写到标准错误，没人读它的标准输出。
     cli.global.json &= !matches!(cli.cmd, Cmd::OnEvent | Cmd::Worker);
     match dispatch(&cli) {

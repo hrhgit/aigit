@@ -12,10 +12,19 @@ use std::ffi::OsString;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// 它给里面的命令留的标记，说明外层是哪一项。
 pub const PARENT_ENV: &str = "AIGIT_RUN_PARENT";
+
+/// 它给每条命令换掉的临时目录，命令一结束就删。
+const TEMP: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+/// 原来的临时目录加上这个前缀传进来。
+const OUTSIDE: &str = "AIGIT_TEST_OUTSIDE_";
+
+/// 本进程就是队列里的一项时，它的编号。
+static OWN: OnceLock<OsString> = OnceLock::new();
 
 /// 它停一条命令最多等 3.5 秒，要等它收拾完。
 pub(crate) const STOP_GRACE: Duration = Duration::from_millis(5500);
@@ -75,6 +84,9 @@ pub fn aigit_run(dir: &Path) -> Result<Command> {
     })?;
     let mut run = Command::new(program);
     run.arg("-C").arg(dir);
+    if let Some(id) = OWN.get() {
+        run.env(PARENT_ENV, id);
+    }
     Ok(run)
 }
 
@@ -92,7 +104,7 @@ pub(crate) fn environment(cmd: &Command) -> Env {
 
 /// 在另一次 `aigit run` 里面。
 pub fn nested() -> bool {
-    std::env::var_os(PARENT_ENV).is_some_and(|id| !id.is_empty())
+    OWN.get().is_some() || std::env::var_os(PARENT_ENV).is_some_and(|id| !id.is_empty())
 }
 
 /// 用户让跑的这一次是哪个会话的。在里面的沿用外层那一项的，不用问。
@@ -106,7 +118,35 @@ pub fn agent(dir: &Path) -> Option<String> {
 pub fn itself(dir: &Path, args: impl IntoIterator<Item = OsString>) -> Result<Command> {
     let mut cmd = Command::new(invoked_exe()?);
     cmd.arg("--queued").arg(dir).args(args).current_dir(dir);
+    for name in TEMP {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(format!("{OUTSIDE}{name}"), value);
+        }
+    }
     Ok(cmd)
+}
+
+/// 一轮结束后，它启动的后台进程和派出去的会话还在跑，不能带着这一轮的编号和临时目录。
+/// 编号记下来，只给这一轮自己的命令。
+///
+/// # Safety
+/// 要在启动别的线程之前调用。
+pub unsafe fn step_out() {
+    // SAFETY: 由调用方保证还没有别的线程。
+    unsafe {
+        for name in TEMP {
+            let carried = format!("{OUTSIDE}{name}");
+            match std::env::var_os(&carried) {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            std::env::remove_var(carried);
+        }
+        if let Some(id) = std::env::var_os(PARENT_ENV) {
+            let _ = OWN.set(id);
+            std::env::remove_var(PARENT_ENV);
+        }
+    }
 }
 
 impl Request<'_> {

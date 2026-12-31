@@ -11,8 +11,7 @@ import (
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-// 断言照搬 aigit-test 的 tests/owned_commands.rs，只收拾自己启动的进程和自己的临时目录。
-// 编译后清旧结果那条仍归 aigit-test，它要的“是不是最外层”见 before_test.go。
+// 只收拾自己启动的进程和自己的临时目录。
 
 func (l *lab) pidIn(name string) int {
 	l.t.Helper()

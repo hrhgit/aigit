@@ -6,65 +6,50 @@
 
 本仓库在 Mac 上默认[复用测试程序](test-warm.md)。
 
-先用 `aigit test local --plan` 查看受影响的块，`aigit test local` 执行可缩小的范围。已知要跑的命令也可直接用 `aigit test exec -- cargo test -p api`。这会在当前目录运行一次命令，支持 `-C`，不要求配置主干测试。命令和参数写在 `--` 后，直接传给程序。需要管道等 shell 语法时显式使用 `sh -c`。标准输入关闭，默认沿用终端输出和命令的退出码，不另设超时。用 `exec --json -- …` 时，测试输出转往标准错误，标准输出只给 `ok`、`passed` 和 `exit_code`。
+先用 `aigit test local --plan` 查看受影响的块，`aigit test local` 执行可缩小的范围。已知要跑的命令直接用 `aigit run -- cargo test -p api`，由 [`aigit-run`](run.md) 排队、占好目录、跑完收拾，输出和退出码原样返回。
+
+`aigit-test` 登记在它的 [`aigit-run.before.test`](run.md#别的插件怎么接)，对用户这样跑的命令多做几件事：
+
+- 要测的范围写大了，[自动缩小到改到的包](test-narrow.md)。
+- 每次记下输入，用 `aigit test repeats` [看有多少测试是重复的](test-shadow.md)。
+- 编译完[清掉旧结果](test-trim.md)。
+- Mac 上仓库带着 `.aigit/warm` 时[复用测试程序](test-warm.md)。
+
+登记由 `aigit test install` 做，没登记的仓库里命令照原样跑。`aigit test status` 会列出缺了哪一项。
+
+要[对照输入是否相同、逐条核对实际结果](test-compare.md)，用 `aigit test compare`。
 
 单次测试不切换版本、不改主干记录、不发通知。直接运行 `cargo test` 等命令仍由原工具管理，aigit 不会事后根据名称或目录猜测哪些进程属于那次测试。
 
-用 `exec --compare` 可以[对照输入是否相同、逐条核对实际结果](test-compare.md)。开启后命令照常执行。打开 `aigit-test.shadow` 后，每次 `exec` 自动记录，用 `aigit test repeats` [看有多少测试是重复的](test-shadow.md)。要测的范围写大了会[自动缩小到改到的包](test-narrow.md)。
+`aigit test exec` 和 `aigit test jobs` 暂时还能用，原样转给 `aigit run` 和 `aigit run jobs`，等各处都换成新命令就去掉。
 
-在甲目录开会话、到乙目录测试时，用 `aigit -C ../乙 test exec -- cargo test`，或先进入乙再运行 `aigit test exec -- cargo test`。排队期间目录可以跟上主干。轮到后，`exec` 在启动程序前用 `aigit hold` 占住实际启动目录所属的工作目录，直到本次进程组收尾。测试过程中主干的新内容暂缓自动并入，本目录仍可落地。最后一条命令放开后，下次自动并入或 `aigit publish --catch-up` 即可跟上。
+## 和别的命令一起排队
 
-每次运行有独立的 `aigit-test-exec-…` 占位，可用 `aigit hold --list` 查看。占位有效期 15 秒，运行期间每 5 秒续一次。启动失败、命令报错、正常结束或收到可处理的中断都会释放。执行器被强杀后，最后一次占位到期即失效。某次没续上时提醒一次，命令照常跑，之后每秒重试。占位真的断过，结束时会说明目录可能并进了主干的新内容，退出码仍是命令自己的。未接入的目录或找不到 `aigit` 时，独立的 `aigit-test exec` 仍可运行。程序启动后在脚本内部再换目录，保护范围仍是启动时的工作目录。宿主能提供哪些目录信息见[目录占位](agent/holds.md#命令在哪个目录运行)。
+本插件要跑的都交给 `aigit-run`，和用户的 `aigit run` 在同一条队列里，用 `aigit run jobs` 看。[谁先跑、怎样分 CPU](run.md#谁先跑)由它定。找不到 `aigit-run` 时报 `no_aigit_run`，不自己跑。
 
-## 查看和安排本机测试
+| 跑什么 | 来源 | 要独占的 |
+|---|---|---|
+| 主干测试 | 整轮是 `run` 或后台的 `_worker`，里面每条命令是 `trunk` | 仓库的主干测试目录 |
+| 快速编译、复核 | 整轮是 `fast`、`_fast`、`_review` 或 `judge`，里面每条命令是 `fast` | 仓库的快速编译目录 |
+| 失败来源的后台补查 | `_repair`、`repair-check` | 无，里面的命令各自占 |
+| `aigit test local` | 每条命令是 `local` | 无 |
+| 对照 | `compare` | 无 |
+| 别的机器交来的 | `remote` | 仓库的主干测试目录 |
 
-`aigit test jobs` 按取号顺序显示本账号各仓库正在运行和等候的测试。每项列出发起目录、入口、进程号、已知提交、实际命令、提交时间、Agent、累计排队和预计执行用时。加 `--recent 10` 同时看最近结束的 10 次请求，按结束时间倒序列出，程序读取加 `--json`。
-
-不设并发上限。任务要用的目录和锁空着就开跑，CPU 按跑了多久分，见[怎样分 CPU](#怎样分-cpu)。命令中启动的 AIGit 测试同属原来那一项，所以自己的测试可以临时建仓库再跑 AIGit。等候不计入单条测试命令的超时。状态保存在 `${XDG_STATE_HOME:-$HOME/.local/state}/aigit/test/`，无需启动常驻程序。
-
-`exec`、实际执行的 `local`、本机 `run`、后台测试、手工和自动快检、复核以及本机接到的远程测试共用这条队列。`local --plan` 和查状态不进队列。直接在终端启动的程序只有通过 `aigit test exec -- <程序> <参数…>` 进入插件才参与调度。
-
-### 谁先用同一个目录
-
-只有要用同一个编译目录、工作目录或检查锁的任务才需要排队。登记时持锁取号。先按原号处理内嵌调用、已持锁或执行过命令的续跑请求，再给新任务排先后。等候者在 `jobs --json` 中为 `waiting`。每 100 毫秒核对一次，放开队列锁后才启动程序。
-
-新任务按「提交时刻 + 预计用时」从小到大选择，同分按票号。短任务可以先用，长任务等的时间超过两者用时之差后轮到它。未知用时按正在等的任务里已知估计的中位数算，偶数时取偏大的那个。正在执行的命令会跑完。有先后关系的步骤应顺序提交。
-
-### 怎样分 CPU
-
-命令刚开始时是正常优先级。跑满 10 秒降一档，之后每翻一倍再降一档，每档 `nice` 加 2，最低到 19。机器有空闲时，长命令照样全速。CPU 不够时，新来的短命令几乎不受跑了很久的命令影响。最低档仍能分到一点 CPU，所以长命令总会跑完。这样不需要预先知道要跑多久。
-
-降的是命令所在的整个进程组。里面再启动的 AIGit 测试是另一组，会跟着外层降。Windows 上暂不调整优先级。档位怎么选的、和其他办法比各要多久，见[测试怎么排](../plan-native/test-scheduling.md)。
-
-在 `claude-code-dev`（2 核）实测，3 秒的计算单独跑要 3.8 秒。旁边有 4 个刚开始的满载命令时 11.6 秒，这 4 个跑了约 40 秒后再来只要 4.6 秒。
-
-### 怎样记用时
-
-前台命令优先读取 `AIGIT_AGENT`，再由 Agent 插件识别当前会话。嵌套的前台命令沿用正在运行的上层身份。后台自动任务单独登记。指定运行机的 `run --on` 在提交端记录会话和时间，运行机选中这项请求后带着原记录进本机队列。
-
-估计按仓库公共目录、相对路径、入口和参数区分。同仓库不同工作目录的 Agent 可以共用历史。单次 `exec` 还区分 `AIGIT_TEST_LONG`、`AIGIT_NO_LIB`、`PROPTEST_CASES` 和 `NEXTEST_PROFILE`。`local` 选块后按选出的块和命令估时。首次取实际用时，随后每次将最新用时按三分之二、上次估计按三分之一加权。只累计真正启动的命令运行时间。命中缓存、没有执行、中断和超时均不会当作一次快速完成。自动唤醒后没有执行命令的空轮次略过。
-
-队列目录下的 `jobs-history.db` 保存本账号历史，命令参数只参与计算 `test_key`。`jobs --recent N --json` 的 `recent` 中，`agent` 表示会话，`submitted_at_ms`、`started_at_ms`、`finished_at_ms` 分别是提交、首条命令启动和结束时的 Unix 毫秒时间。用结束减提交可算总耗时。`wait_ms` 是本机登记和等待资源的累计毫秒数，`run_ms` 是实际执行用时，`estimated_ms` 是本次使用的历史估计。缺少相应记录时用 `null`。
-
-### 嵌套命令和资源占用
-
-`root` 相同的是同一次测试里的内嵌调用。调度器沿直接上层（`parent`）和请求的输出目录查找依赖，让子命令重用上层目录，也让交叉等待对方目录的两路编译能继续。上层对无关任务仍保留预约。例如测试用着 X，子命令要 Y，另一条新来的 `cargo clean` 仍要等 X。兄弟命令使用同一输出时按取号顺序排队。并行发起子任务、同时自己继续写同一目录的程序仍需自行协调。
-
-运行中的任务要换用别的目录或锁时重新等候，等候期间放开原来的目录。排队时 `resource` 表示当前请求，`held_locks` 记录该次申请时已持有的锁，只有持有子命令要等的锁才可据此借用上层目录。例如快检拿到锁后在等上层的输出，而上层又发起了同仓快检，前一次快检就能先跑完并解锁。快检目录和共享检查始终按实际文件锁互斥。
-
-- 同仓库各工作目录的 `fast` 和自动快检共用 `test/fast`。每次手工查询都按请求的提交和块返回。每次自动唤醒都保留，轮到时再看最新主干，历史查询期间的落地也能被检查。普通测试使用单独的检出，只有实际需要快检时才争用快检目录。跨仓共用检查等候时另有 `waiting_for_shared_check: true`。
-- `exec` 直接运行 Cargo 的 build、check、test、clippy、bench、run、doc、rustc、rustdoc、nextest、clean 等命令以及 `cargo-nextest nextest run` 时，按 `--target-dir`、`CARGO_TARGET_DIR`、Git 工作目录根下的 `target` 依次确定输出。仓库外默认用当前目录下的 `target`。独立工作目录默认可以并行。配置的单条命令按实际执行目录和环境计算，支持 `--target-dir 'my output'` 和 `--target-dir="my output"`。遇到管道、组合命令或变量展开时，只按环境和默认目录预约，不从脚本中提取参数。快检沿用自己的输出目录。
-- make、ninja、pytest 以及 go、lake、npm、pnpm、yarn 的 build、test、run、check 按工作目录互斥。其他 `exec` 命令不排队。调度器不展开 shell 脚本、Cargo 配置文件或另一个 manifest 的工作区，复杂脚本内部的并发由脚本自己管理。
+- **一轮要跑几条的，外面包一层。** 里面的命令算作同一项，不会和自己抢。
+- **`local` 不包。** 各条命令用同一个提交时间排，不会因为算作嵌套而插到先来的前面。
+- **别的机器交来的按原来的提交时间排，** 会话也沿用原来的。
+- **单条测试命令的限时从启动算起，** 等候不计入。
 
 需要复用独立仓库之间的编译结果时，见[本机共用快检](test-fast.md#本机共用快检)。
 
 ## 每条测试命令自己收尾
 
-`local`、`exec`、`run`、快速编译、后台测试和二分复核共用一套收尾逻辑。每次启动时单独分组，在系统临时目录里给这条命令一个独立的临时目录（`TMPDIR`、`TMP`、`TEMP`）。它不放在仓库里，否则被测的程序会把外层仓库当成自己的。通过、失败、超时或收到可处理的中断时，先结束同组残留进程，再删本次临时目录。只操作自己启动的组和创建的目录，不查询整台机器的进程，不申请管理员权限，也不会顺带清除已有的 `target`、共享缓存或工作目录。
+进程分组、独立的临时目录和中断后的收拾都由 [`aigit-run`](run.md#跑的时候) 做，每条命令一份。通过、失败、超时或被中断都一样，已有的 `target`、共享缓存和工作目录不会顺带清除。
 
-- macOS 和 Linux 按进程组回收。主动脱离进程组的服务不在其中。Windows 先把启动器加入独立作业，再启动测试，关闭作业时系统会结束它的进程。
-- 主干测试记录正在运行的命令。执行器被强制终止后，下次接管测试时收回上次登记的资源。前台的 `exec` 和 `local` 没有后台接管记录，强制杀死执行器可能留下资源。
-- `exec` 跑完 Cargo 命令后会清掉不会再用到的旧编译结果，见[编译后清掉旧结果](test-trim.md)。整块缓存的清理规则见[磁盘插件](disk/README.md)。
+- 主动脱离进程组的服务收不回来。Windows 用作业，没有这个问题。
+- 主干测试记录正在运行的命令。后台进程被强制终止后，下次接管测试时先停掉上次登记的那一条。
+- 用户的 Cargo 命令跑完后会清掉不会再用到的旧编译结果，见[编译后清掉旧结果](test-trim.md)。整块缓存的清理规则见[磁盘插件](disk/README.md)。
 
 ## 先落地再测
 
@@ -142,10 +127,11 @@
 | 命令 | 做什么 |
 |---|---|
 | `aigit test local [--plan] [--json]` | 按工作目录实际基线选块，范围无法缩小时报告原因并停下 |
-| `aigit test exec [--json] [--full <理由>] -- <命令及参数>` | 在当前目录运行指定命令并收回该次测试资源。`--full` 表示这次不[缩小范围](test-narrow.md) |
+| `aigit test compare --baseline <文件> [--json] -- <命令及参数>` | 照原样跑一次，和上一次[对照输入与结果](test-compare.md) |
+| `aigit test exec`、`aigit test jobs` | 转给 [`aigit run`](run.md)、`aigit run jobs`，以后去掉 |
 | `aigit test trim [-n] [--json]` | 清掉本工作目录 `target` 里不会再用到的[旧编译结果](test-trim.md)，`-n` 只说会清什么 |
-| `aigit test install`（运行机选项见上文） | 把 `test` 登记到 `aigit.onEvent`、`aigit.status` 和 `aigit.daemon.test`，只订阅 `landed`、`main_advanced` 和 `reverted`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
-| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test install`（运行机选项见上文） | 把 `test` 登记到 `aigit.onEvent`、`aigit.status`、`aigit.daemon.test` 和 `aigit-run.before.test`，只订阅 `landed`、`main_advanced` 和 `reverted`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent`、`aigit.status`、`aigit.daemon.test` 和 `aigit-run.before.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
 | `aigit test history [提交] [--json]` | 查主干完整测试的逐轮记录，默认当前主干。见[共享记录与按需取日志](../multi/facts.md#查同一提交的每次测试) |
 | `aigit test log <尝试号> [--publish] [--json]` | 核对并给出原始输出路径。远端缺日志时自动向运行机索取并下载，等待时返回 `log_pending`。运行机也可用 `--publish` 主动发布 |
@@ -193,9 +179,9 @@
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
 | `aigit-test.env` | 无 | 只属于这台机器的环境变量，写成 `名字=值`（可多值），运行测试命令时带上，如构建目录 `CARGO_TARGET_DIR=/data/target`。命令本身归仓库共用（见[统一设置](settings.md)），快速检查仍用自己的构建目录 |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
-| `aigit-test.shadow` | `false` | 记下每次 `exec` 的输入指纹和结果，不跳过任何测试，见[影子记录](test-shadow.md) |
-| `aigit-test.narrow` | `true` | `exec` 要测的范围写大了，就只测改到的包，见[自动缩小](test-narrow.md) |
-| `aigit-test.trimBuilds` | `true` | `exec` 编译后清掉旧结果，见[编译后清掉旧结果](test-trim.md) |
+| `aigit-test.shadow` | `true` | 记下用户每次 `aigit run` 的输入指纹和结果，不跳过任何测试，见[影子记录](test-shadow.md) |
+| `aigit-test.narrow` | `true` | 用户用 `aigit run` 要测的范围写大了，就只测改到的包，见[自动缩小](test-narrow.md) |
+| `aigit-test.trimBuilds` | `true` | 用户的命令编译后清掉旧结果，见[编译后清掉旧结果](test-trim.md) |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
 | `aigit-test.packagesCmd` | `cargo test {packages}` | [按包选](test-local.md#按包选)时的测试命令 |
 | `aigit-test.restHours` | `0` | 后台测完一轮主干后，至少歇这么多小时再测。期间的落地攒在一起，下次测最新主干，坏了再二分。`aigit test run` 不受影响，快速编译照常。`status` 的 `rest_until` 是歇到什么时候 |
