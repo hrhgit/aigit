@@ -5,7 +5,7 @@ use aigit_multi_kit::{
     refs,
 };
 use aigit_plugin_kit::{git, now};
-use aigit_web_kit::http;
+use aigit_test_kit::http;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

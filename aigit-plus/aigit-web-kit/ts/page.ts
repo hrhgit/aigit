@@ -1,9 +1,9 @@
-// 与 Rust 版 aigit-site 共用 `../src/page/` 中的静态页面资源，编译时直接嵌入单文件程序。
+// 工作记录页与基础样式的静态页面资源，编译时直接嵌入单文件程序。
 
-import baseCss from "../src/page/base.css" with { type: "text" };
-import workCssPart from "../src/page/work.css" with { type: "text" };
-import workHtml from "../src/page/work.html" with { type: "text" };
-import workJs from "../src/page/work.js" with { type: "text" };
+import baseCss from "../page/base.css" with { type: "text" };
+import workCssPart from "../page/work.css" with { type: "text" };
+import workHtml from "../page/work.html" with { type: "text" };
+import workJs from "../page/work.js" with { type: "text" };
 
 export const BASE_CSS: string = baseCss;
 export const WORK_HTML: string = workHtml;

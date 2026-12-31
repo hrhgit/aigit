@@ -45,7 +45,7 @@ aigit-site serve /srv/demo.git --listen 127.0.0.1:7172
 | 谁能打开 | 本机 | 本机或 SSH 转发 |
 | 能不能动手 | 能 | 不能，没有动手的接口 |
 
-现状单和请求名单的格式用已有的 `aigit-multi-kit`、`aigit-max-kit` 来读，不另写一份解析。
+现状单和请求名单的格式与 `aigit-multi-kit`、`aigit-max-kit` 共用同一批样例核对，确保跨语言口径一致。
 
 ## 数据从哪来
 

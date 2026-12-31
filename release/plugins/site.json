@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "site",
   "entrypoints": ["aigit-site"],
+  "ts": {"aigit-site": "aigit-pro/aigit-site"},
   "interfaces": {"multi_facts": 1},
   "capabilities": {"commands": ["site"], "points": []}
 }

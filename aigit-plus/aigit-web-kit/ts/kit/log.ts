@@ -7,6 +7,7 @@ import { tryLockExclusiveWithinSync, writeAtomic } from "./lock.ts";
 import { writeStderr } from "./out.ts";
 
 export const LOG_DIR = "log";
+export const BARE_LOG_DIR = "aigit-log";
 const MAX_BYTES = 1 << 20; // 1 MiB
 const QUIET_MS = 10 * 60 * 1000;
 const MAX_REPEATS = 64;
@@ -42,6 +43,7 @@ interface RunState {
 let runState: RunState | null = null;
 let sceneDir: string | null = null;
 let sceneAgent: string | null = null;
+let sceneFallback: string | null = null;
 
 /** 子命令（最多两个词）和 `-C` 的目录；与 Rust `log::parse` 及 `samples/cases.json` 完全一致。 */
 export function parseLoggedArgs(
@@ -162,6 +164,11 @@ export function logAbout(dir?: string | null, agent?: string | null): void {
   if (agent) sceneAgent = agent;
 }
 
+/** 所在仓库没有中心时，日志写进这个目录（没有就建）。 */
+export function logFallback(dir: string): void {
+  sceneFallback = dir;
+}
+
 export function logFailed(err: KitError): void {
   if (runState?.settingsProbe) return;
   logWrite("error", err.code, err.message);
@@ -204,20 +211,28 @@ export function logWriteIn(
   at?: string,
 ): void {
   if (!runState) return;
-  let dirs;
+  let dirs: ReturnType<typeof discoverDirs> | null = null;
   try {
     dirs = discoverDirs(dir, false);
   } catch {
-    return;
+    dirs = null;
   }
-  const dataDir = path.join(dirs.commonDir, "aigit");
-  try {
-    if (!Deno.statSync(dataDir).isDirectory) return;
-  } catch {
-    return;
+  let logDir: string | null = null;
+  if (dirs) {
+    const dataDir = path.join(dirs.commonDir, "aigit");
+    try {
+      if (Deno.statSync(dataDir).isDirectory) {
+        logDir = path.join(dataDir, LOG_DIR);
+      }
+    } catch {
+      // ignore
+    }
   }
-  const logDir = path.join(dataDir, LOG_DIR);
-  const shownDir = dirs.worktree ?? dirs.commonDir;
+  if (logDir === null) {
+    logDir = sceneFallback;
+  }
+  if (logDir === null) return;
+  const shownDir = dirs ? (dirs.worktree ?? dirs.commonDir) : dir;
   const agent = sceneAgent ?? Deno.env.get("AIGIT_AGENT") ?? undefined;
   const row: LogRow = {
     time_ms: Date.now(),

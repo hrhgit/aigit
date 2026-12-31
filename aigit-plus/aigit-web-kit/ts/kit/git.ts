@@ -92,7 +92,7 @@ function normalizeGitPrintedPath(p: string): string {
   return stripped.replaceAll("\\", "/");
 }
 
-function canonicalPath(p: string): string | null {
+export function canonicalPath(p: string): string | null {
   try {
     return normalizeGitPrintedPath(Deno.realPathSync(p));
   } catch {
@@ -433,6 +433,88 @@ function resolveLooseOrPacked(
   return lookupPackedRef(commonDir, name);
 }
 
+/**
+ * 读取提交说明末段里所有 `键: 值` 行的值（与内核 `aigit-core::git::trailers` 及
+ * `aigit-plugin-kit/samples/operations.json` 规则完全一致）：
+ * 只看最后一个非空段落，严格区分大小写、不允许前导缩进、要求 `"{key}: "`（冒号后带空格）。
+ */
+export function trailers(message: string, key: string): string[] {
+  const prefix = `${key}: `;
+  const trimmed = message.replace(/\s+$/, "");
+  if (trimmed.length === 0) return [];
+  const lines = trimmed.split(/\r?\n/);
+  let start = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i]!.trim().length === 0) {
+      start = i + 1;
+      break;
+    }
+  }
+  const out: string[] = [];
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith(prefix)) {
+      out.push(line.slice(prefix.length).trim());
+    }
+  }
+  return out;
+}
+
+/** 解析 `git cat-file --batch` 的原始字节输出，按 `specs` 顺序返回内容或 null。 */
+export function parseCatFileBatch(
+  stdout: Uint8Array,
+  expected: number,
+  kind?: string,
+): Array<Uint8Array | null> {
+  const results: Array<Uint8Array | null> = [];
+  let pos = 0;
+  while (pos < stdout.length && results.length < expected) {
+    let nl = -1;
+    for (let i = pos; i < stdout.length; i++) {
+      if (stdout[i] === 0x0a) {
+        nl = i;
+        break;
+      }
+    }
+    if (nl < 0) {
+      throw new KitError(
+        "git",
+        "git cat-file --batch 输出不完整（缺少头部换行）",
+      );
+    }
+    const header = decoder.decode(stdout.subarray(pos, nl));
+    pos = nl + 1;
+    if (header.endsWith(" missing") || header.endsWith(" ambiguous")) {
+      results.push(null);
+      continue;
+    }
+    const parts = header.trim().split(/\s+/);
+    const objectKind = parts[1];
+    const sizeStr = parts[2];
+    if (!objectKind || !sizeStr || !/^\d+$/.test(sizeStr)) {
+      results.push(null);
+      continue;
+    }
+    const size = Number(sizeStr);
+    if (!Number.isSafeInteger(size) || pos + size > stdout.length) {
+      throw new KitError("git", "git cat-file --batch 对象体截断");
+    }
+    if (kind === undefined || kind === objectKind) {
+      results.push(stdout.slice(pos, pos + size));
+    } else {
+      results.push(null);
+    }
+    pos += size;
+    if (pos < stdout.length && stdout[pos] === 0x0a) {
+      pos += 1;
+    }
+  }
+  while (results.length < expected) {
+    results.push(null);
+  }
+  return results;
+}
+
 /** 与 `aigit_plugin_kit::git::split_log_records` 一致：按 `\x1e` 切分记录并跳过 git 添加的前导换行。 */
 export function splitLogRecords(text: string): string[] {
   const out: string[] = [];
@@ -581,6 +663,53 @@ export class Git {
 
   mainCommitAsync(): Promise<string | null> {
     return this.commitAsync(MAIN_REF);
+  }
+
+  /** 一次 `git for-each-ref` 列出多个前缀下的全部本地引用（按引用名字典序排列）。 */
+  async listRefsManyAsync(
+    prefixes: readonly string[],
+  ): Promise<Map<string, string>> {
+    const outMap = new Map<string, string>();
+    if (prefixes.length === 0) return outMap;
+    const args = [
+      "for-each-ref",
+      "--format=%(refname)\t%(objectname)",
+      ...prefixes,
+    ];
+    const out = await this.runAsync(args);
+    if (out.code !== 0) {
+      throw new KitError(
+        "git",
+        `列本地引用 ${prefixes.join(" ")} 失败：${out.stderr.trim()}`,
+      );
+    }
+    const pairs: Array<[string, string]> = [];
+    const text = gitOutText(out);
+    if (text.length > 0) {
+      for (const line of text.split(/\r?\n/)) {
+        const tab = line.indexOf("\t");
+        if (tab <= 0) continue;
+        const name = line.slice(0, tab);
+        const oid = line.slice(tab + 1);
+        if (name.length > 0 && oid.length > 0) {
+          pairs.push([name, oid]);
+        }
+      }
+    }
+    pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    for (const [k, v] of pairs) outMap.set(k, v);
+    return outMap;
+  }
+
+  /** 一次 `git cat-file --batch` 批量读取多个对象内容；缺失、歧义或类型不符时为 null。 */
+  async catFileBatchAsync(
+    specs: readonly string[],
+    kind?: string,
+  ): Promise<Array<Uint8Array | null>> {
+    if (specs.length === 0) return [];
+    const input = encoder.encode(`${specs.join("\n")}\n`);
+    const out = await this.checkedAsync(["cat-file", "--batch"], input);
+    return parseCatFileBatch(out.stdout, specs.length, kind);
   }
 
   /** 一次读取多对 (commit, base) 的文件变化，与 Rust `Git::diff_names_batch` 输出完全一致。 */

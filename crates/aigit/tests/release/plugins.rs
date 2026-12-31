@@ -113,6 +113,26 @@ fn web_is_in_default_and_standalone_packages() {
 }
 
 #[test]
+fn site_is_in_default_and_standalone_packages() {
+    for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
+        let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(
+            included_line(&out)
+                .split_whitespace()
+                .any(|bin| bin == "aigit-site"),
+            "{out}"
+        );
+
+        let (code, out, err) =
+            run_package_sh(&["--dry-run", "--plugin", "site", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(out.contains("release/plugins/site.json"), "{out}");
+        assert_eq!(included_line(&out).trim(), "aigit-site", "{out}");
+    }
+}
+
+#[test]
 fn plugin_plan_selects_only_declared_programs_and_resources() {
     let lab = Lab::empty("package-plugin-opts");
     let release_root = lab.root.join("releases");

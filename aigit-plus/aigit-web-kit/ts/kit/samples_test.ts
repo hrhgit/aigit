@@ -13,6 +13,7 @@ import {
   reqStringArray,
 } from "./decode.ts";
 import { Fnv1a64, fnv1a64, isOid, KitError, utcTime } from "./error.ts";
+import { trailers } from "./git.ts";
 import {
   foldLogRows,
   type LogRow,
@@ -29,6 +30,11 @@ const CASES_PATH = path.resolve(
   "../../../aigit-plugin-kit/samples/cases.json",
 );
 const CASES = JSON.parse(Deno.readTextFileSync(CASES_PATH));
+const OPS_PATH = path.resolve(
+  path.dirname(new URL(import.meta.url).pathname),
+  "../../../aigit-plugin-kit/samples/operations.json",
+);
+const OPS = JSON.parse(Deno.readTextFileSync(OPS_PATH));
 
 Deno.test("samples: version text matches cases.json", () => {
   for (const c of CASES.version) {
@@ -217,4 +223,17 @@ Deno.test("fnv1a64: 32-bit fast implementation matches BigInt reference", () => 
     .update(samples[3]!.subarray(10))
     .finish();
   assert.equal(streamed, ref(samples[3]!));
+});
+
+Deno.test("samples: hashes and trailers match operations.json", () => {
+  const enc = new TextEncoder();
+  for (const [text, expected] of OPS.hashes as Array<[string, string]>) {
+    assert.equal(
+      fnv1a64(enc.encode(text)).toString(16).padStart(16, "0"),
+      expected,
+    );
+  }
+  for (const [msg, expected] of OPS.trailers as Array<[string, string[]]>) {
+    assert.deepEqual(trailers(msg, "Aigit-Change"), expected);
+  }
 });

@@ -4,6 +4,8 @@ pub mod landed;
 pub mod manifest;
 pub mod notify;
 pub mod refs;
+#[cfg(test)]
+mod samples;
 pub mod versions;
 pub use aigit_plugin_kit::git::Git as Repo;
 #[cfg(test)]

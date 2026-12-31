@@ -32,14 +32,14 @@ export interface Change {
   landings: Landing[];
 }
 
-export function makeChange(start: number): Change {
+export function makeChange(start: number, open = true): Change {
   return {
     title: "",
     machine: null,
     agent: null,
     start,
     last: start,
-    open: true,
+    open,
     conflict: null,
     conflicts: 0,
     rejected: 0,

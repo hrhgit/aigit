@@ -150,7 +150,7 @@ impl Drop for Lab {
 
 /// GET 一个地址，给出状态码和正文。
 pub fn get(addr: SocketAddr, path: &str) -> (u16, String) {
-    aigit_web_kit::http::call(addr, "GET", path, &[], Duration::from_secs(10)).unwrap()
+    aigit_test_kit::http::call(addr, "GET", path, &[], Duration::from_secs(10)).unwrap()
 }
 
 pub fn get_json(addr: SocketAddr, path: &str) -> Value {

@@ -12,8 +12,8 @@
 - `aigit-plus/aigit-go-kit`：Go 插件共用的库和测试夹具，作用同 `aigit-plugin-kit`，两边共同的格式用同一批样例核对。整个仓库一个 `go.mod`，在根上。
 - `aigit-plus/aigit-diagnostics-kit`：共用编译诊断库，读 Cargo 输出、描述构建环境和传递检查结果。只编进用到它的包。
 - `aigit-plus/aigit-test-kit`：共用测试库，提供临时仓库、测试程序构建和等待工具。各包只把它列在测试依赖里。
-- `aigit-plus/aigit-web-kit`：网页共用库，提供 HTTP、工作记录页、请求与改动和落地的整理，以及从 git 读提交和计算主干差距的代码（`ts/` 供 TypeScript 插件使用，`src/` 暂留给仍在用 Rust 的 `aigit-site`）。
-- `aigit-pro/`：安装包 aigit-pro 的插件（多机），和 `aigit-plus/` 一样一个插件一个目录，用同一个共用库 `aigit-plugin-kit`。现有 `aigit-multi`（主干和推拉）、`aigit-versions`（草稿）、`aigit-server`（自建远端）、`aigit-site`（裸仓库工作记录页）、`aigit-max/`（整合包目录，内含可独立装卸的 `aigit-board`、`aigit-message` 和共用库 `aigit-max-kit`）以及共用库 `aigit-multi-kit`，见 `docs/multi/`。
+- `aigit-plus/aigit-web-kit`：TypeScript（Deno）网页共用库（`ts/` 代码、`page/` 静态工作记录页），提供 HTTP、SSE、工作记录页、请求与改动和落地的整理，以及从 git 读提交和计算主干差距的代码。
+- `aigit-pro/`：安装包 aigit-pro 的插件（多机），和 `aigit-plus/` 一样一个插件一个目录，Rust 插件用同一个共用库 `aigit-plugin-kit`，`aigit-site`（裸仓库工作记录页）用 TypeScript（Deno）写并复用 `aigit-web-kit`。现有 `aigit-multi`（主干和推拉）、`aigit-versions`（草稿）、`aigit-server`（自建远端）、`aigit-site`（裸仓库工作记录页）、`aigit-max/`（整合包目录，内含可独立装卸的 `aigit-board`、`aigit-message` 和共用库 `aigit-max-kit`）以及共用库 `aigit-multi-kit`，见 `docs/multi/`。
 - `aigit-integrations/`：依赖外部服务的独立插件目录。`aigit-github` 用 Go 写，和 aigit-pro 的通用多机程序分开维护；当前 GitHub 能力保留，暂缓扩展。
 - `formal/`：Lean 4 写的参考模型和证明（新内核的排队模型 `QueueV3`、多机协议模型 `Multi`、已停用多机同步留作参考的 `Upstream`，加上旧版服务器留下的 `Queue`/`Order`/`Parallel`），证明单独用 `formal/check.sh` 检查、不进 `cargo test`，`QueueV3` 和 `Multi` 生成的对照轨迹 `formal/queue-v3-golden.jsonl` 和 `formal/multi-golden.jsonl` 由默认级 `cargo test` 在真程序上逐步重放，说明在 `formal/README.md`。
 - `release/`：稳定版打包脚本（`package.sh`）和安装/升级/退回脚本（`install.sh`、`install.ps1`），说明见 `docs/release.md`。

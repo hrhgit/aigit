@@ -9,6 +9,7 @@
 
 mod build;
 mod cargo_paths;
+pub mod http;
 mod path;
 mod repo;
 mod run_lock_owner;

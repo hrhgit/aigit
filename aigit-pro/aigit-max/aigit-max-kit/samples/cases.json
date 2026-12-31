@@ -1,0 +1,339 @@
+{
+  "valid": [
+    {
+      "about": "minimal message state without optional agent fields or directories",
+      "state": {
+        "format": 1,
+        "clock": 1,
+        "messages": {
+          "m:1": {
+            "id": "m:1",
+            "clock": 1,
+            "from_machine": "m",
+            "to_machine": "n",
+            "body": "secret-body"
+          }
+        },
+        "future_ext": {"kept": true}
+      },
+      "expected": {
+        "sessions": {},
+        "turns": {},
+        "errors": []
+      }
+    },
+    {
+      "about": "full sessions and turns directory with all turn states and optional fields",
+      "state": {
+        "format": 1,
+        "clock": 2,
+        "messages": {
+          "a:1": {
+            "id": "a:1",
+            "clock": 1,
+            "from_machine": "a",
+            "from_agent": "codex/s1",
+            "to_machine": "b",
+            "to_agent": null,
+            "to_session": null,
+            "body": "private",
+            "extra_msg_field": 42
+          }
+        },
+        "sessions": {
+          "a": {
+            "seen_at": 1700000500,
+            "sessions": [
+              {
+                "agent": "codex",
+                "session": "s1",
+                "dir": "/work/a",
+                "idle_since": null,
+                "title": "task-a"
+              },
+              {
+                "agent": "claude",
+                "session": "s2",
+                "dir": "/work/b",
+                "idle_since": 1700000400
+              }
+            ],
+            "future_field": 7
+          }
+        },
+        "turns": {
+          "a": {
+            "seen_at": 1700000501,
+            "turns": [
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 100,
+                "end": 120,
+                "state": "done",
+                "text": "hello",
+                "reply": "world",
+                "text_cut": false,
+                "reply_cut": true,
+                "dir": "/work/a",
+                "last_seen": 120
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 130,
+                "end": null,
+                "state": "running"
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 140,
+                "end": null,
+                "state": "waiting"
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 150,
+                "end": 155,
+                "state": "failed"
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 160,
+                "end": null,
+                "state": "lost"
+              }
+            ]
+          }
+        },
+        "default_agents": {
+          "a": {
+            "seen_at": 1700000502,
+            "agent": "codex"
+          },
+          "b": {
+            "seen_at": 1700000503,
+            "agent": null
+          }
+        },
+        "capabilities": {
+          "a": {
+            "seen_at": 1700000504,
+            "agents": {
+              "codex": {
+                "models": ["m1"],
+                "reasoning_efforts": ["high"]
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "sessions": {
+          "a": {
+            "seen_at": 1700000500,
+            "sessions": [
+              {
+                "agent": "codex",
+                "session": "s1",
+                "dir": "/work/a",
+                "idle_since": null,
+                "title": "task-a"
+              },
+              {
+                "agent": "claude",
+                "session": "s2",
+                "dir": "/work/b",
+                "idle_since": 1700000400
+              }
+            ]
+          }
+        },
+        "turns": {
+          "a": {
+            "seen_at": 1700000501,
+            "turns": [
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 100,
+                "end": 120,
+                "state": "done",
+                "text": "hello",
+                "reply": "world",
+                "text_cut": false,
+                "reply_cut": true,
+                "dir": "/work/a",
+                "last_seen": 120
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 130,
+                "end": null,
+                "state": "running"
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 140,
+                "end": null,
+                "state": "waiting"
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 150,
+                "end": 155,
+                "state": "failed"
+              },
+              {
+                "agent": "codex",
+                "session": "s1",
+                "start": 160,
+                "end": null,
+                "state": "lost"
+              }
+            ]
+          }
+        },
+        "errors": []
+      }
+    },
+    {
+      "about": "broken directory entries are isolated and reported per extension",
+      "state": {
+        "format": 1,
+        "clock": 0,
+        "messages": {},
+        "sessions": {
+          "good": {
+            "seen_at": 10,
+            "sessions": []
+          },
+          "bad_seen": {
+            "seen_at": 0,
+            "sessions": []
+          },
+          "bad_shape": {
+            "new_shape": true
+          },
+          "bad_empty_dir": {
+            "seen_at": 10,
+            "sessions": [
+              {
+                "agent": "codex",
+                "session": "s",
+                "dir": "",
+                "idle_since": null
+              }
+            ]
+          }
+        },
+        "default_agents": {
+          "bad_slash": {
+            "seen_at": 10,
+            "agent": "codex/s"
+          }
+        },
+        "capabilities": "not-an-object",
+        "turns": {
+          "good": {
+            "seen_at": 10,
+            "turns": []
+          },
+          "bad_state": {
+            "seen_at": 10,
+            "turns": [
+              {
+                "agent": "codex",
+                "session": "s",
+                "start": 1,
+                "end": null,
+                "state": "unknown_state"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "sessions": {
+          "good": {
+            "seen_at": 10,
+            "sessions": []
+          }
+        },
+        "turns": {
+          "good": {
+            "seen_at": 10,
+            "turns": []
+          }
+        },
+        "errors": [
+          {"extension": "sessions", "machine": "bad_empty_dir"},
+          {"extension": "sessions", "machine": "bad_seen"},
+          {"extension": "sessions", "machine": "bad_shape"},
+          {"extension": "default_agents", "machine": "bad_slash"},
+          {"extension": "capabilities", "machine": null},
+          {"extension": "turns", "machine": "bad_state"}
+        ]
+      }
+    }
+  ],
+  "invalid_parse": [
+    {"about": "broken json", "raw": "{"},
+    {"about": "missing messages", "raw": "{\"format\":1,\"clock\":0}"},
+    {"about": "missing clock", "raw": "{\"format\":1,\"messages\":{}}"},
+    {"about": "board shape instead of message", "raw": "{\"format\":1,\"clock\":0,\"board_history\":{}}"},
+    {"about": "message missing body", "raw": "{\"format\":1,\"clock\":1,\"messages\":{\"a:1\":{\"id\":\"a:1\",\"clock\":1,\"from_machine\":\"a\",\"to_machine\":\"b\"}}}"}
+  ],
+  "invalid_validate": [
+    {
+      "about": "unsupported format 99",
+      "state": {"format": 99, "clock": 0, "messages": {}}
+    },
+    {
+      "about": "message id mismatch",
+      "state": {
+        "format": 1,
+        "clock": 1,
+        "messages": {
+          "a:1": {"id": "a:2", "clock": 1, "from_machine": "a", "to_machine": "b", "body": "x"}
+        }
+      }
+    },
+    {
+      "about": "clock zero",
+      "state": {
+        "format": 1,
+        "clock": 1,
+        "messages": {
+          "a:0": {"id": "a:0", "clock": 0, "from_machine": "a", "to_machine": "b", "body": "x"}
+        }
+      }
+    },
+    {
+      "about": "message clock exceeds state clock",
+      "state": {
+        "format": 1,
+        "clock": 1,
+        "messages": {
+          "a:2": {"id": "a:2", "clock": 2, "from_machine": "a", "to_machine": "b", "body": "x"}
+        }
+      }
+    },
+    {
+      "about": "empty to_machine",
+      "state": {
+        "format": 1,
+        "clock": 1,
+        "messages": {
+          "a:1": {"id": "a:1", "clock": 1, "from_machine": "a", "to_machine": "", "body": "x"}
+        }
+      }
+    }
+  ]
+}

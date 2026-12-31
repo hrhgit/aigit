@@ -140,7 +140,7 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-board aigit-card aigit-crosscheck aigit-disk aigit-dispatch aigit-files aigit-github aigit-issue aigit-line aigit-graph aigit-mergedriver aigit-message aigit-multi aigit-parallel aigit-park aigit-platform aigit-readfs aigit-daemon aigit-review aigit-server aigit-settings aigit-setup aigit-site aigit-test aigit-versions; do
+for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-board aigit-card aigit-crosscheck aigit-disk aigit-dispatch aigit-files aigit-github aigit-issue aigit-line aigit-graph aigit-mergedriver aigit-message aigit-multi aigit-parallel aigit-park aigit-platform aigit-readfs aigit-daemon aigit-review aigit-server aigit-settings aigit-setup aigit-test aigit-versions; do
     if [ "$b" = "${{AIGIT_TEST_OMIT_BIN:-}}" ]; then continue; fi
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"

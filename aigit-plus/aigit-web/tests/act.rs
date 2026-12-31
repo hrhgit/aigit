@@ -33,7 +33,7 @@ fn act(addr: SocketAddr, token: &str, body: &Value) -> (u16, Value) {
 fn act_with(addr: SocketAddr, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
     let text = body.to_string();
     let (code, out) =
-        aigit_web_kit::http::send(addr, "POST", "/api/do", headers, text.as_bytes(), LONG).unwrap();
+        aigit_test_kit::http::send(addr, "POST", "/api/do", headers, text.as_bytes(), LONG).unwrap();
     (code, serde_json::from_str(&out).unwrap_or(Value::Null))
 }
 

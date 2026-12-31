@@ -174,7 +174,7 @@ pub(super) fn is_ts_bin_fresh(exe: &Path, workspace_root: &Path, ts_dir: &str) -
     for dir in [
         workspace_root.join(ts_dir).join("src"),
         workspace_root.join("aigit-plus/aigit-web-kit/ts"),
-        workspace_root.join("aigit-plus/aigit-web-kit/src/page"),
+        workspace_root.join("aigit-plus/aigit-web-kit/page"),
     ] {
         if let Ok(meta) = fs::metadata(&dir)
             && meta.is_dir()

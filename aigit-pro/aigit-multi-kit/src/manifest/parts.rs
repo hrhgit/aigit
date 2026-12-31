@@ -167,6 +167,11 @@ pub fn write_forgotten_commit(repo: &Repo, manifest: &super::ForgottenManifest) 
     )
 }
 
+#[cfg(test)]
+pub(crate) fn decode_part_into(bytes: &[u8], data: &mut Vec<u8>) -> Result<()> {
+    append(bytes, data)
+}
+
 fn append(bytes: &[u8], data: &mut Vec<u8>) -> Result<()> {
     let payload = bytes
         .split(|b| *b == b'\n')

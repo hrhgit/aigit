@@ -384,20 +384,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-site"
-version = "0.4.0"
-dependencies = [
- "aigit-max-kit",
- "aigit-multi-kit",
- "aigit-plugin-kit",
- "aigit-test-kit",
- "aigit-web-kit",
- "clap",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "aigit-store"
 version = "0.4.0"
 dependencies = [
@@ -428,8 +414,9 @@ dependencies = [
 name = "aigit-test-kit"
 version = "0.4.0"
 dependencies = [
+ "aigit-max-kit",
+ "aigit-multi-kit",
  "aigit-plugin-kit",
- "aigit-web-kit",
  "libc",
  "serde_json",
  "tempfile",
@@ -444,14 +431,6 @@ dependencies = [
  "aigit-test-kit",
  "clap",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aigit-web-kit"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
  "serde_json",
 ]
 

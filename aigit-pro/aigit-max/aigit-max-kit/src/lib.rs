@@ -5,6 +5,8 @@
 
 mod directory;
 mod message;
+#[cfg(test)]
+mod samples;
 
 pub use directory::*;
 pub use message::*;

@@ -27,7 +27,7 @@ fn post_do(addr: SocketAddr, token: &str, body: &Value) -> Value {
     ];
     let text = body.to_string();
     let (code, out) =
-        aigit_web_kit::http::send(addr, "POST", "/api/do", &headers, text.as_bytes(), LONG)
+        aigit_test_kit::http::send(addr, "POST", "/api/do", &headers, text.as_bytes(), LONG)
             .unwrap();
     let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
     assert_eq!((code, v["ok"].clone()), (200, json!(true)), "{v}");

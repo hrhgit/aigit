@@ -12,7 +12,8 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
-aigit-web-kit = { path = "../aigit-web-kit" }
+aigit-max-kit = { path = "../../aigit-pro/aigit-max/aigit-max-kit" }
+aigit-multi-kit = { path = "../../aigit-pro/aigit-multi-kit" }
 
 # Go / TypeScript 插件沿用原来的 Rust 黑盒测试，程序由 cargo_bin! 按清单编出。
 [[test]]
@@ -46,3 +47,7 @@ path = "../aigit-line/tests/trials.rs"
 [[test]]
 name = "web"
 path = "../aigit-web/tests/all.rs"
+
+[[test]]
+name = "site"
+path = "../../aigit-pro/aigit-site/tests/site.rs"

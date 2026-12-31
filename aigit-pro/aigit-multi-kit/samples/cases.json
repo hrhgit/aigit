@@ -1,0 +1,243 @@
+{
+  "refs": {
+    "remote_main": [
+      ["main", "refs/heads/main"],
+      ["trunk", "refs/heads/trunk"],
+      ["team/main", "refs/heads/team/main"]
+    ],
+    "parse_machine": [
+      ["refs/aigit/machines/m1", "m1"],
+      ["refs/aigit/machines/3e028f729c195290c32fbeb3d4991c38", "3e028f729c195290c32fbeb3d4991c38"],
+      ["refs/aigit/machines/", null],
+      ["refs/aigit/machines/a/b", null],
+      ["refs/heads/main", null],
+      ["refs/aigit/remote/origin/machines/m1", null]
+    ]
+  },
+  "parts": {
+    "valid": [
+      {
+        "about": "escapes newline, cr, nul, percent and preserves literal %0A via %250A",
+        "commits": [
+          "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor aigit-multi <aigit-multi@aigit.local> 0 +0000\ncommitter aigit-multi <aigit-multi@aigit.local> 0 +0000\naigit-part line1%0Aline2%0D%0Anul=%00%25pct=%250A\n\naigit-multi part\n"
+        ],
+        "expected": "line1\nline2\r\nnul=\u0000%pct=%0A"
+      },
+      {
+        "about": "joins multiple parts in order",
+        "commits": [
+          "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\naigit-part {\"changes\":\n\naigit-multi part\n",
+          "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\naigit-part {},\"landed\":{}}\n\naigit-multi part\n"
+        ],
+        "expected": "{\"changes\":{},\"landed\":{}}"
+      }
+    ],
+    "invalid": [
+      {
+        "about": "missing aigit-part header",
+        "commit": "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\naigit-multi part\n"
+      },
+      {
+        "about": "aigit-part only in commit body after blank line",
+        "commit": "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\naigit-part hello\n"
+      }
+    ]
+  },
+  "manifests": {
+    "active": [
+      {
+        "about": "full active v2 manifest with versions offer and facts",
+        "json": {
+          "format": 2,
+          "machine": "m1",
+          "name": "laptop",
+          "site": "laptop:/work/demo",
+          "written": 1700000000,
+          "seq": 1700000010,
+          "branch": "trunk",
+          "main": "1111111111111111111111111111111111111111",
+          "synced_shared": "2222222222222222222222222222222222222222",
+          "merge_rules": "0123456789abcdef",
+          "facts": {
+            "card": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "message": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "versions": ["cccccccccccccccccccccccccccccccccccccccc"],
+          "fact_parts": {
+            "card": ["dddddddddddddddddddddddddddddddddddddddd"],
+            "message": ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]
+          },
+          "drafts_paused": true
+        },
+        "versions_offer": {
+          "changes": {
+            "c1": {
+              "latest": "3333333333333333333333333333333333333333",
+              "head": "4444444444444444444444444444444444444444",
+              "dir": {
+                "path": "/work/demo/a",
+                "git_dir": "worktrees/a",
+                "id": "d1"
+              }
+            },
+            "c2": {}
+          },
+          "landed": {
+            "5555555555555555555555555555555555555555": {
+              "change": "c0",
+              "commit": "6666666666666666666666666666666666666666"
+            }
+          },
+          "pins": ["7777777777777777777777777777777777777777"]
+        },
+        "expected": {
+          "machine": "m1",
+          "name": "laptop",
+          "site": "laptop:/work/demo",
+          "written": 1700000000,
+          "seq": 1700000010,
+          "branch": "trunk",
+          "main": "1111111111111111111111111111111111111111",
+          "drafts_paused": true,
+          "facts": ["card", "message"],
+          "change_latest": {
+            "c1": "3333333333333333333333333333333333333333",
+            "c2": null
+          }
+        }
+      },
+      {
+        "about": "minimal active v2 manifest with empty versions and omitted defaults",
+        "json": {
+          "format": 2,
+          "machine": "m2",
+          "name": "box-2",
+          "site": "box-2:/repo",
+          "written": 1700000100,
+          "seq": 1700000100,
+          "branch": "main",
+          "main": "",
+          "merge_rules": "",
+          "versions": []
+        },
+        "versions_offer": null,
+        "expected": {
+          "machine": "m2",
+          "name": "box-2",
+          "site": "box-2:/repo",
+          "written": 1700000100,
+          "seq": 1700000100,
+          "branch": "main",
+          "main": "",
+          "drafts_paused": false,
+          "facts": [],
+          "change_latest": {}
+        }
+      }
+    ],
+    "forgotten": [
+      {
+        "about": "forgotten with name",
+        "json": {
+          "format": 2,
+          "machine": "gone1",
+          "name": "old-laptop",
+          "forgotten": true,
+          "written": 1700000200,
+          "seq": 11
+        },
+        "expected": {
+          "machine": "gone1",
+          "name": "old-laptop",
+          "written": 1700000200,
+          "seq": 11
+        }
+      },
+      {
+        "about": "forgotten without name",
+        "json": {
+          "format": 2,
+          "machine": "gone2",
+          "forgotten": true,
+          "written": 1700000201,
+          "seq": 12
+        },
+        "expected": {
+          "machine": "gone2",
+          "name": null,
+          "written": 1700000201,
+          "seq": 12
+        }
+      }
+    ],
+    "unsupported": [
+      {
+        "about": "future format with metadata",
+        "json": {
+          "format": 99,
+          "machine": "m9",
+          "written": 123,
+          "seq": 5,
+          "extra": true
+        },
+        "expected": {
+          "format": 99,
+          "machine": "m9",
+          "written": 123,
+          "seq": 5
+        }
+      },
+      {
+        "about": "future format without optional metadata",
+        "json": {
+          "format": 1
+        },
+        "expected": {
+          "format": 1,
+          "machine": null,
+          "written": 0,
+          "seq": null
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "about": "broken json",
+        "raw": "{"
+      },
+      {
+        "about": "non-object json",
+        "raw": "[1, 2]"
+      },
+      {
+        "about": "missing format",
+        "raw": "{\"machine\":\"m1\"}"
+      },
+      {
+        "about": "negative format",
+        "raw": "{\"format\":-1,\"machine\":\"m1\"}"
+      },
+      {
+        "about": "legacy v2 missing branch",
+        "raw": "{\"format\":2,\"machine\":\"m1\",\"name\":\"box\",\"site\":\"box:/r\",\"written\":100,\"seq\":100,\"main\":\"0000\",\"merge_rules\":\"1111\",\"versions\":[]}"
+      },
+      {
+        "about": "active missing versions",
+        "raw": "{\"format\":2,\"machine\":\"m1\",\"name\":\"box\",\"site\":\"box:/r\",\"written\":100,\"seq\":100,\"branch\":\"main\",\"main\":\"0000\",\"merge_rules\":\"1111\"}"
+      },
+      {
+        "about": "facts and fact_parts mismatch",
+        "raw": "{\"format\":2,\"machine\":\"m1\",\"name\":\"box\",\"site\":\"box:/r\",\"written\":100,\"seq\":100,\"branch\":\"main\",\"main\":\"0000\",\"merge_rules\":\"1111\",\"facts\":{\"message\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"versions\":[]}"
+      },
+      {
+        "about": "forgotten missing seq",
+        "raw": "{\"format\":2,\"machine\":\"gone\",\"forgotten\":true,\"written\":100}"
+      },
+      {
+        "about": "active with invalid versions offer json",
+        "raw": "{\"format\":2,\"machine\":\"m1\",\"name\":\"box\",\"site\":\"box:/r\",\"written\":100,\"seq\":100,\"branch\":\"main\",\"main\":\"0000\",\"merge_rules\":\"1111\",\"versions\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}",
+        "versions_offer_raw": "{\"changes\":{}}"
+      }
+    ]
+  }
+}
