@@ -57,5 +57,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 aigit-plus/aigit-agent/bench/hookbench.py \
 
 1. **模拟载荷而非真实宿主**：仅回放静态 Claude Code JSON 载荷，未覆盖真实 Claude Code 客户端进程启动开销、流式输出、hook 超时管理及真实用户会话并发。
 2. **构建配置影响**：`debug` 构建的 Rust 二进制比 `release` 慢，适合观察相对差值与进程数结构；发布验收需改用 `release` 二进制并扩展 `--files 10,2000 --words 0,200`。
-3. **未覆盖的宿主能力**：`claude-code` 样例固定声明 `wake: false` 且为只读项目级 `setup` 核对，本基准未测反向 `wake`、跨目录多 worktree 锁竞争（见 `conflict_latency.py`）、`PreToolUse` `Write` 整文件拦截/`Bash` 占位、`PostToolUseFailure` 及 `Stop` 续行路径。
+3. **未覆盖的宿主能力**：`claude-code` 样例固定声明 `wake: false` 且为只读项目级 `setup` 核对，本基准未测反向 `wake`、跨目录多 worktree 锁竞争（见 `conflict_latency.py`）、`PreToolUse` `Write` 整文件写入/`Bash` 占位、`PostToolUseFailure` 及 `Stop` 续行路径。
 4. **平台范围**：`strace` 精确进程树统计仅在 Linux（含 WSL）可用；其他 POSIX 退回垫片，Windows 下不提供进程数统计（输出 `available: false`）且当前未在 Windows/macOS 实测。

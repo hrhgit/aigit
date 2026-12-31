@@ -99,12 +99,13 @@ pub(in crate::core) fn behind(
         }
     };
     let fields: Vec<&str> = log.split('\0').skip(1).collect();
-    fields
-        .chunks_exact(3)
-        .filter(|commit| {
-            lost.hunks.is_empty() || edits_in(commit[2]).iter().any(|e| lost.came_with(e))
+    let (commits, _) = fields.as_chunks::<3>();
+    commits
+        .iter()
+        .filter(|[_, _, patch]| {
+            lost.hunks.is_empty() || edits_in(patch).iter().any(|e| lost.came_with(e))
         })
-        .map(|commit| source(commit[0], commit[1], [(path.into(), Kind::Modified)].into()))
+        .map(|[id, message, _]| source(id, message, [(path.into(), Kind::Modified)].into()))
         .collect()
 }
 

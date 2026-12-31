@@ -225,8 +225,7 @@ fn due_file_from_silent_host_names_only_that_file() {
     let base = serde_json::json!({"cwd": dir, "conversationId": "cb", "workspacePaths": [dir]});
     let mut post = base.clone();
     post["hookEventName"] = serde_json::json!("PostToolUse");
-    post["toolCall"] =
-        serde_json::json!({"id": "t1", "name": "write_file", "args": {"Path": path}});
+    post["toolCall"] = serde_json::json!({"id": "t1", "name": "edit_file", "args": {"Path": path}});
     let out = scene.host_hook("agy", "PostToolUse", &post);
     assert!(out.status.success(), "{out:?}");
     let mut pre = base.clone();
@@ -241,7 +240,7 @@ fn due_file_from_silent_host_names_only_that_file() {
     assert!(!text.contains("src/lib.rs"), "{text}");
     // Untouched files remain held and are named when later changed.
     let later = scene.write("b", "src/lib.rs", "pub fn x() { 4; }\n");
-    post["toolCall"] = serde_json::json!({"id":"t2","name":"write_file","args":{"Path":later}});
+    post["toolCall"] = serde_json::json!({"id":"t2","name":"edit_file","args":{"Path":later}});
     assert!(
         scene
             .host_hook("agy", "PostToolUse", &post)

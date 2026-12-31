@@ -150,67 +150,35 @@ fn fifth_input(
 }
 
 #[test]
-fn before_tool_respects_deny_capability_and_keeps_hold_when_deny_unavailable() {
-    let scene_ctrl = Scene::new("ctrl-can-deny", &["a", "b"]);
-    let a_ctrl = scene_ctrl.dir("a");
-    let ctrl_host = ToggleDenyHost { can_deny: true };
-    prepare_session(&ctrl_host, &a_ctrl, "sa", true);
-    scene_ctrl.edit("b", "sb", "f.txt", "one\npeer change\nthree\n");
-    assert!(scene_ctrl.stop("b", "sb", Some(0), false).is_null());
-    wait_caught_up(&scene_ctrl, "a", "f.txt", "one\npeer change\nthree\n");
+fn whole_file_write_goes_through_and_is_held_whether_or_not_the_host_can_deny() {
+    for can_deny in [true, false] {
+        let scene = Scene::new(&format!("write-deny-{can_deny}"), &["a", "b"]);
+        let a = scene.dir("a");
+        let host = ToggleDenyHost { can_deny };
+        prepare_session(&host, &a, "sa", true);
+        scene.edit("b", "sb", "f.txt", "one\npeer change\nthree\n");
+        assert!(scene.stop("b", "sb", Some(0), false).is_null());
+        wait_caught_up(&scene, "a", "f.txt", "one\npeer change\nthree\n");
 
-    let ctrl_ev = tool_event(
-        "toggle-deny",
-        Moment::BeforeTool,
-        a_ctrl.clone(),
-        "sa",
-        patch_tool(a_ctrl.join("f.txt"), false),
-    );
-    let ctrl_reply = decide(&ctrl_host, &ctrl_ev);
-    assert!(
-        matches!(ctrl_reply, Reply::Deny { ref reason } if reason.contains("f.txt")),
-        "control with can_deny=true must deny: {ctrl_reply:?}"
-    );
-    assert!(
-        !kernel_holds(&scene_ctrl, "a"),
-        "denied BeforeTool must not acquire foreground hold"
-    );
+        let tool = |moment: Moment, after: bool| {
+            let tool = patch_tool(a.join("f.txt"), after);
+            tool_event("toggle-deny", moment, a.clone(), "sa", tool)
+        };
+        let before = decide(&host, &tool(Moment::BeforeTool, false));
+        assert_eq!(before, Reply::Nothing, "can_deny={can_deny}");
+        assert!(
+            kernel_holds(&scene, "a"),
+            "a foreground tool holds the directory"
+        );
 
-    let scene = Scene::new("fail-no-deny", &["a", "b"]);
-    let a = scene.dir("a");
-    let no_deny_host = ToggleDenyHost { can_deny: false };
-    prepare_session(&no_deny_host, &a, "sa", true);
-    scene.edit("b", "sb", "f.txt", "one\npeer change 2\nthree\n");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_caught_up(&scene, "a", "f.txt", "one\npeer change 2\nthree\n");
-
-    let pre_ev = tool_event(
-        "toggle-deny",
-        Moment::BeforeTool,
-        a.clone(),
-        "sa",
-        patch_tool(a.join("f.txt"), false),
-    );
-    assert_eq!(decide(&no_deny_host, &pre_ev), Reply::Nothing);
-    assert!(
-        kernel_holds(&scene, "a"),
-        "un-denied foreground tool must still acquire kernel hold"
-    );
-
-    scene.write("a", "f.txt", "one\nstale overwrite\nthree\n");
-    let post_ev = tool_event(
-        "toggle-deny",
-        Moment::AfterTool,
-        a.clone(),
-        "sa",
-        patch_tool(a.join("f.txt"), true),
-    );
-    let post_reply = decide(&no_deny_host, &post_ev);
-    assert!(
-        matches!(post_reply, Reply::Context { ref text } if text.contains("f.txt")),
-        "unread caught-up must remain deliverable at AfterTool: {post_reply:?}"
-    );
-    assert!(!kernel_holds(&scene, "a"));
+        scene.write("a", "f.txt", "one\nstale overwrite\nthree\n");
+        let after = decide(&host, &tool(Moment::AfterTool, true));
+        assert!(
+            matches!(after, Reply::Context { ref text } if text.contains("你刚才整份写入 `f.txt`") && text.contains("+peer change")),
+            "what it dropped is said in the result: {after:?}"
+        );
+        assert!(!kernel_holds(&scene, "a"));
+    }
 }
 
 struct BarrierLineageHost {

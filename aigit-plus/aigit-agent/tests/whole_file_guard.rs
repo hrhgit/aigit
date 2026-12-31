@@ -20,6 +20,10 @@ fn hook_json(scene: &Scene, host: &str, hook: &str, payload: &Value) -> Value {
     }
 }
 
+/// Main's lines a stale write drops: first over `one two three`, then over
+/// the `stale` it left, where all three are main's.
+const DROPPED: [&str; 2] = ["第 2 行", "第 1–3 行"];
+
 /// b lands `text` as `f.txt` and it reaches a.
 fn arrives(scene: &Scene, text: &str) {
     scene.edit("b", "sb", "f.txt", text);
@@ -236,6 +240,7 @@ fn the_agent_that_wrote_it_is_the_one_told() {
     scene.read_file("a", "sa", "f.txt");
     scene.sub_read("a", "sa", child, "f.txt");
     arrives(&scene, "one\nfrom b\nthree\n");
+    let id = landing(&scene);
     let path = scene.write("a", "f.txt", "one\ntwo\nthree\nchild\n");
     let wrote = post_tool(&scene.dir("a"), "sa", "Write", json!({"file_path": path}));
     let said = Scene::said(&scene.hook(&scene.sent_by(wrote, child)));
@@ -243,7 +248,7 @@ fn the_agent_that_wrote_it_is_the_one_told() {
     // The main agent wrote nothing; the child's own end asks the child.
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     let asked = Scene::said(&scene.sub_stop("a", "sa", child, false));
-    assert_asked_again(&asked, &landing(&scene), "from b");
+    assert_asked_again(&asked, &id, "from b");
 }
 
 #[test]
@@ -327,10 +332,10 @@ fn codex_add_file_and_write_go_through_and_say_what_was_dropped() {
         arrives(&scene, &format!("one\n{line}\nthree\n"));
         let id = landing(&scene);
         assert_eq!(codex(&scene, "PreToolUse", "w", name, input), Value::Null);
-        assert!(!kernel_holds(&scene, "a"), "{name}");
         scene.write("a", "f.txt", "stale\n");
         let said = Scene::said(&codex(&scene, "PostToolUse", "w", name, input));
-        assert_dropped(&said, &id, "第 1–3 行", &line);
+        assert!(!kernel_holds(&scene, "a"), "{name}");
+        assert_dropped(&said, &id, DROPPED[turn], &line);
         let stop = json!({
             "hook_event_name": "Stop", "session_id": "codex-s1", "cwd": a,
             "stop_hook_active": false,
@@ -390,7 +395,7 @@ fn agy_says_it_before_the_next_model_call_and_again_at_the_end() {
         let said = next["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .unwrap_or_else(|| panic!("{next}"));
-        assert_dropped(said, &id, "第 1–3 行", &line);
+        assert_dropped(said, &id, DROPPED[turn], &line);
         let asked = agy_stop(&scene, "a", c, true, false);
         assert_eq!(asked["decision"], "continue", "{asked}");
         assert_asked_again(asked["reason"].as_str().unwrap(), &id, &line);
@@ -438,13 +443,13 @@ fn dsh_says_it_in_the_result_and_again_when_the_turn_stops() {
         let id = landing(&scene);
         let tool = json!({"tool_name": name, "call_id": "w", "tool_input": input});
         assert_eq!(call("tools/pre-execute", tool.clone()), Value::Null);
-        assert!(!kernel_holds(&scene, "a"), "{name}");
         scene.write("a", "f.txt", "stale\n");
         let mut post = tool;
         post["tool_result"] = json!({"is_error": false});
         let said = call("tools/post-execute", post);
+        assert!(!kernel_holds(&scene, "a"), "{name}");
         assert_eq!(said["action"], "context", "{said}");
-        assert_dropped(said["text"].as_str().unwrap(), &id, "第 1–3 行", &line);
+        assert_dropped(said["text"].as_str().unwrap(), &id, DROPPED[turn], &line);
         if turn == 0 {
             let stop = |continued: bool| {
                 json!({

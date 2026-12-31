@@ -174,6 +174,8 @@ fn ask(state: &mut DirState, place: &Place, agent: &str, new: bool) {
                 Lost::default()
             }
         };
+        // Some of it may be back: name only the landings behind the rest.
+        w.by = origin::behind(place, &w.arrived, &w.path, &lost);
         said.push(texts::overwrote_again(
             &w.path,
             &lost,
