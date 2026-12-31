@@ -157,7 +157,7 @@ stateDiagram-v2
 2. **`crosscheck` 和 `bigfile`。** 只用到 `know` 和 `act`。
 3. **`card watch --test-failed`** 改读 `followup status`，避免同一个失败既自动派修又被规则再开一张卡。
 
-等 `aigit-card` 迁完 Go 再开始第一步。本机排队那半从 `aigit-test` 拆出去是另一件事，放在后面。
+等 `aigit-card` 迁完 Go 再开始第一步。`aigit-card` 已迁完。本机排队那半从 `aigit-test` 拆出去是另一件事，建议放在前面，见[拆分的先后](scheduling-split.md#先后)。
 
 ## 怎样算做对
 
