@@ -172,8 +172,8 @@ func (r repository) status(app *kit.App, all bool) error {
 		}
 		return r.git.CheckPoints("card", []kit.Point{kit.Status}, "aigit card install", keys...)
 	})
-	go registration()
-	defer registration()
+	go func() { _, _ = registration() }()
+	defer func() { _, _ = registration() }()
 	cs, err := r.checked(nil, all)
 	if err != nil {
 		return err

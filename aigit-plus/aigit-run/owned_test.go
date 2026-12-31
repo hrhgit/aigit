@@ -52,6 +52,20 @@ func TestArgumentsOutputAndStatusAreForwarded(t *testing.T) {
 	equal(t, trimmed(out.Stderr), "command-output")
 }
 
+func TestCallerMarksDoNotReachTheCommand(t *testing.T) {
+	l := newLab(t)
+	names := []string{"AIGIT_AGENT", "AIGIT_CARD_ID", "AIGIT_CARD_EXECUTION", "CLAUDE_CODE_SESSION_ID"}
+	script := "echo kept=$KEPT"
+	l.Env = append(l.Env, "KEPT=1")
+	for _, name := range names {
+		l.Env = append(l.Env, name+"=outer")
+		script += " ${" + name + "-unset}"
+	}
+	out := l.Run(l.Dir, "aigit-run", "--", "sh", "-c", script)
+	equal(t, out.Code, 0, out)
+	equal(t, trimmed(out.Stdout), "kept=1"+strings.Repeat(" unset", len(names)))
+}
+
 func TestOwnErrorsUseTheirOwnExitCode(t *testing.T) {
 	l := newLab(t)
 	out := l.Run(l.Dir, "aigit-run", "--json", "--", "no-such-program")
