@@ -363,6 +363,7 @@ mod tests {
                 machine: "m2".into(),
                 text: "unavailable".into(),
                 since: 140,
+                code: None,
             }],
         );
         assert!(!st.last_round_complete("origin"));

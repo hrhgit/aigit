@@ -165,12 +165,12 @@ aigit setup --remote origin --machine-name desktop
 | `branch_mismatch` | 远端活跃机器用的主分支名与本机不同（`install` 动手前亦用同一规则拦截） | 统一主分支与 `aigit.main`（如 `git checkout <分支> && git config aigit.main <分支>`） | 已做 |
 | `config` | 运行中读配置失败（留用旧配置） | 修好 git 里的 `aigit-multi.*` | 已做 |
 | `center` | 常驻同步程序连不上本机中心（找不到 `aigit` 或请求流起不来） | 检查 `aigit` 安装位置与 `PATH`，查看 `daemon.log` | 已做 |
-| `peer_error` | 某台对端现状单、版本或插件数据处理失败（已隔离不挡别台） | 查看该机现状单与改动 | 已做 |
+| `peer_error` | 某台对端现状单、版本或插件数据处理失败（已隔离不挡别台） | 按警报里的机器名查看；插件数据格式不受支持时到那台机器上升级 aigit 再同步一次 | 已做 |
 | `unrelated` | `install` 时主干无共同提交（安装出错码） | 人工决定留哪边 | 已做（安装报错） |
 | `main_conflict` | 分叉冲突且本机主干段含第三类提交（手工提交、人工撤回等） | 在检出 `main` 的目录里 `git revert <提交>` | 已做 |
 | `remote_rewritten` | 拉下的共有主干不是 `synced_shared` 的后代（远端被强推改写） | 还没定，先别动远端，叫负责人看 | 已做 |
 | `not_shared` | 远端连得上且本机落地超过 `aigit-multi.alarmAfter` 未进共有主干 | 查看 `aigit multi status` 或跑 `aigit multi run --once` | 已做 |
 
-不报警的：断网与远端命令超时（均写 `offline_since`，`last_round.error_code` 记 `offline` 或 `timeout`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。
+不报警的：断网与远端命令超时（均写 `offline_since`，`last_round.error_code` 记 `offline` 或 `timeout`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。插件数据格式不受支持（`code` 为 `format`）而那台机器很久没来（见 `aigit-multi.staleDays`）或已注销时，`peer_error` 不进警报：本机没有能做的事。它仍在 `last_round.peer_errors` 里，`aigit multi status` 的文字输出列在那台机器下面。
 
 SSH 的连接设置与各场景远端命令次数见 [经 SSH 的远端](ssh.md)。

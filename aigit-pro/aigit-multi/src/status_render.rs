@@ -318,6 +318,7 @@ fn render_machines_section(report: &Value, now_secs: i64, lines: &mut Vec<String
         return;
     }
     lines.push("机器：".to_string());
+    let quiet = crate::alarms::quiet_machines(machines);
     for m in machines {
         let id = short_id(m["machine"].as_str().unwrap_or(""));
         let name = m["name"].as_str().unwrap_or("");
@@ -345,6 +346,19 @@ fn render_machines_section(report: &Value, now_secs: i64, lines: &mut Vec<String
             "  - {name}（{id}）{tag_s}：{}，{changes} 个改动",
             format_age(now_secs, written)
         ));
+        // 不进警报的项在这里照常列出（`multi machines` 的报告里没有 `last_round`）。
+        let machine = m["machine"].as_str().unwrap_or("");
+        for e in report["last_round"]["peer_errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if e["machine"] == machine
+                && crate::alarms::is_quiet(e["code"].as_str(), machine, &quiet)
+            {
+                lines.push(format!("      {}", e["text"].as_str().unwrap_or("")));
+            }
+        }
     }
 }
 

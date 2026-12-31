@@ -218,6 +218,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         accepted_manifests: &view.accepted,
         corrupt_accepted: &view.corrupt_accepted,
         seen_machines: &view.seen_machines,
+        quiet_machines: &alarms::quiet_machines(&view.machines),
         state,
         unshared,
         remote_rewritten: remote_rewritten.as_deref(),

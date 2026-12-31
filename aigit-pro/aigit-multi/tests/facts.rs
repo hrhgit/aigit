@@ -308,3 +308,41 @@ printf '%s\n' '{"protocol":1,"ok":true,"op":"offer","result":{"changes":{},"land
     );
     c.stop_and_assert_clean();
 }
+
+#[test]
+fn a_rejected_format_names_the_machine_and_stops_alarming_once_it_is_long_gone() {
+    let c = Cluster::new("fact-old-format", &["oldbox", "reader"]);
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    a.config("aigit-multi.fact.sample", "v1:publish");
+    write_fact(a, "sample", b"old");
+    a.run_once_ok();
+    let id = a.machine_id();
+    let reply = json!({"protocol":1,"op":"receive","ok":true,"result":{"peer_errors":[
+        {"machine":id,"error":"format","text":"old layout"}
+    ]}});
+    b.inner.write_exec(
+        b.inner.bin_dir.join("aigit-sample"),
+        &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{reply}'\n"),
+    );
+    b.config("aigit-multi.fact.sample", "v1:receive");
+    b.run_once_ok();
+    let expected = format!("机器 oldbox（{}） 的 sample 未接收", &id[..8]);
+    let status = b.status_json();
+    let alarm = crate::common::find_alarm(&status, "peer_error").expect("alarm while online");
+    let text = alarm["text"].as_str().unwrap();
+    assert!(text.starts_with(&expected), "{text}");
+    assert!(text.contains("在那台机器上升级 aigit"), "{text}");
+
+    let mut sheet = c.remote_manifest_json(&id);
+    sheet["written"] = json!(1000);
+    sheet["seq"] = json!(sheet["seq"].as_i64().unwrap() + 1);
+    c.set_remote_manifest_json(a, &id, &sheet);
+    b.run_once_ok();
+    let status = b.status_json();
+    assert!(!has_alarm(&status, "peer_error"), "{status}");
+    assert_eq!(status["last_round"]["peer_errors"][0]["code"], "format");
+    let shown = b.multi(&["status"]);
+    assert!(shown.out.contains("old layout"), "{shown:?}");
+}

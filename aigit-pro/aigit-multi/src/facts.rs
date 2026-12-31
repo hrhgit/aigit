@@ -5,7 +5,7 @@ use crate::manifest::{self, ParsedManifest};
 use crate::peer_sync::PeerSyncOutcome;
 use crate::round_outcome::RoundCtx;
 use crate::state::PeerError;
-use crate::{Error, Repo, Result, err};
+use crate::{Error, Repo, Result, err, short_id};
 use aigit_plugin_kit::{
     aigit,
     platform::{self, TimedOutput},
@@ -132,7 +132,26 @@ pub(crate) fn outgoing(repo: &Repo, cfg: &Config) -> Result<BTreeMap<String, Str
 #[derive(Deserialize)]
 struct SourceError {
     machine: String,
+    #[serde(default)]
+    error: Option<String>,
     text: String,
+}
+
+/// 警报里指认一台机器：名字加短号，没收到过它的名字就只写短号。
+fn machine_label(peers: &PeerSyncOutcome, machine: &str) -> String {
+    let parsed = peers
+        .accepted
+        .get(machine)
+        .and_then(|oid| peers.parsed_cache.get(oid));
+    let name = match parsed {
+        Some(ParsedManifest::Active(m)) => Some(m.name.as_str()),
+        Some(ParsedManifest::Forgotten(f)) => f.name.as_deref(),
+        _ => None,
+    };
+    match name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name}（{}）", short_id(machine)),
+        None => short_id(machine).to_string(),
+    }
 }
 
 /// 只从收下的现状单取事实。缺失、注销、乱序的单子照常走 peer_sync 的规则。
@@ -197,13 +216,20 @@ pub(crate) fn receive(
                             )
                         })?;
                     for error in errors {
+                        let next = if error.error.as_deref() == Some("format") {
+                            "；请在那台机器上升级 aigit 后同步一次"
+                        } else {
+                            ""
+                        };
                         rejected.push(PeerError {
                             text: format!(
-                                "机器 {} 的 {name} 未接收：{}",
-                                error.machine, error.text
+                                "机器 {} 的 {name} 未接收：{}{next}",
+                                machine_label(peers, &error.machine),
+                                error.text
                             ),
                             machine: error.machine,
                             since: ctx.started_at,
+                            code: error.error,
                         });
                     }
                 }

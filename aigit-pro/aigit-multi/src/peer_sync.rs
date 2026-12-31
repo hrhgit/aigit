@@ -208,6 +208,7 @@ fn promote_seen_peers(
                         e.message
                     ),
                     since: ts,
+                    code: None,
                 });
                 continue;
             }
@@ -235,6 +236,7 @@ fn promote_seen_peers(
                         error.message
                     ),
                     since: ts,
+                    code: None,
                 });
                 continue;
             }

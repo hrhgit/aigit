@@ -56,11 +56,27 @@ pub struct AlarmInput<'a> {
     pub accepted_manifests: &'a BTreeMap<String, ParsedManifest>,
     pub corrupt_accepted: &'a [(String, String)],
     pub seen_machines: &'a BTreeSet<String>,
+    /// 很久没来或已注销的机器，见 [`quiet_machines`]。
+    pub quiet_machines: &'a BTreeSet<String>,
     pub state: Option<&'a State>,
     pub unshared: UnsharedInfo,
     /// `status` 现算出的共有主干被改写警报说明（不再从 `state.json::trunk_alarm` 读）。
     pub remote_rewritten: Option<&'a str>,
     pub now_secs: i64,
+}
+
+/// 短期内等不到它升级的机器：`machines[]` 里标了 `stale` 或 `forgotten` 的行。
+pub(crate) fn quiet_machines(machines: &[Value]) -> BTreeSet<String> {
+    machines
+        .iter()
+        .filter(|m| m["stale"] == true || m["forgotten"] == true)
+        .filter_map(|m| m["machine"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// 要到那台机器上升级、而它又长期不在的项：本机没有能做的事，只在机器清单里列出。
+pub(crate) fn is_quiet(code: Option<&str>, machine: &str, quiet: &BTreeSet<String>) -> bool {
+    code == Some("format") && quiet.contains(machine)
 }
 
 /// 按本机抄本、本机中心信息和同远端的上一轮记录现算全部警报（严格只读、不碰远端）。
@@ -186,6 +202,9 @@ fn push_state_alarms(input: &AlarmInput<'_>, alarms: &mut Vec<Alarm>) {
     }
 
     for pe in &last.peer_errors {
+        if is_quiet(pe.code.as_deref(), &pe.machine, input.quiet_machines) {
+            continue;
+        }
         alarms.push(Alarm {
             kind: "peer_error",
             text: pe.text.clone(),
@@ -343,6 +362,56 @@ mod tests {
     use crate::state::State;
 
     #[test]
+    fn an_absent_machines_old_format_is_listed_without_alarming() {
+        let mut st = State::default();
+        let error = |machine: &str, code: Option<&str>| crate::state::PeerError {
+            machine: machine.into(),
+            text: format!("{machine} {code:?}"),
+            since: 100,
+            code: code.map(str::to_string),
+        };
+        st.record_ok(
+            "origin",
+            200,
+            15,
+            vec![
+                error("away", Some("format")),
+                error("away", Some("stale_snapshot")),
+                error("here", Some("format")),
+            ],
+        );
+        let rows = [
+            json!({"machine": "away", "stale": true, "forgotten": false}),
+            json!({"machine": "here", "stale": false, "forgotten": false}),
+        ];
+        let empty = BTreeSet::new();
+        let alarms = compute(&AlarmInput {
+            remote: "origin",
+            versions: false,
+            check: None,
+            running: true,
+            paused: false,
+            local_branch: "main",
+            self_machine: "m1",
+            self_site: "h:/r",
+            local_merge_rules: "r1",
+            accepted_manifests: &BTreeMap::new(),
+            corrupt_accepted: &[],
+            seen_machines: &empty,
+            quiet_machines: &quiet_machines(&rows),
+            state: Some(&st),
+            unshared: UnsharedInfo::default(),
+            remote_rewritten: None,
+            now_secs: 250,
+        });
+        let texts: Vec<&str> = alarms.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["away Some(\"stale_snapshot\")", "here Some(\"format\")"]
+        );
+    }
+
+    #[test]
     fn computes_config_from_dedicated_field_and_remote_rewritten_live() {
         let mut st = State::default();
         st.record_ok("origin", 200, 15, Vec::new());
@@ -366,6 +435,7 @@ mod tests {
                 accepted_manifests: &accepted,
                 corrupt_accepted: &[],
                 seen_machines: &seen,
+                quiet_machines: &seen,
                 state: Some(state),
                 unshared: UnsharedInfo::default(),
                 remote_rewritten: rewritten,

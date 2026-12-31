@@ -19,6 +19,9 @@ pub struct PeerError {
     pub machine: String,
     pub text: String,
     pub since: i64,
+    /// 事实提供方给的错误码。`format` 表示那台机器发来的格式不受支持。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// 对端机器“上次把哪份现状单用到中心里”的记录。
