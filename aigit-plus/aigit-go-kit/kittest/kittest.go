@@ -63,7 +63,13 @@ func Program(t *testing.T, name, goDir string) string {
 		// 几个测试进程可能同时编，各写各的再换上去。跑的都是 Install 复制出来的那份。
 		path := filepath.Join(root, "target", "go", exe(name))
 		mine := fmt.Sprintf("%s.%d", path, os.Getpid())
-		err := command(root, "go", "build", "-o", mine, "./"+goDir)
+		program := "go"
+		args := []string{"build", "-o", mine, "./" + goDir}
+		if _, err := os.Stat(filepath.Join(root, ".aigit/warm")); runtime.GOOS == "darwin" && err == nil {
+			program = "sh"
+			args = append([]string{".aigit/warm", "go"}, args...)
+		}
+		err := command(root, program, args...)
 		if err == nil {
 			err = os.Rename(mine, path)
 		}

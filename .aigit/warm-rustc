@@ -1,0 +1,5 @@
+#!/bin/sh
+case " $* " in
+    *' --test '*) exec python3 -B "$(dirname "$0")/warm.py" rust "$@" ;;
+    *) exec "$@" ;;
+esac

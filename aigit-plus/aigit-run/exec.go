@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -211,6 +212,12 @@ func (r *run) execute() (code int, stopped syscall.Signal, err error) {
 
 func (r *run) spawn(scratch string) (*kit.ProcessGroup, error) {
 	cmd := exec.Command(r.argv[0], r.argv[1:]...)
+	if runtime.GOOS == "darwin" && os.Getenv(parentEnv) == "" && len(r.argv) > 1 &&
+		(r.argv[0] == "cargo-nextest" || r.argv[0] == "cargo" && (r.argv[1] == "test" || r.argv[1] == "nextest")) {
+		if info, err := os.Stat(filepath.Join(r.place.dir, ".aigit/warm")); err == nil && info.Mode().IsRegular() {
+			cmd = exec.Command("sh", append([]string{".aigit/warm"}, r.argv...)...)
+		}
+	}
 	cmd.Dir, cmd.Stdout, cmd.Stderr = r.place.dir, os.Stdout, os.Stderr
 	if r.json {
 		cmd.Stdout = os.Stderr

@@ -6,7 +6,7 @@
 
 12 月 30 日的异址复制实验（任务卡 `8c84d41b`）中，全仓落后 10 次时从 43.77 秒降到 7.98 秒。落后 1、5 次时省 CPU，计入复制后各慢约半秒。只编磁盘插件时，三次都用自己的缓存更快。
 
-[上次实验](task-clones.md)漏检的两处错误，改用运行时路径后都能检出。直接换目录时[包外嵌入文件仍可能漏检](../issues/2026-12-30-cloned-cross-package-include.md)。是否接入 `aigit test exec` 待负责人决定。[Lean 证明](../../formal/AigitFormal/WarmCopy.lean)
+[上次实验](task-clones.md)漏检的两处错误，改用运行时路径后都能检出。直接换目录时[包外嵌入文件仍可能漏检](../issues/2026-12-30-cloned-cross-package-include.md)。2027-01-01 负责人确认[接入日常测试](../plus/test-warm.md)。[Lean 证明](../../formal/AigitFormal/WarmCopy.lean)
 
 ## 证出来的
 

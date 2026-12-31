@@ -1,0 +1,13 @@
+#!/bin/sh
+# The repository opts in here. Keep custom compilers and other platforms intact.
+if [ -f .aigit/warm.py ] && [ -x .aigit/warm-rustc ] &&
+   [ "$(uname -s)" = Darwin ] && [ "${AIGIT_WARM_BUILD-1}" != 0 ] &&
+   [ -z "${RUSTC_WRAPPER+x}${RUSTC_WORKSPACE_WRAPPER+x}" ] &&
+   python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    if [ "$1" = go ] && [ "${AIGIT_TEST_REBUILD-0}" = 0 ]; then
+        shift
+        exec python3 -B "$(dirname "$0")/warm.py" go "$@"
+    fi
+    export RUSTC_WORKSPACE_WRAPPER="$PWD/.aigit/warm-rustc"
+fi
+exec "$@"

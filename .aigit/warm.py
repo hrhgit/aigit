@@ -1,0 +1,186 @@
+"""Mac test builds: cache completed link outputs. The build tool still runs."""
+
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def key(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def cache_root():
+    common = subprocess.check_output(
+        ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+        stderr=subprocess.DEVNULL, text=True).rstrip('\n')
+    return Path(common) / 'aigit-build-cache' / 'v1'
+
+
+def copy_program(source, destination):
+    # clonefile preserves permissions and gives each caller independent writes.
+    if ctypes.CDLL(None).clonefile(os.fsencode(source), os.fsencode(destination), 0):
+        shutil.copy2(source, destination)
+
+
+def publish(directory, binary, record):
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory.parent) as name:
+        pending = Path(name)
+        copy_program(binary, pending / 'program')
+        record['digest'] = digest(pending / 'program')
+        (pending / 'record.json').write_text(json.dumps(record))
+        # Other worktrees may finish the same build concurrently.
+        try:
+            pending.rename(directory)
+        except OSError:
+            if not directory.is_dir():
+                raise
+
+
+def restore(directory, record, binary):
+    source = directory / 'program'
+    if not os.access(source, os.X_OK) or digest(source) != record['digest']:
+        raise ValueError(f'缓存中的程序已变化 {source}')
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=binary.parent) as name:
+        copy = Path(name) / 'program'
+        copy_program(source, copy)
+        copy.replace(binary)
+
+
+CACHE_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError)
+
+
+def trace(message):
+    if os.getenv('AIGIT_WARM_TRACE') == '1':
+        print(f'aigit warm: {message}', file=sys.stderr)
+
+
+def link_id(graph):
+    link, = [a for a in json.loads(graph.read_bytes()) if a['Mode'] == 'link']
+    if not link['ActionID']:
+        raise ValueError('missing Go link ID')
+    return key([link['Package'], link['ActionID']])
+
+
+def go_build(args):
+    # One main package and a fresh private output name from the fixture builder.
+    pos = args.index('-o')
+    output = Path(args[pos + 1])
+    flags = ['-trimpath', '-buildvcs=false']
+    build = ['go', 'build', *flags, *args[1:]]
+    with tempfile.TemporaryDirectory() as scratch:
+        graph = Path(scratch) / 'graph.json'
+        try:
+            listing = ['go', 'list', '-export', '-debug-actiongraph', graph, *flags,
+                       *args[1:pos], *args[pos + 2:]]
+            subprocess.run(listing, stdout=subprocess.DEVNULL, check=True)
+            directory = cache_root() / 'go' / link_id(graph)
+            if directory.is_dir():
+                record = json.loads((directory / 'record.json').read_bytes())
+                restore(directory, record, output)
+                trace(f'Go hit {args[-1]}')
+                return 0
+        except CACHE_ERRORS as error:
+            trace(f'Go bypass: {error}')
+            return subprocess.call(build)
+        graph.unlink()
+        status = subprocess.call([*build[:2], '-debug-actiongraph', graph, *build[2:]])
+        if not status:
+            try:
+                if link_id(graph) == directory.name:
+                    publish(directory, output, {})
+                    trace(f'Go saved {args[-1]}')
+            except CACHE_ERRORS as error:
+                trace(f'Go save: {error}')
+        return status
+
+
+def rust_inputs(args, depfile, started, digests):
+    # Rustc writes the sources it actually read, including include_bytes! outside
+    # the package. The link search paths contain indirect dependencies too.
+    dependencies = depfile.splitlines()[0].split(': ', 1)[1]
+    paths = {Path(name) for name in shlex.split(dependencies)}
+    for index, arg in enumerate(args):
+        if arg == '--extern':
+            paths.add(Path(args[index + 1].split('=', 1)[1]))
+        if arg == '-L':
+            folder = Path(args[index + 1].split('=', 1)[-1])
+            for item in folder.iterdir():
+                if item.suffix in ('.a', '.rlib', '.rmeta', '.dylib', '.so'):
+                    paths.add(item)
+    variables = {}
+    for line in depfile.splitlines():
+        if line.startswith('# env-dep:'):
+            name = line.removeprefix('# env-dep:').split('=', 1)[0]
+            variables[name] = os.getenv(name)
+    files = {}
+    for path in paths:
+        if path not in digests:
+            digests[path] = digest(path)
+        files[str(path)] = digests[path]
+        if path.stat().st_ctime_ns > started:
+            raise ValueError(f'input changed during compilation: {path}')
+    return key([variables, files])
+
+
+def rust_build(args):
+    if ('--emit=dep-info,link' not in args or '--out-dir' not in args
+            or '--test' not in args or '-o' in args or '--target' in args):
+        os.execvp(args[0], args)
+    started = time.time_ns()
+    try:
+        folder = Path(args[args.index('--out-dir') + 1])
+        crate = args[args.index('--crate-name') + 1]
+        suffix, = [a.split('=', 1)[1] for a in args if a.startswith('extra-filename=')]
+        binary = folder / (crate + suffix)
+        depfile = binary.with_suffix('.d')
+        compiler = subprocess.check_output([args[0], '-Vv'], text=True, close_fds=False)
+        environment = {k: os.getenv(k) for k in ('SDKROOT', 'MACOSX_DEPLOYMENT_TARGET',
+                                                'DEVELOPER_DIR', 'LIBRARY_PATH', 'PATH')}
+        # Keep the absolute build path in the key. Debug objects can embed it.
+        group = cache_root() / 'rust' / key([str(Path.cwd()), compiler, args, environment])
+        digests = {}
+        for entry in group.glob('*/record.json'):
+            record = json.loads(entry.read_bytes())
+            if rust_inputs(args, record['depfile'], started, digests) != entry.parent.name:
+                continue
+            restore(entry.parent, record, binary)
+            depfile.write_text(record['depfile'])
+            sys.stderr.write(record['stderr'])
+            trace(f'Rust hit {binary.name}')
+            return 0
+    except (*CACHE_ERRORS, IndexError) as error:
+        trace(f'Rust bypass: {error}')
+        os.execvp(args[0], args)
+
+    result = subprocess.run(args, stderr=subprocess.PIPE, close_fds=False)
+    sys.stderr.buffer.write(result.stderr)
+    if result.returncode == 0:
+        try:
+            deps = depfile.read_text()
+            checksum = rust_inputs(args, deps, started, {})
+            if binary.stat().st_mtime_ns >= started:
+                publish(group / checksum, binary, dict(depfile=deps, stderr=result.stderr.decode()))
+                trace(f'Rust saved {binary.name}')
+        except (*CACHE_ERRORS, IndexError) as error:
+            trace(f'Rust save: {error}')
+    return result.returncode
+
+
+if __name__ == '__main__':
+    run = go_build if sys.argv[1] == 'go' else rust_build
+    sys.exit(run(sys.argv[2:]))

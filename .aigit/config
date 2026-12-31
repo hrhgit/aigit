@@ -14,9 +14,9 @@
 # 两块都检查整个仓库。显式匹配所有改动，避免命中 go 的路径时漏掉这两块。
 [aigit-test "block.nextest"]
 	paths = **
-	cmd = cargo-nextest nextest run --workspace --profile ci --no-tests=pass
+	cmd = sh .aigit/warm cargo-nextest nextest run --workspace --profile ci --no-tests=pass
 	report = target/nextest/ci/junit.xml
-	rerun = cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'
+	rerun = sh .aigit/warm cargo-nextest nextest run --workspace --profile ci --no-tests=pass -E 'binary_id(={class}) & test(={name})'
 	useGlobalFast = true
 
 [aigit-test "block.windows"]

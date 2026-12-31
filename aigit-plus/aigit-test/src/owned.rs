@@ -219,6 +219,16 @@ pub fn exec(
         .ok_or_else(|| Error::new("usage", "缺少测试命令"))?;
     let mut cmd = Command::new(program);
     cmd.args(args);
+    #[cfg(target_os = "macos")]
+    if !schedule::nested()
+        && options.is_none()
+        && ((program == "cargo" && args.first().is_some_and(|a| a == "test" || a == "nextest"))
+            || program == "cargo-nextest")
+        && dir.join(".aigit/warm").is_file()
+    {
+        cmd = Command::new("sh");
+        cmd.arg(".aigit/warm").args(argv);
+    }
     let mut cmd = platform::prepare(cmd)?;
     cmd.current_dir(dir);
     aigit_plugin_kit::test_env::isolate_test_env(&mut cmd);
