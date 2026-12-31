@@ -76,7 +76,7 @@ printf '{"version":1,"id":"demo","op":"plan","scope":"project","dirs":["/tmp/wt1
 
 模拟宿主在工作目录触发原生 hook。适配器解析输入后：
 - 仅在明确无歧义的普通 `before_tool`（单一工具名为 `edit`/`read`/`search`，`tool_input`/`arguments` 缺省或为对象，无 `task_id`，且所有 `background`/`run_in_background` 严格为 `false`/`null`/缺省）时**直接快速短路退出 0**，额外 `aigit-agent`/`aigit`/`git` 进程数为 0；
-- 异常或信息不足的 `before_tool`（如非布尔 `background: 0`/`"true"`、相互冲突的 `background` 标志、非对象 `tool_input`/`arguments`、冲突或非法 `tool_name`/`name`、`task_id`、未知工具名）绝不短路且不盲猜 `background=false`；冲突或非法的 `hook`/`event` 字段直接报错退出；`write` 携带全部 `path`/`file_path` 交 `aigit-agent` 做整文件覆写保护（有效路径下不附带多余占位），`after_tool` 中缺失/非布尔/冲突的 `ok`/`background` 与不完整局部读范围保持未知，不盲猜成功或整文件已读；
+- 异常或信息不足的 `before_tool`（如非布尔 `background: 0`/`"true"`、相互冲突的 `background` 标志、非对象 `tool_input`/`arguments`、冲突或非法 `tool_name`/`name`、`task_id`、未知工具名）绝不短路且不盲猜 `background=false`；冲突或非法的 `hook`/`event` 字段直接报错退出；`write` 携带全部 `path`/`file_path` 交 `aigit-agent`，写之前附上这个文件的说明，盖掉的内容在写完后说（有效路径下不附带多余占位），`after_tool` 中缺失/非布尔/冲突的 `ok`/`background` 与不完整局部读范围保持未知，不盲猜成功或整文件已读；
 - 其余事件以 `cwd=工作目录` 启动 `aigit-agent host hook demo <适配器绝对路径>`，发送一行 `HookInput` JSON（`version: 1`、`event.host: "demo"`、`event.raw: null`、附 `wake` 与 `wake_witness.address`），按 `replies` 能力与 `aigit-agent` 返回的 `reply` 渲染原生输出；
 - 严格校验 `aigit-agent` `ack`（须为布尔值）与 `reply` 结构：当 `ack: true` 时先将原生回复写出并 `flush`，再在原连接发 `{"version":1,"written":true}\n` 并等待 `confirmed`；若回复未知/格式异常/空内容/不被本次 `replies` 允许或写出 `stdout` 失败，绝不虚报 `written: true`，而是回发 `{"version":1,"written":false}\n`（或断开）以保全待办并以非零码退出。
 

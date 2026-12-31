@@ -192,8 +192,8 @@ fn compose(
             continue;
         }
         let line = message.notes.len();
-        let sources = if overwrite::is_first(w) {
-            overwrite::sources(state, w)
+        let sources = if overwrite::is_first(&state.inbox.notes[i]) {
+            overwrite::sources(state, &state.inbox.notes[i])
         } else {
             Vec::new()
         };

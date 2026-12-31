@@ -218,7 +218,7 @@ fn real_process_replays_recorded_agy_fixtures_with_valid_outputs_and_holds() {
 }
 
 #[test]
-fn pre_tool_use_short_circuits_without_base_and_guards_whole_file_write() {
+fn pre_tool_use_short_circuits_without_base_and_forwards_whole_file_write() {
     let lab = ReplayLab::new();
 
     // 1. Ordinary `edit_file` PreToolUse short-circuits locally even with unusable base binary.
