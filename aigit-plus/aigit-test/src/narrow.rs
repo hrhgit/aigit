@@ -1,4 +1,4 @@
-//! Cut the tests an `exec` asks for down to what this directory's changes need.
+//! Cut the tests an `aigit run` asks for down to what this directory's changes need.
 //!
 //! Agents tend to ask for everything. Unless `aigit-test.narrow` is off, a wide
 //! request is run for the changed packages only and the answer says what was
@@ -9,7 +9,7 @@ mod go;
 
 use crate::local::workspace::Changes;
 use crate::packages::{Affected, Language, Scope, Why, Workspace};
-use crate::{Result, err, git::Repo, schedule};
+use crate::{Result, err, git::Repo};
 use aigit_plugin_kit::{fsutil, git::Git, note};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -109,18 +109,13 @@ struct Receipt<'a> {
 }
 
 pub fn plan(dir: &Path, argv: &[OsString], full: Option<&str>) -> Result<Plan> {
-    // The outermost command decided for the ones it starts.
-    let on = !schedule::nested()
-        && Git::discover(dir, false)
-            .and_then(|git| git.config_bool("aigit-test.narrow", true))
-            .unwrap_or(false);
+    let on = Git::discover(dir, false)
+        .and_then(|git| git.config_bool("aigit-test.narrow", true))
+        .unwrap_or(false);
     if !on {
         return Ok(Plan::AsAsked);
     }
     if let Some(reason) = full {
-        if reason.trim().is_empty() {
-            return err("usage", "--full 要写明为什么这次要照原样全跑");
-        }
         note!("narrow_full", "照原样跑，理由：{reason}");
         return Ok(Plan::AsAsked);
     }

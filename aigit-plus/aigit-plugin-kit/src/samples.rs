@@ -244,7 +244,10 @@ fn agent_addresses_match_the_samples() {
     let cases: Vec<(String, String, Option<String>)> =
         serde_json::from_str(include_str!("../samples/agent.json")).unwrap();
     for (host, session, expected) in cases {
-        assert_eq!(crate::aigit::identity::host_agent(&host, &session), expected);
+        assert_eq!(
+            crate::aigit::identity::host_agent(&host, &session),
+            expected
+        );
     }
 }
 

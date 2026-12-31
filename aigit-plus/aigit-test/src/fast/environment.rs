@@ -142,10 +142,25 @@ fn build_variable(name: &OsStr) -> bool {
         || name.starts_with("AIGIT_BUILD_")
         || matches!(
             name.as_str(),
-            "HOME" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA" | "SYSTEMROOT" | "WINDIR"
-                | "COMSPEC" | "PATHEXT" | "INCLUDE" | "LIB" | "LIBPATH" | "DEVELOPER_DIR"
-                | "SSH_AUTH_SOCK" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY"
-                | "SSL_CERT_DIR" | "SSL_CERT_FILE"
+            "HOME"
+                | "USERPROFILE"
+                | "APPDATA"
+                | "LOCALAPPDATA"
+                | "SYSTEMROOT"
+                | "WINDIR"
+                | "COMSPEC"
+                | "PATHEXT"
+                | "INCLUDE"
+                | "LIB"
+                | "LIBPATH"
+                | "DEVELOPER_DIR"
+                | "SSH_AUTH_SOCK"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "NO_PROXY"
+                | "ALL_PROXY"
+                | "SSL_CERT_DIR"
+                | "SSL_CERT_FILE"
         )
 }
 
@@ -153,9 +168,9 @@ fn effective(config: &Config, cargo: bool) -> BuildEnv {
     // Let Command apply the platform's environment key rules without spawning it.
     let mut child = crate::platform::shell_command("");
     let isolated = cargo && config.isolate_fast_cargo;
-    child.env_clear().envs(
-        std::env::vars_os().filter(|(name, _)| !isolated || build_variable(name)),
-    );
+    child
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| !isolated || build_variable(name)));
     if cargo {
         for name in LAUNCHER_VARS {
             child.env_remove(name);
@@ -165,7 +180,7 @@ fn effective(config: &Config, cargo: bool) -> BuildEnv {
         child.env(name, value);
     }
     aigit_plugin_kit::test_env::isolate_test_env(&mut child);
-    // runner, owned and schedule replace or clear these for every fast command.
+    // The runner and aigit-run replace or clear these for every fast command.
     for name in [
         "TMPDIR",
         "TMP",
@@ -175,7 +190,7 @@ fn effective(config: &Config, cargo: bool) -> BuildEnv {
         "AIGIT_TEST_BLOCK",
         "AIGIT_TEST_JOBS",
         "AIGIT_TEST_CLEAN",
-        crate::schedule::PARENT_ENV,
+        crate::launch::PARENT_ENV,
     ] {
         child.env_remove(name);
     }

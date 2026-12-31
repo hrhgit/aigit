@@ -9,11 +9,11 @@ fn same_inputs_only_predict_pass_and_the_test_still_runs() {
     let input = repo.join("known");
     let script = "echo ran >> visits; test ! -f hidden || exit 7";
     let args = [
-        "exec",
+        "compare",
         "--json",
-        "--compare",
+        "--baseline",
         "baseline.json",
-        "--compare-input",
+        "--input",
         "known",
         "--",
         "sh",
@@ -72,11 +72,11 @@ fn compares_each_junit_case_and_does_not_read_a_report_left_from_before() {
     let changed = r#"<testsuite><testcase classname="bin" name="one"><failure/></testcase><testcase classname="bin" name="three"/></testsuite>"#;
     fs::write(&fixture, passed).unwrap();
     let args = [
-        "exec",
+        "compare",
         "--json",
-        "--compare",
+        "--baseline",
         "baseline.json",
-        "--compare-report",
+        "--report",
         "report.xml",
         "--",
         "sh",
@@ -122,11 +122,11 @@ fn named_block_hashes_working_files_using_existing_paths_and_globals() {
     lab.config("aigit-test.global", "global.cfg");
     let status = || {
         lab.test_cmd(&[
-            "exec",
+            "compare",
             "--json",
-            "--compare",
+            "--baseline",
             "baseline.json",
-            "--compare-block",
+            "--block",
             "unit",
             "--",
             "sh",

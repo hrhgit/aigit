@@ -4,8 +4,8 @@
 mod inputs;
 
 use crate::junit::{CaseStatus, TestCase, xml::parse_junit_xml};
+use crate::launch::{self, End, Request};
 use crate::{Error, Result};
-pub(crate) use inputs::environment;
 use inputs::{Inputs, Scope};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// 在 `aigit run jobs` 里显示的来源。
+pub(crate) const SOURCE: &str = "compare";
 const FORMAT: &str = "aigit-test-exec-compare-v2";
 
 pub struct Options<'a> {
@@ -33,16 +35,16 @@ struct Baseline {
     cases: Vec<TestCase>,
 }
 
-pub(crate) struct Observation<'a> {
+struct Observation<'a> {
     options: Options<'a>,
     dir: &'a Path,
     argv: &'a [OsString],
     before: Option<(Scope, Inputs, Option<Baseline>)>,
-    pub(crate) report: Report,
+    report: Report,
 }
 
 #[derive(Serialize)]
-pub(crate) struct Report {
+struct Report {
     status: &'static str,
     reason: Option<String>,
     command_candidate: bool,
@@ -62,8 +64,48 @@ struct CaseComparison {
     actual: &'static str,
 }
 
+/// Run `argv` as it is, and compare what it says with the baseline.
+pub fn run(dir: &Path, argv: &[OsString], json: bool, options: Options<'_>) -> Result<i32> {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).current_dir(dir);
+    aigit_plugin_kit::test_env::isolate_test_env(&mut cmd);
+    let mut observation = Observation::new(dir, argv, options);
+    observation.begin(&cmd);
+    let request = Request {
+        source: SOURCE,
+        agent: launch::agent(dir),
+        ..Request::default()
+    };
+    let output = |run: &mut Command| {
+        if json {
+            run.stdout(io::stderr());
+        }
+        Ok(())
+    };
+    let ended = request.run(&cmd, &launch::environment(&cmd), output, |_| Ok(()))?;
+    let code = match ended.end {
+        End::Exited { code, .. } => code,
+        End::Interrupted(signal) => 128 + signal,
+        End::Timeout => unreachable!("a comparison has no deadline"),
+    };
+    if matches!(ended.end, End::Exited { .. }) {
+        observation.finish(code, ended.run_ms);
+    }
+    if json {
+        aigit_plugin_kit::out::line(serde_json::json!({
+            "ok": true,
+            "passed": code == 0,
+            "exit_code": code,
+            "comparison": observation.report,
+        }));
+    } else {
+        observation.report.show();
+    }
+    Ok(code)
+}
+
 impl<'a> Observation<'a> {
-    pub(crate) fn new(dir: &'a Path, argv: &'a [OsString], options: Options<'a>) -> Self {
+    fn new(dir: &'a Path, argv: &'a [OsString], options: Options<'a>) -> Self {
         Self {
             options,
             dir,
@@ -84,7 +126,7 @@ impl<'a> Observation<'a> {
         }
     }
 
-    pub(crate) fn begin(&mut self, cmd: &Command) {
+    fn begin(&mut self, cmd: &Command) {
         let started = Instant::now();
         match self.prepare(cmd) {
             Ok((scope, inputs, old)) => {
@@ -135,9 +177,9 @@ impl<'a> Observation<'a> {
         Ok((scope, inputs, old))
     }
 
-    pub(crate) fn finish(&mut self, code: i32, elapsed: Duration) {
+    fn finish(&mut self, code: i32, run_ms: Option<u64>) {
         let started = Instant::now();
-        self.report.run_ms = Some(millis(elapsed));
+        self.report.run_ms = run_ms;
         if let Some((scope, inputs, old)) = self.before.take()
             && let Err(e) = self.complete(&scope, code, inputs, old)
         {
@@ -207,7 +249,7 @@ impl<'a> Observation<'a> {
 }
 
 impl Report {
-    pub(crate) fn show(&self) {
+    fn show(&self) {
         if let Some(reason) = &self.reason {
             eprintln!("测试对照：{reason}");
         } else if self.status == "compared" {

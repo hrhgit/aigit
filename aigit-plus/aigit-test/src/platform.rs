@@ -1,20 +1,14 @@
 //! The only file in aigit-test allowed to use OS-specific interfaces.
 //!
-//! Covers: command startup, interrupts and recovery of owned process groups,
-//! and git alternates path formatting. Shell discovery, detached spawning,
-//! process liveness checks, and single-PID killing are delegated to
+//! Covers: interrupts, recovery of a killed worker's process group, and git
+//! alternates path formatting. Shell discovery, detached spawning, process
+//! liveness checks, and single-PID killing are delegated to
 //! `aigit_plugin_kit::platform`.
 
-use aigit_plugin_kit::platform::ProcessGroupChild;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
-
-/// Grace period after `SIGTERM` before escalating to `SIGKILL` on Unix.
-/// Longer than `aigit-readfs`'s 2s `STOP_GRACE` so FUSE unmounts cleanly.
-pub(crate) const TERM_GRACE: Duration = Duration::from_millis(3500);
 
 pub(crate) fn file_mode(permissions: &std::fs::Permissions) -> u32 {
     #[cfg(unix)]
@@ -71,10 +65,7 @@ pub(crate) fn look(path: &Path) -> io::Result<Option<Look>> {
 }
 
 pub use aigit_plugin_kit::platform::{is_process_alive, kill_pid, shell_program as shell};
-pub use imp::{
-    Interrupts, alternates_path, children_cpu, exit_code, lower_group, nice, prepare, spawn,
-    terminate_stale_group,
-};
+pub use imp::{Interrupts, alternates_path, children_cpu, replace, terminate_stale_group};
 
 /// 找唯一的 .d 文件，同时统计目录里各文件的长度。
 pub(crate) fn build_outputs(dir: &Path) -> Option<(std::path::PathBuf, u64)> {
@@ -219,40 +210,18 @@ mod imp {
         })
     }
 
-    pub fn exit_code(status: std::process::ExitStatus) -> i32 {
-        use std::os::unix::process::ExitStatusExt;
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
-    }
-
-    pub fn prepare(cmd: Command) -> io::Result<Command> {
-        Ok(cmd)
-    }
-
-    pub fn spawn(cmd: &mut Command) -> io::Result<ProcessGroupChild> {
-        ProcessGroupChild::spawn(cmd.stdin(std::process::Stdio::null()))
+    /// Become `cmd`. Returns only if that failed.
+    pub fn replace(mut cmd: Command) -> io::Result<i32> {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec())
     }
 
     pub fn terminate_stale_group(id: u32, started_at: i64) -> io::Result<()> {
-        aigit_plugin_kit::platform::finish_orphan_group(id, started_at, TERM_GRACE)
+        aigit_plugin_kit::platform::finish_orphan_group(id, started_at, crate::launch::STOP_GRACE)
     }
 
     pub fn alternates_path(path: &Path) -> String {
         path.to_string_lossy().into_owned()
-    }
-
-    /// This process's own priority: 0 is normal, 19 the lowest.
-    pub fn nice() -> i32 {
-        // SAFETY: getpriority only reads. An error reads as -1, above normal,
-        // and callers only ever lower.
-        unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
-    }
-
-    /// Lower every process of the group. Those started later inherit it.
-    pub fn lower_group(group: u32, nice: i32) -> bool {
-        // SAFETY: setpriority takes plain numbers.
-        unsafe { libc::setpriority(libc::PRIO_PGRP, group as libc::id_t, nice) == 0 }
     }
 
     pub fn children_cpu() -> Option<CpuUsage> {
@@ -343,24 +312,9 @@ mod imp {
         })
     }
 
-    pub fn exit_code(status: std::process::ExitStatus) -> i32 {
-        status.code().unwrap_or(1)
-    }
-
-    // Start a waiting copy of this executable first. No user code runs until
-    // the parent has put the launcher into its per-command kill-on-close job.
-    pub fn prepare(cmd: Command) -> io::Result<Command> {
-        let mut launcher = Command::new(std::env::current_exe()?);
-        launcher
-            .arg("_launch")
-            .arg("--")
-            .arg(cmd.get_program())
-            .args(cmd.get_args());
-        Ok(launcher)
-    }
-
-    pub fn spawn(cmd: &mut Command) -> io::Result<ProcessGroupChild> {
-        ProcessGroupChild::start_gated(cmd)
+    /// Windows cannot replace a process, so stay until `cmd` ends.
+    pub fn replace(mut cmd: Command) -> io::Result<i32> {
+        Ok(cmd.status()?.code().unwrap_or(1))
     }
 
     // Closing the worker's last job handle also terminates its children.
@@ -387,13 +341,5 @@ mod imp {
 
     pub fn children_cpu() -> Option<CpuUsage> {
         None
-    }
-
-    pub fn nice() -> i32 {
-        0
-    }
-
-    pub fn lower_group(_group: u32, _nice: i32) -> bool {
-        false
     }
 }

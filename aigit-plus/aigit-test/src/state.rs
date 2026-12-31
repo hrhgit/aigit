@@ -42,6 +42,16 @@ const CACHE_TTL_SECS: i64 = 30 * 86400;
 /// Prune `run_history` rows older than 90 days.
 const HISTORY_TTL_SECS: i64 = 90 * 86400;
 
+/// Where this user's records across repositories are.
+pub(crate) fn user_dir() -> Result<std::path::PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| aigit_plugin_kit::platform::home_dir().map(|p| p.join(".local/state")))
+        .map(|p| p.join("aigit/test"))
+        .ok_or_else(|| crate::Error::new("home", "找不到用户目录"))
+}
+
 /// Probing `worker.lock` also takes it briefly. Serialize probes, DB recovery
 /// and nonblocking claims so only a real worker can make a wakeup stand down.
 /// Never wait for `worker.lock` or run tests while holding this guard.
@@ -51,47 +61,25 @@ fn lock_worker_start(state_dir: &Path) -> Result<FileLock> {
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 pub struct WorkerLock {
-    _lock: crate::schedule::HeldLock,
+    _lock: FileLock,
 }
 
 impl WorkerLock {
-    /// Queue admission must neither wait on the start guard under jobs.lock
-    /// nor let a probe look like a real worker to a concurrent wakeup.
-    pub(crate) fn available(state_dir: &Path) -> Result<bool> {
-        let path = state_dir.join(LOCK_FILE);
-        if !path.try_exists()? {
-            return Ok(true);
-        }
-        let Some(_start) = fsutil::try_lock_exclusive(&state_dir.join(START_LOCK_FILE))? else {
-            return Ok(false);
-        };
-        Ok(!fsutil::probe_lock_busy(&path)?)
-    }
-
     /// Wait out a probe, but coalesce with an active worker immediately.
     pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
         let _start = lock_worker_start(state_dir)?;
-        Ok(
-            fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?.map(|file| Self {
-                _lock: crate::schedule::HeldLock::worker(file, state_dir),
-            }),
-        )
+        Ok(fsutil::try_lock_exclusive(&state_dir.join(LOCK_FILE))?.map(|_lock| Self { _lock }))
     }
 
     /// Foreground runs wait for either kind of holder without blocking wakeups.
     pub fn acquire_blocking(state_dir: &Path) -> Result<Self> {
-        if crate::schedule::registered() {
-            return crate::schedule::worker_lock(state_dir);
-        }
         // Readers can probe an existing worker lock once the start lock exists.
         // Release it before waiting on the worker.
         if !state_dir.join(START_LOCK_FILE).try_exists()? {
             drop(lock_worker_start(state_dir)?);
         }
-        let file = fsutil::lock_exclusive(&state_dir.join(LOCK_FILE))?;
-        Ok(Self {
-            _lock: crate::schedule::HeldLock::worker(file, state_dir),
-        })
+        let _lock = fsutil::lock_exclusive(&state_dir.join(LOCK_FILE))?;
+        Ok(Self { _lock })
     }
 }
 

@@ -6,12 +6,13 @@ use crate::config::{Config, TestUnit};
 use crate::fingerprint::{self, Seen, Store};
 use crate::git::Repo;
 use crate::hash::{push_bytes, push_field};
+use crate::launch::{self, environment};
 use crate::state::StateDb;
-use crate::{Error, Result, auto, schedule};
+use crate::{Error, Result, auto};
 use aigit_plugin_kit::git;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,7 +58,7 @@ impl Scope {
         let mut env = environment(cmd);
         // Replaced by the runner for each request. Their contents and the test's
         // interactions with them can still produce disagreements.
-        for name in ["TMPDIR", "TMP", "TEMP", schedule::PARENT_ENV] {
+        for name in ["TMPDIR", "TMP", "TEMP", launch::PARENT_ENV] {
             env.remove(OsStr::new(name));
         }
 
@@ -113,18 +114,6 @@ impl Scope {
             files: summary(&files),
         })
     }
-}
-
-/// What the command will see: this process's variables with its own changes.
-pub(crate) fn environment(cmd: &Command) -> BTreeMap<OsString, OsString> {
-    let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
-    for (name, value) in cmd.get_envs() {
-        env.remove(name);
-        if let Some(value) = value {
-            env.insert(name.to_owned(), value.to_owned());
-        }
-    }
-    env
 }
 
 fn summary(fields: &[u8]) -> String {

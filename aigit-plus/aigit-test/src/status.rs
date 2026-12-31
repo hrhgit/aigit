@@ -124,8 +124,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         None
     };
 
-    let registration =
-        repo.check_points(crate::NAME, crate::REGISTER_POINTS, "aigit test install")?;
+    let registration = crate::registration(repo)?;
     Ok(StatusReport {
         fast,
         ok: true,

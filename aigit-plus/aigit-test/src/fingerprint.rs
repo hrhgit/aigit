@@ -6,8 +6,8 @@
 //! that another write could still get the same times is hashed but not
 //! remembered. Losing the store only costs hashing again.
 
+use crate::Result;
 use crate::platform::{self, Look, Stamp};
-use crate::{Result, schedule};
 use aigit_plugin_kit::{fsutil, git};
 use std::collections::HashMap;
 use std::fs::File;
@@ -49,7 +49,7 @@ struct Found {
 
 impl Store {
     pub(crate) fn open() -> Self {
-        Self::at(schedule::home().map(|home| home.join(STORE)))
+        Self::at(crate::state::user_dir().ok().map(|home| home.join(STORE)))
     }
 
     fn at(file: Option<PathBuf>) -> Self {
@@ -125,7 +125,7 @@ impl Store {
 }
 
 /// Every path, in order, without its content.
-pub(crate) fn looks(paths: &[PathBuf]) -> io::Result<Vec<Option<Look>>> {
+fn looks(paths: &[PathBuf]) -> io::Result<Vec<Option<Look>>> {
     parallel(paths, paths.len() / FILES_PER_THREAD, |path| {
         platform::look(path)
     })

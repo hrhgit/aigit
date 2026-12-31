@@ -23,6 +23,12 @@ pub fn aigit_bin() -> &'static Path {
     aigit_test_kit::aigit_bin(test_bin())
 }
 
+/// The `aigit-run` that every command goes through, rebuilt once per test process.
+pub fn run_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| aigit_test_kit::build_bin(Path::new(test_bin()), "aigit-run", "aigit-run"))
+}
+
 /// The `aigit-readfs` binary next to `aigit-test`, rebuilt once per test process.
 pub fn readfs_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -57,8 +63,9 @@ impl Lab {
     pub fn new(name: &str) -> Self {
         let mut inner = TestRepo::new("aigit-test-it", name, test_bin());
         inner.append_gitconfig("[aigit]\n\thookTimeout = 120\n");
-        // Put ONLY `aigit-test` into `<root>/bin` so `aigit-agent` is absent unless installed explicitly.
+        // Put ONLY these into `<root>/bin` so `aigit-agent` is absent unless installed explicitly.
         inner.link_bin(test_bin(), "aigit-test");
+        inner.link_bin(run_bin(), "aigit-run");
         let worker_lock = inner.data_dir().join("test").join("worker.lock");
         inner.add_extra_lock(worker_lock);
 
@@ -71,6 +78,7 @@ impl Lab {
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
         lab.init_aigit();
+        lab.config("aigit-run.before.test", "v1");
         lab
     }
 

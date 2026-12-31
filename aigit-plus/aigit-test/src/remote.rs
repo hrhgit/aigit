@@ -5,14 +5,14 @@ mod transfer;
 
 use crate::git::{Repo, short_id};
 use crate::records::{Attempt, valid_id};
-use crate::{Error, Result, err, schedule, shared, worker};
+use crate::{Error, Result, err, shared, worker};
 use aigit_plugin_kit::{aigit, fsutil, machines};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs};
 
-pub use execute::work;
 pub(crate) use execute::{cancelled, check_stop, isolated};
+pub use execute::{run, work};
 pub use transfer::transfer;
 pub(crate) use transfer::{find_attempt, request_log};
 
@@ -214,7 +214,7 @@ pub fn submit(
     all: bool,
     fresh: bool,
 ) -> Result<(Value, String)> {
-    let submitted_at_ms = schedule::now_ms();
+    let submitted_at_ms = crate::now_ms();
     let on = target(repo, name)?;
     let from = shared::own_machine(repo)?;
     register(repo, true)?;

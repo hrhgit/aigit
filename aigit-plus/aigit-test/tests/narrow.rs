@@ -55,8 +55,8 @@ impl Scene {
         args.extend(options);
         args.extend(["--", &self.cargo]);
         args.extend(line.split(' '));
-        // This test may itself be run by `exec`, which decides for all below it.
-        let outermost = [("AIGIT_TEST_PARENT_JOB", "")];
+        // This test may itself be run by `aigit run`, which decides for all below it.
+        let outermost = [("AIGIT_RUN_PARENT", "")];
         self.lab.aigit_raw(&self.dir, &args, &outermost, None)
     }
 
@@ -67,10 +67,10 @@ impl Scene {
         let run = self.exec(&options, line);
         assert_eq!(run.code, 0, "{line}: {run:?}");
         let ran = fs::read_to_string(&self.log).unwrap_or_default();
-        (
-            ran.trim().to_owned(),
-            serde_json::from_str(&run.out).unwrap(),
-        )
+        // What a plugin changed is told apart from how the command ended.
+        let mut said: Value = serde_json::from_str(&run.out).unwrap();
+        said["narrowed"] = said["changed"]["narrowed"].take();
+        (ran.trim().to_owned(), said)
     }
 
     fn receipt(&self) -> Value {
@@ -185,7 +185,7 @@ fn go_changes_reach_external_cargo_tests_and_go_test_keeps_its_flags() {
         &[
             "test", "exec", "--", "cargo", "test", "-p", "one", "--test", "external",
         ],
-        &[("AIGIT_TEST_PARENT_JOB", "")],
+        &[("AIGIT_RUN_PARENT", "")],
         None,
     );
     assert_eq!(real.code, 0, "{real:?}");

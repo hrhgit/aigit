@@ -2,9 +2,9 @@
 //! variables, so each distinct set is stored once.
 
 use super::Parts;
-use crate::Result;
-use crate::schedule::{now_ms, open_db};
-use rusqlite::{Connection, TransactionBehavior, params};
+use crate::{Result, now_ms};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -29,8 +29,8 @@ const SCHEMA: &str = "CREATE TABLE sets (
      );
      CREATE INDEX by_start ON runs(started_at_ms);";
 
-#[derive(Default)]
-pub(super) struct Run<P = Parts> {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Run<P = Parts> {
     pub command_key: String,
     pub command: String,
     pub files: P,
@@ -40,6 +40,31 @@ pub(super) struct Run<P = Parts> {
     pub exit_code: i32,
     /// The files were not the same before and after.
     pub moved: bool,
+}
+
+// A long history query should not hold up a finisher. Prepare the WAL database
+// privately so simultaneous first writers never race to change the journal mode.
+fn open_db(path: &Path, schema: &str) -> Result<Connection> {
+    if !path.try_exists()? {
+        let home = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(home)?;
+        let staging = tempfile::NamedTempFile::new_in(home)?.into_temp_path();
+        let db = Connection::open(&staging)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.execute_batch(schema)?;
+        db.close().map_err(|(_, error)| error)?;
+        if let Err(error) = staging.persist_noclobber(path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    // Each process writes one row. Merging the log on every close would wait for
+    // the disk each time, so leave that to the automatic merge of a longer log.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    Ok(db)
 }
 
 pub(super) fn save(home: &Path, run: &Run) -> Result<()> {
@@ -93,7 +118,7 @@ pub(super) fn load(home: &Path, since_ms: u64) -> Result<Vec<Run<Rc<Parts>>>> {
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut sets: HashMap<i64, Rc<Parts>> = HashMap::new();
     let mut parts = db.prepare("SELECT parts FROM sets WHERE id = ?1")?;
     let mut load = |id: i64| -> Result<Rc<Parts>> {

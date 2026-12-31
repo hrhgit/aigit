@@ -35,7 +35,7 @@ impl Probes {
         let mut repo = repo.clone();
         repo.state_dir = directory(&repo);
         let db = StateDb::open(&repo.state_dir)?;
-        crate::worker::cleanup_stale_running(&db, &repo)?;
+        crate::worker::cleanup_stale_running(&db)?;
         config.dir = repo.state_dir.join("work");
         config.read_set = false;
         let units = config.units();

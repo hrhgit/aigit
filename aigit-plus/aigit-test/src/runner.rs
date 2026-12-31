@@ -2,8 +2,9 @@
 //! process-tree termination, `AIGIT_TEST_JOBS`, and bounded tail capture.
 
 use crate::junit::TestCase;
+use crate::launch::{self, End, Request};
 use crate::records::{Attempt, Invocation};
-use crate::{Error, Result, owned, platform};
+use crate::{Error, Result, platform};
 use aigit_diagnostics_kit::build::{self, BuildEnv, System};
 use serde_json::Value;
 use std::fs::{self, File};
@@ -72,10 +73,10 @@ impl RunEnv<'_> {
 
 /// Run `cmd` (a test command: `sh -c <script>`, perhaps under
 /// `aigit-readfs`) in `test_dir` with `AIGIT_TEST_JOBS` set and a hard
-/// timeout. Kills the entire child process group on timeout and reports the
-/// active child PGID via `on_pgid` for crash recovery.
+/// timeout. Reports the process group of `aigit-run`, which owns the command,
+/// via `on_pgid` for crash recovery.
 pub fn execute_command(
-    cmd: Command,
+    mut cmd: Command,
     test_dir: &Path,
     state_dir: &Path,
     env: &RunEnv<'_>,
@@ -101,15 +102,10 @@ pub fn execute_command(
     } else {
         None
     };
-    let mut cmd = platform::prepare(cmd)?;
-    if let Some(build_env) = env.build_env {
-        cmd.env_clear().envs(build_env);
-    } else {
+    if env.build_env.is_none() {
         cmd.envs(env.vars.iter().map(|(k, v)| (k, v)));
     }
     cmd.current_dir(test_dir)
-        .stdout(output.try_clone()?)
-        .stderr(output.try_clone()?)
         .env("AIGIT_TEST_JOBS", env.jobs.to_string())
         .env("AIGIT_TEST_COMMIT", env.commit)
         .env("AIGIT_TEST_BLOCK", env.block_name);
@@ -124,26 +120,43 @@ pub fn execute_command(
 
     aigit_plugin_kit::test_env::isolate_test_env(&mut cmd);
 
+    let environment = match env.build_env {
+        // Captured earlier, so nothing of this process but what is set here.
+        Some(base) => {
+            let mut all = base.clone();
+            all.extend(
+                cmd.get_envs()
+                    .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned()))),
+            );
+            all
+        }
+        None => launch::environment(&cmd),
+    };
+    let request = Request {
+        source: if env.fast { "fast" } else { "trunk" },
+        timeout: Some(Duration::from_secs(env.timeout_secs)),
+        ..Request::default()
+    };
     let started = Instant::now();
     let cpu_before = platform::children_cpu();
-    let end = owned::run(
-        cmd,
-        owned::Source::Worker(state_dir),
-        Some(Duration::from_secs(env.timeout_secs)),
-        env.command.unwrap_or_default().to_owned(),
-        Some(env.commit),
-        on_pgid,
-    );
-    let is_not_run_code = |code: Option<i32>| matches!(code, Some(126 | 127));
+    let write = |run: &mut Command| {
+        run.stdout(output.try_clone()?).stderr(output.try_clone()?);
+        Ok(())
+    };
+    let end = request
+        .run(&cmd, &environment, write, on_pgid)
+        .map(|ended| ended.end);
+    let is_not_run_code = |code: i32| matches!(code, 126 | 127);
     if let Some(record) = &mut attempt {
         let (state, code) = match &end {
-            Ok(owned::End::Exited(status)) if status.success() => ("pass", status.code()),
-            Ok(owned::End::Exited(status)) if is_not_run_code(status.code()) => {
-                ("not_run", status.code())
-            }
-            Ok(owned::End::Exited(status)) if status.code().is_some() => ("fail", status.code()),
-            Ok(owned::End::Exited(_) | owned::End::Interrupted(_)) => ("interrupted", None),
-            Ok(owned::End::Timeout) => ("timeout", None),
+            Ok(End::Exited {
+                signal: Some(_), ..
+            })
+            | Ok(End::Interrupted(_)) => ("interrupted", None),
+            Ok(End::Exited { code: 0, .. }) => ("pass", Some(0)),
+            Ok(End::Exited { code, .. }) if is_not_run_code(*code) => ("not_run", Some(*code)),
+            Ok(End::Exited { code, .. }) => ("fail", Some(*code)),
+            Ok(End::Timeout) => ("timeout", None),
             Err(e) if e.is_code("exec") => ("not_run", None),
             Err(_) => ("unfinished", None),
         };
@@ -172,28 +185,35 @@ pub fn execute_command(
         }
         Err(e) => return Err(e),
     };
-    if let owned::End::Interrupted(signal) = end {
+    if let End::Interrupted(signal) = end {
         return Err(Error::new(
             "interrupted",
             format!("测试收到中断信号 {signal}"),
         ));
     }
-    if env.invocation.is_some()
-        && matches!(&end, owned::End::Exited(status) if status.code().is_none())
-    {
+    let killed = matches!(
+        end,
+        End::Exited {
+            signal: Some(_),
+            ..
+        }
+    );
+    if env.invocation.is_some() && killed {
         return Err(Error::new("interrupted", "测试命令被信号终止"));
     }
-    let not_run = matches!(&end, owned::End::Exited(status) if is_not_run_code(status.code()));
-    let (diagnostics, built_targets) = if env.diagnostics
-        && !not_run
-        && matches!(&end, owned::End::Exited(status) if !status.success())
-    {
-        output.rewind()?;
-        let parsed = aigit_diagnostics_kit::cargo_output(std::io::BufReader::new(&output));
-        (parsed.diagnostics.unwrap_or_default(), parsed.built_targets)
-    } else {
-        (Vec::new(), Vec::new())
+    let code = match end {
+        End::Exited { code, .. } => Some(code),
+        _ => None,
     };
+    let not_run = !killed && code.is_some_and(is_not_run_code);
+    let (diagnostics, built_targets) =
+        if env.diagnostics && !not_run && code.is_some_and(|code| code != 0) {
+            output.rewind()?;
+            let parsed = aigit_diagnostics_kit::cargo_output(std::io::BufReader::new(&output));
+            (parsed.diagnostics.unwrap_or_default(), parsed.built_targets)
+        } else {
+            (Vec::new(), Vec::new())
+        };
     if let Some(record) = &mut attempt
         && !diagnostics.is_empty()
         && record.diagnostics.status == "complete"
@@ -202,7 +222,7 @@ pub fn execute_command(
         record.save(state_dir)?;
     }
     let tail = read_tail(output);
-    let owned::End::Exited(status) = end else {
+    let Some(code) = code else {
         let note = format!("测试命令超时（超过 {} 秒），已终止子进程", env.timeout_secs);
         let output_tail = if tail.is_empty() {
             note
@@ -228,7 +248,7 @@ pub fn execute_command(
     Ok(RunOutcome {
         attempt: attempt.map(Arc::new),
         system,
-        passed: !not_run && status.success(),
+        passed: code == 0,
         diagnostics,
         built_targets,
         timed_out: false,

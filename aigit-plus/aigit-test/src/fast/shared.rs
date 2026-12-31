@@ -5,7 +5,7 @@ use super::Observation;
 use crate::bisect::EvalCtx;
 use crate::config::TestUnit;
 use crate::hash::{push_field, sha256_hex};
-use crate::{Result, schedule};
+use crate::{Result, state};
 use aigit_plugin_kit::fsutil;
 use std::fs::{self, File};
 use std::io;
@@ -33,7 +33,7 @@ impl CheckRun {
         if !ctx.config.share_fast || ctx.fresh || ctx.clean {
             return Ok(None);
         }
-        let Some(home) = schedule::home() else {
+        let Ok(home) = state::user_dir() else {
             return Ok(None);
         };
         let Some(cargo) = external_cargo_config(ctx, unit)? else {
@@ -83,9 +83,9 @@ impl CheckRun {
         Ok((observation, false))
     }
 
-    fn lock(&self) -> Result<schedule::HeldLock> {
+    fn lock(&self) -> Result<fsutil::FileLock> {
         let path = self.bucket.join(format!("{}.lock", self.key));
-        schedule::shared_lock(&path)
+        Ok(fsutil::lock_exclusive(&path)?)
     }
 
     fn read(&self, path: &Path) -> Result<Option<Observation>> {

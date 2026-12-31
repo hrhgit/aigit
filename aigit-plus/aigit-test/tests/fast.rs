@@ -210,11 +210,15 @@ esac
         lab.bin_dir.join("rustc"),
         "#!/bin/sh\necho 'host: example'\n",
     );
-    lab.config("aigit-test.fastCmd", "cargo check --workspace --all-targets");
+    lab.config(
+        "aigit-test.fastCmd",
+        "cargo check --workspace --all-targets",
+    );
     lab.config("aigit-test.env", "BUILD_MODE=explicit");
     lab.env.push(("RUSTC".into(), "rustc".into()));
     lab.env.push(("RUSTFLAGS".into(), "one".into()));
-    lab.env.push(("CARGO_BUILD_TARGET".into(), "target-a".into()));
+    lab.env
+        .push(("CARGO_BUILD_TARGET".into(), "target-a".into()));
     lab
 }
 
@@ -287,7 +291,8 @@ fn tick_then_landing_share_the_actual_build_and_attempt() {
     automatic_round(&mut lab, false, "daemon", || {
         fs::read_to_string(&checks).unwrap().contains(":two:")
     });
-    lab.env.push(("CARGO_BUILD_TARGET".into(), "target-b".into()));
+    lab.env
+        .push(("CARGO_BUILD_TARGET".into(), "target-b".into()));
     automatic_round(&mut lab, true, "terminal", || {
         fs::read_to_string(&checks).unwrap().contains(":target-b:")
     });
@@ -408,7 +413,10 @@ fn script_reuse_tracks_only_visible_session_variables() {
     assert_eq!(current(&lab), first);
     lab.env.push(("CLAUDE_SESSION_ID".into(), "second".into()));
     assert_ne!(current(&lab)["environment"], first["environment"]);
-    assert_eq!(lab.read(&lab.root, "scripts"), "first:unset\nsecond:unset\n");
+    assert_eq!(
+        lab.read(&lab.root, "scripts"),
+        "first:unset\nsecond:unset\n"
+    );
 }
 
 #[test]

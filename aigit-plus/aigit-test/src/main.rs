@@ -4,24 +4,27 @@ mod exec_args;
 
 use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
-use aigit_test::narrow::Plan;
-use aigit_test::{REGISTER_POINTS, Result, remote, status, worker};
+use aigit_test::launch::{self, End, Request};
+use aigit_test::{REGISTER_POINTS, Result, before, remote, status, worker};
 use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
 
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
 
 fn install_about() -> String {
     format!(
-        "登记到 {}、aigit.daemon.test，落地后自动在后台测主干",
-        format_point_keys(REGISTER_POINTS)
+        "登记到 {}、aigit.daemon.test、{}，落地后自动在后台测主干",
+        format_point_keys(REGISTER_POINTS),
+        before::POINT
     )
 }
 
 fn uninstall_about() -> String {
     format!(
-        "从 {}、aigit.daemon.test 撤掉登记",
-        format_point_keys(REGISTER_POINTS)
+        "从 {}、aigit.daemon.test、{} 撤掉登记",
+        format_point_keys(REGISTER_POINTS),
+        before::POINT
     )
 }
 
@@ -34,6 +37,14 @@ fn uninstall_about() -> String {
 struct Cli {
     #[command(flatten)]
     global: Global,
+
+    /// 已经在 aigit-run 里排上了，在这个目录里运行
+    #[arg(long, hide = true, value_name = "目录")]
+    queued: Option<PathBuf>,
+
+    /// 排队前读好的标准输入
+    #[arg(long, hide = true, requires = "queued", value_name = "文件")]
+    request: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -70,9 +81,11 @@ enum Cmd {
     Stop { id: String },
     #[command(name = "_remote-tests", hide = true)]
     RemoteTests,
+    #[command(name = "_remote-run", hide = true)]
+    RemoteRun { id: String },
     #[command(name = "_remote-logs", hide = true)]
     RemoteLogs,
-    /// 查看本机各仓库正在运行和等候的测试
+    /// 改用 aigit run jobs，这里原样转过去
     Jobs {
         /// 同时列出最近结束的 N 次请求及其排队和执行用时
         #[arg(long, value_name = "N")]
@@ -101,19 +114,18 @@ enum Cmd {
         #[arg(long)]
         affected: bool,
     },
-    /// 在当前目录运行一次测试并收回它的进程和临时文件，不登记主干测试结果
+    /// 改用 aigit run，这里原样转过去
     Exec(exec_args::ExecArgs),
-    /// 清掉这个工作目录的 target 里不会再用到的旧编译结果，exec 编译后会自动做
+    /// 照原样运行一次测试，和基线文件里的上一次对照，看复用结果会不会误判
+    Compare(exec_args::CompareArgs),
+    /// 由 aigit-run 调用：缩小测试范围，记下跑之前和跑完的文件
+    #[command(hide = true)]
+    BeforeRun,
+    /// 清掉这个工作目录的 target 里不会再用到的旧编译结果，aigit run 编译后会自动做
     Trim {
         /// 只说会清什么，不动手
         #[arg(short = 'n', long)]
         dry_run: bool,
-    },
-    #[cfg(windows)]
-    #[command(name = "_launch", hide = true)]
-    Launch {
-        #[arg(last = true, required = true)]
-        command: Vec<std::ffi::OsString>,
     },
     /// 测一次当前主干，指定机器时排队并返回测试号
     Run {
@@ -178,80 +190,79 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             // `run` 出错就是没测成，和测试失败分开。
-            let is_run = matches!(cli.cmd, Cmd::Run { .. } | Cmd::Exec(_) | Cmd::Local { .. });
+            let is_run = matches!(
+                cli.cmd,
+                Cmd::Run { .. } | Cmd::Exec(_) | Cmd::Compare(_) | Cmd::Local { .. }
+            );
             cli.global
                 .fail("aigit-test", &e, if is_run { EXIT_NOT_TESTED } else { 1 });
         }
     }
 }
 
-fn dispatch(cli: &Cli) -> Result<i32> {
-    use aigit_test::schedule::{self, Admission};
-    let start = cli.global.start()?;
-    let discover = || Repo::discover(&start);
-    // Settled before queueing, so that the queue knows the real command.
-    let plan = match &cli.cmd {
-        Cmd::Exec(args) => args.plan(&start)?,
-        _ => Plan::AsAsked,
+/// 一轮要跑几条命令的，给出来源、要独占的目录，和是不是用户让跑的。
+type Round = (&'static str, fn(&Repo) -> Option<PathBuf>, bool);
+
+fn round(cmd: &Cmd) -> Option<Round> {
+    let nothing = |_: &Repo| None;
+    let trunk = |repo: &Repo| Some(repo.state_dir.clone());
+    let fast = |repo: &Repo| Some(repo.state_dir.join("fast"));
+    Some(match cmd {
+        Cmd::Run { on: None, .. } => ("run", trunk, true),
+        Cmd::Worker => ("_worker", trunk, false),
+        Cmd::FastCheck { .. } => ("fast", fast, true),
+        Cmd::Fast => ("_fast", fast, false),
+        Cmd::Review => ("_review", fast, false),
+        Cmd::Judge => ("judge", fast, false),
+        Cmd::Repair => ("_repair", nothing, false),
+        Cmd::RepairCheck { .. } => ("repair-check", nothing, false),
+        _ => return None,
+    })
+}
+
+/// 整轮在 `aigit-run` 里占一个位置，由它再启动本程序，里面的命令算作同一项。
+fn enqueue(cli: &Cli, start: &Path, (source, needs, asked): Round) -> Result<i32> {
+    let repo = Repo::discover(start)?;
+    let request = Request {
+        source,
+        needs: needs(&repo),
+        agent: if asked { launch::agent(start) } else { None },
+        ..Request::default()
     };
-    match &plan {
-        Plan::AsAsked => {}
-        Plan::Instead(_, cut) => eprintln!("{}", cut.before()),
-        Plan::Nothing(cut) => {
-            let said =
-                serde_json::json!({"ok": true, "passed": null, "exit_code": null, "narrowed": cut});
-            cli.global.say(said, cut.before());
-            return Ok(0);
-        }
+    // 不看工作目录，就不占住谁的，几个目录的用时也能共用。
+    let dir = &repo.common_dir;
+    let args = std::env::args_os().skip(1);
+    if !matches!(cli.cmd, Cmd::Review | Cmd::Judge) {
+        return request.replace(&launch::itself(dir, args)?);
     }
-    let job = match &cli.cmd {
-        Cmd::Exec(_) => Some(("exec", None)),
-        Cmd::Local { plan: false, .. } => Some(("local", None)),
-        Cmd::Run { on: None, .. } => Some(("run", None)),
-        Cmd::FastCheck { commit, .. } => Some(("fast", Some(commit.as_str()))),
-        Cmd::Review => Some(("_review", None)),
-        Cmd::Judge => Some(("judge", None)),
-        Cmd::Repair => Some(("_repair", None)),
-        Cmd::RepairCheck { .. } => Some(("repair-check", None)),
-        Cmd::Fast => Some(("_fast", None)),
-        Cmd::Worker => Some(("_worker", None)),
-        _ => None,
+    // 写的一方可能是正占着位置的测试，先读完再排队，它才能跑完。
+    let mut stdin = tempfile::NamedTempFile::new()?;
+    std::io::copy(&mut std::io::stdin().lock(), &mut stdin)?;
+    let file = ["--request".into(), stdin.path().into()];
+    let cmd = launch::itself(dir, file.into_iter().chain(args))?;
+    Ok(match request.run_to_end(&cmd)? {
+        End::Exited { code, .. } => code,
+        End::Interrupted(signal) => 128 + signal,
+        End::Timeout => unreachable!("a round has no deadline"),
+    })
+}
+
+fn dispatch(cli: &Cli) -> Result<i32> {
+    let start = match &cli.queued {
+        Some(dir) => dir.clone(),
+        None => cli.global.start()?,
     };
-    let stdin = if matches!(cli.cmd, Cmd::Review | Cmd::Judge) {
-        // The writer may be a test that already holds a slot. Drain its input
-        // before waiting so a whole pipe cannot keep that test from finishing.
-        Some(serde_json::from_reader::<_, serde_json::Value>(
-            std::io::stdin().lock(),
-        )?)
-    } else {
-        None
-    };
-    let _admission = if let Some((source, commit)) = job {
-        let options = match &cli.cmd {
-            Cmd::FastCheck { block, .. } => Some(vec![block.into()]),
-            Cmd::Run { all, fresh, .. } => Some(schedule::run_options(*all, *fresh)),
-            Cmd::Judge | Cmd::Review => {
-                let request = stdin.as_ref().expect("review or judge request");
-                Some(
-                    ["block", "command_hash", "tests"]
-                        .into_iter()
-                        .filter_map(|name| request.get(name))
-                        .map(|value| value.to_string().into())
-                        .collect(),
-                )
-            }
-            _ => None,
-        };
-        let command = match &cli.cmd {
-            Cmd::Exec(args) => Some(args.command(&plan)),
-            _ => options.as_deref(),
-        };
-        match schedule::enter_command(&start, source, commit, command)? {
-            Admission::Ready(scope) => scope,
-            Admission::Interrupted(signal) => return Ok(128 + signal),
-        }
-    } else {
-        None
+    if cli.queued.is_none()
+        && let Some(round) = round(&cli.cmd)
+    {
+        return enqueue(cli, &start, round);
+    }
+    let discover = || Repo::discover(&start);
+    let request = || -> Result<serde_json::Value> {
+        Ok(match &cli.request {
+            Some(file) => serde_json::from_slice(&std::fs::read(file)?)?,
+            None => serde_json::from_reader(std::io::stdin().lock())?,
+        })
     };
 
     // What to say: as JSON, as text, and the exit code.
@@ -260,9 +271,13 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let data = aigit_test::records::history(&discover()?, commit.as_deref())?;
             (data.to_string(), serde_json::to_string_pretty(&data)?, 0)
         }
-        Cmd::Jobs { recent } => {
-            let report = schedule::report(*recent)?;
-            (serde_json::to_string(&report)?, report.text(), 0)
+        Cmd::Jobs { recent } => return exec_args::jobs(&start, cli.global.json, *recent),
+        Cmd::Exec(args) => return args.run(&start, cli.global.json),
+        Cmd::Compare(args) => return args.run(&start, cli.global.json),
+        Cmd::BeforeRun => {
+            let notice = before::read(std::io::stdin().lock())?;
+            let reply = before::answer(notice)?;
+            (reply.to_string(), reply.to_string(), 0)
         }
         Cmd::Repeats { days } => {
             let report = aigit_test::shadow::report(*days)?;
@@ -299,7 +314,6 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             json["dry_run"] = (*dry_run).into();
             (json.to_string(), done.to_string(), 0)
         }
-        Cmd::Exec(args) => return args.run(&start, cli.global.json, &plan),
         Cmd::Repair => {
             aigit_test::repair::run(&discover()?)?;
             return Ok(0);
@@ -322,20 +336,6 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let result =
                 aigit_test::repair::check(&discover()?, id, main.as_deref(), candidate.as_deref())?;
             (result.to_string(), result.to_string(), 0)
-        }
-        #[cfg(windows)]
-        Cmd::Launch { command } => {
-            use std::io::Read;
-            let mut gate = [0u8];
-            std::io::stdin().read_exact(&mut gate)?;
-            if gate != [1] {
-                return aigit_test::err("exec", "测试进程尚未加入作业");
-            }
-            let status = std::process::Command::new(&command[0])
-                .args(&command[1..])
-                .stdin(std::process::Stdio::null())
-                .status()?;
-            return Ok(aigit_test::platform::exit_code(status));
         }
         Cmd::MultiFacts => {
             let request: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
@@ -377,6 +377,9 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 install,
             )?;
             if aigit_plugin_kit::daemon::register(&repo, aigit_test::NAME, install)? {
+                said["changed"] = serde_json::json!(true);
+            }
+            if before::register(&repo, install)? {
                 said["changed"] = serde_json::json!(true);
             }
             if remote::register(&repo, install)? {
@@ -429,8 +432,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             };
             let said = match said {
                 Err(e) if e.is_code("format") => {
-                    let reg =
-                        repo.check_points(aigit_test::NAME, REGISTER_POINTS, "aigit test install")?;
+                    let reg = aigit_test::registration(&repo)?;
                     let mut result = e.to_json();
                     result["installed"] = serde_json::json!(reg.complete);
                     result["registration"] = reg.to_json();
@@ -479,12 +481,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             (serde_json::to_string(&result)?, text, 0)
         }
         Cmd::Review => {
-            let request = serde_json::from_value(stdin.expect("review request"))?;
+            let request = serde_json::from_value(request()?)?;
             let result = aigit_test::fast::review(&discover()?, &request)?;
             (serde_json::to_string(&result)?, String::new(), 0)
         }
         Cmd::Judge => {
-            let request = serde_json::from_value(stdin.expect("judge request"))?;
+            let request = serde_json::from_value(request()?)?;
             let result = aigit_test::judge::run(&discover()?, request)?;
             (
                 serde_json::to_string(&result)?,
@@ -492,6 +494,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 0,
             )
         }
+        Cmd::RemoteRun { id } => return remote::run(&discover()?, id).map(|()| 0),
         Cmd::RemoteTests => return remote::work(&discover()?).map(|()| 0),
         Cmd::RemoteLogs => return remote::transfer(&discover()?).map(|()| 0),
         Cmd::Tick => return worker::tick(&discover()?).map(|()| 0),

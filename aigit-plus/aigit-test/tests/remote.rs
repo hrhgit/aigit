@@ -62,5 +62,6 @@ echo '{"ok":true,"agent":"codex/requester"}'
     let job = &report["jobs"][0];
     assert_eq!(job["agent"], request["agent"]);
     assert_eq!(job["submitted_at_ms"], submitted);
-    assert_eq!(job["requested_commit"], request["commit"]);
+    let asked = job["requested_command"].as_str().unwrap();
+    assert!(asked.ends_with(&format!("_remote-run {id}")), "{job}");
 }

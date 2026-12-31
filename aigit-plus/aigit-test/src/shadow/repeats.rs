@@ -3,8 +3,7 @@
 
 use super::Parts;
 use super::store::{self, Run};
-use crate::schedule::{self, now_ms};
-use crate::{Error, Result};
+use crate::{Result, launch, now_ms, state};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -84,7 +83,7 @@ const SESSION: [&str; 20] = [
     "TMPDIR",
     "WINDOWID",
     "XDG_RUNTIME_DIR",
-    schedule::PARENT_ENV,
+    launch::PARENT_ENV,
 ];
 /// Other programs add names of their own at any time, nearly all of them for
 /// the session.
@@ -168,7 +167,7 @@ impl Cost {
 }
 
 pub fn report(days: u32) -> Result<Report> {
-    let home = schedule::home().ok_or_else(|| Error::new("home", "找不到用户目录"))?;
+    let home = state::user_dir()?;
     let since = now_ms().saturating_sub(u64::from(days) * 86_400_000);
     Ok(Report {
         ok: true,

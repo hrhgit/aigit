@@ -430,8 +430,7 @@ fn push_confirmed_compile_checks(
     if outcome.diagnostics.is_empty() {
         return;
     }
-    let mut by_culprit: BTreeMap<String, Vec<aigit_diagnostics_kit::Diagnostic>> =
-        BTreeMap::new();
+    let mut by_culprit: BTreeMap<String, Vec<aigit_diagnostics_kit::Diagnostic>> = BTreeMap::new();
     for diag in &outcome.diagnostics {
         let item = Item::from_diagnostic(diag);
         if let Some(row) = rows

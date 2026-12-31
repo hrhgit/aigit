@@ -2,14 +2,15 @@ use super::{Job, State, current, update};
 use crate::config::Config;
 use crate::engine::{RunOpts, RunReport, UnitSummary};
 use crate::git::Repo;
+use crate::launch::{self, End, Request};
 use crate::records::{Attempt, Invocation};
 use crate::runner::{self, RunEnv};
 use crate::state::WorkerLock;
-use crate::{Error, Result, err, now, platform, schedule, shared, worker};
+use crate::{Error, Result, err, now, platform, shared, worker};
 use std::{cell::RefCell, fs, path::PathBuf};
 
-// 每个远程测试后台进程只按次运行一条命令。由执行测试的线程检查这次
-// 请求自己的停止标记，沿用本机中断时的进程组和临时目录回收流程。
+// 每个远程测试后台进程一次只等一项。等的时候检查这次请求自己的停止标记，
+// 和本机中断一样停掉它。
 thread_local! {
     static STOP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
@@ -37,18 +38,6 @@ pub(crate) fn check_stop() -> Result<()> {
 }
 
 fn execute(repo: &Repo, job: &mut Job) -> Result<RunReport> {
-    let _slot = match schedule::enter_remote(
-        &repo.common_dir,
-        &job.commit,
-        job.agent.clone(),
-        job.submitted_at_ms(),
-        job.all,
-        job.fresh,
-    )? {
-        schedule::Admission::Ready(slot) => slot,
-        schedule::Admission::Interrupted(signal) => return Err(schedule::interrupted(signal)),
-    };
-    check_stop()?;
     job.state = State::Running;
     job.started = Some(now());
     update(repo, |data| {
@@ -67,15 +56,21 @@ fn execute(repo: &Repo, job: &mut Job) -> Result<RunReport> {
     worker::run_requested(repo, opts, Some((&job.commit, &mut job.attempts)))
 }
 
-fn run(repo: &Repo, mut job: Job) -> Result<()> {
-    let path = marker(repo, &job);
-    STOP.set(Some(path.clone()));
+/// 已经轮到这一项：测完，记下结论。
+pub fn run(repo: &Repo, id: &str) -> Result<()> {
+    let mut job = current(repo)?
+        .jobs
+        .remove(id)
+        .ok_or_else(|| Error::new("unknown_test", "找不到这项测试"))?;
     let outcome = execute(repo, &mut job);
-    STOP.set(None);
+    settle(repo, &job, outcome)
+}
+
+fn settle(repo: &Repo, job: &Job, outcome: Result<RunReport>) -> Result<()> {
     update(repo, |data| {
         let row = data.jobs.get_mut(&job.id).unwrap();
         row.ended = Some(now());
-        row.attempts = job.attempts;
+        row.attempts.clone_from(&job.attempts);
         match outcome {
             Ok(report) => {
                 row.state = match report.exit_code() {
@@ -99,9 +94,39 @@ fn run(repo: &Repo, mut job: Job) -> Result<()> {
             }
         }
         Ok(())
-    })?;
+    })
+}
+
+/// 按发起时的先后和会话排上队，等它测完。没来得及自己记下结论的在这里补。
+fn wait(repo: &Repo, job: &Job) -> Result<()> {
+    let path = marker(repo, job);
+    STOP.set(Some(path.clone()));
+    let request = Request {
+        source: "remote",
+        needs: Some(repo.state_dir.clone()),
+        agent: job.agent.clone(),
+        submitted_at_ms: Some(job.submitted_at_ms()),
+        ..Request::default()
+    };
+    let ended = launch::itself(
+        &repo.common_dir,
+        ["_remote-run".into(), job.id.clone().into()],
+    )
+    .and_then(|cmd| request.run_to_end(&cmd));
+    STOP.set(None);
     let _ = fs::remove_file(path);
-    Ok(())
+    let row = current(repo)?.jobs.remove(&job.id);
+    let Some(row) = row.filter(|row| !row.state.done()) else {
+        return Ok(());
+    };
+    let error = match ended {
+        Err(e) => e,
+        Ok(End::Exited { signal: None, .. }) => {
+            Error::new("unfinished", "测试没有记下结论就退出了")
+        }
+        Ok(_) => Error::new("interrupted", "测试被中断"),
+    };
+    settle(repo, &row, Err(error))
 }
 
 // 同一条请求可能反复收到。进程中断后锁会释放，已经开始执行的命令标为
@@ -137,7 +162,7 @@ pub fn work(repo: &Repo) -> Result<()> {
                 .cloned())
         })?;
         let Some(job) = next else { break };
-        run(repo, job)?;
+        wait(repo, &job)?;
     }
     drop(lock);
     if current(repo)?
@@ -166,7 +191,6 @@ pub(crate) fn isolated(
     repo.checkout_into(&dir, commit)?;
     let mut units = Vec::new();
     for unit in config.required(opts.force_all) {
-        check_stop()?;
         let spec = Invocation {
             sequence: 0,
             main: commit,

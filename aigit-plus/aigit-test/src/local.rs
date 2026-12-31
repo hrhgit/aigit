@@ -6,11 +6,13 @@ pub(crate) mod workspace;
 
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, short_id};
+use crate::launch::{self, End, Request};
 use crate::packages::{self, Scope};
-use crate::{Result, owned, platform};
+use crate::{Result, platform};
 use aigit_plugin_kit::{fsutil, note, test_env};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize)]
@@ -227,13 +229,14 @@ pub fn run(start: &Path, plan: bool, affected: bool, json: bool) -> Result<Repor
     if plan || report.units.is_empty() {
         return Ok(report);
     }
-    crate::schedule::local_selection(
-        report
-            .units
-            .iter()
-            .flat_map(|unit| [unit.block.as_str(), unit.cmd.as_str()]),
-    );
     let single = report.units.len() == 1;
+    // 几条都按开始的时刻和同一个会话排，不必在外面再包一层。
+    let request = Request {
+        source: "local",
+        agent: launch::agent(start),
+        submitted_at_ms: Some(crate::now_ms()),
+        ..Request::default()
+    };
     for unit in &mut report.units {
         if single && unit.cmd.starts_with("cargo ") && unit.cmd.contains("--message-format") {
             unit.system = Some(aigit_diagnostics_kit::build::system(
@@ -242,28 +245,25 @@ pub fn run(start: &Path, plan: bool, affected: bool, json: bool) -> Result<Repor
                 &unit.cmd,
             ));
         }
-        let mut cmd = platform::prepare(platform::shell_command(&unit.cmd))?;
+        let mut cmd = platform::shell_command(&unit.cmd);
         cmd.current_dir(&report.workdir)
             .envs(config.env.iter().map(|(k, v)| (k, v)))
             .env("AIGIT_TEST_JOBS", config.jobs.to_string())
             .env("AIGIT_TEST_BLOCK", &unit.block);
         test_env::isolate_test_env(&mut cmd);
-        if json {
-            cmd.stdout(std::io::stderr());
-        }
-        let code = match owned::run(
-            cmd,
-            owned::Source::Local,
-            None,
-            unit.cmd.clone(),
-            None,
-            |_| Ok(()),
-        )? {
-            owned::End::Exited(status) => platform::exit_code(status),
-            owned::End::Interrupted(signal) => {
+        let output = |run: &mut Command| {
+            if json {
+                run.stdout(std::io::stderr());
+            }
+            Ok(())
+        };
+        let ended = request.run(&cmd, &launch::environment(&cmd), output, |_| Ok(()))?;
+        let code = match ended.end {
+            End::Exited { code, .. } => code,
+            End::Interrupted(signal) => {
                 return crate::err("interrupted", format!("测试收到中断信号 {signal}"));
             }
-            owned::End::Timeout => unreachable!("local commands have no deadline"),
+            End::Timeout => unreachable!("local commands have no deadline"),
         };
         unit.passed = Some(code == 0);
         unit.exit_code = Some(code);

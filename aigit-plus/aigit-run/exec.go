@@ -118,10 +118,11 @@ func (r *run) tell(answer any) error {
 	return os.WriteFile(r.result, data, 0o600)
 }
 
+// tellFailed 写不下只记日志，这时叫它的程序多半已经没了。
 func (r *run) tellFailed(err error) {
 	e := kit.AsError(err)
 	if err := r.tell(map[string]any{"ok": false, "error": e.Code, "message": e.Message}); err != nil {
-		warn("result", "没能写下结果：%v", err)
+		kit.Log(kit.LevelWarn, "result", "没能写下结果："+err.Error())
 	}
 }
 

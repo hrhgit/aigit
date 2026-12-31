@@ -215,7 +215,7 @@ pub(crate) fn observe_commit_with_sharing(
     let mut fast = repo.clone();
     fast.state_dir = dir;
     let db = StateDb::open(&fast.state_dir)?;
-    worker::cleanup_stale_running(&db, &fast)?;
+    worker::cleanup_stale_running(&db)?;
     let (mut fast_cfg, units) = configured(&fast, Config::load(&fast)?)?;
     let Some(unit) = units
         .into_iter()

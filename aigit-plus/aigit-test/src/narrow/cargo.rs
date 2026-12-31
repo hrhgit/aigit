@@ -385,7 +385,8 @@ mod tests {
 
         let only = |line: &str, package: &str| {
             let argv = tests_of(line).only(&workspace, &[package.into()]);
-            crate::schedule::render_args(argv.iter().map(OsString::as_os_str))
+            let line = argv.join(std::ffi::OsStr::new(" "));
+            line.into_string().unwrap()
         };
         assert_eq!(
             only(

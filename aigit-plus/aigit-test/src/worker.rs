@@ -84,7 +84,7 @@ pub(crate) fn fast_round<T>(
     };
     let fingerprint = config.fingerprint.clone();
     let db = StateDb::open(&fast.state_dir)?;
-    cleanup_stale_running(&db, &fast)?;
+    cleanup_stale_running(&db)?;
     let result = run(&fast, &db, config, &main);
     db.clear_finished()?;
     drop(lock);
@@ -101,17 +101,12 @@ pub(crate) fn spawn_background(repo: &Repo, dir: &std::path::Path, entry: &str) 
     std::fs::create_dir_all(dir)?;
     let common = repo.common_dir.to_string_lossy();
     let aigit_exe = aigit_plugin_kit::aigit::exe();
-    let parent = crate::schedule::parent_job();
-    let mut envs = vec![("AIGIT_EXE", aigit_exe.as_ref())];
-    if let Some(parent) = &parent {
-        envs.push((crate::schedule::PARENT_ENV, parent.as_os_str()));
-    }
     platform::spawn_detached(
         &aigit_plugin_kit::platform::invoked_exe()?,
         &["-C", &common, entry],
         &repo.common_dir,
         &dir.join("worker.log"),
-        &envs,
+        &[("AIGIT_EXE", aigit_exe.as_ref())],
     )?;
     Ok(())
 }
@@ -211,11 +206,10 @@ fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> 
 
 /// If a previous worker crashed or was killed mid-command, terminate its
 /// orphaned test-command process group before touching the shared test dir.
-pub(crate) fn cleanup_stale_running(db: &StateDb, repo: &Repo) -> Result<()> {
+pub(crate) fn cleanup_stale_running(db: &StateDb) -> Result<()> {
     if let Some(prev) = db.get_running()? {
         if let Some(pgid) = prev.child_pgid {
             platform::terminate_stale_group(pgid, prev.started_at)?;
-            crate::owned::recover(&repo.state_dir, prev.pid)?;
         }
         db.clear_running()?;
     }
@@ -238,7 +232,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         }
         let tested = (|| -> Result<()> {
             if let Ok(db) = StateDb::open(&repo.state_dir) {
-                cleanup_stale_running(&db, repo)?;
+                cleanup_stale_running(&db)?;
                 crate::shared::finish_interrupted(repo, &db, &config)?;
                 crate::shared::publish(repo, &db)?;
                 round_commit::flush_pending_note(repo, &db)?;
@@ -340,12 +334,7 @@ pub(crate) fn run_requested(
     if let Some(notice) = skip_notice(&Config::load(repo)?, force_all) {
         return skipped_report(repo, notice);
     }
-    let lock = if remote.is_some() {
-        crate::remote::check_stop()?;
-        crate::schedule::worker_lock(&repo.state_dir)?
-    } else {
-        WorkerLock::acquire_blocking(&repo.state_dir)?
-    };
+    let lock = WorkerLock::acquire_blocking(&repo.state_dir)?;
     // Reload config inside `worker.lock` so a run that waited behind another
     // worker never executes stale pre-lock config or prunes newly added blocks.
     let config = Config::load(repo)?;
@@ -360,7 +349,6 @@ pub(crate) fn run_requested(
         );
     };
     if let Some((commit, attempts)) = remote.as_mut() {
-        crate::remote::check_stop()?;
         if config.receives() || main != *commit {
             drop(lock);
             return crate::remote::isolated(repo, &config, commit, opts, attempts);
@@ -369,7 +357,7 @@ pub(crate) fn run_requested(
         return crate::shared::report(repo, &config, &main, opts);
     }
     let db = StateDb::open(&repo.state_dir)?;
-    cleanup_stale_running(&db, repo)?;
+    cleanup_stale_running(&db)?;
     crate::shared::finish_interrupted(repo, &db, &config)?;
     let capture = remote
         .map(|(_, attempts)| crate::shared::sequence(&db).map(|before| (attempts, before)))
