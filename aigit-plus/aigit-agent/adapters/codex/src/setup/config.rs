@@ -49,14 +49,27 @@ pub(super) enum State {
     Installed,
 }
 
-pub(super) fn inspect(home: &Path, package: &Package, target: &State) -> Result<State, String> {
+pub(super) fn inspect(
+    home: &Path,
+    package: &Package,
+    target: &State,
+) -> Result<(State, Document<String>), String> {
+    let config = read_config(home)?;
+    let state = inspect_state(home, package, target, config.as_item())?;
+    Ok((state, config))
+}
+
+fn inspect_state(
+    home: &Path,
+    package: &Package,
+    target: &State,
+    root: &Item,
+) -> Result<State, String> {
     if !package::directory(home)? {
         return Ok(State::Absent);
     }
     let source = home.join(SOURCE);
     let marker = home.join(MARKER);
-    let config = read_config(home)?;
-    let root = config.as_item();
     if *target == State::Installed
         && let Some(features) = table(root, "features")?
     {
@@ -87,7 +100,13 @@ pub(super) fn inspect(home: &Path, package: &Package, target: &State) -> Result<
     if let Some(market) = market {
         let local = market.get("source_type").and_then(Item::as_str) == Some("local");
         let path = market.get("source").and_then(Item::as_str);
-        if !local || path != source.to_str() {
+        // Codex stores the canonical name of macOS /var. Only accept the OS alias
+        // already allowed by directory(), never a user-created symlink.
+        let system_alias = source.ancestors().any(platform::is_system_path_alias)
+            && source
+                .canonicalize()
+                .is_ok_and(|real| path == real.to_str());
+        if !local || (path != source.to_str() && !system_alias) {
             return Err(format!(
                 "保留同名 aigit 市场，请核对 config.toml 中的来源，预期 {}",
                 source.display()

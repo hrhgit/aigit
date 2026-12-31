@@ -20,7 +20,7 @@ pub(crate) fn note_problems(extra: &[HostCheck], problems: &mut Vec<String>) {
     }
 }
 
-/// 未装的仅全局宿主在项目范围只提示。信任字段保留原有 JSON 语义。
+/// 未装的仅全局宿主在项目范围只提示。即使安装齐全，也可能需要重新信任。
 fn summarize(
     summary: &mut HostSummary,
     id: &str,
@@ -28,6 +28,10 @@ fn summarize(
     optional: bool,
     notices: &[HostNotice],
 ) {
+    summary.codex_needs_trust |= id == aigit_host_kit::Bundled::Codex.as_str()
+        && notices
+            .iter()
+            .any(|n| matches!(n.code.as_str(), "manual_trust" | "hook_trust_required"));
     if !connected {
         if optional {
             summary.needs_global.push(id.into());
@@ -37,7 +41,6 @@ fn summarize(
         return;
     }
     summary.connected.push(id.into());
-    summary.codex_needs_trust |= id == aigit_host_kit::Bundled::Codex.as_str();
     for notice in notices {
         if !summary.notices.contains(notice) {
             summary.notices.push(notice.clone());

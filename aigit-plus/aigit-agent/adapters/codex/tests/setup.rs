@@ -26,6 +26,14 @@ set -eu
 cd "$CODEX_HOME"
 market=aigit-marketplace
 cache=plugins/cache/aigit/aigit-agent
+if test "$1" = app-server; then
+    read -r init
+    echo '{"id":1,"result":{}}'
+    read -r initialized
+    read -r request
+    cat "$(dirname "$0")/../hooks-list.json"
+    exit 0
+fi
 printf '%s\n' "$*" >> "$HOME/calls"
 pause_if_requested() {
     if test -e "$HOME/pause-$1"; then
@@ -89,6 +97,7 @@ impl Sandbox {
             program,
             path,
         };
+        lab.list_hooks("trusted");
         lab.git(&["init", "-q", "repo"]);
         lab.git(&[
             "-C",
@@ -110,6 +119,27 @@ impl Sandbox {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(&self.repo);
         cmd
+    }
+
+    fn list_hooks(&self, trust: &str) {
+        let quoted = self.program.to_str().unwrap().replace('\'', "'\\''");
+        let template: Value =
+            serde_json::from_str(include_str!("../../../hosts/codex/hooks/hooks.json")).unwrap();
+        let hooks: Vec<_> = template["hooks"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|event| {
+                json!({"pluginId":"aigit-agent@aigit", "source":"plugin", "enabled":true,
+                "command":format!("'{quoted}' hook {event}"), "trustStatus":trust})
+            })
+            .collect();
+        let response = json!({"id":2,"result":{"data":[{"errors":[],"hooks":hooks}]}});
+        fs::write(
+            self.root.path().join("hooks-list.json"),
+            response.to_string(),
+        )
+        .unwrap();
     }
 
     fn git(&self, args: &[&str]) {
@@ -287,6 +317,44 @@ fn global_install_is_idempotent_and_checks_every_command_in_both_copies() {
     assert!(!lab.home.join(SOURCE).exists());
     assert!(!lab.home.join(CACHE).exists());
     assert_eq!(fs::read_to_string(config).unwrap(), USER_CONFIG);
+}
+
+#[test]
+fn check_reports_changed_approval_and_proves_the_upgraded_entry_runs() {
+    let lab = Sandbox::new();
+    lab.call("install", true, true);
+    let before = fs::read(lab.home.join("config.toml")).unwrap();
+    let hooks = lab.home.join(CACHE).join("hooks/hooks.json");
+    let commands = fs::read(&hooks).unwrap();
+    for trust in ["modified", "untrusted"] {
+        lab.list_hooks(trust);
+        let check = lab.call("check", true, false);
+        assert_eq!(
+            check["notices"][0]["code"], "hook_trust_required",
+            "{check}"
+        );
+        assert!(check["message"].as_str().unwrap().contains(trust));
+    }
+    lab.list_hooks("trusted");
+    let shell = lab.program.with_file_name("sh");
+    fs::write(&shell, "#!/bin/sh\nexit 73\n").unwrap();
+    platform::set_executable(&shell).unwrap();
+    let broken = lab.call("check", true, false);
+    assert_eq!(broken["notices"][0]["code"], "hook_check_failed");
+    assert!(
+        broken["message"].as_str().unwrap().contains("73"),
+        "{broken}"
+    );
+    fs::remove_file(shell).unwrap();
+    let next = lab.root.path().join("upgrade");
+    fs::copy(agent_codex_bin(), &next).unwrap();
+    fs::remove_file(&lab.program).unwrap();
+    symlink(&next, &lab.program).unwrap();
+    lab.call("install", true, false);
+    assert_eq!(lab.call("check", true, false)["notices"], json!([]));
+    assert_eq!(fs::read(hooks).unwrap(), commands);
+    assert_eq!(fs::read(lab.home.join("config.toml")).unwrap(), before);
+    assert_eq!(lab.calls(), 2);
 }
 
 #[test]

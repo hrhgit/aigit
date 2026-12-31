@@ -353,10 +353,26 @@ fn codex_requires_global_and_discloses_files_before_modifying() {
     );
     assert_eq!(fs::read_to_string(&codex_log).unwrap(), installed);
 
-    // 4. 全局检查、重跑与卸载预演都不重复调用 CLI，实际卸载清理 Codex。
+    // 4. 文件齐全也可能需要重新审阅。检查和预演都不执行插件装卸命令。
+    let modified = env.repo.root.join("modified");
+    fs::write(&modified, "").unwrap();
+    for args in [
+        &["--check", "--global"][..],
+        &["--check", "--host", "codex", "--global"],
+    ] {
+        let failed = env.setup(args);
+        assert_eq!(failed.code, 1, "{}", failed.out);
+        let host = &failed.json["hosts"][0];
+        assert_eq!(host["installed"], true);
+        assert_eq!(host["ok"], false);
+        assert_eq!(failed.json["host_summary"]["codex_needs_trust"], true);
+        assert!(host["problem"].as_str().unwrap().contains("modified"));
+        assert!(host["hint"].as_str().unwrap().contains("/hooks"));
+    }
+    fs::remove_file(modified).unwrap();
     let chk_g = env.setup(&["--check", "--global"]);
     assert_eq!(chk_g.code, 0, "{} {}", chk_g.out, chk_g.err);
-    assert_eq!(chk_g.json["host_summary"]["codex_needs_trust"], true);
+    assert_eq!(chk_g.json["host_summary"]["codex_needs_trust"], false);
     let rerun = env.setup(&["--only", "agent", "--global"]);
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(step(&rerun.json, "extra-hosts")["changed"], false);

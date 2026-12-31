@@ -404,14 +404,15 @@ fn host_summary_and_unconfigured_test_notice_in_setup_and_check() {
     assert_eq!(rg.code, 0, "{} {}", rg.out, rg.err);
     let chkg = env.setup_plain(&env.repo.repo, &["--check", "--global"]);
     assert_eq!(chkg.code, 0, "{} {}", chkg.out, chkg.err);
-    for output in [&rg.out, &chkg.out] {
+    for (output, needs_trust) in [(&rg.out, true), (&chkg.out, false)] {
         let summary = output
             .lines()
             .find(|line| line.contains("宿主汇总："))
             .unwrap();
         assert!(summary.contains("已接上 claude、codex"), "{summary}");
-        assert!(
+        assert_eq!(
             summary.contains("/hooks") && summary.contains("信任"),
+            needs_trust,
             "{summary}"
         );
     }
@@ -421,7 +422,7 @@ fn host_summary_and_unconfigured_test_notice_in_setup_and_check() {
         single.json["host_summary"]["connected"],
         serde_json::json!(["codex"])
     );
-    assert_eq!(single.json["host_summary"]["codex_needs_trust"], true);
+    assert_eq!(single.json["host_summary"]["codex_needs_trust"], false);
     assert_eq!(fs::read_to_string(codex_log).unwrap().lines().count(), 2);
 }
 

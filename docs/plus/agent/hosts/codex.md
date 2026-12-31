@@ -33,8 +33,9 @@
   `PreToolUse`、`PostToolUse`、`SubagentStop`、`Stop`、`Interrupt`、`SessionEnd`）。
 - **必须审阅信任**：本地插件 hook 初始为 `trustStatus: "untrusted"`，未信任会被静默跳过。
   交互模式在 TUI 运行 `/hooks`（或桌面端 Settings -> Hooks）信任，状态写入
-  `$CODEX_HOME/config.toml` 的 `[hooks.state."aigit-agent@aigit:..."]`；非交互 `codex exec`
-  可传 `--dangerously-bypass-hook-trust`。
+  `$CODEX_HOME/config.toml` 的 `[hooks.state."aigit-agent@aigit:..."]`。命令路径或插件内容变化后，已有信任会变成 `modified`，Codex 在启动程序前报失败。两种情况下 `codex exec` 都可能成功退出。
+- **检查入口**：`aigit setup --check --host codex` 核对登记、市场和缓存后，用登记的 `SessionStart` 命令回放一次，核对返回内容。八条命令共用同一程序。检查只把核对过的包和本插件的信任字段放进临时目录，由 Codex CLI 的 `hooks/list` 判断每一条是否启用和信任。检查失败时看 `problem` 和 `hint`。实测见[问题记录](../../../issues/2026-12-31-codex-hooks-all-fail.md)。
+- **会话漏收**：已登记 Codex 的仓库中，`aigit status` 和 `aigit agent status` 按接入目录查询当前 `CODEX_HOME` 的会话索引。未归档主会话在接入后有成功的文件修改事件或结束过一轮，且会话状态和回合记录均无收信证据时，报 `missing_hooks`，列出目录、会话和检查命令。收到该会话的 hook 后解除。临时会话缺少索引或记录时无法判断。只在查状态时读取，按路径过滤的查询仍按已记读写筛选。
 - **未登记事件**：`PreModelRequest`（仅观测，不登记以免白起子进程）、`PostModelRequest`、
   `PermissionRequest`、`PreCompact`/`PostCompact`、`SubagentStart` 及未知事件返回 `Ok(None)`。
 - **渲染格式**：

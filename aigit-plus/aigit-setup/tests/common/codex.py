@@ -9,6 +9,23 @@ import sys
 
 root = Path(__file__).resolve().parent.parent
 args = sys.argv[1:]
+if args == ["app-server"]:
+    home = Path(os.environ["CODEX_HOME"])
+    assert home != root / ".codex"
+    hooks = json.loads(next(home.glob("plugins/cache/aigit/aigit-agent/*/hooks/hooks.json")).read_text())
+    trust = "modified" if (root / "modified").exists() else "trusted"
+    entries = [dict(pluginId="aigit-agent@aigit", source="plugin", enabled=True,
+                    command=rules[0]["hooks"][0]["command"], trustStatus=trust)
+               for rules in hooks["hooks"].values()]
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request["method"] == "initialize":
+            print(json.dumps(dict(id=request["id"], result={})), flush=True)
+        elif request["method"] == "hooks/list":
+            print(json.dumps(dict(id=request["id"], result=dict(data=[dict(errors=[], hooks=entries)]))), flush=True)
+            break
+    sys.exit(0)
+
 with (root / "codex.log").open("a", encoding="utf-8") as log:
     print(*args, file=log)
 

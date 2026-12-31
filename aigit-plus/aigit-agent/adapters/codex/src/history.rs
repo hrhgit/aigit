@@ -127,13 +127,9 @@ fn in_scope(cwd: &str, roots: &[PathBuf]) -> bool {
         .any(|root| path == root || path.starts_with(root))
 }
 
-fn read_state_databases(
-    home: &Path,
-    roots: &[PathBuf],
-    sessions: &mut BTreeMap<String, SessionRecord>,
-) {
+pub(super) fn state_paths(home: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(home) else {
-        return;
+        return Vec::new();
     };
     let mut paths = entries
         .filter_map(Result::ok)
@@ -145,7 +141,15 @@ fn read_state_databases(
         })
         .collect::<Vec<_>>();
     paths.sort();
-    for path in paths {
+    paths
+}
+
+fn read_state_databases(
+    home: &Path,
+    roots: &[PathBuf],
+    sessions: &mut BTreeMap<String, SessionRecord>,
+) {
+    for path in state_paths(home) {
         let Ok(db) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
             continue;
         };

@@ -1,5 +1,6 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
+mod activity;
 mod app_server;
 mod ended;
 mod history;
@@ -8,6 +9,7 @@ mod lineage;
 mod models;
 mod quota;
 mod recent;
+mod stdio;
 mod stop;
 mod turn_launch;
 mod wake;
@@ -25,6 +27,8 @@ use aigit_host_kit::quota::{Quota, TurnSelector, TurnStop};
 use aigit_host_kit::recent::{MarkerMatch, Said};
 use serde_json::Value;
 use std::path::PathBuf;
+
+pub use stdio::listed_hooks;
 
 pub struct Codex;
 
@@ -107,6 +111,9 @@ impl Host for Codex {
     }
 
     fn sessions(&self) -> Result<Value, String> {
+        if std::env::var_os("AIGIT_SESSION_ACTIVITY").is_some() {
+            return activity::read();
+        }
         serde_json::to_value(history::response()?).map_err(|error| error.to_string())
     }
 

@@ -1,5 +1,6 @@
 //! Codex v1 global setup. The native CLI owns mutations of its configuration.
 
+mod check;
 mod config;
 mod package;
 
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 const PLUGIN_ID: &str = "aigit-agent@aigit";
 const TRUST: &str =
-    "请在 Codex 的 /hooks 或 Settings → Hooks 审阅并信任 aigit-agent@aigit 的八条命令";
+    "请在 Codex 的 /hooks 或 Settings → Hooks 审阅并信任 aigit-agent@aigit 的八条命令，再重开会话";
 const LOCK: &str = "aigit-marketplace.lock";
 const BUSY: &str = "其他仓库正在装卸 Codex，请稍后重试";
 
@@ -38,7 +39,7 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
     } else {
         State::Installed
     };
-    let (state, changed) = reconcile(request, &cli, &home, &package, target)?;
+    let (state, changed, config) = reconcile(request, &cli, &home, &package, target)?;
     let installed = state == State::Installed;
     if request.dirs.is_empty() && request.op == Op::Check && !installed {
         return Err(SetupError::preflight(
@@ -50,7 +51,19 @@ fn execute(request: &Request) -> Result<Report, SetupError> {
         State::Outdated { .. } => "市场或缓存需更新",
         _ => "未接入",
     };
-    let (message, notices) = if installed && !removing {
+    let (message, notices) = if installed && request.op == Op::Check {
+        match check::run(&cli, &package, config.as_item()) {
+            Ok(None) => ("Codex 八条命令均已信任，启动试跑通过".into(), Vec::new()),
+            Ok(Some(problem)) => (problem, vec![Notice::new("hook_trust_required", TRUST)]),
+            Err(message) => (
+                message,
+                vec![Notice::new(
+                    "hook_check_failed",
+                    "请核对 Codex 和适配程序的路径及版本，修复后重开会话",
+                )],
+            ),
+        }
+    } else if installed && !removing {
         (
             format!("Codex {note}。{TRUST}"),
             vec![Notice::new("manual_trust", TRUST)],
@@ -107,33 +120,33 @@ fn reconcile(
     home: &Path,
     package: &Package,
     target: State,
-) -> Result<(State, bool), SetupError> {
+) -> Result<(State, bool, toml_edit::Document<String>), SetupError> {
     let path = home.join(LOCK);
     let inspect = || config::inspect(home, package, &target);
     let changed = |state: &State| request.op != Op::Check && *state != target;
     if !lock_exists(&path)? {
         let initial = inspect();
         if !lock_exists(&path)? {
-            let state = initial?;
+            let (state, config) = initial?;
             let change = changed(&state);
             if !request.writes() || !change {
-                return Ok((state, change));
+                return Ok((state, change, config));
             }
         }
     }
     if !request.writes() {
         let _guard = read_lock(&path)?;
-        let state = inspect()?;
+        let (state, config) = inspect()?;
         let change = changed(&state);
-        return Ok((state, change));
+        return Ok((state, change, config));
     }
     let _guard = fsutil::try_lock_exclusive_checked_within(&path, Duration::from_secs(2))
         .map_err(|e| format!("无法锁定 Codex 市场：{e}"))?
         .ok_or(BUSY)?;
-    let state = inspect()?;
+    let (state, config) = inspect()?;
     let change = changed(&state);
     let after = apply(cli, home, package, state, target).map_err(SetupError::after_write)?;
-    Ok((after, change))
+    Ok((after, change, config))
 }
 
 fn apply(
@@ -243,7 +256,7 @@ fn apply(
             }
             _ => return Err("无法确定 Codex 装卸目标".into()),
         };
-        state = config::inspect(home, package, &target)?;
+        state = config::inspect(home, package, &target)?.0;
         if state != expected {
             // After removing an outdated cache/plugin, source might already be Current -> Market/Package.
             let benign_outdated_step = matches!(

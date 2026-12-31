@@ -1,5 +1,6 @@
 //! A private stdio app-server inherits the same directory and Codex config as exec.
 use super::{Quota, QuotaWindow, remaining, subscription, unknown};
+use crate::stdio::rpc;
 use aigit_host_kit::launch::native_program;
 use serde_json::{Value, json};
 use std::{
@@ -22,9 +23,7 @@ pub(super) fn query(model: Option<&str>) -> Option<Quota> {
 }
 
 fn read_limits(mut input: impl Write, mut output: impl BufRead) -> Option<Value> {
-    let init = json!({"clientInfo":{"name":"aigit-agent","version":env!("CARGO_PKG_VERSION")}});
-    rpc(&mut input, &mut output, 1, "initialize", init)?;
-    writeln!(input, "{}", json!({"method":"initialized"})).ok()?;
+    crate::stdio::initialize(&mut input, &mut output)?;
     let account = rpc(
         &mut input,
         &mut output,
@@ -50,29 +49,6 @@ fn read_limits(mut input: impl Write, mut output: impl BufRead) -> Option<Value>
         return None;
     }
     Some(limits)
-}
-
-fn rpc(
-    input: &mut impl Write,
-    output: &mut impl BufRead,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> Option<Value> {
-    writeln!(
-        input,
-        "{}",
-        json!({"id":id,"method":method,"params":params})
-    )
-    .ok()?;
-    input.flush().ok()?;
-    for line in output.lines() {
-        let mut msg: Value = serde_json::from_str(&line.ok()?).ok()?;
-        if msg["id"] == id && msg.get("method").is_none() {
-            return msg.get_mut("result").map(Value::take);
-        }
-    }
-    None
 }
 
 fn bucket<'a>(limits: &'a Value, model: Option<&str>) -> Option<&'a Value> {

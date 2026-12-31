@@ -36,6 +36,13 @@ fn root(data: &Path) -> PathBuf {
     store::home(data).join("turns")
 }
 
+pub(super) fn has_record(data: &Path, agent: &str) -> bool {
+    root(data)
+        .join(store::key(agent))
+        .metadata()
+        .is_ok_and(|m| m.len() > 0)
+}
+
 fn original(text: Option<&str>) -> (Option<String>, bool) {
     let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
         return (None, false);

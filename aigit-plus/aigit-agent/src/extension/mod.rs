@@ -88,10 +88,29 @@ pub(crate) fn session_index(cwd: &Path, id: &str) -> Result<serde_json::Value, S
 fn session_records(cwd: &Path, id: &str, index_only: bool) -> Result<serde_json::Value, String> {
     let program = selected_cached(cwd, id)?;
     let reply = if index_only {
-        process::session_index(&program, cwd)?
+        process::session_index(&program, cwd, None)?
     } else {
         process::query(&program, "sessions", cwd)?
     };
+    validate_sessions(id, reply)
+}
+
+pub(crate) fn session_activity(
+    cwd: &Path,
+    id: &str,
+    program: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let reply = validate_sessions(id, process::session_index(program, cwd, Some(request))?)?;
+    if reply["session_activity"] != true {
+        return Err(format!(
+            "{id} 适配程序未返回会话活动，请与 aigit-agent 一起升级"
+        ));
+    }
+    Ok(reply)
+}
+
+fn validate_sessions(id: &str, reply: serde_json::Value) -> Result<serde_json::Value, String> {
     if reply["version"] != crate::contract::CONTRACT_VERSION
         || reply["id"].as_str() != Some(id)
         || !reply["sessions"].is_array()

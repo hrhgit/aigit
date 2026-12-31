@@ -5,6 +5,8 @@
 //! read and its change wrote (`footprint.rs`). `--summary` skips these
 //! lists. `--path` keeps only directories that read or wrote the given paths.
 
+mod hooks;
+
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
@@ -80,7 +82,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let settled_of = |s: &DirState| {
         s.has_publish_failed() && refresh::probe_dir_publish_settled(Path::new(&s.dir))
     };
-    let entries: Vec<DirReport> = if summary {
+    let mut entries: Vec<DirReport> = if summary {
         states
             .iter()
             .map(|s| dir_json(&place, s, view_of(s), settled_of(s), None, read_at))
@@ -94,6 +96,15 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .map(|(s, f)| dir_json(&place, s, view_of(s), settled_of(s), Some(f), read_at))
             .collect()
     };
+    let mut all_alarms = Vec::new();
+    if installed
+        && wanted.is_empty()
+        && let Err(error) =
+            hooks::append(&place, &states, dir_status.as_ref(), &mut entries, read_at)
+    {
+        all_alarms.push(json!({"kind":"hook_check_unknown", "since":read_at,
+            "text":format!("无法核对 Codex 会话的 hook：{error}，请运行 aigit setup --check --host codex")}));
+    }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     // Place the caller's own work directory first in top-level `alarms`/`held`
     // so `aigit status` (which caps displayed alarms) always shows local alarms
@@ -110,7 +121,6 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             (!is_cur, i)
         });
     }
-    let mut all_alarms = Vec::new();
     let mut all_undelivered = Vec::new();
     for i in order {
         let entry = &entries[i];

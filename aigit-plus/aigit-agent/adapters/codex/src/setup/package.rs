@@ -15,7 +15,7 @@ use std::path::Path;
 const TEMPLATE: &str = include_str!("../../../../hosts/codex/hooks/hooks.json");
 const PLUGIN: &str = include_str!("../../../../hosts/codex/.codex-plugin/plugin.json");
 const MARKET: &str = include_str!("../../../../hosts/codex/.agents/plugins/marketplace.json");
-const EVENTS: [&str; 8] = [
+pub(super) const EVENTS: [&str; 8] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -31,8 +31,8 @@ pub(super) const SOURCE: &str = "aigit-marketplace";
 pub(super) const MARKER: &str = "aigit-marketplace.aigit-managed.json";
 
 pub(super) struct Package {
-    hooks: String,
-    version: String,
+    pub(super) hooks: String,
+    pub(super) version: String,
 }
 
 impl Package {
@@ -70,7 +70,7 @@ impl Package {
         })
     }
 
-    fn files(&self) -> [(&'static str, &[u8]); 3] {
+    pub(super) fn files(&self) -> [(&'static str, &[u8]); 3] {
         [
             (".agents/plugins/marketplace.json", MARKET.as_bytes()),
             (".codex-plugin/plugin.json", PLUGIN.as_bytes()),

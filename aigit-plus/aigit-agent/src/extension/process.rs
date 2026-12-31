@@ -83,8 +83,13 @@ pub(super) fn query_within<T: DeserializeOwned>(
     run_with_reply(program, op, cwd, Vec::new(), false, limit).map_err(|e| e.message)
 }
 
-pub(super) fn session_index(program: &Path, cwd: &Path) -> Result<Value, String> {
-    run_with_reply(program, "sessions", cwd, Vec::new(), true, TIMEOUT).map_err(|e| e.message)
+pub(super) fn session_index(
+    program: &Path,
+    cwd: &Path,
+    activity: Option<&Value>,
+) -> Result<Value, String> {
+    let request = activity.map(encode).transpose()?.unwrap_or_default();
+    run_with_reply(program, "sessions", cwd, request, true, TIMEOUT).map_err(|e| e.message)
 }
 
 /// Until we start writing the request, a wake cannot have delivered its text.
@@ -226,6 +231,9 @@ fn exchange<T: Send + 'static>(
     let mut cmd = aigit::command_with(cwd, Some(program.as_os_str()));
     if index_only {
         cmd.env("AIGIT_SESSION_INDEX_ONLY", "1");
+        if !bytes.is_empty() {
+            cmd.env("AIGIT_SESSION_ACTIVITY", "1");
+        }
     }
     cmd.arg(op)
         .env(PARENT, &call)

@@ -462,6 +462,12 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
     let checked_scope = if probe { Scope::Global } else { scope };
     // 项目检查只豁免已成功核对、所有目录均未接入的仅全局宿主。
     let optional = probe && h.none_installed();
+    let failed_probe = h.notices.iter().find(|notice| {
+        matches!(
+            notice.code.as_str(),
+            "hook_check_failed" | "hook_trust_required"
+        )
+    });
     let dirs: Vec<HostDirCheck> = h
         .items
         .iter()
@@ -474,12 +480,12 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
                 .collect(),
             installed: i.installed,
             outdated: false,
-            ok: i.installed || optional,
+            ok: (i.installed || optional) && failed_probe.is_none(),
         })
         .collect();
     let missing: Vec<String> = dirs
         .iter()
-        .filter(|d| !d.ok)
+        .filter(|d| !d.installed && !optional)
         .map(|d| d.dir.clone())
         .collect();
     let installed = h.all_installed();
@@ -489,6 +495,8 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
             Some(h.message.clone()),
             Some(check_hint_for_id(&h.id, scope, false)),
         )
+    } else if let Some(failure) = failed_probe {
+        (Some(h.message.clone()), Some(failure.message.clone()))
     } else if !installed && !optional {
         let details: Vec<String> = h
             .items
@@ -518,11 +526,11 @@ fn host_check(registry: &Registry, h: &HostResult, scope: Scope) -> HostCheck {
         } else {
             None
         },
-        ok: installed || optional,
+        ok: (installed || optional) && failed_probe.is_none(),
         note: if optional {
             Some(ext_targets::global_hint(&h.id))
         } else {
-            (h.ok && !h.message.is_empty()).then(|| h.message.clone())
+            (h.ok && failed_probe.is_none() && !h.message.is_empty()).then(|| h.message.clone())
         },
         problem,
         hint,

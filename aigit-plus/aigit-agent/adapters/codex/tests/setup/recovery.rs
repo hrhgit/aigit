@@ -98,6 +98,55 @@ fn real_codex_cli_removes_each_interrupted_install_without_reinstalling() {
 }
 
 #[test]
+fn real_codex_keeps_approval_on_upgrade_but_requires_review_after_a_move() {
+    let Some((mut lab, cli)) = native() else {
+        return;
+    };
+    lab.call("install", true, true);
+    let home = lab.home.canonicalize().unwrap();
+    let listed = aigit_host_codex::listed_hooks(&cli, &home).unwrap();
+    let hooks = listed["data"][0]["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), 8);
+    // Only the disposable home and its generated test commands are approved.
+    let config = home.join("config.toml");
+    let mut approved = fs::read_to_string(&config).unwrap();
+    for hook in hooks {
+        assert_eq!(hook["pluginId"], "aigit-agent@aigit");
+        assert_eq!(hook["trustStatus"], "untrusted");
+        let (command, content) = hook["currentHash"]
+            .as_str()
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        approved.push_str(&format!(
+            "\n[hooks.state.{}]\ntrusted_hash = \"{command}\"\ntrusted_content_hash = \"{content}\"\n",
+            hook["key"]
+        ));
+    }
+    fs::write(&config, &approved).unwrap();
+    let next = lab.root.path().join("upgrade");
+    fs::copy(agent_codex_bin(), &next).unwrap();
+    fs::remove_file(&lab.program).unwrap();
+    symlink(&next, &lab.program).unwrap();
+    lab.call("install", true, false);
+    assert_eq!(lab.call("check", true, false)["notices"], json!([]));
+    assert_eq!(fs::read_to_string(&config).unwrap(), approved);
+
+    lab.program = home.parent().unwrap().join("aigit-agent-codex");
+    symlink(&next, &lab.program).unwrap();
+    lab.call("install", true, true);
+    let check = lab.call("check", true, false);
+    assert_eq!(
+        check["notices"][0]["code"], "hook_trust_required",
+        "{check}"
+    );
+    assert!(
+        check["message"].as_str().unwrap().contains("modified"),
+        "{check}"
+    );
+}
+
+#[test]
 fn real_codex_cli_lists_the_bound_market_and_removes_both_registrations_offline() {
     let Some((lab, cli)) = native() else { return };
     lab.call("plan", false, true);
@@ -106,12 +155,19 @@ fn real_codex_cli_lists_the_bound_market_and_removes_both_registrations_offline(
     fs::write(lab.home.join("config.toml"), USER_CONFIG).unwrap();
     lab.call("install", true, true);
     lab.call("install", true, false);
-    lab.call("check", true, false);
+    let check = lab.call("check", true, false);
+    assert_eq!(
+        check["notices"][0]["code"], "hook_trust_required",
+        "{check}"
+    );
     lab.verify_hooks();
     let markets = list(&lab, &cli, &["marketplace", "list"]);
     let market = &markets["marketplaces"][0];
     assert_eq!(market["name"], "aigit");
-    assert_eq!(market["root"], json!(lab.home.join(SOURCE)));
+    assert_eq!(
+        market["root"],
+        json!(lab.home.join(SOURCE).canonicalize().unwrap())
+    );
     let entries = list(&lab, &cli, &["list"]);
     let installed = entries["installed"].as_array().unwrap();
     assert_eq!(installed.len(), 1);

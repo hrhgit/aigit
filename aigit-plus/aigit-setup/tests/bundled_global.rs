@@ -141,7 +141,7 @@ fn registered_global_host_is_visible_from_each_worktree_and_never_installed_on_c
                 assert_eq!(item["installed"], true);
             }
             assert_eq!(checked.json["host_summary"]["connected"], json!(["codex"]));
-            assert_eq!(checked.json["host_summary"]["codex_needs_trust"], true);
+            assert_eq!(checked.json["host_summary"]["codex_needs_trust"], false);
         }
     }
     let removed = env.setup(&["--remove"]);
