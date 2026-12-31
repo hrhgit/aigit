@@ -416,22 +416,23 @@ fn active_edits_reach_the_session_once_and_do_not_invalidate_the_running_attempt
 fn a_landed_part_on_another_machine_releases_the_card_waiting_here() {
     let (_seed, [a, b]) = pair("parts");
     let id = dispatch(&a, &["--part", "接口=先交这个", "--part", "网页"]);
-    let next = |name: &str| {
+    let next = |name: &str, agent: &str| {
         let after = format!("{id}:{name}");
-        a.aigit(
+        let out = a.aigit_raw(
             &a.repo,
             &["card", "new", "--goal", "等模块", "--after", &after],
-        )["card"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+            &[("AIGIT_AGENT", agent)],
+            None,
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+        out.json["card"]["id"].as_str().unwrap().to_owned()
     };
-    let (first, second) = (next("接口"), next("网页"));
+    let (first, second) = (next("接口", "codex/one"), next("网页", "codex/two"));
     relay(&a, &b);
     let run = start(&b, &id);
     assert_eq!(
         run["parts"][0],
-        json!({"name":"接口","what":"先交这个","state":"open","waited_by":[]})
+        json!({"name":"接口","what":"先交这个","state":"open","waited_by":[first]})
     );
     let away = a.aigit_raw(&a.repo, &["card", "done", &id, "--part", "接口"], &[], None);
     assert_eq!(away.json["error"], "remote", "{away:?}");
