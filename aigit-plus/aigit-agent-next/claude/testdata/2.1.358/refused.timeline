@@ -1,0 +1,21 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=Bash kind=[run] command=touch p.txt background=false
+tool.start  tool=Bash kind=[run] command=touch p.txt background=false
+user.wait  tool=Bash for=permission
+tool.end 补  tool=Bash kind=[run] command=touch p.txt background=false outcome=unknown
+turn.end 补  outcome=unknown
+turn.start  by=user
+tool.ask  tool=AskUserQuestion kind=[read] background=false
+tool.start  tool=AskUserQuestion kind=[read] background=false
+user.wait  tool=AskUserQuestion for=answer
+tool.end  tool=AskUserQuestion kind=[read] background=false ok=true outcome=normal
+turn.step  
+turn.end  background=false outcome=normal
+session.idle  background=false
+turn.start  by=user
+tool.ask  tool=Bash kind=[run] command=sleep 30; echo x background=false
+tool.start  tool=Bash kind=[run] command=sleep 30; echo x background=false
+tool.end 补  tool=Bash kind=[run] command=sleep 30; echo x background=false outcome=unknown
+turn.end 补  outcome=unknown
+session.end  outcome=normal reason=other

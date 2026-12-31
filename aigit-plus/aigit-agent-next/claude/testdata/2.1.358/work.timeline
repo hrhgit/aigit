@@ -1,0 +1,57 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=Read kind=[read] background=false
+tool.start  tool=Read kind=[read] background=false
+tool.end  tool=Read kind=[read] background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=Read kind=[read] background=false
+tool.start  tool=Read kind=[read] background=false
+tool.end  tool=Read kind=[read] background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=Bash kind=[run] command=grep -rn "pub" /home/u/.claude/jobs/8ee95bf6/tmp/rec/repo --exclude-dir=.git background=false
+tool.start  tool=Bash kind=[run] command=grep -rn "pub" /home/u/.claude/jobs/8ee95bf6/tmp/rec/repo --exclude-dir=.git background=false
+tool.end  tool=Bash kind=[run] command=grep -rn "pub" /home/u/.claude/jobs/8ee95bf6/tmp/rec/repo --exclude-dir=.git background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=Edit kind=[write] background=false
+tool.start  tool=Edit kind=[write] background=false
+tool.end  tool=Edit kind=[write] background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=Write kind=[write overwrite] background=false
+tool.start  tool=Write kind=[write overwrite] background=false
+tool.end  tool=Write kind=[write] background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=Bash kind=[run] command=ls background=false
+tool.start  tool=Bash kind=[run] command=ls background=false
+tool.end  tool=Bash kind=[run] command=ls background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=Bash kind=[run] command=exit 3 background=false
+tool.start  tool=Bash kind=[run] command=exit 3 background=false
+tool.end  tool=Bash kind=[run] command=exit 3 background=false ok=false outcome=failed
+turn.step  
+tool.ask  tool=Bash kind=[run] command=sleep 6; echo done background=true
+tool.start  tool=Bash kind=[run] command=sleep 6; echo done background=true
+tool.end  tool=Bash kind=[run] command=sleep 6; echo done background=true
+task.start  kind=shell
+turn.step  
+tool.ask  tool=Agent kind=[run] background=false
+tool.start  tool=Agent kind=[run] background=false
+actor.start 子  kind=general-purpose
+tool.end  tool=Agent kind=[run] background=true
+task.start  kind=agent
+turn.step  
+tool.ask 子  tool=Bash kind=[run] command=echo sub background=false
+tool.start 子  tool=Bash kind=[run] command=echo sub background=false
+turn.end  background=true outcome=normal
+session.idle  background=true
+tool.end 子  tool=Bash kind=[run] command=echo sub background=false ok=true outcome=normal
+turn.step 子  
+actor.end 子  kind=general-purpose outcome=normal
+task.end 补  kind=agent outcome=normal
+task.end  kind=shell outcome=normal
+turn.start  by=task
+turn.end  background=false outcome=normal
+session.idle  background=false
+turn.start  by=task
+turn.end  background=false outcome=normal
+session.idle  background=false
+session.end  outcome=normal reason=other

@@ -1,0 +1,132 @@
+package serve
+
+import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
+)
+
+// 给人看的写法。
+
+func clock(ms int64) string { return time.UnixMilli(ms).Format("01-02 15:04:05") }
+
+func sessionsText(data jsontext.Value) string {
+	var got struct {
+		Sessions []SessionView `json:"sessions"`
+	}
+	_ = json.Unmarshal(data, &got)
+	if len(got.Sessions) == 0 {
+		return "没有会话"
+	}
+	var b strings.Builder
+	for _, s := range got.Sessions {
+		fmt.Fprintf(&b, "%s  %s  %s  %s", s.Session, s.Phase, clock(s.Last), s.Dir)
+		if n := len(s.Tools) + len(s.Tasks) + len(s.Actors); n > 0 {
+			fmt.Fprintf(&b, "  没结束的 %d 件", n)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func whyText(data jsontext.Value) string {
+	var got struct {
+		Events []struct {
+			Event struct {
+				Seq           uint64
+				Type, Session string
+				At            int64
+			} `json:"event"`
+			Answers []store.Answer `json:"answers"`
+			Result  *store.Result  `json:"result"`
+		} `json:"events"`
+	}
+	_ = json.Unmarshal(data, &got, json.MatchCaseInsensitiveNames(true))
+	if len(got.Events) == 0 {
+		return "没有谁插过手"
+	}
+	var b strings.Builder
+	for _, w := range got.Events {
+		fmt.Fprintf(&b, "%d  %s  %s  %s\n", w.Event.Seq, clock(w.Event.At), w.Event.Type, w.Event.Session)
+		for _, a := range w.Answers {
+			fmt.Fprintf(&b, "  %s  %d 毫秒  %s\n", a.By, a.TookMS, replyText(a.Reply, a.Error))
+		}
+		if w.Result != nil {
+			fmt.Fprintf(&b, "  结果：%s\n", replyText(w.Result.Reply, strings.Join(w.Result.Notes, "；")))
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func replyText(r store.Reply, problem string) string {
+	var parts []string
+	for _, p := range []struct{ name, text string }{{"拦下", r.Deny}, {"附话", r.Text}, {"接着做", r.Continue}, {"没成", problem}} {
+		if p.text != "" {
+			parts = append(parts, p.name+"："+p.text)
+		}
+	}
+	if len(r.Rewrite) > 0 {
+		line, _ := json.Marshal(r.Rewrite, json.Deterministic(true))
+		parts = append(parts, "改写："+string(line))
+	}
+	if len(parts) == 0 {
+		return "没意见"
+	}
+	return strings.Join(parts, "，")
+}
+
+func statusText(data jsontext.Value) string {
+	var st Status
+	_ = json.Unmarshal(data, &st)
+	text := "底座没在跑，有 hook 或命令要用时自动启动"
+	if st.Running {
+		text = fmt.Sprintf("底座在跑，进程 %d，版本 %s，从 %s 起", st.PID, st.Version, clock(st.Started))
+	}
+	if len(st.Crashes) == 0 {
+		text += "\n最近一天没有崩溃"
+	}
+	for _, g := range st.Crashes {
+		text += fmt.Sprintf("\n崩溃 %d 次，最近 %s：%s", g.Times, clock(g.Last),
+			crash.Crash{Kind: g.Kind, Plugin: g.Plugin, Where: g.Where, Error: g.Error}.Text())
+		if g.Passed > 0 {
+			text += fmt.Sprintf("，%d 次 hook 没等到回答就放行", g.Passed)
+		}
+	}
+	if len(st.Plugins) > 0 {
+		text += "\n在听的插件：" + strings.Join(st.Plugins, "、")
+	}
+	for _, p := range st.Problems {
+		text += "\n登记写错了：" + p
+	}
+	return text
+}
+
+func crashesText(data jsontext.Value) string {
+	var got struct {
+		Crashes []crash.Crash `json:"crashes"`
+	}
+	_ = json.Unmarshal(data, &got)
+	if len(got.Crashes) == 0 {
+		return "没有崩溃"
+	}
+	var b strings.Builder
+	for _, c := range got.Crashes {
+		fmt.Fprintf(&b, "%s  %s\n", clock(c.At), c.Text())
+		for _, h := range c.Hooks {
+			how := fmt.Sprintf("断了 %d 毫秒后接上", h.LostMS)
+			if h.Passed {
+				how = "没等到回答就放行"
+			}
+			if len(h.Skipped) > 0 {
+				how += "，没起作用的：" + strings.Join(h.Skipped, "、")
+			}
+			fmt.Fprintf(&b, "  %s  %s  %s\n", h.Name, h.Session, how)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}

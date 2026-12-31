@@ -1,0 +1,13 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=Bash kind=[run] command=touch p.txt && echo made background=false
+tool.start  tool=Bash kind=[run] command=touch p.txt && echo made background=false
+user.wait  tool=Bash for=permission
+tool.end  tool=Bash kind=[run] command=touch p.txt && echo made background=false ok=true outcome=normal
+turn.step  
+turn.end  background=false outcome=normal
+session.idle  background=false
+session.start  source=compact
+session.end  outcome=normal reason=clear
+session.start  source=clear
+session.end  outcome=normal reason=prompt_input_exit

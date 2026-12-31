@@ -1,0 +1,401 @@
+package serve
+
+import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/ask"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/match"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/sample"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+)
+
+// Param 是一个操作的一项参数。
+type Param struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"` // string、int、bool、json 或 list（命令行上是位置参数）
+	About string `json:"about"`
+}
+
+// Op 是一个操作。命令行、协议和说明都从这张表来。
+type Op struct {
+	Name   string  `json:"name"`
+	About  string  `json:"about"`
+	Params []Param `json:"params"`
+	// Run 在服务里做。Local 在命令行这边做，服务没在跑也能用。
+	Run   func(*Call) (any, error)                                           `json:"-"`
+	Local func(home wire.Home, dir string, args map[string]any) (any, error) `json:"-"`
+	Text  func(data jsontext.Value) string                                   `json:"-"`
+}
+
+// Call 是一次操作。
+type Call struct {
+	Args map[string]any
+	s    *Service
+	conn *wire.Conn
+	req  *wire.Request
+}
+
+func number(args map[string]any, name string) (int64, bool) {
+	switch v := args[name].(type) {
+	case float64:
+		return int64(v), true
+	case int64:
+		return v, true
+	}
+	return 0, false
+}
+
+func condition(args map[string]any) (*match.Match, error) {
+	given, ok := args["match"]
+	if !ok {
+		return &match.Match{}, nil
+	}
+	data, err := json.Marshal(given)
+	if err != nil {
+		return nil, err
+	}
+	return match.Parse(data)
+}
+
+func (c *Call) repo() (*repo, error) {
+	place, ok := locate(c.req.Cwd)
+	if !ok {
+		return nil, kit.Errorf("no_repo", "这里不是接入 aigit 的仓库")
+	}
+	return c.s.open(place)
+}
+
+var matchParam = Param{"match", "json", "条件，只要对得上的"}
+
+// Ops 是操作表。
+var Ops []Op
+
+func init() { Ops = table() }
+
+func table() []Op {
+	return []Op{
+		{
+			Name: "sessions", About: "列出会话和它们此刻的状态", Run: sessions, Text: sessionsText,
+			Params: []Param{{"all", "bool", "已经结束的也列出来"}, {"everywhere", "bool", "所有仓库的，默认只列这个仓库的"}},
+		},
+		{
+			Name: "events", About: "查这个仓库的事件", Run: events,
+			Params: []Param{matchParam, {"since", "int", "从这个编号之后查起"}, {"last", "int", "最近几条，默认 20"}},
+		},
+		{
+			Name: "listen", About: "一直听事件，一行一条", Run: listen,
+			Params: []Param{matchParam, {"since", "int", "从这个编号之后听起，默认从现在"}},
+		},
+		{
+			Name: "why", About: "一条事件谁听到了、各自回了什么、怎样合并", Run: why, Text: whyText,
+			Params: []Param{{"seq", "int", "事件编号"}, {"last", "int", "最近几条有人插手的，默认 10"}},
+		},
+		{Name: "status", About: "服务在不在、登记对不对、最近一天的崩溃", Local: status, Text: statusText},
+		{
+			Name: "crashes", About: "每次崩溃的完整记录", Local: crashes, Text: crashesText,
+			Params: []Param{{"days", "int", "最近几天，默认 7"}},
+		},
+		{
+			Name: "record", About: "把宿主给的真实内容录成测试样例，去掉原话和文件内容", Local: record,
+			Params: []Param{{"dir", "string", "录到这个目录"}, {"stop", "bool", "不录了"}},
+		},
+		{
+			Name: "replay", About: "拿样例核对适配器", Local: replay,
+			Params: []Param{{"files", "list", "样例文件"}, {"write", "bool", "把样例改成现在的结果"}},
+		},
+		{Name: "schema", About: "事件和操作的格式说明", Local: schema},
+	}
+}
+
+// Find 找一个操作。
+func Find(name string) *Op {
+	if i := slices.IndexFunc(Ops, func(o Op) bool { return o.Name == name }); i >= 0 {
+		return &Ops[i]
+	}
+	return nil
+}
+
+// SessionView 是给外面看的会话。
+type SessionView struct {
+	Session string        `json:"session"`
+	Phase   session.Phase `json:"phase"`
+	Dir     string        `json:"dir"`
+	PID     int           `json:"pid"`
+	Model   *string       `json:"model"`
+	Turn    *string       `json:"turn"`
+	Started int64         `json:"started"`
+	Last    int64         `json:"last"`
+	Tools   []string      `json:"tools"`
+	Tasks   []string      `json:"tasks"`
+	Actors  []string      `json:"actors"`
+}
+
+func sessions(c *Call) (any, error) {
+	views := []SessionView{}
+	place, _ := locate(c.req.Cwd)
+	for _, e := range c.s.entries() {
+		e.mu.Lock()
+		st := e.st
+		v := SessionView{
+			Session: st.Session, Phase: st.Phase, Dir: st.Place.Dir, PID: st.PID, Model: st.Model, Turn: st.Turn,
+			Started: st.Started, Last: st.Last, Tools: keys(st.Tools), Tasks: keys(st.Tasks), Actors: keys(st.Actors),
+		}
+		here := st.Place.Repo == place.Repo || c.Args["everywhere"] == true
+		e.mu.Unlock()
+		if here && v.Started != 0 && (v.Phase != session.Ended || c.Args["all"] == true) {
+			views = append(views, v)
+		}
+	}
+	slices.SortFunc(views, func(a, b SessionView) int { return int(b.Last - a.Last) })
+	return map[string]any{"sessions": views}, nil
+}
+
+func keys(open map[string]session.Open) []string {
+	names := make([]string, 0, len(open))
+	for name := range open {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func events(c *Call) (any, error) {
+	r, err := c.repo()
+	if err != nil {
+		return nil, err
+	}
+	m, err := condition(c.Args)
+	if err != nil {
+		return nil, err
+	}
+	since, bounded := number(c.Args, "since")
+	last, ok := number(c.Args, "last")
+	if !ok {
+		last = 20
+	}
+	found := []*event.Event{}
+	for at := uint64(max(0, since)); ; {
+		batch, _, err := r.log.Since(at, 1000)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, e := range batch {
+			if m.Hits(e) {
+				found = append(found, e)
+			}
+		}
+		at = batch[len(batch)-1].Seq
+		if bounded && len(found) >= int(last) {
+			break
+		}
+	}
+	if bounded {
+		found = found[:min(len(found), int(last))]
+	} else {
+		found = found[max(0, len(found)-int(last)):]
+	}
+	return map[string]any{"events": found}, nil
+}
+
+func listen(c *Call) (any, error) {
+	r, err := c.repo()
+	if err != nil {
+		return nil, err
+	}
+	m, err := condition(c.Args)
+	if err != nil {
+		return nil, err
+	}
+	at := r.log.Last()
+	if since, ok := number(c.Args, "since"); ok {
+		at = uint64(max(0, since))
+	}
+	// 听的一头不会再说话，读到东西或出错都是它走了。
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		_, _ = c.conn.Line()
+	}()
+	if err := c.conn.Send(wire.Reply{OK: true}, nil); err != nil {
+		return nil, err
+	}
+	for {
+		batch, changed, err := r.log.Since(at, 100)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range batch {
+			at = e.Seq
+			if m.Hits(e) {
+				if err := c.conn.Send(e, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(batch) > 0 {
+			continue
+		}
+		select {
+		case <-changed:
+		case <-gone:
+			return nil, nil
+		case <-c.s.ctx.Done():
+			return nil, kit.Errorf("closing", "底座正在退出，从 %d 之后接着听", at)
+		}
+	}
+}
+
+func why(c *Call) (any, error) {
+	r, err := c.repo()
+	if err != nil {
+		return nil, err
+	}
+	if seq, ok := number(c.Args, "seq"); ok {
+		w, err := r.log.Explain(uint64(max(0, seq)))
+		if err != nil {
+			return nil, err
+		}
+		if w == nil {
+			return nil, kit.Errorf("not_found", "没有编号 %d 的事件，可能已经过期", seq)
+		}
+		return map[string]any{"events": []*store.Why{w}}, nil
+	}
+	last, ok := number(c.Args, "last")
+	if !ok {
+		last = 10
+	}
+	all, err := r.log.Touched(int(max(0, last)))
+	if all == nil {
+		all = []*store.Why{}
+	}
+	return map[string]any{"events": all}, err
+}
+
+func crashes(home wire.Home, _ string, args map[string]any) (any, error) {
+	days, ok := number(args, "days")
+	if !ok {
+		days = 7
+	}
+	all, err := crash.Recent(home, time.Now().Add(-time.Duration(days)*24*time.Hour).UnixMilli())
+	return map[string]any{"crashes": all}, err
+}
+
+// Status 是服务的状况。
+type Status struct {
+	Running  bool     `json:"running"`
+	PID      int      `json:"pid"`
+	Version  string   `json:"version"`
+	Started  int64    `json:"started"`
+	Crashes  []Group  `json:"crashes"`  // 最近一天，同一个位置的合成一条
+	Plugins  []string `json:"plugins"`  // 这个仓库里登记了的
+	Problems []string `json:"problems"` // 写错的登记
+}
+
+// Group 是同一个位置的几次崩溃。
+type Group struct {
+	Kind   crash.Kind `json:"kind"`
+	Plugin string     `json:"plugin,omitzero"`
+	Where  string     `json:"where"`
+	Error  string     `json:"error"` // 最近一次的
+	Times  int        `json:"times"`
+	Last   int64      `json:"last"`
+	Passed int        `json:"passed"` // 因此没等到回答就放行的 hook 数
+}
+
+func status(home wire.Home, dir string, _ map[string]any) (any, error) {
+	st := Status{Crashes: []Group{}, Plugins: []string{}, Problems: []string{}}
+	busy, err := kit.LockBusy(home.Lock())
+	if err != nil {
+		return nil, err
+	}
+	if run := crash.Running(home); busy && run != nil {
+		st.Running, st.PID, st.Version, st.Started = true, run.PID, run.Version, run.Started
+	}
+	if g, err := kit.DiscoverLocal(dir); err == nil {
+		registry, err := ask.Load(g, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range registry.Plugins {
+			st.Plugins = append(st.Plugins, p.Name)
+		}
+		st.Problems = append(st.Problems, registry.Problems...)
+	}
+	all, err := crash.Recent(home, time.Now().Add(-24*time.Hour).UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range all {
+		i := slices.IndexFunc(st.Crashes, func(g Group) bool {
+			return g.Kind == c.Kind && g.Plugin == c.Plugin && g.Where == c.Where
+		})
+		if i < 0 {
+			i = len(st.Crashes)
+			st.Crashes = append(st.Crashes, Group{Kind: c.Kind, Plugin: c.Plugin, Where: c.Where})
+		}
+		g := &st.Crashes[i]
+		g.Times, g.Last, g.Error = g.Times+1, c.At, c.Error
+		for _, h := range c.Hooks {
+			if h.Passed {
+				g.Passed++
+			}
+		}
+	}
+	return st, nil
+}
+
+func record(home wire.Home, _ string, args map[string]any) (any, error) {
+	mark := home.Path("recording")
+	if args["stop"] == true {
+		if err := os.Remove(mark); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		return map[string]any{"recording": nil}, nil
+	}
+	dir, _ := args["dir"].(string)
+	if dir == "" {
+		return nil, kit.Errorf("usage", "写明录到哪：--dir <目录>，不录了用 --stop")
+	}
+	dir, err := filepath.Abs(dir)
+	if err == nil {
+		err = os.MkdirAll(dir, 0o700)
+	}
+	if err == nil {
+		err = os.MkdirAll(string(home), 0o700)
+	}
+	if err == nil {
+		err = kit.WriteAtomic(mark, []byte(dir))
+	}
+	return map[string]any{"recording": dir}, err
+}
+
+func replay(_ wire.Home, _ string, args map[string]any) (any, error) {
+	files, _ := args["files"].([]string)
+	if len(files) == 0 {
+		return nil, kit.Errorf("usage", "写明要核对哪些样例文件")
+	}
+	differs, err := sample.Replay(Hosts, files, args["write"] == true)
+	if err == nil && len(differs) > 0 && args["write"] != true {
+		return nil, kit.Errorf("differs", "%d 处对不上：%s", len(differs), strings.Join(differs, "、"))
+	}
+	return map[string]any{"files": len(files), "changed": differs}, err
+}
+
+func schema(wire.Home, string, map[string]any) (any, error) {
+	events, err := event.Schema()
+	return map[string]any{"events": jsontext.Value(events), "ops": Ops}, err
+}

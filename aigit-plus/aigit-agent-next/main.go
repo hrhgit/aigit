@@ -1,0 +1,125 @@
+// aigit-agent-next 是新的 agent 底座：把各家宿主的动静翻成同一套事件，再把插件的回答翻回去。
+// 设计见 docs/plan-agent。换过去以后改名为 aigit-agent。
+package main
+
+import (
+	"encoding/json/v2"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/serve"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+)
+
+const name = "aigit-agent-next"
+
+func main() {
+	app := kit.Start(name, name+" <操作> [选项]", about())
+	defer app.Recover()
+	// 小的 hook 程序没办成的，由这里接着办。
+	if len(os.Args) == 3 && os.Args[1] == "hook" {
+		slowHook(os.Args[2])
+		return
+	}
+	var op *serve.Op
+	for _, arg := range os.Args[1:] {
+		if op = serve.Find(arg); op != nil {
+			break
+		}
+	}
+	args := map[string]any{}
+	if op != nil {
+		params(app, op)
+	}
+	check := app.Flags.Bool("check", false, "只读一遍现有数据，不启动")
+	idle := app.Flags.Duration("idle", 30*time.Minute, "闲多久后退出")
+	for _, hidden := range []string{"check", "idle"} {
+		_ = app.Flags.MarkHidden(hidden)
+	}
+	rest := app.Parse()
+	home, err := wire.FindHome()
+	if err != nil {
+		app.Fail(err)
+	}
+	switch {
+	case len(rest) == 0:
+		app.Misused("要写明做什么")
+	case rest[0] == "serve" && *check:
+		err = serve.Check(home)
+	case rest[0] == "serve":
+		err = serve.Run(home, *idle)
+	case op == nil || rest[0] != op.Name:
+		app.Misused("没有操作 %s", rest[0])
+	default:
+		if err = collect(app, op, rest[1:], args); err == nil {
+			err = runOp(app, home, op, args)
+		}
+	}
+	if err != nil {
+		app.Fail(err, "usage", "not_found", "no_repo", "differs")
+	}
+}
+
+func about() string {
+	var b strings.Builder
+	b.WriteString("agent 底座：统一各家宿主的事件和回答\n\n操作：\n")
+	for _, op := range serve.Ops {
+		b.WriteString("  " + op.Name + strings.Repeat(" ", 10-len(op.Name)) + op.About + "\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// params 按操作表登记命令行选项。
+func params(app *kit.App, op *serve.Op) {
+	for _, p := range op.Params {
+		switch p.Type {
+		case "bool":
+			app.Flags.Bool(p.Name, false, p.About)
+		case "list":
+		default:
+			app.Flags.String(p.Name, "", p.About)
+		}
+	}
+}
+
+func collect(app *kit.App, op *serve.Op, rest []string, args map[string]any) error {
+	for _, p := range op.Params {
+		if p.Type == "list" {
+			args[p.Name], rest = rest, nil
+			continue
+		}
+		flag := app.Flags.Lookup(p.Name)
+		text := flag.Value.String()
+		// 只有一个编号的操作可以直接写编号。
+		if !flag.Changed && p.Type == "int" && len(rest) == 1 && op.Params[0].Name == p.Name {
+			text, rest = rest[0], nil
+		} else if !flag.Changed {
+			continue
+		}
+		switch p.Type {
+		case "bool":
+			args[p.Name] = text == "true"
+		case "int":
+			n, err := strconv.ParseInt(text, 10, 64)
+			if err != nil {
+				return kit.Errorf("usage", "%s 要写数字", p.Name)
+			}
+			args[p.Name] = n
+		case "json":
+			var value any
+			if err := json.Unmarshal([]byte(text), &value); err != nil {
+				return kit.Errorf("usage", "%s 不是 JSON：%v", p.Name, err)
+			}
+			args[p.Name] = value
+		default:
+			args[p.Name] = text
+		}
+	}
+	if len(rest) > 0 {
+		return kit.Errorf("usage", "多了 %s", rest[0])
+	}
+	return nil
+}

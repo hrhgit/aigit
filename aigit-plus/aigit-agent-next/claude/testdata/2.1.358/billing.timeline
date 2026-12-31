@@ -1,0 +1,6 @@
+session.start  source=new
+turn.start  by=user
+turn.end  outcome=failed reason=billing_error
+session.limit  kind=billing
+session.idle  
+session.end  outcome=normal reason=other

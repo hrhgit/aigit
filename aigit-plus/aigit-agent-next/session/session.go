@@ -1,0 +1,416 @@
+// Package session 记着每个会话此刻的样子，按宿主报来的动静往前走，补上宿主没报的结束。
+// 这里全是纯计算，不读写文件，所以同样的输入总得到同样的事件，重试时才对得上。
+package session
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
+)
+
+// Phase 是会话在做什么。
+type Phase string
+
+// 会话的几种样子。
+const (
+	Busy    Phase = "busy"
+	Waiting Phase = "waiting"
+	Idle    Phase = "idle"
+	Ended   Phase = "ended"
+)
+
+// Place 是一件事发生的地方。会话中途换了仓库，补上的结束仍记在开始的地方。
+type Place struct {
+	Repo string `json:"repo"`
+	Dir  string `json:"dir"`
+	Cwd  string `json:"cwd"`
+}
+
+// Open 是开始了还没结束的一件事。
+type Open struct {
+	Place Place         `json:"place"`
+	Actor *string       `json:"actor"`
+	Turn  *string       `json:"turn"`
+	At    int64         `json:"at"`
+	Tool  *event.Tool   `json:"tool,omitzero"`
+	Task  *event.Tasked `json:"task,omitzero"`
+	Acted *event.Acted  `json:"acted,omitzero"`
+	// Missing 是宿主上次说后台已经没有它了，还在等它的结果。
+	Missing bool `json:"missing,omitzero"`
+}
+
+// State 是一个会话。
+type State struct {
+	Session string  `json:"session"`
+	Phase   Phase   `json:"phase"`
+	Place   Place   `json:"place"`
+	PID     int     `json:"pid"`
+	Model   *string `json:"model"`
+	Turn    *string `json:"turn"`
+	// Ending 是这一轮已经报过要停下，正在问要不要接着做。
+	Ending  bool            `json:"ending"`
+	Started int64           `json:"started"`
+	Last    int64           `json:"last"`
+	Tools   map[string]Open `json:"tools"`
+	Tasks   map[string]Open `json:"tasks"`
+	Actors  map[string]Open `json:"actors"`
+	Done    []Done          `json:"done"`
+}
+
+// Done 是处理过的一次 hook，重试时照它接着办，不重算。
+type Done struct {
+	ID   string `json:"id"`
+	Asks []Ref  `json:"asks"` // 要问插件的，或问完还要接着走的
+
+	Finished bool `json:"finished"`
+}
+
+// Ref 指向一条存下的事件。
+type Ref struct {
+	Repo string `json:"repo"`
+	ID   string `json:"id"`
+}
+
+const keepDone = 16
+
+// follows 是问完以后状态还要接着走的事件。
+func follows(t event.Type) bool {
+	return t == event.ToolAsk || t == event.TurnEnd || t == event.ActorEnd
+}
+
+// New 是还没见过的会话。
+func New(name string) *State { return &State{Session: name, Phase: Ended} }
+
+// step 是一次处理：在状态上往前走，攒下要存的事件。
+type step struct {
+	*State
+	id    string
+	at    int64
+	place Place
+	out   []*event.Event
+}
+
+func (s *step) emit(e *event.Event) *event.Event {
+	e.V, e.At, e.Session = event.Version, s.at, s.Session
+	e.ID = fmt.Sprintf("%s.%d", s.id, len(s.out))
+	if e.Repo == "" {
+		e.Repo, e.Dir, e.Cwd = s.place.Repo, s.place.Dir, s.place.Cwd
+	}
+	if e.Turn == nil {
+		e.Turn = s.Turn
+	}
+	if e.Can == nil {
+		e.Can = []string{}
+	}
+	s.out = append(s.out, e)
+	return e
+}
+
+// guess 补一条宿主没报的结束，记在它开始的地方。
+func (s *step) guess(t event.Type, data any, from Open) {
+	s.emit(&event.Event{
+		Type: t, Data: data, Actor: from.Actor, Turn: from.Turn, Inferred: true,
+		Repo: from.Place.Repo, Dir: from.Place.Dir, Cwd: from.Place.Cwd,
+	})
+}
+
+// Hook 处理一次 hook，给出要存的事件。id 是这次 hook 的编号，重试时不变。
+// late 是当时没连上底座、事后补记的，不再问谁。比已知的还早时连状态也不动。
+func (st *State) Hook(id string, at int64, place Place, r *host.Report, late bool) []*event.Event {
+	s := &step{State: st, id: id, at: at, place: place}
+	if s.Tools == nil {
+		s.Tools, s.Tasks, s.Actors = map[string]Open{}, map[string]Open{}, map[string]Open{}
+	}
+	done := Done{ID: id, Finished: true}
+	for _, e := range r.Events {
+		e.Turn, e.Big = r.Turn, r.Big
+		if late {
+			e.Late, e.Can = true, nil
+		}
+		if late && at < st.Last {
+			s.emit(e)
+			continue
+		}
+		s.arrive(e, r)
+		follow := follows(e.Type) && (late || !e.Late)
+		if follow {
+			done.Finished = false
+		}
+		if follow || len(e.Can) > 0 && !e.Late {
+			done.Asks = append(done.Asks, Ref{e.Repo, e.ID})
+		}
+	}
+	st.Done = append(st.Done, done)
+	for i := 0; i < len(st.Done) && len(st.Done) > keepDone; {
+		if st.Done[i].Finished {
+			st.Done = slices.Delete(st.Done, i, i+1)
+		} else {
+			i++
+		}
+	}
+	return s.out
+}
+
+// Seen 看这次 hook 是不是处理过了。
+func (st *State) Seen(id string) *Done {
+	i := slices.IndexFunc(st.Done, func(d Done) bool { return d.ID == id })
+	if i < 0 {
+		return nil
+	}
+	return &st.Done[i]
+}
+
+func (s *step) arrive(e *event.Event, r *host.Report) {
+	if s.Phase == Ended && e.Type != event.SessionStart {
+		// 会话结束以后才到的只作记录。又来了一轮，说明它其实还在。
+		if s.Started != 0 && e.Type != event.TurnStart {
+			e.Late = true
+			s.emit(e)
+			return
+		}
+		s.open("attach", r, true)
+	}
+	s.Place, s.Last = s.place, s.at
+	if r.PID != 0 {
+		s.PID = r.PID
+	}
+	if r.Model != nil {
+		s.Model = r.Model
+	}
+	switch d := e.Data.(type) {
+	case event.Started:
+		if d.Source == "compact" && s.Phase != Ended {
+			s.emit(e)
+			return
+		}
+		if d.Source != "compact" && s.Phase != Ended {
+			s.closeAll(nil)
+		}
+		s.open(d.Source, r, false)
+		s.emit(e)
+	case event.Ended:
+		s.closeOpen()
+		s.emit(e)
+		s.Phase, s.Turn = Ended, nil
+	case event.Asked:
+		if s.Turn != nil && (r.Turn == nil || *s.Turn != *r.Turn) {
+			s.closeTurn()
+		}
+		s.Turn, s.Phase, s.Ending = r.Turn, Busy, false
+		if s.Turn == nil {
+			s.Turn = event.Ptr(s.id)
+		}
+		s.emit(e)
+	case event.Step:
+		s.Phase = Busy
+		for _, call := range r.Settled {
+			s.closeTool(call)
+		}
+		s.emit(e)
+	case event.Tool:
+		s.Phase = Busy
+		s.tool(e, d)
+	case event.Tasked:
+		s.task(e, d)
+	case event.Acted:
+		if e.Type == event.ActorStart {
+			d.Parent = nil
+			s.Actors[*e.Actor] = Open{Place: s.place, Actor: e.Actor, Turn: s.Turn, At: s.at, Acted: &d}
+		} else {
+			s.closeTools(e.Actor)
+		}
+		s.emit(e)
+	case event.Turned:
+		s.closeTools(nil)
+		s.settle(r.Running)
+		s.Ending = true
+		s.emit(e)
+	case event.Waiting:
+		s.Phase = Waiting
+		s.emit(e)
+	default:
+		s.emit(e)
+	}
+}
+
+func (s *step) open(source string, r *host.Report, inferred bool) {
+	if s.Phase == Ended {
+		s.Started = s.at
+	}
+	s.Place, s.Phase = s.place, Idle
+	if inferred {
+		s.emit(&event.Event{Type: event.SessionStart, Data: event.Started{Source: source, Model: r.Model}, Inferred: true})
+	}
+}
+
+func (s *step) tool(e *event.Event, t event.Tool) {
+	if e.Type == event.ToolEnd && t.Call != nil {
+		if from, ok := s.Tools[*t.Call]; ok {
+			t.Asked = from.Tool.Asked
+			e.Data = t
+			delete(s.Tools, *t.Call)
+		}
+	}
+	s.emit(e)
+}
+
+func (s *step) task(e *event.Event, t event.Tasked) {
+	if e.Type == event.TaskStart {
+		s.Tasks[t.Task] = Open{Place: s.place, Actor: e.Actor, Turn: s.Turn, At: s.at, Task: &t}
+		s.emit(e)
+		return
+	}
+	// 同一个任务宿主可能通知几次，只算第一次。
+	from, ok := s.Tasks[t.Task]
+	if !ok {
+		return
+	}
+	t.Kind, t.Call = from.Task.Kind, from.Task.Call
+	delete(s.Tasks, t.Task)
+	e.Data, e.Actor, e.Turn = t, from.Actor, from.Turn
+	e.Repo, e.Dir, e.Cwd = from.Place.Repo, from.Place.Dir, from.Place.Cwd
+	s.emit(e)
+}
+
+// settle 核对宿主说还在跑的任务。不见了的先等一轮，它的结果多半马上就到。
+func (s *step) settle(running []string) {
+	if running == nil {
+		return
+	}
+	for _, id := range slices.Sorted(maps.Keys(s.Tasks)) {
+		task := s.Tasks[id]
+		switch {
+		case slices.Contains(running, id):
+			task.Missing = false
+			s.Tasks[id] = task
+		case task.Missing:
+			s.closeTask(id, event.Unknown)
+		default:
+			task.Missing = true
+			s.Tasks[id] = task
+		}
+	}
+}
+
+func (s *step) closeTool(call string) {
+	if from, ok := s.Tools[call]; ok {
+		t := *from.Tool
+		t.Outcome = event.Ptr(event.Unknown)
+		delete(s.Tools, call)
+		s.guess(event.ToolEnd, t, from)
+	}
+}
+
+func (s *step) closeTools(actor *string) {
+	for _, call := range slices.Sorted(maps.Keys(s.Tools)) {
+		if of := s.Tools[call].Actor; of == actor || of != nil && actor != nil && *of == *actor {
+			s.closeTool(call)
+		}
+	}
+}
+
+func (s *step) closeTask(id string, outcome event.Outcome) {
+	from := s.Tasks[id]
+	t := *from.Task
+	t.Outcome = &outcome
+	delete(s.Tasks, id)
+	s.guess(event.TaskEnd, t, from)
+}
+
+func (s *step) closeTurn() {
+	s.closeTools(nil)
+	if !s.Ending {
+		s.guess(event.TurnEnd, event.Turned{Outcome: event.Unknown}, Open{Place: s.Place, Turn: s.Turn})
+	}
+	s.Turn, s.Ending = nil, false
+}
+
+// closeOpen 结束还开着的工具、子 agent、任务和回合。
+func (s *step) closeOpen() {
+	for _, call := range slices.Sorted(maps.Keys(s.Tools)) {
+		s.closeTool(call)
+	}
+	for _, id := range slices.Sorted(maps.Keys(s.Actors)) {
+		from := s.Actors[id]
+		acted := *from.Acted
+		acted.Outcome = event.Ptr(event.Unknown)
+		delete(s.Actors, id)
+		s.guess(event.ActorEnd, acted, from)
+	}
+	for _, id := range slices.Sorted(maps.Keys(s.Tasks)) {
+		s.closeTask(id, event.Unknown)
+	}
+	if s.Turn != nil {
+		s.closeTurn()
+	}
+}
+
+func (s *step) closeAll(reason *string) {
+	s.closeOpen()
+	s.guess(event.SessionEnd, event.Ended{Outcome: event.Unknown, Reason: reason}, Open{Place: s.Place})
+	s.Phase, s.Turn = Ended, nil
+}
+
+// Gone 在宿主进程没了时补上全部结束。
+func (st *State) Gone(id string, at int64) []*event.Event {
+	s := &step{State: st, id: id, at: at, place: st.Place}
+	s.Last = at
+	s.closeAll(event.Ptr("process_gone"))
+	return s.out
+}
+
+// Verdict 是问完之后的结果。
+type Verdict struct {
+	Denied   bool
+	Continue bool
+	Tool     *event.Tool // 改写后的工具内容
+}
+
+// After 按问完的结果接着走：放行的工具开始，没被留下的回合和子 agent 真正结束。
+func (st *State) After(id string, at int64, asked *event.Event, v Verdict) []*event.Event {
+	done := st.Seen(id)
+	if done == nil || done.Finished {
+		return nil
+	}
+	done.Finished = true
+	s := &step{State: st, id: id + ".after", at: at, place: Place{asked.Repo, asked.Dir, asked.Cwd}}
+	switch d := asked.Data.(type) {
+	case event.Tool:
+		if asked.Type != event.ToolAsk || v.Denied {
+			return nil
+		}
+		if v.Tool != nil {
+			asked := d.Command
+			d = *v.Tool
+			d.Asked = asked
+		}
+		can := slices.DeleteFunc(slices.Clone(asked.Can), func(c string) bool { return c != event.CanText })
+		s.emit(&event.Event{Type: event.ToolStart, Actor: asked.Actor, Turn: asked.Turn, Data: d, Can: can, Big: asked.Big, Late: asked.Late})
+		if d.Call != nil {
+			st.Tools[*d.Call] = Open{Place: s.place, Actor: asked.Actor, Turn: asked.Turn, At: at, Tool: &d}
+		}
+	case event.Turned:
+		if st.Turn == nil || asked.Turn == nil || *st.Turn != *asked.Turn {
+			return nil // 问的时候用户又发了话，已经是下一轮
+		}
+		st.Ending = false
+		if v.Continue {
+			return nil
+		}
+		st.Turn, st.Phase = nil, Idle
+		s.emit(&event.Event{Type: event.SessionIdle, Data: event.Idled{Background: d.Background}})
+	case event.Acted:
+		if asked.Type != event.ActorEnd || v.Continue {
+			return nil
+		}
+		delete(st.Actors, *asked.Actor)
+		// 放在后台的子 agent 同时是一个任务，编号相同。
+		if _, ok := st.Tasks[*asked.Actor]; ok {
+			s.closeTask(*asked.Actor, event.Normal)
+		}
+	}
+	return s.out
+}
