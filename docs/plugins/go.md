@@ -55,7 +55,7 @@ func main() {
 
 ```sh
 aigit test exec -- cargo test -p aigit-test-kit --test files --test platform --test issue --test history --test undo --test trials --test github
-aigit test exec -- go test ./...                      # 全部 Go 测试，会先编出要用的 Rust 程序
+aigit test exec -- go test ./...                      # 改了 Go 源码时只测改到的包
 aigit test exec -- go test ./aigit-plus/aigit-logs    # 只测一个插件
 go vet ./... && go tool errcheck ./... && go tool exhaustive ./...
 gofmt -l aigit-plus aigit-pro aigit-integrations      # 有输出就是没排好
