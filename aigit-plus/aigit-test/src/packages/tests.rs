@@ -95,3 +95,25 @@ fn follows_links_started_programs_and_named_paths() {
     let seen = of(&["Cargo.lock", "crates/lib/src/lib.rs"]);
     assert_eq!((seen.changed.len(), seen.affected.len()), (1, 5));
 }
+
+#[test]
+fn external_test_starts_do_not_spread_to_users_of_the_test_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace(root);
+    let manifest = root.join("crates/kit/Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[[test]]\nname = \"external\"\npath = \"../../external/tests/all.rs\"\n");
+    fs::write(manifest, text).unwrap();
+    fs::create_dir_all(root.join("external/tests")).unwrap();
+    fs::write(
+        root.join("external/tests/all.rs"),
+        r#"#[test] fn starts() { std::process::Command::new("alone").status().unwrap(); }"#,
+    )
+    .unwrap();
+
+    let seen = scope(root, &["crates/alone/src/main.rs".into()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(affected(&seen), [("kit", Why::Starts, "alone")]);
+}

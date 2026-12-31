@@ -96,10 +96,10 @@ struct Node {
     programs: BTreeSet<String>,
     links: BTreeSet<String>,
     test_links: BTreeSet<String>,
-    /// Programs its tests name.
+    /// Programs named in code shared with tests of other packages.
     starts: BTreeSet<String>,
     /// A helper's own tests are not linked into the tests using that helper.
-    own_go_starts: BTreeSet<String>,
+    own_starts: BTreeSet<String>,
     /// Changed paths, or directories above them, that it names.
     reads: BTreeSet<String>,
 }
@@ -185,11 +185,6 @@ fn relative(path: &Path) -> String {
 /// Fill in what every package names, reading its Rust files once.
 fn name(root: &Path, nodes: &mut Nodes, owners: &Owners, paths: &[String]) -> Result<()> {
     let programs: HashSet<String> = nodes.values().flat_map(|n| n.programs.clone()).collect();
-    let go_programs: HashSet<String> = nodes
-        .values()
-        .filter(|n| n.language == Language::Go)
-        .flat_map(|n| n.programs.clone())
-        .collect();
     let mut places: HashSet<&str> = HashSet::new();
     for path in paths {
         let mut at = path.as_str();
@@ -231,8 +226,8 @@ fn name(root: &Path, nodes: &mut Nodes, owners: &Owners, paths: &[String]) -> Re
         let mut at = 0;
         for piece in text.split('"') {
             if programs.contains(piece) && at >= tests_from && !node.programs.contains(piece) {
-                if (test || !helpers.contains(owner)) && go_programs.contains(piece) {
-                    node.own_go_starts.insert(piece.to_owned());
+                if test || !helpers.contains(owner) {
+                    node.own_starts.insert(piece.to_owned());
                 } else {
                     node.starts.insert(piece.to_owned());
                 }
@@ -369,7 +364,7 @@ fn decide(nodes: &Nodes, owners: &Owners, paths: &[String]) -> Result<Scope> {
         let starts = node
             .starts
             .iter()
-            .chain(&node.own_go_starts)
+            .chain(&node.own_starts)
             .chain(helpers().flat_map(|(_, h)| &h.starts));
         if starts.clone().any(|p| go_programs.contains(p.as_str())) {
             runners.insert(name.clone());
