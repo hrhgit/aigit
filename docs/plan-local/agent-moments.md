@@ -1,6 +1,6 @@
 # 模型干活时的行为和情景：在哪些节点辅助
 
-2026-12-31 · 拟议，待负责人确认 · [干活的 AI 照常工作](scheduling-best.md#干活的-ai-照常工作协调全在外面) · [协作问题清单](agent-problems.md) · [已有提醒的效果](feature-effects.md)
+2026-12-31 · 负责人已暂定 · [调度方案](scheduling.md) · [干活的 AI 照常工作](scheduling-best.md#干活的-ai-照常工作协调全在外面) · [协作问题清单](agent-problems.md) · [已有提醒的效果](feature-effects.md)
 
 负责人提出：要更细地看模型工作中有哪些行为、会遇到哪些情景，这些情景就是可以辅助它的节点。
 
