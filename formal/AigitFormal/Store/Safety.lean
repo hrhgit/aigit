@@ -72,7 +72,7 @@ theorem step_inv (h : Inv s) (a : Action) : Inv (step s a) := by
   | unpin =>
     exact { h with pinned := List.nil_prefix, pinWater := zero_boundary _,
                    pinBound := Nat.le_refl _ }
-  | flush usePin =>
+  | flush usePin _ =>
     simp only [step]
     split
     · have ext := flush_extends h usePin
@@ -97,8 +97,7 @@ theorem step_inv (h : Inv s) (a : Action) : Inv (step s a) := by
   | reboot k =>
     have ext : s.stable <+: s.live.take (s.stable.length + k) :=
       List.prefix_take_iff.mpr ⟨h.stable, Nat.le_add_right _ _⟩
-    have saved := h.saved.extend ext
-    exact ⟨List.prefix_refl _, saved, saved, by simp [step], zero_boundary _,
+    exact ⟨ext, h.saved, h.saved, by simp [step], zero_boundary _,
       List.nil_prefix, zero_boundary _, Nat.le_refl _⟩
 
 theorem run_inv (h : Inv s) (actions : List Action) : Inv (run s actions) := by
@@ -108,13 +107,12 @@ theorem run_inv (h : Inv s) (actions : List Action) : Inv (run s actions) := by
 
 private theorem step_stable (h : Inv s) (a : Action) : s.stable <+: (step s a).stable := by
   cases a with
-  | flush usePin =>
+  | flush usePin _ =>
     simp only [step]
     split
     · exact flush_extends h usePin
     · exact List.prefix_refl _
   | complete _ => simp only [step]; split <;> exact List.prefix_refl _
-  | reboot _ => exact List.prefix_take_iff.mpr ⟨h.stable, Nat.le_add_right _ _⟩
   | _ => exact List.prefix_refl _
 
 theorem stable_prefix (h : Inv s) (actions : List Action) :
@@ -155,9 +153,9 @@ theorem output_whole_transactions (h : Inv s) (usePin : Bool) :
 /-- A normal (non-on_disk) reply can include the whole snapshot after a
     successful sync. An old snapshot whose events were already covered can skip it. -/
 theorem flush_protects_read (h : Inv s) (usePin : Bool) (future : List Action) :
-    events (s.view usePin).frames <+: events (run (step s (.flush usePin)) future).stable := by
+    events (s.view usePin).frames <+: events (run (step s (.flush usePin false)) future).stable := by
   apply List.IsPrefix.trans _ (events_prefix (stable_prefix (step_inv h _) future))
-  simp only [step]
+  simp only [step, Bool.false_eq_true, or_false]
   split
   · exact events_prefix (flush_covers h usePin)
   · rename_i skipped
@@ -201,7 +199,7 @@ private theorem discard_before (s : State) (a : Action) (noPublish : a ≠ .publ
     step (step s a) .discard = step (step (step s .discard) a) .discard := by
   cases a with
   | publish => contradiction
-  | flush usePin =>
+  | flush usePin _ =>
     cases usePin <;> simp only [step, State.view, Bool.false_eq_true, ite_false, ite_true]
       <;> split <;> rfl
   | complete seq => by_cases h : seq ∈ s.pending <;> simp [step, h]
@@ -242,33 +240,10 @@ theorem pinned_snapshot (s : State) (actions : List Action)
       cases a <;> simp [preservesReader, step] at ok ⊢ <;> split <;> rfl
     exact (ih _ (fun b hb => held b (List.mem_cons_of_mem _ hb))).trans unchanged
 
-theorem truncated_rejected {available : History} {published saved : Nat}
-    (short : available.length < published) : reopen available published saved = none := by
-  simp [reopen, short]
-
-/-- Even if extra frame bytes exist past END after recovery, they have no
-    observable effect. The valid retained frames can include unflushed work. -/
-theorem reopen_ignores_tail (h : Inv s) (extra : Nat) (tail : History) :
-    let after := step s (.reboot extra)
-    reopen (after.live ++ tail) after.live.length s.saved = some (after.view false) := by
-  let after := step s (.reboot extra)
-  have recovered := step_inv h (.reboot extra)
-  have bound : s.saved ≤ (events after.live).length := (recovered.water.extend recovered.stable).le
-  change reopen (after.live ++ tail) after.live.length s.saved = some ⟨after.live, s.saved⟩
-  simp [reopen, Nat.not_lt_of_le bound]
-
 /-- A reboot may lose a watermark update even though its event is safe. -/
 theorem stale_header_witness :
-    let s := run {} [.stage ⟨7, [31]⟩, .publish, .flush false, .complete 1]
+    let s := run {} [.stage ⟨7, [31]⟩, .publish, .flush false false, .complete 1]
     (s.view false).output = [31] ∧ (step s (.reboot 0)).water = 0 ∧
       events (step s (.reboot 0)).live = [31] := by decide
-
-/-- A shape check alone cannot detect a changed event payload if the
-    file system violates immutability while keeping the same valid shape. -/
-theorem changed_payload_witness :
-    let good : History := [⟨7, [31]⟩]
-    let altered : History := [⟨7, [41]⟩]
-    reopen good 1 1 = some ⟨good, 1⟩ ∧ reopen altered 1 1 = some ⟨altered, 1⟩ ∧
-      events good ≠ events altered := by decide
 
 end Store

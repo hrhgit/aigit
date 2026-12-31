@@ -65,7 +65,7 @@ Aigit-Label: task=login
 
 | 路径 | 归谁 | 存什么 |
 |---|---|---|
-| `state.db` | 内核 | AIGITDB1 日志与索引 |
+| `state.db` | 内核 | AIGITDB2 日志与索引 |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`runner-selection.lock`、`runner-locks/<entry>.lock`、`branch.lock`、`event-locks/<编码>.event.lock` | 命令行 | 检查派发选择、条目检查、`main` 分支对齐和每个订阅者各自的投递锁。自动跟随按工作目录使用各自的 `aigit-work.lock` |
@@ -88,7 +88,7 @@ Aigit-Label: task=login
 | 队列与结论 | 条目号、仍在排的条目、改动、候选、撤回目标与退回范围，结论按提交和检查程序保存 |
 | 冲突与缓存 | 冲突按两个改动查，合并与差异缓存按输入树查，并用时间索引裁剪 |
 
-只有完整写入的帧才会发布。事件序号随事务递增，回答对外交出尚未落盘的序号前同步日志并推进事件落盘水位。断电丢失普通写入后，按 Git 主干与目录现状恢复业务状态，见 [合并与落地的恢复说明](merge.md)。
+帧写完才发布，交出新事件号前先同步日志和已确认的字节位置。断电后保留连续通过校验的帧，尾部回退时给出原长度和保留长度。已确认范围损坏报 `db` 并保留原件。成功打开后照常按 Git 主干和目录现状恢复，见[合并与落地的恢复说明](merge.md)。
 
 打开中心或运行 `aigit init` 时，若已存在的 `state.db` 格式不受支持，返回 `format` 并保留原文件。上次初始化留下的零字节文件可由 `aigit init` 继续建立。
 

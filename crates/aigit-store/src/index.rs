@@ -2,21 +2,14 @@
 //! records. Leaves contain record offsets. Internal entries contain the
 //! offset of the child's smallest record and the child's page offset.
 //! A batch rewrites each affected page once, from the leaves up.
+use crate::frame::{self, FOOTER, word};
+use crate::invalid;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 const FANOUT: usize = 32;
-const FOOTER: usize = 16;
 pub(crate) type Changes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
-
-fn word(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
-}
-
-fn invalid(message: &'static str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
-}
 
 fn record(bytes: &[u8], at: usize, limit: usize) -> std::io::Result<(&[u8], &[u8])> {
     let header_end = at
@@ -206,61 +199,35 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Validate the published root and its immediate references before any
-    /// lookup can trust offsets from a journal footer.
-    pub fn validate(self, durable: u64) -> std::io::Result<()> {
-        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
-        if self.bytes.is_empty() {
-            return if durable == 0 {
-                Ok(())
-            } else {
-                Err(invalid("durable event watermark exceeds empty journal"))
-            };
+    fn root_page(self) -> std::io::Result<Option<Page<'a>>> {
+        if self.root == 0 {
+            return Ok(None);
         }
-        if self.bytes.len() < FOOTER {
-            return Err(invalid("journal footer is truncated"));
-        }
-        if durable > self.sequence {
-            return Err(invalid("durable event watermark exceeds journal sequence"));
-        }
-        let footer = self.bytes.len() - FOOTER;
-        if self.root != 0 {
-            let root = usize::try_from(self.root)
-                .map_err(|_| invalid("tree root offset is not representable"))?;
-            return validate_page(self.bytes, root, footer);
-        }
+        let pos = usize::try_from(self.root)
+            .map_err(|_| invalid("tree root offset is not representable"))?;
+        Page::at(self.bytes, pos, self.bytes.len() - FOOTER).map(Some)
+    }
 
-        // An empty tree is represented by a 16-byte footer. It is a legal
-        // first frame (for example, an event-only write) or follows a valid
-        // earlier footer. This distinguishes it from a non-empty root page
-        // whose final footer was lost or overwritten.
-        if footer == 0 {
-            return Ok(());
+    /// Validate the published root and its immediate references before lookup.
+    pub fn validate(self, minimum_sequence: u64) -> std::io::Result<()> {
+        if minimum_sequence > self.sequence {
+            return Err(invalid("journal sequence is below the required watermark"));
         }
-        if footer < FOOTER {
-            return Err(invalid("empty-tree footer has no preceding commit"));
+        if let Some(page) = self.root_page()? {
+            return validate_page(page);
         }
-        let previous_footer = footer - FOOTER;
-        let previous_root = usize::try_from(word(self.bytes, previous_footer))
-            .map_err(|_| invalid("previous tree root offset is not representable"))?;
-        let previous_sequence = word(self.bytes, previous_footer + 8);
-        if previous_sequence > self.sequence {
-            return Err(invalid("journal sequence moved backwards"));
-        }
-        if previous_root != 0 {
-            validate_page(self.bytes, previous_root, previous_footer)?;
+        // Event-only transactions and deleting the last key have no pages.
+        if !self.bytes.is_empty() && !frame::ends_with_empty_tree(self.bytes) {
+            return Err(invalid("nonempty frame has an empty tree root"));
         }
         Ok(())
     }
 
     pub fn get_checked(self, needle: &[u8]) -> std::io::Result<Option<&'a [u8]>> {
-        if self.root == 0 {
-            return Ok(None);
+        match self.root_page()? {
+            Some(page) => page.get(needle),
+            None => Ok(None),
         }
-        let limit = self.bytes.len().saturating_sub(FOOTER);
-        let root = usize::try_from(self.root)
-            .map_err(|_| invalid("tree root offset is not representable"))?;
-        Page::at(self.bytes, root, limit)?.get(needle)
     }
 
     pub fn visit(
@@ -269,11 +236,8 @@ impl<'a> Tree<'a> {
         reverse: bool,
         mut visitor: impl FnMut(&[u8], &[u8]) -> bool,
     ) -> std::io::Result<()> {
-        if self.root != 0 {
-            let limit = self.bytes.len().saturating_sub(FOOTER);
-            let root = usize::try_from(self.root)
-                .map_err(|_| invalid("tree root offset is not representable"))?;
-            Page::at(self.bytes, root, limit)?.visit(&range, reverse, &mut visitor)?;
+        if let Some(page) = self.root_page()? {
+            page.visit(&range, reverse, &mut visitor)?;
         }
         Ok(())
     }
@@ -281,16 +245,12 @@ impl<'a> Tree<'a> {
     pub fn frame(self, changes: Changes, sequence: u64) -> std::io::Result<Vec<u8>> {
         let mut frame = Frame {
             base: self.bytes.len(),
-            data: Vec::new(),
+            data: vec![0; frame::HEADER],
         };
         let edits: Vec<_> = changes.into_iter().collect();
-        let (mut level, mut links) = if self.root == 0 {
-            (0, frame.leaf(None, &edits)?)
-        } else {
-            let root = usize::try_from(self.root)
-                .map_err(|_| invalid("tree root offset is not representable"))?;
-            let root = Page::at(self.bytes, root, self.bytes.len().saturating_sub(FOOTER))?;
-            (root.level, frame.rewrite(root, &edits)?)
+        let (mut level, mut links) = match self.root_page()? {
+            None => (0, frame.leaf(None, &edits)?),
+            Some(root) => (root.level, frame.rewrite(root, &edits)?),
         };
         while links.len() > 1 {
             level = level
@@ -301,12 +261,12 @@ impl<'a> Tree<'a> {
         let root = links.first().map_or(0, |link| link.page);
         frame.push(root);
         frame.data.extend_from_slice(&sequence.to_le_bytes());
+        frame::seal(self.bytes, &mut frame.data);
         Ok(frame.data)
     }
 }
 
-fn validate_page(bytes: &[u8], pos: usize, limit: usize) -> std::io::Result<()> {
-    let page = Page::at(bytes, pos, limit)?;
+fn validate_page(page: Page<'_>) -> std::io::Result<()> {
     let mut previous: Option<&[u8]> = None;
     for i in 0..page.count {
         let current = page.key(i)?;

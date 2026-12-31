@@ -21,16 +21,33 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
 pub(crate) use versions::{Change, Version};
 
 fn connect(dir: &Path, create: bool) -> Result<Connection> {
-    Connection::open(&dir.join("state.db"), create).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::InvalidData {
+    let path = dir.join("state.db");
+    let session = crate::platform::store_session(&path);
+    let db = Connection::open_in_session(&path, create, session).map_err(|e| {
+        if e.get_ref()
+            .is_some_and(|cause| cause.is::<aigit_store::UnsupportedFormat>())
+        {
             Error::new(
                 "format",
-                "这个中心使用了其他存储格式，本次构建使用 AIGITDB1",
+                "这个中心使用了其他存储格式，本次构建使用 AIGITDB2",
             )
+        } else if e.kind() == std::io::ErrorKind::InvalidData {
+            Error::new("db", format!("{} {e}，已保留原文件", path.display()))
         } else {
             e.into()
         }
-    })
+    })?;
+    if let Some((published, kept)) = db.recovered_tail() {
+        if published == kept {
+            eprintln!("{} 已清理第 {kept} 字节之后未发布的数据", path.display());
+        } else {
+            eprintln!(
+                "{} 尾部不完整，日志从 {published} 字节退回到 {kept} 字节",
+                path.display()
+            );
+        }
+    }
+    Ok(db)
 }
 
 pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {

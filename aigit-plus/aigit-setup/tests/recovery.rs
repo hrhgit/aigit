@@ -85,6 +85,33 @@ fn setup_repairs_incompatible_test_db_when_status_cannot_open_it() {
     assert_eq!(env.setup(&["--check"]).code, 0);
 }
 
+#[test]
+fn repair_preserves_damaged_confirmed_data_and_check_points_to_a_backup() {
+    let env = Env::new("damaged-native");
+    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    env.repo.connect("w");
+    env.repo.settle();
+    let db = env.repo.data_dir().join("state.db");
+    let mut bytes = fs::read(&db).unwrap();
+    let synced = u64::from_ne_bytes(bytes[24..32].try_into().unwrap()) as usize;
+    assert!(synced > 0);
+    bytes[4096 + synced - 1] ^= 1;
+    fs::write(&db, &bytes).unwrap();
+    let check = env.setup(&["--check"]);
+    assert_eq!(check.code, 1, "{}", check.out);
+    assert_eq!(check.json["center"]["error"], "db");
+    assert!(
+        check.json["center"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("备份")
+    );
+    let fix = env.setup(&["--repair"]);
+    assert_eq!(fix.code, 1, "{}", fix.out);
+    assert_eq!(fix.json["error"], "db");
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+}
+
 #[cfg(unix)]
 #[test]
 fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() {
@@ -98,9 +125,9 @@ fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() 
     let db = env.repo.data_dir().join("state.db");
     assert!(db.is_file());
     let original = fs::read(&db).unwrap();
-    assert!(original.starts_with(b"AIGITDB1"));
+    assert!(original.starts_with(b"AIGITDB2"));
     let mut unsupported = original.clone();
-    unsupported[..8].copy_from_slice(b"AIGITDB0");
+    unsupported[..8].copy_from_slice(b"AIGITDB1");
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)

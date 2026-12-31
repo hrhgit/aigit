@@ -1,4 +1,4 @@
-import AigitFormal.Store.Safety
+import AigitFormal.Store.Recovery
 import Lean.Data.Json
 
 /-! Executable journal scenarios. Each command expands to the same actions
@@ -9,47 +9,65 @@ open Lean
 
 private inductive Command where
   | write (root : Nat) (payloads : List Nat) (commit syncInside : Bool)
+  | writeSync (root : Nat)
   | pin
   | release
   | sync (usePin : Bool)
   | saveWater
   | reboot (extra : Nat)
   | truncate
+  | corrupt (index : Nat)
+  | staleEnd
   | invalidWater
 
 private def syncActions (s : State) (usePin : Bool) : List Action :=
-  [.flush usePin, .complete (events (s.view usePin).frames).length]
+  [.flush usePin false, .complete (events (s.view usePin).frames).length]
 
 private def Command.actions (s : State) : Command → List Action
   | .write root payloads commit syncInside =>
     [.stage ⟨root, payloads⟩] ++ (if syncInside then syncActions s false else []) ++
       [if commit then .publish else .discard]
+  | .writeSync root =>
+    [.stage ⟨root, []⟩, .publish, .flush false true, .complete (events s.live).length]
   | .pin => [.sampleWater, .pinRoot]
   | .release => [.unpin]
   | .sync usePin => syncActions s usePin
   | .saveWater => [.saveWater]
   | .reboot extra => [.reboot extra]
-  | .truncate | .invalidWater => []
+  | .truncate | .invalidWater | .corrupt _ | .staleEnd => []
 
 private def Command.fields : Command → List (String × Json)
   | .write root payloads commit syncInside =>
     [("op", "write"), ("root", toJson root), ("payloads", toJson payloads),
       ("commit", toJson commit), ("sync_inside", toJson syncInside)]
+  | .writeSync root =>
+    [("op", "write"), ("root", toJson root), ("payloads", Json.arr #[]),
+      ("commit", toJson true), ("sync_inside", toJson false), ("durable", toJson true)]
   | .pin => [("op", "pin")]
   | .release => [("op", "release")]
   | .sync usePin => [("op", "sync"), ("pinned", toJson usePin)]
   | .saveWater => [("op", "save_water")]
   | .reboot extra => [("op", "reboot"), ("extra", toJson extra)]
   | .truncate => [("op", "truncate")]
+  | .corrupt i => [("op", "corrupt"), ("index", toJson i)]
+  | .staleEnd => [("op", "stale_end")]
   | .invalidWater => [("op", "invalid_water")]
 
 private def snapshotJson (v : Snapshot) : Json := Json.mkObj [
   ("root", toJson (v.frames.getLast?.map Frame.root)), ("events", toJson (events v.frames)),
   ("water", toJson v.water), ("output", toJson v.output)]
 
-private def observed (s : State) : Command → Option Snapshot
-  | .truncate => reopen s.live.dropLast s.live.length s.water
-  | .invalidWater => reopen s.live s.live.length ((events s.live).length + 1)
+private def observed (s : State) (cmd : Command) : Option Snapshot :=
+  let disk : Disk := ⟨s.live.map intact, s.live.length, s.stable.length, s.water⟩
+  match cmd with
+  | .truncate => reopen { disk with slots := disk.slots.dropLast }
+  | .invalidWater => reopen { disk with saved := (events s.live).length + 1 }
+  | .staleEnd => reopen { disk with published := 0, saved := s.saved }
+  | .corrupt i => do
+    let original ← s.live[i]?
+    let bad := { original with payloads := original.payloads.map (· + 1) }
+    reopen { disk with slots := disk.slots.set i ⟨original, some bad⟩ }
+  | .reboot extra => reopen { disk with published := s.stable.length + extra, saved := s.saved }
   | _ => some (s.view false)
 
 private def trace (s : State) (held : Bool) : List Command → List Json
@@ -60,7 +78,13 @@ private def trace (s : State) (held : Bool) : List Command → List Json
       | .pin => true
       | .release => false
       | _ => held
-    let view := (observed next cmd).map snapshotJson
+    let recovered := match cmd with
+      | .reboot _ => observed s cmd
+      | _ => observed next cmd
+    let view := recovered.map snapshotJson
+    let next := match recovered with
+      | some v => { next with live := v.frames, water := v.water }
+      | none => next
     let reader := if pinned then snapshotJson next.pinned else Json.null
     Json.mkObj (cmd.fields ++ [("view", toJson view), ("reader", reader)]) ::
       trace next pinned rest
@@ -85,6 +109,15 @@ def golden : Json := toJson [
     .saveWater, .reboot 0, write 14 [141], .sync false, .saveWater,
     write 15 [], .sync false, .reboot 0],
   scenario "published_frame_cut_short" [write 16 [161], .sync false, .truncate],
-  scenario "water_beyond_events" [write 17 [171], .invalidWater]]
+  scenario "water_beyond_events" [write 17 [171], .invalidWater],
+  scenario "short_unconfirmed_frame" [write 18 [181], .sync false, write 19 [191],
+    write 20 [201], .truncate, write 21 [211], .sync false],
+  scenario "hole_then_intact_frame" [write 22 [221], .sync false, write 23 [231],
+    write 24 [241], write 25 [251], .corrupt 2, write 26 [261], .sync false],
+  scenario "confirmed_payload_damaged" [write 27 [271], write 28 [281], .sync false, .corrupt 0],
+  scenario "checkpoint_ahead_of_end_and_water" [write 29 [291], .sync false,
+    write 30 [301], .staleEnd, write 31 [311], .sync false],
+  scenario "sync_without_new_events" [write 32 [321], .sync false, .saveWater,
+    .writeSync 33, write 34 [], .reboot 0, write 35 [351], .sync false]]
 
 end Store

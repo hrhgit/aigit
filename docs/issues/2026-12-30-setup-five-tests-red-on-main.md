@@ -2,6 +2,7 @@
 status: open
 area: aigit-setup
 seen: 2026-12-30 claude-code-dev 3c9872dc
+seen: 2026-12-31 ruihuas-MacBook-Air.local 978684e8
 ---
 
 # aigit-setup 有五条集成测试在主干上稳定失败

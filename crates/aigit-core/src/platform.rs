@@ -105,6 +105,47 @@ pub fn process_group_scope() -> Option<&'static str> {
     SCOPE.get_or_init(process_group_scope_local).as_deref()
 }
 
+/// A cached journal check is valid only for this file on this OS boot.
+/// A missing boot ID, unsupported system or inaccessible file forces a scan.
+pub(crate) fn store_session(path: &Path) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut tag = DefaultHasher::new();
+    #[cfg(not(windows))]
+    process_group_scope()?.hash(&mut tag);
+    #[cfg(windows)]
+    windows_boot_id()?.hash(&mut tag);
+    file_identity(path)?.hash(&mut tag);
+    Some(tag.finish())
+}
+
+#[cfg(windows)]
+fn windows_boot_id() -> Option<[u64; 2]> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            class: u32,
+            buffer: *mut std::ffi::c_void,
+            size: u32,
+            written: *mut u32,
+        ) -> i32;
+    }
+    // SYSTEM_BOOT_ENVIRONMENT_INFORMATION starts with the boot GUID.
+    const SYSTEM_BOOT_ENVIRONMENT_INFORMATION: u32 = 90;
+    let mut info = [0u64; 4];
+    let mut written = 0;
+    // SAFETY: both output pointers are valid for the sizes passed to NT.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_BOOT_ENVIRONMENT_INFORMATION,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info) as u32,
+            &mut written,
+        )
+    };
+    let id = [info[0], info[1]];
+    (status >= 0 && written >= 16 && id != [0; 2]).then_some(id)
+}
+
 #[cfg(target_os = "linux")]
 fn process_group_scope_local() -> Option<String> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;

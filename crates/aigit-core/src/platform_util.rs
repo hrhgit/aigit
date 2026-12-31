@@ -146,7 +146,7 @@ pub fn lock_timeout(file: File, timeout: Duration) -> io::Result<Option<File>> {
 
 /// Stable OS identity of an existing file or directory (device/inode on Unix,
 /// volume serial + file index on Windows). Changes when a file is replaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     a: u64,
     b: u64,

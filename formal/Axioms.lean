@@ -57,6 +57,10 @@ import AigitFormal
 #print axioms Store.draft_isolated
 #print axioms Store.atomic_publish
 #print axioms Store.pinned_snapshot
+#print axioms Store.verified_contents
+#print axioms Store.first_gap
+#print axioms Store.reopen_prefix
+#print axioms Store.recovery_refines_reboot
 #print axioms Store.truncated_rejected
 #print axioms Store.reopen_ignores_tail
 #print axioms Store.stale_header_witness

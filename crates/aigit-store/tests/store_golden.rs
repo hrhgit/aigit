@@ -79,7 +79,12 @@ impl Replay<'_> {
         let before = snapshot(&peer)?;
         let root = cmd["root"].as_u64().unwrap();
         let commit = cmd["commit"].as_bool().unwrap();
-        let result = writer.write(Durability::Buffered, |tx| -> io::Result<()> {
+        let mode = if cmd["durable"] == true {
+            Durability::Sync
+        } else {
+            Durability::Buffered
+        };
+        let result = writer.write(mode, |tx| -> io::Result<()> {
             tx.put(b"root".to_vec(), root.to_be_bytes().to_vec());
             for payload in cmd["payloads"].as_array().unwrap() {
                 let seq = tx.next_event();
@@ -102,6 +107,9 @@ impl Replay<'_> {
             result?;
             let end = read_word(self.path, END)?;
             self.frames.push((end, peer.watermarks()?.0));
+            if cmd["durable"] == true {
+                self.stable = self.frames.len() - 1;
+            }
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         }
@@ -115,13 +123,37 @@ impl Replay<'_> {
         match cmd["op"].as_str().unwrap() {
             "reboot" => {
                 let extra = cmd["extra"].as_u64().unwrap() as usize;
-                self.stable = (self.stable + extra).min(self.frames.len() - 1);
-                self.frames.truncate(self.stable + 1);
+                self.frames.truncate(self.stable + extra + 1);
                 file.seek(SeekFrom::Start(END))?;
-                file.write_all(&self.frames[self.stable].0.to_ne_bytes())?;
+                file.write_all(&self.frames.last().unwrap().0.to_ne_bytes())?;
                 file.write_all(&self.saved_water.to_ne_bytes())?;
             }
-            "truncate" => file.set_len(HEADER + read_word(self.path, END)? - 1)?,
+            "truncate" => {
+                file.set_len(HEADER + read_word(self.path, END)? - 1)?;
+                self.frames.pop();
+            }
+            "stale_end" => {
+                file.seek(SeekFrom::Start(END))?;
+                file.write_all(&0u64.to_ne_bytes())?;
+                file.write_all(&self.saved_water.to_ne_bytes())?;
+                self.frames.truncate(self.stable + 1);
+            }
+            "corrupt" => {
+                let index = cmd["index"].as_u64().unwrap() as usize;
+                let (start, seq) = self.frames[index];
+                let end = self.frames[index + 1].0;
+                let key = event_key(seq + 1);
+                let mut frame = vec![0; (end - start) as usize];
+                let mut source = File::open(self.path)?;
+                source.seek(SeekFrom::Start(HEADER + start))?;
+                source.read_exact(&mut frame)?;
+                let record = frame.windows(key.len()).position(|w| w == key).unwrap();
+                let at = record + key.len();
+                let value = number(frame[at..at + 8].to_vec());
+                file.seek(SeekFrom::Start(HEADER + start + at as u64))?;
+                file.write_all(&(value + 1).to_be_bytes())?;
+                self.frames.truncate(index + 1);
+            }
             "invalid_water" => {
                 let past_end = self.frames.last().unwrap().1 + 1;
                 file.seek(SeekFrom::Start(DURABLE))?;
@@ -133,8 +165,7 @@ impl Replay<'_> {
     }
 
     fn check(&self, cmd: &Value, reader: Option<Reader<'_>>) -> io::Result<()> {
-        let db = Database::open(self.path, false)?;
-        let actual = match snapshot(&db) {
+        let actual = match Database::open(self.path, false).and_then(|db| snapshot(&db)) {
             Err(err) if err.kind() == io::ErrorKind::InvalidData => Value::Null,
             result => result?,
         };
@@ -161,7 +192,7 @@ impl Replay<'_> {
                 }
                 "sync" => self.sync(&Database::open(self.path, false)?, self.frames.len() - 1)?,
                 "save_water" => self.saved_water = read_word(self.path, DURABLE)?,
-                "reboot" | "truncate" | "invalid_water" => {
+                "reboot" | "truncate" | "invalid_water" | "corrupt" | "stale_end" => {
                     assert!(reader.is_none());
                     self.fault(cmd)?;
                 }

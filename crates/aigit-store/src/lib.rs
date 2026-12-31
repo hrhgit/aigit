@@ -1,16 +1,24 @@
 //! A process-local handle to a shared, append-only ordered store.
 //! The event sequence, records and all secondary indexes advance together.
 //! A reader pins the root, not the writer. Nested writes are savepoints.
+#[cfg(test)]
+mod crash;
+mod frame;
 mod index;
 mod journal;
 
 use index::{Changes, Tree};
+pub use journal::UnsupportedFormat;
 use journal::{Journal, Snapshot};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Durability {
@@ -103,11 +111,24 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path, create: bool) -> io::Result<Self> {
+        Self::open_in_session(path, create, None)
+    }
+
+    /// A caller with an OS boot identifier and file identity may cache a
+    /// successful verification for this file on this boot. Pass None when
+    /// either is unknown, including when opening offline disk images.
+    pub fn open_in_session(path: &Path, create: bool, session: Option<u64>) -> io::Result<Self> {
         Ok(Self {
-            journal: Journal::open(path, create)?,
+            journal: Journal::open(path, create, session)?,
             view: RefCell::default(),
             pinned: Cell::new(false),
         })
+    }
+
+    /// Published and retained lengths when recovery discarded bytes. Equal
+    /// lengths indicate an unpublished suffix beyond the last live frame.
+    pub fn recovered_tail(&self) -> Option<(u64, u64)> {
+        self.journal.rewind
     }
 
     fn refresh(&self) -> io::Result<()> {
@@ -159,13 +180,15 @@ impl Database {
         let edits = view.layers.pop().unwrap();
         let sequence = view.sequence;
         let changed = !edits.is_empty() || sequence != view.tree().sequence;
-        if changed {
+        let end = if changed {
             let frame = view.tree().frame(edits, sequence)?;
-            self.journal.append(&writer, &view.snapshot, &frame)?;
-        }
+            self.journal.append(&writer, &view.snapshot, &frame)?
+        } else {
+            view.snapshot.bytes().len()
+        };
         drop(writer);
         if durability == Durability::Sync && (changed || sequence > view.durable) {
-            self.journal.sync(sequence)?;
+            self.journal.sync(end, sequence)?;
         }
         Ok(result)
     }
@@ -241,7 +264,7 @@ impl Database {
         // A savepoint can still roll back numbers allocated in this transaction.
         let committed = view.tree().sequence;
         if committed > view.durable {
-            self.journal.sync(committed)?;
+            self.journal.sync(view.snapshot.bytes().len(), committed)?;
         }
         Ok(())
     }

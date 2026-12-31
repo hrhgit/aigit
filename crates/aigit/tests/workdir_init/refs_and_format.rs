@@ -173,11 +173,14 @@ fn unsupported_format_leaves_the_repo_untouched() {
     let sqlite_header = b"SQLite format 3\0";
     sqlite[..sqlite_header.len()].copy_from_slice(sqlite_header);
     let mut future = [0; 4096];
-    future[..8].copy_from_slice(b"AIGITDB2");
+    future[..8].copy_from_slice(b"AIGITDB3");
+    let mut previous = [0; 4096];
+    previous[..8].copy_from_slice(b"AIGITDB1");
     for (format, before) in [
         ("SQLite", sqlite.as_slice()),
+        ("previous Native", previous.as_slice()),
         ("future Native", future.as_slice()),
-        ("truncated Native", b"AIGITDB1".as_slice()),
+        ("truncated Native", b"AIGITDB2".as_slice()),
     ] {
         fs::write(&db_path, before).unwrap();
         for args in [

@@ -37,7 +37,7 @@
 | `path` | 改到或冲突涉及非 UTF-8 路径、或树编辑遇到非法路径 | `null` |
 | `nested` | 尝试获取已被 `AIGIT_LOCKS` 中存活祖先进程持有的排他锁 | `{"lock","path","pid"}`（`pid` 是持锁进程号） |
 | `git` | 底层 git 库或 git 进程调用失败 | `null`；更新引用时引用锁忙为 `{"detail":<git 原话>}` |
-| `db` | 库内记录缺失或不一致，例如索引指向的记录不存在 | `null` |
+| `db` | 库内记录缺失或不一致。已同步范围损坏时指出文件和字节位置，保留原件 | `null` |
 | `io` | 文件系统读写失败 | `null` |
 | `json` | JSON 序列化或反序列化失败 | `null` |
 
@@ -52,6 +52,6 @@
 | `exists` | 已有中心再跑 `init --main <别的分支>` | `null` |
 | `no_branch` | `init` 时 HEAD 分离未给 `--main`，或指定分支不存在 | `null` |
 | `name` | 仓库已有叫 `aigit/main` 的分支，与主干简写重名 | `null` |
-| `format` | `state.db` 缺少有效的 `AIGITDB1` 页头，打开或初始化时保留原文件。零字节文件可由 `aigit init` 继续初始化。 | `null` |
+| `format` | `state.db` 缺少有效的 `AIGITDB2` 页头，打开或初始化时保留原文件。零字节文件可由 `aigit init` 继续初始化。 | `null` |
 
 命令行自己的错码（如 `aigit queue cancel` 的 `cannot_cancel`、找不到插件的 `plugin_not_found`、工作目录层的 `not_a_workdir`/`odd_head`/`worktree_missing`/`unresolved`/`stale`）不在上表内，内核不返回它们。

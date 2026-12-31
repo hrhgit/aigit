@@ -1,4 +1,4 @@
-//! Passive reads of the AIGITDB1 primary records. Check the facts independently
+//! Passive reads of the AIGITDB2 primary records. Check the facts independently
 //! of the kernel's secondary indexes, including immediately after a crash step.
 use super::observe::DbRow;
 use super::replay::CandSnapshot;

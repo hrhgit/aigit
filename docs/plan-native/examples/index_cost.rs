@@ -34,7 +34,7 @@ fn blob(hash: &Hash) -> Vec<u8> {
 fn length(path: &Path) -> io::Result<u64> {
     let mut buf = [0; 16];
     File::open(path)?.read_exact(&mut buf)?;
-    assert_eq!(&buf[..8], b"AIGITDB1");
+    assert_eq!(&buf[..8], b"AIGITDB2");
     Ok(u64::from_ne_bytes(buf[8..16].try_into().unwrap()))
 }
 

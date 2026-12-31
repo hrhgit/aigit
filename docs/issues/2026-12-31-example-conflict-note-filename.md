@@ -2,6 +2,7 @@
 status: open
 area: aigit
 seen: 2026-12-31 ruihuas-MacBook-Air.local d1d92b64
+seen: 2026-12-31 ruihuas-MacBook-Air.local 978684e8
 ---
 
 # 示例插件的冲突说明测试读取了另一个文件名

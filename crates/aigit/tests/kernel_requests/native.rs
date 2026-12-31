@@ -1,4 +1,4 @@
-//! Observe AIGITDB1 directly. A request issued here could reconcile the
+//! Observe AIGITDB2 directly. A request issued here could reconcile the
 //! center or flush events before the tests have checked the original state.
 use crate::common::Lab;
 use aigit_store::Database;

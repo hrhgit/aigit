@@ -6,12 +6,12 @@ at fresh one-based positions as in store::native::append_event. Clients writing
 arbitrary event keys, counter overflow and replacement of the file are out of
 scope.
 
-A successful sync covers at least the complete prefix captured by that call.
-Recovery may retain more complete frames. It cannot lose or alter that prefix.
-The persisted header can lag behind the in-memory event watermark: sync_data
-precedes fetch_max. The model assumes coherent, untorn header words, immutable
-published data and a valid root on successful reopen. Physical I/O guarantees
-and the B+ tree encoding are separate from these protocol proofs.
+A successful sync flushes the captured data before advancing SYNCED and
+flushing that checkpoint. Only then can DURABLE advance. Header words may
+persist independently but are individually untorn. Slot.valid models a
+checksum over the entire frame and its predecessor, assuming no collisions
+and no abandoned frame at a reused offset. The Rust tests exercise the byte
+encoding, persistence barriers and clearing of abandoned data.
 -/
 namespace Store
 
@@ -35,10 +35,10 @@ def Snapshot.output (v : Snapshot) : List Nat := (events v.frames).take v.water
 structure State where
   draft : Option Frame := none
   live : History := []
-  stable : History := []       -- lower bound on the intact on-disk prefix
+  stable : History := []       -- frames protected by SYNCED
   water : Nat := 0             -- published by completed callbacks
   saved : Nat := 0             -- last persisted copy of that word
-  pending : List Nat := []     -- sync_data returned, fetch_max outstanding
+  pending : List Nat := []     -- checkpoint flushed, DURABLE update outstanding
   sample : Nat := 0            -- refresh reads DURABLE before reading END
   pinned : Snapshot := {}
   deriving DecidableEq, Repr
@@ -53,7 +53,7 @@ inductive Action where
   | sampleWater
   | pinRoot
   | unpin
-  | flush (usePin : Bool)
+  | flush (usePin force : Bool)
   | complete (seq : Nat)
   | saveWater
   | reboot (extra : Nat)
@@ -68,10 +68,10 @@ def step (s : State) : Action → State
   | .sampleWater => { s with sample := s.water }
   | .pinRoot => { s with pinned := ⟨s.live, s.sample⟩ }
   | .unpin => { s with pinned := {} }
-  | .flush usePin =>
+  | .flush usePin force =>
     let v := s.view usePin
     let n := (events v.frames).length
-    if v.water < n then
+    if v.water < n ∨ force then
       { s with stable := s.live.take (max s.stable.length v.frames.length),
                pending := n :: s.pending }
     else s
@@ -82,15 +82,34 @@ def step (s : State) : Action → State
   | .saveWater => { s with saved := s.water }
   | .reboot extra =>
     let intact := s.live.take (s.stable.length + extra)
-    { live := intact, stable := intact, water := s.saved, saved := s.saved }
+    { live := intact, stable := s.stable, water := s.saved, saved := s.saved }
 
 def run (s : State) (actions : List Action) : State := actions.foldl step s
 
-/-- The logical END counts complete frames. A physically truncated last
-    frame gives fewer available frames. Bytes beyond END are never consulted. -/
-def reopen (available : History) (published saved : Nat) : Option Snapshot :=
-  let frames := available.take published
-  if published > available.length ∨ saved > (events frames).length then none
-  else some ⟨frames, saved⟩
+/-- A missing page or short file can prevent decoding. Even when decoding
+    succeeds, a same-size substitution must fail verification. -/
+structure Slot where
+  original : Frame
+  readBack : Option Frame
+  deriving Repr
+
+def Slot.valid (slot : Slot) : Bool := decide (slot.readBack = some slot.original)
+def intact (frame : Frame) : Slot := ⟨frame, some frame⟩
+
+def verified (slots : List Slot) : History :=
+  (slots.takeWhile Slot.valid).filterMap Slot.readBack
+
+structure Disk where
+  slots : List Slot
+  published : Nat    -- END, in frame boundaries
+  checkpoint : Nat   -- SYNCED, including transactions with no events
+  saved : Nat        -- persisted DURABLE
+  deriving Repr
+
+def Disk.kept (d : Disk) := (verified d.slots).take (max d.published d.checkpoint)
+
+def reopen (d : Disk) : Option Snapshot :=
+  if d.checkpoint > d.kept.length ∨ d.saved > (events (d.kept.take d.checkpoint)).length then none
+  else some ⟨d.kept, d.saved⟩
 
 end Store

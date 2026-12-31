@@ -11,6 +11,62 @@ use serde_json::json;
 use std::fs;
 use std::path::Path;
 
+// after_main has advanced Git AND published the settlement frame, but has
+// not replied. Lose part of that frame, leaving the real queue entry intact.
+#[test]
+fn torn_settlement_is_recovered_from_main_once_then_the_next_version_lands() {
+    let lab = Lab::new("power-settlement");
+    lab.no_follow();
+    lab.hook("cat > /dev/null; exit 0");
+    let (work, change, queued) = crate::common::queued(&lab, "w", 2, "first");
+    let id = queued["entry"].as_i64().unwrap();
+    let issued = lab.events();
+    let parent = lab.main();
+    fs::remove_file(lab.data().join("hooks/pre-land")).unwrap();
+    let died = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_FAILPOINT", "after_main")],
+        Some(&json!({"op":"queue", "protocol":2}).to_string()),
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    let commit = lab.main();
+    assert_ne!(commit, parent);
+    assert_eq!(lab.main_line("f.txt", 2), "first");
+
+    let path = lab.data().join("state.db");
+    let mut bytes = fs::read(&path).unwrap();
+    let end = u64::from_ne_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let synced = u64::from_ne_bytes(bytes[24..32].try_into().unwrap()) as usize;
+    assert!(end > synced);
+    bytes[4096 + end - 1] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let recovered = lab.request(json!({"op":"changes","ids":[change],"with":["landings"]}));
+    assert_eq!(recovered.code, 0, "{} {}", recovered.out, recovered.err);
+    assert!(recovered.err.contains("state.db"), "{}", recovered.err);
+    let row = &recovered.json["changes"][0];
+    assert_eq!(row["latest_landed"], true, "{row}");
+    assert_eq!(row["landing_count"], 1);
+    assert_eq!(row["landings"][0]["main_commit"], commit);
+    assert_eq!(row["landings"][0]["version"], queued["version"]);
+    assert_eq!(lab.entry(id)["state"], "landed");
+    assert_eq!(lab.commits_on_main(), 2);
+    assert!(lab.events().starts_with(&issued));
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+
+    lab.set_line(&work, "f.txt", 3, "second");
+    let next = lab.quiet(&work, &["land"]);
+    assert!(crate::common::landed(&next), "{next}");
+    assert!(next["entry"]["entry"].as_i64().unwrap() > id);
+    assert_eq!(lab.commits_on_main(), 3);
+    assert_eq!(lab.main_line("f.txt", 2), "first");
+    assert_eq!(lab.main_line("f.txt", 3), "second");
+    assert_eq!(
+        lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main^"]),
+        commit
+    );
+}
+
 fn versions(lab: &Lab, change: &str) -> Vec<String> {
     let r = lab.request(json!({"op": "changes", "ids": [change], "with": ["versions"]}));
     let all = r.json["changes"][0]["versions"]

@@ -9,6 +9,7 @@ use std::io::{self, Read, Seek, Write};
 use std::process::Command;
 
 const HEADER_BYTES: u64 = 4096;
+const FOOTER: u64 = 32;
 
 #[test]
 fn snapshot_and_rollback_cover_indexes_and_event_sequence() -> io::Result<()> {
@@ -199,13 +200,12 @@ fn corrupted_zero_root_footer_is_rejected_without_losing_the_tree() -> io::Resul
     file.read_exact(&mut raw_end)?;
     let end = u64::from_ne_bytes(raw_end);
     assert!(end > 16);
-    file.seek(std::io::SeekFrom::Start(HEADER_BYTES + end - 16))?;
+    file.seek(std::io::SeekFrom::Start(HEADER_BYTES + end - FOOTER))?;
     file.write_all(&[0; 16])?;
     file.sync_all()?;
 
-    let reopened = Database::open(&path, false)?;
-    let error = reopened
-        .get(b"retained")
+    let error = Database::open(&path, false)
+        .and_then(|db| db.get(b"retained"))
         .expect_err("zeroing a non-empty tree footer must not look empty");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     Ok(())
@@ -232,9 +232,8 @@ fn truncated_published_frame_is_rejected_without_panicking() -> io::Result<()> {
     file.set_len(HEADER_BYTES + end - 1)?;
     drop(file);
 
-    let reopened = Database::open(&path, false)?;
-    let error = reopened
-        .get(b"retained")
+    let error = Database::open(&path, false)
+        .and_then(|db| db.get(b"retained"))
         .expect_err("a truncated published frame must be rejected");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     Ok(())
@@ -284,7 +283,7 @@ fn damaged_root_and_child_offsets_return_storage_errors() -> io::Result<()> {
         let mut raw_end = [0; 8];
         file.read_exact(&mut raw_end)?;
         let end = u64::from_ne_bytes(raw_end);
-        let footer = HEADER_BYTES + end - 16;
+        let footer = HEADER_BYTES + end - FOOTER;
         file.seek(std::io::SeekFrom::Start(footer))?;
         let mut raw_root = [0; 8];
         file.read_exact(&mut raw_root)?;
@@ -301,9 +300,8 @@ fn damaged_root_and_child_offsets_return_storage_errors() -> io::Result<()> {
         file.sync_all()?;
         drop(file);
 
-        let reopened = Database::open(&path, false)?;
-        let error = reopened
-            .scan(b""..b"\xff", false, usize::MAX)
+        let error = Database::open(&path, false)
+            .and_then(|db| db.scan(b""..b"\xff", false, usize::MAX))
             .expect_err("damaged index offsets must not be read as records");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }

@@ -1,4 +1,4 @@
-//! AIGITDB1 initialization and format refusal preserve the repository data.
+//! AIGITDB2 initialization and format refusal preserve the repository data.
 
 use crate::common::Repo;
 use aigit_core::Git;
@@ -6,7 +6,7 @@ use aigit_core::git::MAIN;
 use aigit_core::store::Store;
 use std::fs;
 
-const MAGIC: &[u8; 8] = b"AIGITDB1";
+const MAGIC: &[u8; 8] = b"AIGITDB2";
 const HEADER_BYTES: usize = 4096;
 
 #[test]
@@ -56,8 +56,45 @@ fn sqlite_file_is_refused_without_modification() {
 #[test]
 fn unknown_native_format_is_refused_without_modification() {
     let mut bytes = [0; HEADER_BYTES];
-    bytes[..MAGIC.len()].copy_from_slice(b"AIGITDB2");
+    bytes[..MAGIC.len()].copy_from_slice(b"AIGITDB1");
+    assert_refused_without_modification("native-format-previous", &bytes);
+    bytes[..MAGIC.len()].copy_from_slice(b"AIGITDB3");
     assert_refused_without_modification("native-format-future", &bytes);
+}
+
+#[test]
+fn confirmed_frame_damage_is_a_database_error_and_preserves_the_file() {
+    let repo = Repo::new("native-damaged");
+    repo.commit("base");
+    let common = repo.dir().join(".git");
+    drop(Store::init(&common, &repo.dir(), Some("main")).unwrap());
+    let path = common.join("aigit/state.db");
+    let db = aigit_store::Database::open(&path, false).unwrap();
+    db.write(aigit_store::Durability::Sync, |tx| -> std::io::Result<()> {
+        tx.put(b"payload".to_vec(), b"original-payload".to_vec());
+        tx.next_event();
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    drop(Store::open(&common).unwrap());
+    let mut damaged = fs::read(&path).unwrap();
+    let at = damaged
+        .windows(16)
+        .position(|v| v == b"original-payload")
+        .unwrap();
+    damaged[at] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+    for result in [
+        Store::open(&common),
+        Store::init(&common, &repo.dir(), Some("main")),
+    ] {
+        let error = result.err().expect("must reject damaged payload");
+        assert_eq!(error.code, "db");
+        assert!(error.message.contains("state.db"), "{error}");
+        assert!(error.message.contains("字节"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+    }
 }
 
 #[test]

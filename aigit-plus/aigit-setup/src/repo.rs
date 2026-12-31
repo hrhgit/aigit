@@ -133,6 +133,7 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
     state.hint = Some(
         match code {
             "not_initialized" => "运行 aigit setup（或 aigit init）建立中心",
+            "db" => "先保留中心数据和所有工作目录，检查存储错误。已确认的数据损坏时，请从同一中心的一致备份恢复。Git 主干只能补全落地记录。",
             "format" => {
                 "保留原仓库并在新克隆中运行 aigit setup，或运行 aigit setup --remove --purge 清除旧中心数据后重跑 aigit setup"
             }
