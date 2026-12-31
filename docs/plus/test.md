@@ -15,7 +15,7 @@
 - 编译完[清掉旧结果](test-trim.md)。
 - Mac 上仓库带着 `.aigit/warm` 时[复用测试程序](test-warm.md)。
 
-登记由 `aigit test install` 做，没登记的仓库里命令照原样跑。`aigit test status` 会列出缺了哪一项。
+登记和本插件[其余的登记](#命令)一起做，没登记的仓库里命令照原样跑。`aigit test status` 会列出缺了哪一项。
 
 要[对照输入是否相同、逐条核对实际结果](test-compare.md)，用 `aigit test compare`。
 
