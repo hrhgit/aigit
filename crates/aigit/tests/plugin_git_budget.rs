@@ -420,3 +420,51 @@ fn data_growth_does_not_start_more_processes() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+// Linear landings do not exercise the extra history reads for a merged branch.
+#[test]
+fn crosscheck_status_with_merged_branches() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let cli = Path::new(aigit_test_kit::cargo_bin!("aigit"));
+    let mut repo = TestRepo::new("git-budget", "merged-branches", cli);
+    install_counter(&repo, &[("crosscheck".into(), "status")]);
+    repo.set_env("BUDGET_BIN", cli.parent().unwrap().to_str().unwrap());
+    repo.set_env("AIGIT_NO_RUNNER", "1");
+    let git = |args: &[&str]| repo.git(&repo.repo, args);
+    git(&["commit", "--allow-empty", "-qm", "seed"]);
+    repo.init_aigit();
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let mut main = repo.main_commit();
+    let mut measure = |steps: std::ops::RangeInclusive<usize>| {
+        let size = *steps.end();
+        for i in steps {
+            let side = git(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                "HEAD",
+                "-m",
+                &format!("side {i}"),
+            ]);
+            main = git(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                &main,
+                "-p",
+                &side,
+                "-m",
+                "merge",
+            ]);
+        }
+        git(&["update-ref", "refs/aigit/main", &main]);
+        count(&repo, "crosscheck", "status", size)
+    };
+    let one = measure(1..=1);
+    let many = measure(2..=20);
+    eprintln!("crosscheck status (merges): {one:?} -> {many:?}");
+    // docs/issues/2026-12-31-crosscheck-log-per-merge.md: one extra log per merge.
+    assert!(many.aigit <= one.aigit && many.git <= one.git + 19);
+}
