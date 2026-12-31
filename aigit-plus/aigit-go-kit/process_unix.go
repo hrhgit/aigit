@@ -20,6 +20,24 @@ const probeMode = os.O_RDONLY
 // 让子进程也持有同一把锁。父进程被杀时，锁随最后一个句柄关闭才释放。
 func (l *FileLock) Inherit(cmd *exec.Cmd) { cmd.Stdin = l.file }
 
+// Share 和 Inherit 一样，但不占用标准输入。有的程序看到标准输入是文件就会去读它。
+func (l *FileLock) Share(cmd *exec.Cmd) { cmd.ExtraFiles = append(cmd.ExtraFiles, l.file) }
+
+// StartOwned 启动命令并管住它的全部后代，命令读不到标准输入。
+func StartOwned(cmd *exec.Cmd) (*ProcessGroup, error) {
+	cmd.Stdin = nil
+	return StartGroup(cmd)
+}
+
+// LowerGroup 把整组进程的优先级降到 nice，之后新起的也跟着低。
+func LowerGroup(pid, nice int) bool {
+	return unix.Setpriority(unix.PRIO_PGRP, pid, nice) == nil
+}
+
+func endSignal(state *os.ProcessState) int {
+	return int(state.Sys().(syscall.WaitStatus).Signal())
+}
+
 func detach(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 func replace(path string) error {
 	return syscall.Exec(path, append([]string{path}, os.Args[1:]...), os.Environ())

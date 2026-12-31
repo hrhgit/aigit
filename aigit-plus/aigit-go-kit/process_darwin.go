@@ -22,3 +22,12 @@ func groupFinished(pid int) bool {
 	}
 	return true
 }
+
+// Nice 是本进程的优先级，0 是平常，19 最低。
+func Nice() int {
+	value, err := unix.Getpriority(unix.PRIO_PROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	return value
+}

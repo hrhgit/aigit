@@ -226,7 +226,7 @@ fn commands() -> Vec<(String, &'static str)> {
             "card" => args.extend(["ls", "ls --all --summary", "watch ls"]),
             "files" | "logs" => args.push(""),
             "line" => args.extend(["", "try list"]),
-            "test" => args.push("jobs"),
+            "run" | "test" => args.push("jobs"),
             _ => {}
         }
         if args.is_empty() {

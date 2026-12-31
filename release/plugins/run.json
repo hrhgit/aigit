@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "run",
+  "entrypoints": ["aigit-run"],
+  "go": {"aigit-run": "aigit-plus/aigit-run"},
+  "interfaces": {},
+  "capabilities": {"commands": ["run"], "points": []}
+}

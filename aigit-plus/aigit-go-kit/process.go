@@ -105,6 +105,53 @@ func (p *ProcessGroup) Finish(grace time.Duration) error {
 	return err
 }
 
+// LaunchCommand 是调用 StartOwned 的程序要接住的内部子命令，收到就交给 LaunchOwned。
+const LaunchCommand = "_launch"
+
+// LaunchOwned 是 StartOwned 在 Windows 上先起的那一步：收到放行的一个字节才启动真正的命令，
+// 这时自己已经在作业里，命令再起什么都跑不出去。
+func LaunchOwned(argv []string) (int, error) {
+	gate := []byte{0}
+	if _, err := io.ReadFull(os.Stdin, gate); err != nil || gate[0] != 1 || len(argv) == 0 {
+		return 0, Errorf("exec", "进程尚未加入作业")
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); cmd.ProcessState == nil {
+		return 0, Errorf("exec", "无法启动命令：%v", SystemError(err))
+	}
+	return ExitCode(cmd.ProcessState), nil
+}
+
+// ExitCode 照 shell 的写法，被信号结束的是 128 加信号。
+func ExitCode(state *os.ProcessState) int {
+	if code := state.ExitCode(); code >= 0 {
+		return code
+	}
+	return 128 + endSignal(state)
+}
+
+// IsolateEnv 让命令从自己所在的目录认仓库，不带上叫它的会话、hook 和临时的 git 配置。
+// 清单和 Rust 的 isolate_test_env 一样。
+func IsolateEnv(cmd *exec.Cmd) {
+	RemoveEnv(cmd, slices.Concat(locationVars, hookVars, callerVars)...)
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(pair string) bool {
+		return strings.HasPrefix(pair, "GIT_CONFIG_KEY_") || strings.HasPrefix(pair, "GIT_CONFIG_VALUE_")
+	})
+	// `aigit setup` 会装后台服务，不能碰到这台机器正在用的那个。
+	cmd.Env = append(cmd.Env, "AIGIT_NO_SERVICE=1")
+}
+
+var callerVars = []string{
+	"AIGIT_EXE", "AIGIT_AGENT", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID", "DSH_SESSION_ID",
+	"AIGIT_AGENT_LOG", "AIGIT_AGENT_REPLY", "CLAUDE_CODE_MESSAGING_SOCKET",
+	"CLAUDE_CODE_MESSAGING_TOKEN", "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+	"GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_QUARANTINE_PATH",
+	"GIT_REPLACE_REF_BASE", "GIT_SUPER_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_LOCAL", "GIT_CONFIG_COUNT",
+}
+
 // ExitStatus 沿用 Rust 插件写入日志和卡片的退出状态格式。
 func ExitStatus(state *os.ProcessState) string {
 	if code := state.ExitCode(); code >= 0 {

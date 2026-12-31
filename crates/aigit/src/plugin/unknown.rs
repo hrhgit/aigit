@@ -34,6 +34,7 @@ const KNOWN_PLUGINS: &[&str] = &[
     "platform",
     "readfs",
     "review",
+    "run",
     "server",
     "settings",
     "setup",

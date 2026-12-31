@@ -86,6 +86,7 @@
 | [agent/who.md](plus/agent/who.md) | `aigit who` 查询文件写入历史 |
 | [agent/turns.md](plus/agent/turns.md) | `aigit agent turns` 查看本机请求记录，支持按时间筛选 |
 | [review.md](plus/review.md) | `aigit review` 检查相似代码 |
+| [run.md](plus/run.md) | `aigit-run`：耗资源的命令排队执行，别的插件怎么接 |
 | [test.md](plus/test.md) | `aigit-test` 主干测试、按块结算和配置 |
 | [test-failures.md](plus/test-failures.md) | 按失败条目归因、三种判定、`rerun`/Nextest 配法与统一待办对账 |
 | [test-local.md](plus/test-local.md) | `aigit test local` 选块与 `exec` 指定命令 |

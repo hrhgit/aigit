@@ -342,13 +342,17 @@ pub fn set_points_with(
 
 /// 测试占位只让主干暂缓并入工作目录。自动落地可照常排队，不能替测试放开这个键。
 const EXEC_HOLD_PREFIX: &str = "aigit-test-exec-";
+/// `aigit-run` 的占位，含义相同，见 docs/plus/run.md。
+const RUN_HOLD_PREFIX: &str = "aigit-run-";
 
 pub fn exec_hold_key(invocation: u64) -> String {
     format!("{EXEC_HOLD_PREFIX}{invocation:016x}")
 }
 
 pub fn is_exec_hold(key: &str) -> bool {
-    key.strip_prefix(EXEC_HOLD_PREFIX)
+    [EXEC_HOLD_PREFIX, RUN_HOLD_PREFIX]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
         .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 

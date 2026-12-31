@@ -15,6 +15,53 @@ const probeMode = os.O_RDWR
 
 // Windows 的文件锁不随句柄继承，改由作业在父进程退出时收回子进程。
 func (l *FileLock) Inherit(cmd *exec.Cmd) { cmd.Stdin = nil }
+func (l *FileLock) Share(*exec.Cmd)       {}
+
+// StartOwned 启动命令并管住它的全部后代，命令读不到标准输入。进程要先启动才能放进作业，
+// 所以先起本程序自己的 LaunchCommand 等着，确认进了作业再放行，不给命令抢先起子进程的空当。
+func StartOwned(cmd *exec.Cmd) (*ProcessGroup, error) {
+	if cmd.Err != nil {
+		return nil, cmd.Err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Args = append([]string{self, LaunchCommand, "--", cmd.Path}, cmd.Args[1:]...)
+	cmd.Path, cmd.Stdin = self, nil
+	gate, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	p, err := StartGroup(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if p.group == 0 {
+		err = errNoJob
+	} else {
+		_, err = gate.Write([]byte{1})
+	}
+	// 命令可能已经跑完，管道也跟着关了，再关一次出错不要紧。
+	_ = gate.Close()
+	if err != nil {
+		p.group.kill()
+		_ = cmd.Process.Kill()
+		_, _ = p.Wait()
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// Windows 上不调优先级，和 Rust 插件一样。
+func Nice() int                { return 0 }
+func LowerGroup(int, int) bool { return false }
+
+func endSignal(*os.ProcessState) int { return 1 }
+
+var errNoJob = errors.New("未能建立独立的 Windows 作业，未启动命令")
+
 func detach(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP}
 }
@@ -62,7 +109,7 @@ func (g processGroup) close() {
 func (g processGroup) kill() { _ = g.finish(0) }
 func (g processGroup) finish(time.Duration) error {
 	if g == 0 {
-		return errors.New("未能建立独立的 Windows 作业，未启动测试命令")
+		return errNoJob
 	}
 	return windows.TerminateJobObject(windows.Handle(g), 1)
 }

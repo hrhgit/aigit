@@ -76,7 +76,7 @@ func (a *App) OptionsText() string {
 		if f.NoOptDefVal == "" {
 			left += " <" + value + ">"
 		}
-		if f.DefValue != "" && f.DefValue != "false" {
+		if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "[]" {
 			about += "，默认 " + f.DefValue
 		}
 		add(left, about)
@@ -143,12 +143,15 @@ func (a *App) Say(value any, text string) {
 }
 
 // Fail 说明出了什么错，以 1 退出。quiet 里的错误码是正常会遇到的情形，不记进日志。
-func (a *App) Fail(err error, quiet ...string) {
+func (a *App) Fail(err error, quiet ...string) { a.FailWith(1, err, quiet...) }
+
+// FailWith 和 Fail 一样，另定退出码。退出码要原样转交别的命令时，用它把自己出的错分开。
+func (a *App) FailWith(code int, err error, quiet ...string) {
 	e := AsError(err)
 	if !slices.Contains(quiet, e.Code) {
 		logFailed(e)
 	}
-	a.exit(e, 1)
+	a.exit(e, code)
 }
 
 func (a *App) exit(e *Error, code int) {

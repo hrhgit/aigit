@@ -93,7 +93,12 @@ func command(dir, program string, args ...string) error {
 }
 
 func cargoBuild(root, name string) (string, error) {
-	cmd := exec.Command("cargo", "build", "-q", "-p", name, "--bin", name, "--message-format=json")
+	// 宿主适配器的包叫 aigit-host-<家>，程序叫 aigit-agent-<家>，其余同名。
+	pack := name
+	if host, found := strings.CutPrefix(name, "aigit-agent-"); found {
+		pack = "aigit-host-" + host
+	}
+	cmd := exec.Command("cargo", "build", "-q", "-p", pack, "--bin", name, "--message-format=json")
 	cmd.Dir, cmd.Stderr = root, os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -167,15 +172,22 @@ func (r *Repo) env() []string {
 	return env
 }
 
-// Run 在 dir 里跑 bin 或 PATH 上的程序。
-func (r *Repo) Run(dir, program string, args ...string) Out {
-	r.t.Helper()
+// Command 准备好在 dir 里跑 bin 或 PATH 上的程序，给要自己管进程的测试用。
+func (r *Repo) Command(dir, program string, args ...string) *exec.Cmd {
 	if own := filepath.Join(r.bin, exe(program)); exists(own) {
 		program = own
 	}
-	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(program, args...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, append(r.env(), r.Env...), &stdout, &stderr
+	cmd.Dir, cmd.Env = dir, append(r.env(), r.Env...)
+	return cmd
+}
+
+// Run 在 dir 里跑 bin 或 PATH 上的程序。
+func (r *Repo) Run(dir, program string, args ...string) Out {
+	r.t.Helper()
+	var stdout, stderr bytes.Buffer
+	cmd := r.Command(dir, program, args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); cmd.ProcessState == nil {
 		r.t.Fatalf("没能启动 %s：%v", program, err)
 	}

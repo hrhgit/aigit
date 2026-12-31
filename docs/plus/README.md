@@ -31,6 +31,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 |---|---|---|---|
 | `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
 | `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
+| `aigit-run` | 机器忙时决定哪条耗资源的命令先跑，占好目录、分好 CPU、收拾干净 | 不用装：命令直接能用 | [run.md](run.md) |
 | `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 装，和后台底座一起 | [park.md](park.md) |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
