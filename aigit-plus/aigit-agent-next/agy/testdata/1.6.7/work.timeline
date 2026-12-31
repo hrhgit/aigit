@@ -1,0 +1,47 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=read_file kind=[read]
+tool.start  tool=read_file kind=[read]
+tool.end  tool=read_file kind=[read] ok=true outcome=normal
+tool.ask  tool=write_file kind=[write overwrite]
+tool.start  tool=write_file kind=[write overwrite]
+tool.end  tool=write_file kind=[write overwrite] ok=true outcome=normal
+tool.ask  tool=run_command kind=[run] command=x
+tool.start  tool=run_command kind=[run] command=x
+tool.ask  tool=run_command kind=[run] command=x
+tool.start  tool=run_command kind=[run] command=x
+tool.end  tool=run_command kind=[run] command=x outcome=unknown
+tool.ask  tool=invoke_subagent kind=[run]
+tool.start  tool=invoke_subagent kind=[run]
+tool.end  tool=invoke_subagent kind=[run] ok=true outcome=normal
+tool.end  tool=run_command kind=[run] command=x outcome=unknown
+turn.step  
+actor.start 子  
+turn.step 子  
+tool.ask  tool=edit_file kind=[write]
+tool.start  tool=edit_file kind=[write]
+tool.end  tool=edit_file kind=[write] ok=true outcome=normal
+tool.ask  tool=run_command kind=[run] command=x
+tool.start  tool=run_command kind=[run] command=x
+tool.ask 子  tool=run_command kind=[run] command=x
+tool.start 子  tool=run_command kind=[run] command=x
+tool.end 子  tool=run_command kind=[run] command=x outcome=unknown
+tool.end  tool=run_command kind=[run] command=x outcome=unknown
+turn.step 子  
+turn.step  
+tool.ask 子  tool=send_message kind=[run]
+tool.start 子  tool=send_message kind=[run]
+tool.end 子  tool=send_message kind=[run] ok=true outcome=normal
+turn.step 子  
+actor.end 子  outcome=normal
+turn.step  
+turn.end  background=false outcome=normal reason=NO_TOOL_CALL
+session.idle  background=false
+turn.start  by=user
+tool.ask  tool=run_command kind=[run] command=x
+tool.start  tool=run_command kind=[run] command=x
+tool.end  tool=run_command kind=[run] command=x outcome=unknown
+turn.step  
+turn.end  background=false outcome=normal reason=NO_TOOL_CALL
+session.idle  background=false
+session.end 补  outcome=unknown reason=process_gone

@@ -15,8 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/agy"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/claude"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/codex"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/dsh"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
@@ -25,7 +28,12 @@ import (
 )
 
 // Hosts 是自带的适配器。
-var Hosts = map[string]host.Host{"claude": claude.Host{}}
+var Hosts = map[string]host.Host{
+	"agy":    agy.Host{},
+	"claude": claude.Host{},
+	"codex":  codex.Host{},
+	"dsh":    dsh.Host{},
+}
 
 // Service 是一个在跑的服务。
 type Service struct {

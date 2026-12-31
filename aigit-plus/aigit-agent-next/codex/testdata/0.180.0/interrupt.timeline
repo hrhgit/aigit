@@ -1,0 +1,9 @@
+session.start  source=new
+turn.start  by=user
+turn.step  
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+tool.end 补  tool=Bash kind=[run] command=x outcome=unknown
+turn.end  outcome=failed reason=interrupt
+session.idle  
+session.end  outcome=normal reason=other

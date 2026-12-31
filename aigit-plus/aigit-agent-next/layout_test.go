@@ -17,10 +17,14 @@ import (
 // 事件不认识任何宿主，适配器只依赖事件和宿主接口，不知道底座怎样用它们。
 func TestWhoDependsOnWhom(t *testing.T) {
 	const own = "github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/"
-	for pkg, allowed := range map[string][]string{
+	packages := map[string][]string{
 		"event": {}, "match": {"event"}, "host": {"event"}, "store": {"event"}, "wire": {},
-		"claude": {"event", "host"}, "session": {"event", "host"}, "crash": {"wire"}, "hook": {"wire"},
-	} {
+		"session": {"event", "host"}, "crash": {"wire"}, "hook": {"wire"},
+	}
+	for name := range serve.Hosts {
+		packages[name] = []string{"event", "host"}
+	}
+	for pkg, allowed := range packages {
 		out, err := exec.Command("go", "list", "-f", `{{join .Imports "\n"}}`, "./"+pkg).Output()
 		if err != nil {
 			t.Fatal(err)

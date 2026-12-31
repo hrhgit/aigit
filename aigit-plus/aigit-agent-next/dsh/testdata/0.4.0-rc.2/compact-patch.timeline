@@ -1,0 +1,14 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=read kind=[read]
+tool.start  tool=read kind=[read]
+tool.end  tool=read kind=[read] ok=true outcome=normal
+session.start  source=compact
+turn.step  
+tool.ask  tool=apply_patch kind=[write overwrite]
+tool.start  tool=apply_patch kind=[write overwrite]
+tool.end  tool=apply_patch kind=[write overwrite] ok=true outcome=normal
+turn.step  
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal

@@ -1,0 +1,14 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=bash kind=[run] command=x
+tool.start  tool=bash kind=[run] command=x
+tool.end  tool=bash kind=[run] command=x background=false ok=false outcome=failed
+turn.step  
+tool.ask  tool=bash kind=[run] command=x
+tool.start  tool=bash kind=[run] command=x
+user.wait  tool=bash for=permission
+tool.end  tool=bash kind=[run] command=x ok=false outcome=failed
+turn.step  
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal

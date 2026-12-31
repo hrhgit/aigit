@@ -50,7 +50,10 @@ type Hook struct {
 
 // Env 是读各家的 hook 要用的环境变量，由 hook 程序带过来。
 var Env = map[string][]string{
+	"agy":    {},
 	"claude": {"CLAUDE_PID"}, // 用来发现会话被强行关掉
+	"codex":  {},
+	"dsh":    {},
 }
 
 // 快路没办成时，用这两个环境变量告诉主程序：这次 hook 的编号，和为什么没办成。

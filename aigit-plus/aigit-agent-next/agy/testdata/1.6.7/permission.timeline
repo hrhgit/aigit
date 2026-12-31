@@ -1,0 +1,9 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=run_command kind=[run] command=x
+tool.start  tool=run_command kind=[run] command=x
+tool.end  tool=run_command kind=[run] command=x outcome=unknown
+turn.step  
+turn.end  background=false outcome=normal reason=NO_TOOL_CALL
+session.idle  background=false
+session.end 补  outcome=unknown reason=process_gone

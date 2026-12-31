@@ -1,0 +1,41 @@
+session.start  source=new
+turn.start  by=user
+turn.step  
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+tool.end  tool=Bash kind=[run] command=x outcome=unknown
+tool.end  tool=Bash kind=[run] command=x outcome=unknown
+turn.step  
+tool.ask  tool=apply_patch kind=[write overwrite]
+tool.start  tool=apply_patch kind=[write overwrite]
+tool.end  tool=apply_patch kind=[write overwrite] outcome=unknown
+turn.step  
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+tool.end  tool=Bash kind=[run] command=x outcome=unknown
+turn.step  
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+turn.step  
+tool.end  tool=Bash kind=[run] command=x outcome=unknown
+turn.step  
+tool.ask  tool=collaborationspawn_agent kind=[run]
+tool.start  tool=collaborationspawn_agent kind=[run]
+actor.start 子  kind=default
+tool.end  tool=collaborationspawn_agent kind=[run] outcome=unknown
+turn.step 子  
+turn.step  
+tool.ask  tool=collaborationwait_agent kind=[run]
+tool.start  tool=collaborationwait_agent kind=[run]
+tool.ask 子  tool=Bash kind=[run] command=x
+tool.start 子  tool=Bash kind=[run] command=x
+tool.end 子  tool=Bash kind=[run] command=x outcome=unknown
+turn.step 子  
+actor.end 子  kind=default outcome=normal
+tool.end  tool=collaborationwait_agent kind=[run] outcome=unknown
+turn.step  
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal reason=other

@@ -1,0 +1,8 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=bash kind=[run] command=x background=false
+tool.start  tool=bash kind=[run] command=x background=false
+tool.end  tool=bash kind=[run] command=x background=false ok=false outcome=failed
+turn.end  outcome=failed reason=aborted
+session.idle  
+session.end  outcome=normal

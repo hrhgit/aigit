@@ -1,0 +1,21 @@
+session.start  source=new
+turn.start  by=user
+turn.step  
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+tool.end  tool=Bash kind=[run] command=x outcome=unknown
+tool.ask  tool=Bash kind=[run] command=x
+tool.start  tool=Bash kind=[run] command=x
+user.wait  tool=Bash for=permission
+turn.step  
+tool.end 补  tool=Bash kind=[run] command=x outcome=unknown
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal reason=other
+session.start  source=resume
+session.start  source=compact
+turn.start  by=user
+turn.step  
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal reason=other

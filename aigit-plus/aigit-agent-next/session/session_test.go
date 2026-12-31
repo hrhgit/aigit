@@ -6,19 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/claude"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
-	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/sample"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/serve"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
 )
 
 var update = flag.Bool("update", false, "把时间线改成现在的结果")
-
-var hosts = map[string]host.Host{"claude": claude.Host{}}
 
 func samples(t *testing.T) []string {
 	t.Helper()
@@ -31,12 +29,47 @@ func samples(t *testing.T) []string {
 
 // 真实内容翻成的事件和回答的写法，和进仓库时一样。
 func TestSamplesTranslateTheSame(t *testing.T) {
-	differs, err := sample.Replay(hosts, samples(t), *update)
+	differs, err := sample.Replay(serve.Hosts, samples(t), *update)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(differs) > 0 && !*update {
 		t.Fatalf("对不上：%v。确实要改时加 -update", differs)
+	}
+}
+
+// 重放只能发现已有样例的变化。反过来核对登记，防止一家或一种 hook 漏掉整套验证。
+func TestRegisteredHooksHaveSamples(t *testing.T) {
+	seen := make(map[string]map[string]bool)
+	for _, file := range samples(t) {
+		all, err := sample.Read(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range all {
+			h := serve.Hosts[row.Host]
+			if h == nil {
+				t.Fatalf("%s 未登记宿主 %s", file, row.Host)
+			}
+			r, err := h.Read(row.Raw, nil)
+			if err != nil || r == nil {
+				t.Fatalf("%s 读不出 hook：%v", file, err)
+			}
+			if !slices.Contains(h.Hooks(), r.Hook) {
+				t.Errorf("%s 未登记 %s", file, r.Hook)
+			}
+			if seen[row.Host] == nil {
+				seen[row.Host] = make(map[string]bool)
+			}
+			seen[row.Host][r.Hook] = true
+		}
+	}
+	for name, h := range serve.Hosts {
+		for _, hook := range h.Hooks() {
+			if !seen[name][hook] {
+				t.Errorf("%s 缺少 %s 的真实样例", name, hook)
+			}
+		}
 	}
 }
 
@@ -94,14 +127,15 @@ func play(t *testing.T, file string, cut *int) (lines []string) {
 		if cut != nil && i == *cut {
 			break
 		}
-		r, err := hosts[all[i].Host].Read(all[i].Raw, nil)
+		r, err := serve.Hosts[all[i].Host].Read(all[i].Raw, nil)
 		if err != nil || r == nil {
 			t.Fatalf("第 %d 行：%v", i+1, err)
 		}
-		st := states[r.Session]
+		name := all[i].Host + "/" + r.Session
+		st := states[name]
 		if st == nil {
-			st = session.New("claude/" + r.Session)
-			states[r.Session] = st
+			st = session.New(name)
+			states[name] = st
 		}
 		id := fmt.Sprint("h", i)
 		events := st.Hook(id, int64(i), session.Place{Repo: "/r", Dir: "/r", Cwd: r.Cwd}, r, false)

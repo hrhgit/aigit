@@ -1,0 +1,59 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=read kind=[read]
+tool.start  tool=read kind=[read]
+tool.end  tool=read kind=[read] ok=true outcome=normal
+turn.step  
+tool.ask  tool=edit kind=[write]
+tool.start  tool=edit kind=[write]
+tool.end  tool=edit kind=[write] ok=true outcome=normal
+turn.step  
+tool.ask  tool=write kind=[write overwrite]
+tool.start  tool=write kind=[write overwrite]
+tool.end  tool=write kind=[write] ok=true outcome=normal
+turn.step  
+tool.ask  tool=bash kind=[run] command=x
+tool.start  tool=bash kind=[run] command=x
+tool.end  tool=bash kind=[run] command=x background=false ok=true outcome=normal
+turn.step  
+tool.ask  tool=bash kind=[run] command=x
+tool.start  tool=bash kind=[run] command=x
+tool.end  tool=bash kind=[run] command=x background=false ok=false outcome=failed
+turn.step  
+tool.ask  tool=bash kind=[run] command=x background=true
+tool.start  tool=bash kind=[run] command=x background=true
+tool.end  tool=bash kind=[run] command=x background=true
+task.start  kind=shell
+turn.step  
+tool.ask  tool=job_output kind=[read]
+tool.start  tool=job_output kind=[read]
+task.end  kind=shell outcome=normal
+tool.end  tool=job_output kind=[read] ok=true outcome=normal
+turn.step  
+tool.ask  tool=subagent kind=[run]
+tool.start  tool=subagent kind=[run]
+actor.start 子  
+tool.end  tool=subagent kind=[run] ok=true outcome=normal
+turn.step  
+turn.step 子  
+tool.ask  tool=wait_agent kind=[read]
+tool.start  tool=wait_agent kind=[read]
+tool.ask 子  tool=bash kind=[run] command=x
+tool.start 子  tool=bash kind=[run] command=x
+tool.end 子  tool=bash kind=[run] command=x background=false ok=true outcome=normal
+turn.step 子  
+actor.end 子  outcome=normal
+tool.end  tool=wait_agent kind=[read] ok=true outcome=normal
+turn.step  
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal
+session.start  source=resume
+turn.start  by=user
+tool.ask  tool=bash kind=[run] command=x
+tool.start  tool=bash kind=[run] command=x
+tool.end  tool=bash kind=[run] command=x ok=false outcome=failed
+turn.step  
+turn.end  outcome=normal
+session.idle  
+session.end  outcome=normal

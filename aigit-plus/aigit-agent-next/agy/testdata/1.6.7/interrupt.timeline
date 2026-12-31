@@ -1,0 +1,7 @@
+session.start  source=new
+turn.start  by=user
+tool.ask  tool=run_command kind=[run] command=x
+tool.start  tool=run_command kind=[run] command=x
+tool.end 补  tool=run_command kind=[run] command=x outcome=unknown
+turn.end 补  outcome=unknown
+session.end 补  outcome=unknown reason=process_gone
