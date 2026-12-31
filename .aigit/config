@@ -103,3 +103,4 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 [aigit-card]
 	modelAlias = sol codex codex/gpt-6.2-sol high
 	modelAlias = astra codex auto/gpt-6.3-astra high
+	modelAlias = neon agy gemini-4-neon-high high
