@@ -27,7 +27,7 @@ func (a *App) Command(commands map[string]string, hidden ...string) (string, []s
 	a.Flags.Usage = func() {
 		for _, arg := range os.Args[1:] {
 			if about, ok := commands[arg]; ok {
-				Line(about + "\n\n用法：" + a.Name + " " + arg + " [OPTIONS]\n\n选项：\n" + a.OptionsText())
+				Line(a.commandHelp(arg, about))
 				return
 			}
 		}
@@ -51,14 +51,29 @@ func (a *App) Command(commands map[string]string, hidden ...string) (string, []s
 		}
 		args = args[1:]
 		if about, ok := commands[args[0]]; ok {
-			Line(about + "\n\n用法：" + a.Name + " " + args[0] + " [OPTIONS]\n\n选项：\n" + a.OptionsText())
+			Line(a.commandHelp(args[0], about))
 			os.Exit(0)
 		}
 	}
 	if _, ok := commands[args[0]]; !ok {
-		a.UsageError("unrecognized subcommand '"+args[0]+"'", a.Name+" [OPTIONS] [COMMAND]")
+		a.UsageError("unrecognized subcommand '"+args[0]+"'", a.Name+" [OPTIONS] "+a.commandArg())
 	}
 	return args[0], args[1:]
+}
+
+func (a *App) commandHelp(cmd, about string) string {
+	tail := "[OPTIONS]"
+	if a.RequiredCommand && a.UsageTail != "" {
+		tail = a.UsageTail
+	}
+	return about + "\n\n用法：" + a.Name + " " + cmd + " " + tail + "\n\n选项：\n" + a.OptionsText()
+}
+
+func (a *App) commandArg() string {
+	if a.RequiredCommand {
+		return "<COMMAND>"
+	}
+	return "[COMMAND]"
 }
 
 func (a *App) UsageError(message, usage string) {
@@ -113,10 +128,11 @@ func (a *App) OptionsUsed(cmd string) string {
 func (a *App) checkOptions(hidden []string) {
 	args := os.Args[1:]
 	cmd, used := "", ""
+	hasArg := false
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" || arg == "--help" || arg == "-h" || arg == "-V" || arg == "--version" {
+		if arg == "--" || arg == "--help" || arg == "-h" || !a.RequiredCommand && (arg == "-V" || arg == "--version") {
 			return
 		}
 		if !strings.HasPrefix(arg, "-") {
@@ -125,6 +141,8 @@ func (a *App) checkOptions(hidden []string) {
 				used = ""
 				delete(seen, "json")
 				delete(seen, "C")
+			} else {
+				hasArg = true
 			}
 			continue
 		}
@@ -135,39 +153,65 @@ func (a *App) checkOptions(hidden []string) {
 			assigned = key != "-C"
 		}
 		flag := a.Flags.Lookup(name)
+		if len(key) == 2 && key[0] == '-' {
+			flag = a.Flags.ShorthandLookup(key[1:])
+			if flag != nil {
+				name = flag.Name
+			}
+		}
 		usage := strings.TrimSpace(a.Name + " " + cmd + used)
 		if used == "" {
 			usage += " [OPTIONS]"
-			if cmd == "" {
-				usage += " [COMMAND]"
-			}
+		}
+		if cmd == "" {
+			usage += " " + a.commandArg()
+		}
+		if a.RequiredCommand && (cmd == "" && name != "json" && name != "C" || key == "--C" || key == "-json") {
+			flag = nil
 		}
 		if flag == nil || flag.Hidden && !slices.Contains(hidden, cmd) || assigned && flag.NoOptDefVal != "" {
-			a.JSON = wantsJSON(args)
+			a.JSON = wantsJSON(args) && !(a.RequiredCommand && slices.Contains(hidden, cmd))
 			if suggested := a.suggestion(arg); suggested != "" {
 				label, _, _ := strings.Cut(suggested, " ")
 				usage := a.Name + " " + cmd + " " + strings.Replace(a.UsageTail, "[OPTIONS]", suggested, 1)
 				a.UsageError("unexpected argument '"+arg+"' found\n\n  tip: a similar argument exists: '"+label+"'", usage)
 			}
-			a.UsageError("unexpected argument '"+arg+"' found", usage)
+			msg := "unexpected argument '" + arg + "' found"
+			if a.RequiredCommand && a.UsageTail != "" && cmd != "" {
+				msg += "\n\n  tip: to pass '" + arg + "' as a value, use '-- " + arg + "'"
+				tail := strings.TrimPrefix(a.UsageTail, "[OPTIONS] ")
+				if hasArg {
+					usage = a.Name + " " + cmd + " <" + strings.Trim(tail, "[]<>") + ">"
+				} else {
+					usage += " " + tail
+				}
+			}
+			a.UsageError(msg, usage)
 		}
 		label := key
 		if name == "C" {
 			label = "-C"
+		} else if flag.Shorthand != "" {
+			label = "--" + name
 		}
 		if flag.NoOptDefVal == "" {
 			value, _ := pflag.UnquoteUsage(flag)
 			label += " <" + value + ">"
 			if !assigned {
 				i++
+				if a.RequiredCommand && i < len(args) && len(args[i]) >= 2 && args[i][0] == '-' && args[i][1] != '-' && a.Flags.ShorthandLookup(args[i][1:2]) == nil {
+					a.JSON = wantsJSON(args)
+					short := args[i][:2]
+					a.UsageError("unexpected argument '"+short+"' found\n\n  tip: to pass '"+short+"' as a value, use '-- "+short+"'", a.Name+" "+cmd+" "+a.UsageTail)
+				}
 				if i == len(args) || strings.HasPrefix(args[i], "-") {
 					a.JSON = wantsJSON(args)
 					a.UsageError("a value is required for '"+label+"' but none was supplied", "")
 				}
 			}
 		}
-		if seen[name] && (a.StrictOptions || name != "json" && name != "C") {
-			a.JSON = wantsJSON(args)
+		if seen[name] && flag.Value.Type() != "stringArray" && (a.StrictOptions || name != "json" && name != "C") {
+			a.JSON = wantsJSON(args) && !(a.RequiredCommand && slices.Contains(hidden, cmd))
 			usage := strings.TrimSpace(a.Name + " " + cmd + " [OPTIONS]")
 			if a.UsageTail != "" {
 				usage += " " + strings.Replace(a.UsageTail, "[OPTIONS] ", "", 1)

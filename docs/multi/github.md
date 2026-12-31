@@ -54,6 +54,8 @@ aigit multi status --json
 
 ## 验证范围
 
-`tests/github.rs` 使用临时裸仓库、真实 Git 传输和模拟 `gh api`，覆盖权限、预演、建仓、重复接入、同名规则不符、首次送检、检查重跑、应用号不符、合并候选和并发推送。真实 GitHub 的私有仓库权限、引用策略、空仓首次推送后的默认分支和 Actions 执行都需在目标仓库确认。
+`aigit-github` 用 Go 写。`aigit-integrations/aigit-github/tests/cli.rs` 用模拟的 `gh` 和 `aigit` 检查命令、配置格式和 `multi-facts`。运行 `aigit test exec -- cargo test -p aigit-test-kit --test github`。
+
+`aigit-pro/aigit-multi/tests/github.rs` 使用临时裸仓库、真实 Git 传输和模拟 `gh api`，覆盖权限、预演、建仓、重复接入、同名规则不符、首次送检、检查重跑、应用号不符、合并候选和并发推送。真实 GitHub 的私有仓库权限、引用策略、空仓首次推送后的默认分支和 Actions 执行都需在目标仓库确认。
 
 接口资料见 [GitHub CLI 登录](https://cli.github.com/manual/gh_auth_login)、[Git 凭据配置](https://cli.github.com/manual/gh_auth_setup-git)、[仓库规则集](https://docs.github.com/en/rest/repos/rules)、[Check Runs](https://docs.github.com/en/rest/checks/runs) 和 [工作流触发条件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)。

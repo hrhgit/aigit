@@ -88,6 +88,53 @@ type cases struct {
 	Settings any `json:"settings"`
 }
 
+func TestLocalConfigMatchesTheSamples(t *testing.T) {
+	var c struct {
+		Key       string   `json:"key"`
+		Values    []string `json:"values"`
+		Local     []string `json:"local"`
+		Effective []string `json:"effective"`
+		Removed   []bool   `json:"removed"`
+	}
+	readSample(t, "local-config.json", &c)
+	dir := t.TempDir()
+	if _, err := GitAt(dir, "建临时仓库", nil, nil, "init", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	git, err := Discover(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range c.Values {
+		if _, err := git.Run(nil, "config", "--local", "--add", c.Key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, local := range []bool{true, false} {
+		values, err := git.ConfigAll(c.Key, local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := c.Effective
+		if local {
+			want = c.Local
+		}
+		equal(t, values, want)
+	}
+	for _, want := range c.Removed {
+		removed, err := git.UnsetLocalConfig(c.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		equal(t, removed, want)
+	}
+	values, err := git.ConfigAll(c.Key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, len(values), 0)
+}
+
 func TestFormatsMatchTheSamples(t *testing.T) {
 	var all cases
 	readSample(t, "cases.json", &all)

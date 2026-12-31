@@ -20,12 +20,13 @@ var (
 
 // App 是一个插件程序：名字、命令行，以及每个插件命令都有的 -C 和 --json。
 type App struct {
-	StrictOptions bool
-	UsageTail     string
-	Name          string
-	Flags         *pflag.FlagSet
-	JSON          bool
-	dir           string
+	RequiredCommand bool
+	StrictOptions   bool
+	UsageTail       string
+	Name            string
+	Flags           *pflag.FlagSet
+	JSON            bool
+	dir             string
 }
 
 // Start 写在 main 的第一行：命令行在问版本就答完退出，否则接上日志。

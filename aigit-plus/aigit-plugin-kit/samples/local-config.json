@@ -1,0 +1,7 @@
+{
+  "key": "aigit-test-kit.value",
+  "values": ["first", "", "line 1\nline 2", "last"],
+  "local": ["first", "line 1\nline 2", "last"],
+  "effective": ["line 1\nline 2", "last"],
+  "removed": [true, false]
+}

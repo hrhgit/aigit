@@ -8,6 +8,15 @@ import (
 	"strings"
 )
 
+// MissingField 让调用方能按字段名处理缺项，无需解析错误说明。
+type MissingField struct {
+	cause *Error
+	Field string
+}
+
+func (e *MissingField) Error() string { return e.cause.Message }
+func (e *MissingField) Unwrap() error { return e.cause }
+
 // Decode 读 JSON。Go 自带的读法把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。
 // 这里不是指针的字段都必须写，缺了或是 null 就报错；可以没有的写成指针，
 // 或者标上 `kit:"optional"`，表示缺了就用零值。不认识的字段照旧忽略。
@@ -20,7 +29,8 @@ func Decode(data []byte, into any) error {
 		return Errorf("json", "%v", err)
 	}
 	if at := missing(raw, reflect.TypeOf(into).Elem(), ""); at != "" {
-		return Errorf("json", "缺少字段 %s", strings.TrimPrefix(at, "."))
+		field := strings.TrimPrefix(at, ".")
+		return &MissingField{cause: &Error{Code: "json", Message: "缺少字段 " + field}, Field: field}
 	}
 	return nil
 }

@@ -16,6 +16,10 @@ aigit-web-kit = { path = "../aigit-web-kit" }
 
 # Go / TypeScript 插件沿用原来的 Rust 黑盒测试，程序由 cargo_bin! 按清单编出。
 [[test]]
+name = "github"
+path = "../../aigit-integrations/aigit-github/tests/cli.rs"
+
+[[test]]
 name = "files"
 path = "../aigit-files/tests/all.rs"
 

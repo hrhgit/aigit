@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "github",
   "entrypoints": ["aigit-github"],
+  "go": {"aigit-github": "aigit-integrations/aigit-github"},
   "interfaces": {"multi_facts": 1},
   "capabilities": {"commands": ["github"], "points": []}
 }

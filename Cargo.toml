@@ -27,7 +27,6 @@ members = [
     "aigit-plus/aigit-test",
     "aigit-plus/aigit-test-kit",
     "aigit-plus/aigit-web-kit",
-    "aigit-integrations/aigit-github",
     "aigit-pro/aigit-max/aigit-board",
     "aigit-pro/aigit-max/aigit-message",
     "aigit-pro/aigit-max/aigit-max-kit",

@@ -30,6 +30,26 @@ fn args(case: &Value) -> Vec<&OsStr> {
 }
 
 #[test]
+fn local_config_matches_the_samples() {
+    let case = json_in("local-config.json");
+    let key = text(&case["key"]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut init = crate::git::command(dir.path());
+    assert!(init.args(["init", "-q"]).status().unwrap().success());
+    let git = crate::git::Git::discover(dir.path(), false).unwrap();
+    for value in list(&case["values"]) {
+        git.checked(&["config", "--local", "--add", key, text(value)])
+            .unwrap();
+    }
+    assert_eq!(json!(git.config_local_all(key).unwrap()), case["local"]);
+    assert_eq!(json!(git.config_all(key).unwrap()), case["effective"]);
+    for removed in list(&case["removed"]) {
+        assert_eq!(json!(git.unset_local_config(key).unwrap()), *removed);
+    }
+    assert_eq!(git.config_local(key).unwrap(), None);
+}
+
+#[test]
 fn formats_match_the_samples() {
     let all = json_in("cases.json");
     for case in list(&all["version"]) {

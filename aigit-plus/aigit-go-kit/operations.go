@@ -64,9 +64,9 @@ func (g *Git) ConfigAll(key string, local bool) ([]string, error) {
 	}
 	var values []string
 	for v := range strings.SplitSeq(strings.TrimSuffix(string(out.stdout), "\x00"), "\x00") {
-		if strings.TrimSpace(v) == "" {
+		if !local && strings.TrimSpace(v) == "" {
 			values = nil
-		} else {
+		} else if v != "" {
 			values = append(values, v)
 		}
 	}
@@ -94,6 +94,11 @@ func (g *Git) Daemon(name string, enabled bool) (bool, error) {
 		}
 		return true, g.SetConfig(key, "v1")
 	}
+	return g.UnsetLocalConfig(key)
+}
+
+// UnsetLocalConfig 清掉本仓库的所有同名配置，原来没有时返回 false。
+func (g *Git) UnsetLocalConfig(key string) (bool, error) {
 	out, err := g.run(nil, "config", "--local", "--unset-all", key)
 	if err != nil || out.code == 5 {
 		return false, err
