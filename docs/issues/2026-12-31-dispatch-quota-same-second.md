@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-dispatch
 seen: 2026-12-31 ruihuas-MacBook-Air.local 6dd8e9ad
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-31 ruihuas-MacBook-Air.local 6dd8e9ad
 **影响：** 可能多消耗一次普通重试，三条额度等待和换机恢复测试偶发失败。
 
 **已知原因：** 两版都按整条会话记录比较启动前后是否有新一轮。时间精确到秒，同一秒的两次记录可能完全相同，是否因此漏问第二次停止原因还需核对。
+
+**处理：** 派工除了比最新一条记录的内容，还比各会话的记录条数（`aigit-plus/aigit-dispatch/turn.go` 的 `newTurn`），续做时读本会话本段时间的全部记录，不再只取最后 1 条。用例 `quota::a_turn_recorded_identically_to_the_last_one_is_still_seen` 把记录时间和文件修改时间钉住，修复前稳定停在 `paused/failed`。

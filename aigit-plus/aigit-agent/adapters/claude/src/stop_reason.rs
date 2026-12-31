@@ -2,6 +2,7 @@
 //!
 //! Only structured fields are inspected (never prose error text):
 //! - `rate_limit_event.rate_limit_info` (`status: "rejected"`, `errorCode`, `resetsAt`)
+//! - the same fields under `quotaLimits` on an `assistant` error, as saved in session files
 //! - `assistant` error fields (`error`, `apiError`/`api_error`, `isApiErrorMessage`)
 //! - `system/api_retry` supporting context (`usage_limit.resets_at`, `no_response`, `error`)
 //!   only when followed by a terminal error in the same turn
@@ -199,7 +200,7 @@ fn ingest(turns: &mut Vec<TurnRecord>, record: &Value) {
     }
 
     match record["type"].as_str() {
-        Some("rate_limit_event") => ingest_rate_limit(turn, record),
+        Some("rate_limit_event") => ingest_rate_limit(turn, &record["rate_limit_info"]),
         Some("system") if record["subtype"] == "api_retry" => ingest_api_retry(turn, record),
         Some("assistant") => ingest_assistant(turn, record),
         Some("result") => ingest_result(turn, record),
@@ -207,8 +208,8 @@ fn ingest(turns: &mut Vec<TurnRecord>, record: &Value) {
     }
 }
 
-fn ingest_rate_limit(turn: &mut TurnRecord, record: &Value) {
-    let Some(info) = record.get("rate_limit_info").and_then(Value::as_object) else {
+fn ingest_rate_limit(turn: &mut TurnRecord, info: &Value) {
+    let Some(info) = info.as_object() else {
         return;
     };
     if info.get("status").and_then(Value::as_str) != Some("rejected") {
@@ -263,6 +264,7 @@ fn ingest_assistant(turn: &mut TurnRecord, record: &Value) {
         }
         return;
     }
+    ingest_rate_limit(turn, &record["quotaLimits"]);
     let stop = classify_assistant_error(
         error,
         api_error,

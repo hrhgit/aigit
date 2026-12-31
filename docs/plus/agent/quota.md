@@ -38,6 +38,8 @@ aigit agent stop-reason demo s1 --start 1798384000 --json
 
 只认指定会话、该轮最终的结构化记录。按开始秒数无法唯一对应、只有中间重试或只有报错原文时答 `unknown`。单独的退出码或 HTTP 429 无法证明额度耗尽。
 
+`agy` 没有结构化的停止记录。适配器读它 CLI 日志里结束本轮的那行报错（`$HOME/.gemini/antigravity-cli/log/cli-*.log`），错误码 `RESOURCE_EXHAUSTED (code 429)` 和 `Resets in <时长>` 两样齐全才答 `quota`，重置时间是报错时刻加时长。`agy` 也没有额度查询，到重置点后派工在原会话实试一次。
+
 ## 接入宿主适配器
 
 沿用[协议 v1](host-wire.md)和[启动请求](launch.md)的工作目录、单行 JSON、版本与宿主名校验。两项能力各自声明。示例依次是 `metadata` 答复、`<program> quota` 请求和答复、`<program> stop-reason` 的两种请求和一份答复。

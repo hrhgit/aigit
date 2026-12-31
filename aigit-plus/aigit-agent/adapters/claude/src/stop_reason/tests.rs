@@ -187,6 +187,21 @@ fn intermediate_retries_warnings_prose_only_and_missing_fields_stay_unknown() {
     assert_eq!(stop.reset_at, None);
 }
 
+// 会话记录里没有单独的 rate_limit_event，额度状态记在报错那条上。样例取自
+// 2026-12-31 卡 ce93fb82 的会话，当时被答成临时限流，派工没有等额度。
+#[test]
+fn a_saved_limit_refusal_carries_its_own_quota_state() {
+    let log = jsonl(&[
+        json!({"type":"user","promptId":"p-1","timestamp":"2026-12-31T15:15:23.000Z","message":{"role":"user","content":"work"}}),
+        json!({"type":"assistant","timestamp":"2026-12-31T15:15:25.055Z","error":"rate_limit","isApiErrorMessage":true,"apiError":"usage_limit_reached","apiErrorStatus":429,
+            "quotaLimits":{"status":"rejected","resetsAt":1_798_738_800,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false},
+            "message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 5:40pm (UTC)"}]}}),
+    ]);
+    let stop = parse(log.as_slice(), &TurnSelector::Start(1_798_730_123)).unwrap();
+    assert_eq!(stop.reason, StopReason::Quota);
+    assert_eq!(stop.reset_at, Some(1_798_738_800));
+}
+
 #[test]
 fn isolates_turns_rejects_ambiguous_start_and_ignores_sidechains() {
     let log = jsonl(&[

@@ -170,7 +170,7 @@ exec aigit-card "$@"
 }
 
 #[test]
-fn resumed_runs_only_fetch_the_last_request_in_the_known_session() {
+fn resumed_runs_only_query_the_known_session() {
     let lab = Lab::new("batch-turns");
     queue_only(&lab);
     let repo = &lab.repo;
@@ -202,13 +202,9 @@ exec aigit-agent "$@"
     let agent = format!("--agent demo/{session}");
     let calls = fs::read_to_string(spy.with_extension("calls")).unwrap();
     assert!(calls.lines().all(|s| s.contains(&dir)), "{calls}");
-    assert!(calls.lines().any(|s| !s.contains("--last")), "{calls}");
-    assert!(
-        calls
-            .lines()
-            .any(|s| s.contains(&agent) && s.contains("--last 1")),
-        "{calls}"
-    );
+    // 认本轮的请求要比条数，所以取原会话这段时间的全部记录，不带 --last。
+    assert!(calls.lines().any(|s| !s.contains("--agent")), "{calls}");
+    assert!(calls.lines().any(|s| s.contains(&agent)), "{calls}");
 }
 
 #[test]

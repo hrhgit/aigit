@@ -134,6 +134,14 @@ native)
     printf '{"version":1,"event":{"host":"demo","moment":"turn_end","session":"%s","turn_end":{"reply":"最后一句：缺权限没法继续"}},"replies":{}}\n' "${3:-s$$}" |
       aigit-agent host hook demo "$0" ;;
   breaks) echo 没有额度了; exit 3 ;;
+  same_second) begin "$3"
+    # 把请求记录的时间钉住，前后两轮的记录逐字相同，等同于落在同一秒。
+    # `turns --since` 按文件修改时间跳过旧文件，修改时间也要钉到同样靠后。
+    for f in "$LAB_REPO"/.git/aigit/agent/turns/*; do
+      sed 's/"at":[0-9]*/"at":4000000000/g' "$f" > "$0.turns" && cat "$0.turns" > "$f" &&
+        touch -t 209610020000 "$f"
+    done
+    echo 没有额度了; exit 1 ;;
   esac ;;
 esac
 "#;

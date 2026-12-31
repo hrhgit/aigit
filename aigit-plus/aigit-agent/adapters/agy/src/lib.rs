@@ -11,6 +11,7 @@ mod lineage;
 mod models;
 mod recent;
 mod sessions;
+mod stop;
 mod wake;
 
 use self::bg::{
@@ -25,6 +26,7 @@ use aigit_host_kit::fields::{
 };
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
+use aigit_host_kit::quota::{TurnSelector, TurnStop};
 use aigit_host_kit::recent::{MarkerMatch, Said};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -69,6 +71,14 @@ impl Host for Agy {
 
     fn launch(&self, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
         launch::plan(request)
+    }
+
+    fn can_stop_reason(&self) -> bool {
+        true
+    }
+
+    fn stop_reason(&self, session: &str, selector: &TurnSelector) -> Result<TurnStop, LaunchError> {
+        stop::query(session, selector)
     }
 
     fn can_read_recent(&self) -> bool {

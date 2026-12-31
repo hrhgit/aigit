@@ -145,6 +145,7 @@ dependencies = [
  "aigit-host-kit",
  "aigit-plugin-kit",
  "aigit-test-kit",
+ "jiff",
  "rusqlite",
  "serde",
  "serde_json",

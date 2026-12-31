@@ -7,6 +7,7 @@
 | 正向事件 | `aigit-agent-agy hook <Event>` | 解析 [hooks.json](../../hosts/agy/hooks.json) 登记的五个事件（`SessionStart`、`PreInvocation`、`PreToolUse`、`PostToolUse`、`Stop`），过滤普通 `PreToolUse`，按需调用 `aigit-agent host hook agy <绝对路径>`，响应 `wake_address`/`lineage` 查询，渲染回复并回报写出回执 |
 | 装卸 | `aigit-agent-agy setup` | 接收 `aigit-agent` 的批量 `host setup` 请求，校验模板与独立冲突 hook，安全安装、检查或卸载项目级（`.agents/plugins/aigit-agent/`）和用户级（`~/.gemini/config/plugins/aigit-agent/`）插件 |
 | 反向叫醒 | `aigit-agent-agy wake` | 通过配套 `aigit-agent wake-token --if-exists --json` 只读查询口令（缺少时不创建），按缓存端口或扫描日志定位本机 HTTP 端口，调用 `SendUserCascadeMessage` 并把不完整/超时/畸形回复报告为 `uncertain` 保留待办 |
+| 停止原因 | `aigit-agent-agy stop-reason` | 从 agy CLI 日志读本轮的额度报错和重置时间，规则见[查额度和停止原因](../../../../docs/plus/agent/quota.md#停止原因字段) |
 
 ## 在仓库根目录复测
 

@@ -254,6 +254,26 @@ fn quota_wait_preserves_the_remaining_network_retries() {
     assert_eq!(lab.requests().len(), 4);
 }
 
+// 请求记录只精确到秒。同一会话连续几轮的记录逐字相同时，每一轮仍要问到停止原因。
+#[test]
+fn a_turn_recorded_identically_to_the_last_one_is_still_seen() {
+    let lab = setup("quota-same-second");
+    lab.repo.config("aigit-dispatch.retry", "0,0");
+    fs::write(lab.host.with_extension("network-once"), "").unwrap();
+    lab.stop_reason("quota", Some(now() + 3600));
+    let id = lab.send("same_second", &[]);
+    lab.waiting_quota(&id);
+    assert_eq!(lab.requests().len(), 2);
+
+    // 前面已有两条相同的记录，第三条也要认得出来。
+    lab.quota("available", None);
+    lab.tick_due(&[&id]);
+    wait_for("续做一次", || lab.requests().len() == 3);
+    lab.waiting_quota(&id);
+    assert_eq!(lab.requests().len(), 3);
+    assert_eq!(lab.calls("stop-reason").len(), 3);
+}
+
 #[test]
 fn unknown_without_a_reset_keeps_polling_without_launching() {
     let lab = setup("quota-poll");
