@@ -42,7 +42,7 @@ func Start(name, usage, about string) *App {
 		} else {
 			Line(info.text())
 		}
-		os.Exit(0)
+		exitPlugin(0)
 	}
 	beginLog(name, args)
 	app := &App{Name: name, Flags: pflag.NewFlagSet(name, pflag.ContinueOnError)}
@@ -104,7 +104,7 @@ func (a *App) Parse() []string {
 	args := os.Args[1:]
 	if err := a.Flags.Parse(args); err != nil {
 		if errors.Is(err, pflag.ErrHelp) {
-			os.Exit(0)
+			exitPlugin(0)
 		}
 		a.JSON = wantsJSON(args)
 		a.Misused("%v", err)
@@ -118,7 +118,7 @@ func (a *App) Misused(format string, args ...any) {
 		a.exit(&Error{Code: "usage", Message: fmt.Sprintf(format, args...)}, 2)
 	}
 	complain(format+"\n\n用 --help 看说明", args...)
-	os.Exit(2)
+	exitPlugin(2)
 }
 
 // Dir 是在哪个目录里运行：-C 给的，不然是当前目录。
@@ -157,11 +157,12 @@ func (a *App) exit(e *Error, code int) {
 	} else {
 		complain("%s：%s", a.Name, e.Message)
 	}
-	os.Exit(code)
+	exitPlugin(code)
 }
 
 // Recover 用 defer 写在 main 里：程序崩溃时先记一条日志，再照样崩溃退出。
 func (a *App) Recover() {
+	closeRequests()
 	if cause := recover(); cause != nil {
 		Log(LevelError, "panic", fmt.Sprint(cause))
 		complain("%s 崩溃了：%v\n%s", a.Name, cause, debug.Stack())

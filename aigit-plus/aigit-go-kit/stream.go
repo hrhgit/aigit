@@ -13,6 +13,7 @@ import (
 // Stream 复用同一个 aigit request --stream 进程。一次只发一条请求。
 type Stream struct {
 	Dir    string
+	shared *streamKey
 	cmd    *exec.Cmd
 	input  io.WriteCloser
 	output *bufio.Reader
@@ -22,11 +23,18 @@ type Stream struct {
 type Refused struct {
 	Code    string         `json:"error"`
 	Message string         `json:"message"`
-	Data    jsontext.Value `json:"data"`
+	Data    jsontext.Value `json:"data" kit:"optional"`
 }
 
 func (s *Stream) open() error {
-	cmd := Command(s.Dir, "", "request", "--stream")
+	var program string
+	if s.shared != nil {
+		program = s.shared.program
+	}
+	cmd := Command(s.Dir, program, "request", "--stream")
+	if s.shared != nil && s.shared.hasAgent {
+		cmd.Env = append(cmd.Env, "AIGIT_AGENT="+s.shared.agent)
+	}
 	s.stderr.Reset()
 	cmd.Stderr = &s.stderr
 	in, err := cmd.StdinPipe()
@@ -53,15 +61,20 @@ func (s *Stream) Close() {
 	}
 }
 
-func canRepeat(req map[string]any) bool {
+func readOnly(req map[string]any) bool {
 	switch req["op"] {
 	case "main", "changes", "events", "queue", "merge":
 		return true
-	case "close":
+	}
+	return false
+}
+
+func canRepeat(req map[string]any) bool {
+	if req["op"] == "close" {
 		expect, _ := req["expect"].(map[string]any)
 		return expect["queued"] == false
 	}
-	return false
+	return readOnly(req)
 }
 
 // Answer 单独返回业务拒绝，以便调用方保留 data。沿用 Rust 的断流重开规则，
@@ -91,7 +104,8 @@ func (s *Stream) Answer(req map[string]any, into any) (*Refused, error) {
 		}
 		if err != nil {
 			s.Close()
-			if attempt == 0 && (n == 0 || canRepeat(req)) {
+			unknown := s.shared != nil && n != 0 && !readOnly(req)
+			if attempt == 0 && !unknown && (n == 0 || canRepeat(req)) {
 				continue
 			}
 			message := "读取 aigit request --stream 失败：" + err.Error()
@@ -100,6 +114,9 @@ func (s *Stream) Answer(req map[string]any, into any) (*Refused, error) {
 			}
 			if hint := strings.TrimSpace(s.stderr.String()); hint != "" {
 				message += "：" + hint
+			}
+			if unknown {
+				return nil, Errorf("result_unknown", "写请求已发出，结果未知：%s", message)
 			}
 			return nil, &Error{Code: "aigit", Message: message}
 		}

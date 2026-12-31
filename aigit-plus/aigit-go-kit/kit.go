@@ -55,7 +55,7 @@ func Line(text string) {
 	switch {
 	case err == nil:
 	case errors.Is(err, syscall.EPIPE):
-		os.Exit(brokenPipe)
+		exitPlugin(brokenPipe)
 	default:
 		complain("写标准输出出错：%v", err)
 	}

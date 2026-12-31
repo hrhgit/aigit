@@ -103,20 +103,6 @@ func Aigit(dir string, into any, args ...string) error {
 	return answer(out, into, "aigit "+strings.Join(args, " "))
 }
 
-// Request 发一个内核请求，见 docs/plugins/kernel-interface。
-func Request(dir string, request map[string]any, into any) error {
-	request["protocol"] = 2
-	input, err := json.Marshal(request)
-	if err != nil {
-		return Errorf("json", "%v", err)
-	}
-	out, err := aigit(dir, input, "request")
-	if err != nil {
-		return err
-	}
-	return answer(out, into, "aigit request")
-}
-
 // Checked 和 Aigit 一样检查来自标准输入或一批回答中一项的 ok 和错误码。
 func Checked(data []byte, into any, what string) error {
 	return answer(output{stdout: data}, into, what)

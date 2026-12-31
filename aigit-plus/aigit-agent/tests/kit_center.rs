@@ -44,7 +44,7 @@ fn footprint_fetch_versions_propagates_changes_errors_without_serial_show() {
              echo \"$*\" >> '{}'\n\
              case \"$1\" in\n\
                dirs) printf '%s\\n' '{}' ;;\n\
-               request) cat >/dev/null; printf '{{\"ok\":false,\"error\":\"{}\",\"message\":\"boom\"}}\\n' ;;\n\
+               request) IFS= read -r input; printf '{{\"ok\":false,\"error\":\"{}\",\"message\":\"boom\"}}\\n' ;;\n\
                show) printf '{{\"ok\":true,\"version\":null}}\\n' ;;\n\
                *) printf '{{\"ok\":false,\"error\":\"unexpected\",\"message\":\"$*\"}}\\n' ;;\n\
              esac\n",
@@ -126,7 +126,7 @@ if sys.argv[1] == "dirs":
     print(json.dumps({{"ok": True, "dirs": [{{"dir": {local_dir:?}, "change": None}}]}}))
     sys.exit(0)
 if sys.argv[1] == "request":
-    req = json.loads(sys.stdin.read())
+    req = json.loads(sys.stdin.readline())
     assert req["protocol"] == 2
     assert req["op"] == "changes"
     changes = []

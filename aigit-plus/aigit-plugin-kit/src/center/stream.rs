@@ -55,7 +55,21 @@ pub struct Stream {
     stderr: StderrTail,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Retry {
+    Explicit,
+    ReadOnly,
+}
+
 impl Stream {
+    pub(super) fn end_input(&mut self) {
+        drop(self.input.take());
+    }
+
+    pub(super) fn wait(&mut self) {
+        let _ = self.child.wait();
+    }
+
     /// 在 `cwd` 里开一个（使用默认的 `aigit` 和清理过的环境）。
     pub fn open(cwd: &Path) -> Result<Self> {
         let mut cmd = crate::aigit::command(cwd);
@@ -110,6 +124,10 @@ impl Stream {
     /// 写一句请求、读一行原始 JSON 对象回答：原样保留 `ok: false`、精确 `error` 与 `data`
     /// （业务拒绝仍是 `Ok(v)`，不断流）；仅在进程已退出、写入或读回异常时返回 `Err(StreamBreak)`。
     pub fn raw_ask(&mut self, req: &Value) -> std::result::Result<Value, StreamBreak> {
+        self.exchange(req, Retry::Explicit)
+    }
+
+    fn exchange(&mut self, req: &Value, retry: Retry) -> std::result::Result<Value, StreamBreak> {
         if let Ok(Some(status)) = self.child.try_wait() {
             return Err(StreamBreak::BeforeSend(
                 self.with_stderr(format!("aigit request --stream 已退出（{status}）")),
@@ -124,10 +142,24 @@ impl Stream {
         let mut buf = serde_json::to_vec(&*wire)
             .map_err(|e| StreamBreak::BeforeSend(format!("序列化请求失败：{e}")))?;
         buf.push(b'\n');
-        if let Err(e) = input.write_all(&buf).and_then(|_| input.flush()) {
-            return Err(StreamBreak::BeforeSend(
-                self.with_stderr(format!("写入 aigit request --stream 失败：{e}")),
-            ));
+        // write_all 不返回已写字节数；只有确认一字节都没发出时才能重发写请求。
+        let mut sent = 0;
+        while sent < buf.len() {
+            let err = match input.write(&buf[sent..]) {
+                Ok(0) => std::io::ErrorKind::WriteZero.into(),
+                Ok(n) => {
+                    sent += n;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => e,
+            };
+            let message = self.with_stderr(format!("写入 aigit request --stream 失败：{err}"));
+            return Err(if sent == 0 {
+                StreamBreak::BeforeSend(message)
+            } else {
+                StreamBreak::AfterSend(message)
+            });
         }
         let Some(output) = self.output.as_mut() else {
             return Err(StreamBreak::AfterSend(
@@ -140,9 +172,10 @@ impl Stream {
                 self.with_stderr("aigit request --stream 提前结束了".into()),
             )),
             Ok(_) => match serde_json::from_str::<Value>(&line) {
-                Ok(v) if v.is_object() => Ok(v),
+                Ok(v) if matches!(retry, Retry::Explicit) && v.is_object() => Ok(v),
+                Ok(v) if line.ends_with('\n') && v["ok"].is_boolean() => Ok(v),
                 Ok(_) => Err(StreamBreak::AfterSend(
-                    self.with_stderr("aigit request --stream 返回的不是 JSON 对象".into()),
+                    self.with_stderr("aigit request --stream 没有返回完整的回答".into()),
                 )),
                 Err(e) => Err(StreamBreak::AfterSend(
                     self.with_stderr(format!("aigit request --stream 返回了非法 JSON：{e}")),
@@ -188,7 +221,13 @@ impl Stream {
         F: FnMut() -> Command,
         C: FnMut() -> std::result::Result<(), Value>,
     {
-        match Self::raw_ask_reopen(slot, req, || Self::open_command(open()), before_reopen) {
+        match Self::raw_ask_reopen(
+            slot,
+            req,
+            || Self::open_command(open()),
+            before_reopen,
+            Retry::Explicit,
+        ) {
             Ok(v) | Err(ReopenError::Rejected(v)) => v,
             Err(ReopenError::Transport(e)) => e.to_json(),
         }
@@ -213,7 +252,16 @@ impl Stream {
     where
         F: FnMut() -> Result<Self>,
     {
-        let said = match Self::raw_ask_reopen(slot, req, open, || Ok(())) {
+        Self::answer_retry(slot, req, open, Retry::Explicit)
+    }
+
+    pub(super) fn answer_retry(
+        slot: &mut Option<Self>,
+        req: &Value,
+        open: impl FnMut() -> Result<Self>,
+        retry: Retry,
+    ) -> Result<std::result::Result<Value, Refused>> {
+        let said = match Self::raw_ask_reopen(slot, req, open, || Ok(()), retry) {
             Ok(v) => v,
             Err(ReopenError::Transport(e)) => return Err(e),
             Err(ReopenError::Rejected(_)) => unreachable!("before_reopen always succeeds"),
@@ -229,6 +277,7 @@ impl Stream {
         req: &Value,
         mut open: F,
         mut before_reopen: C,
+        retry: Retry,
     ) -> std::result::Result<Value, ReopenError>
     where
         F: FnMut() -> Result<Self>,
@@ -243,7 +292,7 @@ impl Stream {
             if slot.is_none() {
                 *slot = Some(open().map_err(ReopenError::Transport)?);
             }
-            match slot.as_mut().expect("opened").raw_ask(req) {
+            match slot.as_mut().expect("opened").exchange(req, retry) {
                 Ok(v) => return Ok(v),
                 Err(StreamBreak::BeforeSend(why)) => {
                     *slot = None;
@@ -253,6 +302,14 @@ impl Stream {
                 }
                 Err(StreamBreak::AfterSend(why)) => {
                     *slot = None;
+                    if matches!(retry, Retry::ReadOnly)
+                        && !READ_ONLY_KERNEL_OPS.contains(&req["op"].as_str().unwrap_or(""))
+                    {
+                        return Err(ReopenError::Transport(Error::new(
+                            "result_unknown",
+                            format!("写请求已发出，结果未知：{why}"),
+                        )));
+                    }
                     if attempt == 0 && can_retry_after_send(req) {
                         continue;
                     }

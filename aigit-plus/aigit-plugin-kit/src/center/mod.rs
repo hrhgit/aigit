@@ -1,9 +1,10 @@
 //! 问中心、等中心：`aigit request`、`Client` 和几条读、等的命令，给插件一个现成的写法。
 //!
 //! 看很多改动用一次 `changes`（每 200 个分批），不一个一个 `show`；要最新的事件序号问
-//! `main`，不借 `plugin ls`；等事件、等落地各起一个 aigit 在里面等，不自己轮询；要连着
-//! 问很多句就开一个 [`Stream`]（`aigit request --stream`），整批只起一个 aigit。
+//! `main`，不借 `plugin ls`；等事件、等落地各起一个 aigit 在里面等，不自己轮询；连着问
+//! 同一目录和身份时自动复用 [`Stream`]。
 
+mod shared;
 mod stderr;
 mod stream;
 
@@ -12,6 +13,7 @@ pub use stream::{READ_ONLY_KERNEL_OPS, Stream, StreamBreak, can_retry_after_send
 
 use crate::{Error, Result};
 use serde_json::{Value, json};
+use shared::answer_with;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -116,7 +118,6 @@ fn run_raw(
     agent: Option<&str>,
     args: &[&str],
     paths: &[PathBuf],
-    input: Option<&[u8]>,
     what: &str,
 ) -> Result<(Output, Value)> {
     let mut cmd = crate::aigit::command(cwd);
@@ -127,31 +128,11 @@ fn run_raw(
     for path in paths {
         cmd.arg("--path").arg(path);
     }
-    let Some(out) = crate::aigit::output(&mut cmd, input) else {
+    let Some(out) = crate::aigit::output(&mut cmd, None) else {
         return crate::err("aigit", format!("没能运行 {what}"));
     };
     let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     Ok((out, said))
-}
-
-fn answer_with(
-    cwd: &Path,
-    agent: Option<&str>,
-    req: &Value,
-) -> Result<std::result::Result<Value, Refused>> {
-    let input = with_protocol(req).to_string();
-    let (out, said) = run_raw(
-        cwd,
-        agent,
-        &["request"],
-        &[],
-        Some(input.as_bytes()),
-        "aigit request",
-    )?;
-    if let Some(refused) = Refused::from_value(&said) {
-        return Ok(Err(refused));
-    }
-    checked_exit(out.status.success(), said, "aigit request", &out.stderr).map(Ok)
 }
 
 fn command_json_answer(
@@ -166,7 +147,7 @@ fn command_json_answer(
         full.push("--json");
     }
     let what = format!("aigit {}", args.join(" "));
-    let (out, said) = run_raw(cwd, agent, &full, paths, None, &what)?;
+    let (out, said) = run_raw(cwd, agent, &full, paths, &what)?;
     if let Some(refused) = Refused::from_value(&said) {
         return Ok(Err(refused));
     }

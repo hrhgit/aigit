@@ -157,7 +157,7 @@ func AigitPipe(dir string, args ...string) error {
 		if code < 0 {
 			code = 1
 		}
-		os.Exit(code)
+		exitPlugin(code)
 	}
 	if err != nil {
 		return Errorf("aigit", "%v", SystemError(err))
@@ -196,7 +196,7 @@ func (a *App) FailPaths(err error, paths []string) {
 	if a.JSON {
 		e := AsError(err)
 		a.Say(map[string]any{"ok": false, "error": e.Code, "message": e.Message, "data": map[string]any{"paths": paths}}, "")
-		os.Exit(1)
+		exitPlugin(1)
 	}
 	a.Fail(err)
 }

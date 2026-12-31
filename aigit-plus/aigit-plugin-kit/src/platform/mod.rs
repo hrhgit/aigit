@@ -452,3 +452,12 @@ pub fn run_with_admin(exe: &Path, args: &[&str]) -> io::Result<Output> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
+
+/// 正常返回和 process::exit 都由 C 运行库执行退出回调。
+pub(crate) fn at_exit(callback: extern "C" fn()) {
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    // SAFETY: callback 是具有静态生存期的无参 C 函数。
+    assert_eq!(unsafe { atexit(callback) }, 0);
+}

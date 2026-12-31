@@ -63,12 +63,12 @@ func (a *App) command(commands map[string]string, order, hidden []string) (strin
 	if args[0] == "help" {
 		if len(args) == 1 {
 			a.Flags.Usage()
-			os.Exit(0)
+			exitPlugin(0)
 		}
 		args = args[1:]
 		if about, ok := commands[args[0]]; ok {
 			Line(a.commandHelp(args[0], about))
-			os.Exit(0)
+			exitPlugin(0)
 		}
 	}
 	if _, ok := commands[args[0]]; !ok {
@@ -102,7 +102,7 @@ func (a *App) UsageError(message, usage string) {
 		a.exit(&Error{Code: "usage", Message: message}, 2)
 	}
 	complain("%s", message)
-	os.Exit(2)
+	exitPlugin(2)
 }
 
 func (a *App) Unexpected(cmd, arg, tail string) {

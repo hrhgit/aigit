@@ -411,7 +411,7 @@ fn data_growth_does_not_start_more_processes() {
         // Only these measured deltas are outstanding. See docs/issues/2026-12-31-
         // card-ls-repeats-landing-merges and line-history-diff-tree-per-commit.
         let (extra_aigit, extra_git) = match (id.as_str(), *args) {
-            ("card", "ls" | "ls --all --summary") => (19, 19),
+            ("card", "ls" | "ls --all --summary") => (0, 19),
             ("line", "") => (0, 18),
             _ => (0, 0),
         };

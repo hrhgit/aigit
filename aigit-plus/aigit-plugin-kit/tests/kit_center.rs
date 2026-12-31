@@ -155,23 +155,27 @@ fn changes_batches_by_200_and_propagates_errors() {
     let root = temp_root("changes-modes");
     let log = root.join("calls.log");
 
-    // 1. Batching by 200 -> 3 invocations for 450 ids (200 + 200 + 50), sending protocol 2 `op: "changes"`.
+    // 1. Batching by 200 -> 3 requests on one stream for 450 ids (200 + 200 + 50), sending protocol 2 `op: "changes"`.
     let fake_batch = root.join("fake-batch");
     fs::write(
         &fake_batch,
         format!(
             r#"#!/usr/bin/env python3
 import json, sys, os
-data = json.loads(sys.stdin.read())
-assert data["protocol"] == 2
-assert data["op"] == "changes"
-assert data["with"] == ["dir"]
-ids = data["ids"]
-assert len(ids) <= {CHANGES_BATCH_SIZE}
+assert sys.argv[1:] == ["request", "--stream"]
 with open({log:?}, "a") as f:
-    f.write(f"{{len(ids)}}\n")
-items = [{{"id": i, "ok": True, "latest": None, "dir": None}} for i in ids]
-print(json.dumps({{"ok": True, "main": "m-head", "last_event": 7, "changes": items}}))
+    print("open",file=f)
+for line in sys.stdin:
+    data = json.loads(line)
+    assert data["protocol"] == 2
+    assert data["op"] == "changes"
+    assert data["with"] == ["dir"]
+    ids = data["ids"]
+    assert len(ids) <= {CHANGES_BATCH_SIZE}
+    with open({log:?}, "a") as f:
+        f.write(f"{{len(ids)}}\n")
+    items = [{{"id": i, "ok": True, "latest": None, "dir": None}} for i in ids]
+    print(json.dumps({{"ok": True, "main": "m-head", "last_event": 7, "changes": items}}), flush=True)
 "#,
             log = log.to_str().unwrap()
         ),
@@ -199,7 +203,7 @@ print(json.dumps({{"ok": True, "main": "m-head", "last_event": 7, "changes": ite
         );
     };
     run("batch", &fake_batch);
-    assert_eq!(fs::read_to_string(&log).unwrap(), "200\n200\n50\n");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "open\n200\n200\n50\n");
 
     // 2. `usage` errors propagate directly (protocol 2 drops old `show` fallback).
     let fake_old = root.join("fake-old");
@@ -556,4 +560,64 @@ fn discover_and_diff_and_reftable_and_batch_cat_file() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn implicit_stream_isolation_recovery_and_exit() {
+    use aigit_plugin_kit::center::request;
+    const CHILD: &str = "AIGIT_KIT_AUTO_CHILD";
+    if let Some(raw) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(raw);
+        let main = json!({"op":"main"});
+        let first = request(&root, &main).unwrap();
+        assert_eq!(first["agent"], "codex/a");
+        let mut client = Client::new(&root);
+        client.set_agent(Some("codex/b".into()));
+        let peer = client.request(&main).unwrap();
+        assert_eq!(peer["agent"], "codex/b");
+        assert_ne!(first["pid"], peer["pid"]);
+        assert_ne!(
+            request(&root.join("other"), &main).unwrap()["pid"],
+            first["pid"]
+        );
+        client.set_agent(Some("codex/a".into()));
+        let again = std::thread::spawn(move || client.request(&json!({"op":"main"})).unwrap());
+        assert_eq!(again.join().unwrap(), first);
+        let retried = request(&root, &json!({"op":"merge"})).unwrap();
+        assert_ne!(retried["pid"], first["pid"]);
+        let refusal = aigit_plugin_kit::center::answer(&root, &json!({"op":"advance"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, "changed");
+        assert_eq!(refusal.data["pid"], retried["pid"]);
+        for op in ["publish", "close"] {
+            let error = request(&root, &json!({"op":op,"expect":{"queued":false}})).unwrap_err();
+            assert_eq!(error.code, "result_unknown");
+        }
+        request(&root, &main).unwrap();
+        std::process::exit(0);
+    }
+    let root = temp_root("implicit");
+    fs::create_dir(root.join("other")).unwrap();
+    let fake = root.join("fake");
+    fs::write(&fake, include_str!("../samples/request-stream.py")).unwrap();
+    platform::set_executable(&fake).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "kit_center::implicit_stream_isolation_recovery_and_exit",
+            "--exact",
+        ])
+        .env(CHILD, &root)
+        .env("AIGIT_AGENT", "codex/a")
+        .env("AIGIT_EXE", &fake)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let log = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(log.lines().filter(|op| *op == "merge").count(), 2);
+    assert_eq!(log.lines().filter(|op| *op == "publish").count(), 1);
+    assert_eq!(log.lines().filter(|op| *op == "close").count(), 1);
+    assert_eq!(log.lines().filter(|op| *op == "eof").count(), 3);
+    fs::remove_dir_all(root).unwrap();
 }

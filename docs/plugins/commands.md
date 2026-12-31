@@ -45,3 +45,5 @@
 运行 aigit 时用环境变量 `AIGIT_EXE` 里的那个程序：它就是叫起你的那个 aigit，不依赖 PATH 上有没有、是不是同一个版本。
 
 用 Rust 写的插件可以直接用 `aigit-plugin-kit` 的 `center`：`request`、`answer`（失败时把错误码、`message`、`data` 原样交回，`Refused`）、`changes_open` / `changes`（内部发 `op:"changes"`）、`last_event`、`events`、`queue_wait`，和开着的 `Stream`；登记用 `aigit::set_points`，占目录用 `aigit::hold`。
+
+Rust 的 `center::request`、`center::answer` 和 Go 的 `kit.Request` 自动复用一条 `request --stream`。一次运行内按工作目录、aigit 程序和 `AIGIT_AGENT` 分开，同一条流依次收发。插件退出时关流，Go 的入口沿用 `defer app.Recover()`。发出后丢了回答，只读请求重开重发一次，写请求返回 `result_unknown`，调用方先核对实际结果。
