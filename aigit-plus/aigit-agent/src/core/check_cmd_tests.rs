@@ -118,6 +118,8 @@ fn only_delegate_holds_when_exec_owns_the_work() {
         "aigit test exec -- cargo test",
         "cd ../work && env FOO=1 aigit-test exec -- cargo test",
         "cd ../work; aigit test exec -- cargo test 2>&1",
+        "cd ../work && aigit -C sub run --needs one -- cargo build",
+        "aigit-run --json -- make",
         "aigit -C ../work test exec --compare result.json --compare-input src/main.rs -- cargo test",
     ] {
         assert!(runs_test_exec(command), "{command}");
@@ -125,6 +127,7 @@ fn only_delegate_holds_when_exec_owns_the_work() {
     for command in [
         "echo 'aigit test exec -- cargo test'",
         "cargo build && aigit test exec -- cargo test",
+        "aigit run jobs --recent 10",
         "cargo build; aigit test exec -- cargo test",
         "aigit test exec -- cargo test && cargo build",
     ] {

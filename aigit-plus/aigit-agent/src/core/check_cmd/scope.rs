@@ -40,8 +40,16 @@ fn test_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a s
 /// Identifying the runner does not require interpreting its private options
 /// (such as --compare). Attributing a check below requires a known scope.
 pub(super) fn is_exec(words: &[&str]) -> bool {
-    matches!(test_command(words), Some((["exec", rest @ ..], _))
-        if rest.windows(2).any(|pair| pair[0] == "--"))
+    // `aigit run -- ...` holds its directory the same way, see docs/plus/run.md.
+    let options = match (words, test_command(words)) {
+        (_, Some((["exec", rest @ ..], _))) | (["aigit-run", rest @ ..], _) => rest,
+        (["aigit", rest @ ..], _) => match skip_options(rest, &mut None) {
+            ["run", rest @ ..] => rest,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    options.windows(2).any(|pair| pair[0] == "--")
 }
 
 pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {

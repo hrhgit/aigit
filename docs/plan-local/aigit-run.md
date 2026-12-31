@@ -63,8 +63,8 @@ aigit run --as trunk --needs <名字> -- <命令>
 ## 步骤
 
 1. 写 `aigit-run`，`scheduling.rs`、`exec_holds.rs`、`owned_commands.rs` 三份测试的断言照搬，只换命令。
-2. `aigit-test` 接上两种接法，删掉搬走的代码。
-3. 一次换掉所有写着旧命令的地方：旧底座、说明、skill、`AGENTS.md`。装上新版时两个插件一起换，避免新旧两条队列互相看不见。
+2. `aigit-test` 接上两种接法，删掉搬走的代码。`owned.rs` 里 macOS 上 `cargo test` 自动走 `.aigit/warm` 的那段没有搬，它在认测试，改成登记点里的换命令。
+3. 一次换掉所有写着旧命令的地方：旧底座、说明、skill、`AGENTS.md`。旧底座现在只在判断命令是否自己占目录时认得 `aigit run`，检查归因和改写命令仍只认旧命令。装上新版时两个插件一起换，避免新旧两条队列互相看不见。
 
 ## 怎样算做完
 
