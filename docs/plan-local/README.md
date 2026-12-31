@@ -79,6 +79,8 @@ flowchart TB
 | [多 agent 分工和交接](agent-scheduling.md) | 独立上下文插件与外部调度的边界、实测结果和下一轮对照设计 |
 | [多 agent 协作会遇到哪些问题](agent-problems.md) | 13 类 121 条的对照清单，标出现在管住了哪些，供调度设计查漏 |
 | **[调度方案](scheduling.md)** | 目前方案的完整说明：谁负责什么、怎么切怎么排、什么时候说话，程序还差哪些 |
+| [一张任务卡分几个模块](card-modules.md) | 每个模块做完就落地，后面的卡只等要用的模块 |
+| [`aigit-run`](aigit-run.md) | 从 `aigit-test` 拆出来的排队执行：搬什么、怎么接、怎样算做完 |
 | [把调度从各插件里拆出来](scheduling-split.md) | 拆成哪几个插件，用什么语言，先后怎么排，`aigit-test` 剩下什么 |
 | [模型干活时的行为和情景](agent-moments.md) | 模型在做哪些动作、会遇到什么，哪些节点值得辅助、用什么方式 |
 | [什么情景用什么操作](agent-moments-best.md) | 29 种情景配 14 种操作，选出打扰最少又最准的组合 |
