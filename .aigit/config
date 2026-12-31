@@ -9,6 +9,7 @@
 	# 只记录，不跳过测试。看汇总用 aigit test repeats，见 docs/plus/test-shadow.md。
 	shadow = true
 	fastCmd = cargo check --workspace --all-targets --keep-going --message-format=json
+	mode = off
 
 # 两块都检查整个仓库。显式匹配所有改动，避免命中 go 的路径时漏掉这两块。
 [aigit-test "block.nextest"]
