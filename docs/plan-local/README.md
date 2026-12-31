@@ -75,6 +75,7 @@ flowchart TB
 | [目录独立追平](follow/README.md) | 怎样让 B 连续跟上主干，即使 A 还在测试、等锁或处理慢回调 |
 | [锁与并发协调](locks/README.md) | 哪些锁保留，哪些宽临界区改成快照、条件提交和释放后复查 |
 | [共用上下文试验](../plus/agent/context.md) | 现有 `aigit agent context` 的按键读写、条件更新和保护规则 |
+| [问题跟进收到一处](followup.md) | 设计稿。测试、交叉检查等插件只报问题，找谁处理、换人、超时和撤回收进一个插件 |
 | [多 agent 分工和交接](agent-scheduling.md) | 独立上下文插件与外部调度的边界、实测结果和下一轮对照设计 |
 
 ## 范围
