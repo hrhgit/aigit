@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "web",
   "entrypoints": ["aigit-web"],
-  "ts": {"aigit-web": "aigit-plus/aigit-web"},
+  "go": {"aigit-web": "aigit-plus/aigit-web"},
   "interfaces": {"kernel_request": 2},
   "requires": {"card": "^0.4.0"},
   "daemon": true,

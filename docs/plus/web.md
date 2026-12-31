@@ -1,6 +1,8 @@
 # 网页总览（`aigit-web`）
 
-第一版（只看不动手）和第二版（能动手）都已做，在 `aigit-plus/aigit-web`。
+后端在 [aigit-plus/aigit-web](../../aigit-plus/aigit-web/)，用 Go 写。`main.go` 处理命令，`service.go` 管启停和状态，`server.go` 启动服务，`routes.go` 和 `hub.go` 处理 HTTP 和事件推送。
+
+`--version` 直接返回版本。`status` 只查登记和运行状态，服务就绪时再问 `/api/health`。底座从 git 公共目录调用 `_tick`，锁已被占用就返回，空闲时才查启动登记。只有 `_serve` 会组装页面、监听端口和收集仓库数据。
 
 2026-12-27 起首页是[工作记录](work.md)，这一篇讲的总览在 `/overview`，页面上叫“仓库状况”。
 
@@ -8,10 +10,10 @@
 
 ## 形状
 
-- 一个插件，常驻服务（插件可以常驻，见 `AGENTS.md`），不进内核：单机多目录就能直接用；仓库里若已有别处记进来的改动，也会按机器标注出来。**强依赖 `aigit-card` 插件**：在 `release/plugins/web.json` 中声明 `"requires": ["card"]`，`install` 与 `start` 会先核对 `aigit-card` 已安装且已在当前仓库启用，否则明确报错 `missing_dependency`。
+- 一个插件，常驻服务（插件可以常驻，见 `AGENTS.md`），不进内核：单机多目录就能直接用；仓库里若已有别处记进来的改动，也会按机器标注出来。**强依赖 `aigit-card` 插件**：在 `release/plugins/web.json` 中声明 `"requires": {"card": "^0.4.0"}`，`install` 与 `start` 会先核对 `aigit-card` 已安装且已在当前仓库启用，否则明确报错 `missing_dependency`。
 - 哪台机器都能跑。几个人共用一个服务器时，跑在服务器上，大家看同一个页面。
 - 只经命令和 JSON 拿数据：`aigit request` 的 `changes` 请求、`aigit dirs`、`aigit queue ls`、`aigit agent status --summary --json`、各插件的 `status --json`（统一的 `alarms`、`held` 字段，见 `../ideas.md` 的“统一的报警出口”），主干和它上面的说明直接读 git。服务后台跑 `aigit events --wait` 监听新事件并推给页面（不登记 `aigit.onEvent`），页面不轮询。
-- 页面和脚本编进程序里，`cargo build` 就能出，不引入另一套前端构建工具。
+- 在仓库根目录运行 `aigit test exec -- go build ./aigit-plus/aigit-web`，页面和脚本随程序一起编入。
 
 ## 怎么打开
 
@@ -62,10 +64,10 @@
 | `aigit web uninstall` | 服务在跑时先停掉，再从 `aigit.status` 撤掉登记（加 `--json` 输出 `ok`、`installed`、`changed`、`stopped`） |
 | `aigit web start` | 没在跑就在后台起一个服务，等它能接收 HTTP 请求并写好 `server.json` 后给出地址。总览和工作记录由后台收集。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。登记 `aigit.daemon.web`，由[定时核对](../plugins/daemon.md)在服务被杀后拉起 |
 
-| `aigit web stop` | 撤掉启动登记，带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉 |
+| `aigit web stop` | 撤掉启动登记，带着口令请服务自己退出（立即终止监听任务的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉 |
 | `aigit web status` | 是否已登记（`installed`）、在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
 
-每个仓库一个服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（用带进程号的临时文件 `sync_all` 后改名），能接收 HTTP 请求时写成 `"state": "ready"` 和地址、口令。首份数据由后台收集。`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
+每个仓库一个服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（写到同目录的临时文件后改名），能接收 HTTP 请求时写成 `"state": "ready"` 和地址、口令。首份数据由后台收集。`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
 
 服务锚定在稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库）里跑命令，不绑在可删除的附属工作目录上。只跑看中心的命令，不跑 `aigit status`：它看的是一个目录，用不着。
 
@@ -81,13 +83,13 @@
 
 ### 拿数据和推送
 
-- 后台监听线程直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就叫醒拿数据的线程。只在有页面连着时监听，没人看时服务不跑任何周期性的命令。页面切到后台标签会断开，切回来从最后的序号接上，中间的事件由中心补齐。停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件，逐个推出去，再整理总览和工作记录，变了才推。一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，这时直接读接口，离上次整理超过 1 秒就在后台重看一次。读总览和工作记录时先给最近一次整理好的内容，需要刷新就叫醒后台线程。服务启动后，第一次采集完成前，接口返回 `loading: true`。
+- 后台监听任务直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就唤醒采集任务。只在有页面连着时监听，没人看时服务不跑任何周期性的命令。页面切到后台标签会断开，切回来从最后的序号接上，中间的事件由中心补齐。停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件，逐个推出去，再整理总览和工作记录，变了才推。一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，这时直接读接口，离上次整理超过 1 秒就在后台重看一次。读总览和工作记录时先给最近一次整理好的内容，需要刷新就叫醒后台线程。服务启动后，第一次采集完成前，接口返回 `loading: true`。
 - 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在有页面打开时重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
 - 一次 `changes` 请求读取所有进行中改动的最新版、目录和冲突。首次见到的版本统一用 `git diff-tree --stdin` 列文件（每版最多展示 200 个），以后按提交复用。补查旧落地的缓存也有上限（256 条）。
 - 普通刷新和重连按事件号补读。工作记录只在首次整理或重建时补读此前的历史，后续直接使用这一轮推送的事件。
 - Agent 的忙闲、待办和警报取自它公开的 `aigit agent status --summary --json`。大文件插件也用摘要。同一轮查任务卡和派工时，把任务卡的回答直接交给 `dispatch status --from-card`，省去派工再次查询。其他插件的 `status` 查询沿用 `aigit status` 的调用约定。
-- 网页并行查询登记在 `aigit.status` 的插件（网页自身除外），也会查 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`。其他插件要在网页显示状态，需用 `aigit plugin add <名字> --status` 登记。只登记落地检查或事件处理的程序可以只从标准输入读请求。网页经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.pluginPath`、`PATH` 找程序。找不到或插件说 `installed: false` 且没有警报和留存话，算没装。查询失败报在 `errors` 里。一条命令最多等 10 秒。
-- 页面连接时每秒核对插件状态快照，只重问依据变化的插件。常规总览和没有快照的插件沿用 `aigit-web.refresh`。设成 `0` 时只由事件和请求触发刷新。没有页面连接时暂停定时核对。快照格式见 [插件状态](../plugins/status.md)。
+- 网页并行查询登记在 `aigit.status` 的插件（网页自身除外），也会查 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`。其他插件要在网页显示状态，需用 `aigit plugin add <名字> --status` 登记。只登记落地检查或事件处理的程序可以只从标准输入读请求。网页经 `aigit-go-kit` 按 `aigit.<名字>.program`、`aigit.<名字>.registered`、`aigit.pluginPath`、`PATH` 找程序。找不到或插件说 `installed: false` 且没有警报和留存话，算没装。查询失败报在 `errors` 里。一条命令最多等 10 秒。
+- 页面连接时每秒核对插件状态快照，从每轮开始计时，整理工作记录的耗时也算在这一秒内。只重问依据变化的插件。常规总览和没有快照的插件沿用 `aigit-web.refresh`。设成 `0` 时只由事件和请求触发刷新。没有页面连接时暂停定时核对。快照格式见 [插件状态](../plugins/status.md)。
 - 页面用 SSE 连着 `GET /api/stream`（同时最多 128 个连接，满时回 503）。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
 
 ### 接口
@@ -95,7 +97,7 @@
 | 地址 | 给什么 |
 |---|---|
 | `GET /`、`/api/work`、`/api/turn` | 工作记录，见 [work.md](work.md) |
-| `GET /overview` | 总览页面（HTML、CSS、JS 手写，`include_str!` 编进程序） |
+| `GET /overview` | 总览页面（HTML、CSS、JS 手写，`go:embed` 编进程序） |
 | `GET /api/state` | 现在的总览，JSON |
 | `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`work`（工作记录变了）、`gap` |
 | `GET /api/models` | 本机的 `aigit agent models --json` |
@@ -104,7 +106,7 @@
 | `GET /api/card?id=<卡号>` | `aigit card show <卡号> --full --log --recent --json` |
 | `GET /api/sessions` | 打开远端留言框时只读 `aigit message sessions --json` |
 | `GET /api/health` | `pid`、`seq`、`clients` |
-| `POST /api/stop` | 优雅退出（停掉监听线程和拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
+| `POST /api/stop` | 优雅退出（停掉监听和采集任务、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
 | `POST /api/do` | 动手，见“第二版怎么做的” |
 
 `/api/state` 的字段固定，只加不改：
@@ -151,7 +153,7 @@
 - 挂话只挂本机 `aigit dirs` 列出的目录，别的机器上的目录显式拒绝。每句话一个新键，不顶掉之前挂的。没装 `aigit-agent` 时命令失败，原因照样给页面。
 - 远端留言从“各机派工”或远端目录打开。按机器选已有会话，文件栏填一个仓库内路径，保留路径中的空格。勾选“要它办的事”才传 `--todo`。留言或补话已保存、还在等同步时，操作记录显示“排上了”。换机器、停续等操作的回执在卡片进度里看。
 - 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的条目最后的样子）、`pending`、`error`、`message`。落了、主干已有、检查程序说要等算成；被拒是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的；若报错提到“没有找到程序”且尚未说明，附带一句提示配 `git config --add aigit.pluginPath <目录>`（立即生效、不用重启服务）。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
-- 做完马上叫拿数据的线程重看一遍，不等事件。
+- 做完马上唤醒采集任务，不等事件。
 
 ### 怎么防别的网页
 

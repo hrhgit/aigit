@@ -23,7 +23,7 @@
 
 ## 页面文件
 
-工作记录的 `work.html`、`work.css`、`work.js` 和两页共用的 `base.css` 在 `aigit-plus/aigit-web-kit/page/`。库把 `base.css` 拼在 `work.css` 前面。仓库状况页在 `aigit-plus/aigit-web/src/page/`，首次请求 `/app.css` 时把库里的 `base.css` 拼在 `app.css` 前面。
+工作记录的 `work.html`、`work.css`、`work.js` 和两页共用的 `base.css` 在 `aigit-plus/aigit-web-kit/page/`。Go 由该目录的 `page.go` 用 `go:embed` 直接嵌入，TypeScript 从同一目录导入文本。两边都把 `base.css` 拼在 `work.css` 前面。仓库状况页和问题记录页在 `aigit-plus/aigit-web/src/page/`。服务准备 `/app.css` 时把 `base.css` 拼在 `app.css` 前面。
 
 改动开着不等于有人在做：开了一小时以上的改动，波形和时间轴只算它头尾各一分钟。
 
@@ -60,10 +60,10 @@
 
 工作记录和总览在同一轮里拿，复用同一批新事件，没有页面连着时暂停定时刷新。本机请求、各机报告、任务卡分别用上轮的 `revision` 发起条件查询，回答 `unchanged: true` 就沿用各自的列表。任务卡摘要省略重复的请求和回复，点开原文时由 `/api/turn` 提供本机记录。相同落地提交、同一对主干提交的差距在一轮中只查一次。
 
+`aigit-plus/aigit-web/history.go` 读事件和 git，`work.go`、`tasks.go` 把请求、改动、落地和卡对成一张表。site 用 `aigit-plus/aigit-web-kit/ts/work/`。两边分别由 `aigit-web/work_test.go` 和 `aigit-web-kit/ts/work/samples_test.ts` 读取同一批[输入和预期输出](../../aigit-plus/aigit-web-kit/samples/work.json)，核对整张表。服务测试在 `aigit-plus/aigit-web/tests/work.rs`。
+
 ## 还没做
 
 - 一个会话派给另一个会话的活挂在原来那次请求下面。现在各占一条线，因为没有可靠的来源。
 - 请求里读过、写过哪些文件。`aigit who` 按文件查得快，按会话查要翻全部记录。
 - 搜索只找得到原话和回复的前 400 个字符。
-
-`aigit-plus/aigit-web/src/work/` 负责取数、读事件和整理这一轮的输入。`aigit-plus/aigit-web-kit/ts/work/` 负责读 git 和把请求、改动、落地对成一张表。单元测试跟着各自的代码，服务测试在 `aigit-plus/aigit-web/tests/work.rs`。

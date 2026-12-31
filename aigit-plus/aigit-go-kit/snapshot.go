@@ -2,6 +2,7 @@ package kit
 
 import (
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"maps"
 	"os"
 	"path/filepath"
@@ -26,15 +27,15 @@ type snapshot struct {
 	} `json:"basis"`
 }
 
-func matchesFile(path string, want *stamp) bool {
-	if !filepath.IsAbs(path) {
-		return false
-	}
+func observedFile(path string) (*stamp, error) {
 	info, err := os.Stat(path)
-	if err != nil {
-		return os.IsNotExist(err) && want == nil
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
-	return want != nil && *want == (stamp{info.ModTime().UnixNano(), info.Size()})
+	if err != nil {
+		return nil, err
+	}
+	return &stamp{info.ModTime().UnixNano(), info.Size()}, nil
 }
 func idle(path string, guard *string) bool {
 	if !filepath.IsAbs(path) {
@@ -75,27 +76,50 @@ func idle(path string, guard *string) bool {
 
 // StatusSnapshot 只用一分钟内、程序和读过的依据仍一致、锁都空着的回答。
 func (g *Git) StatusSnapshot(name string) jsontext.Value {
+	return g.inspectSnapshot(name, "", false).Answer
+}
+
+// SnapshotInspection 同时给出核对过的回答和当前依据。快照过期后，
+// 定时检查仍能看出依赖文件又改过，无需反复启动同一个插件。
+type SnapshotInspection struct {
+	Signature string
+	Answer    jsontext.Value
+}
+
+func (g *Git) InspectSnapshot(name, exe string) SnapshotInspection {
+	return g.inspectSnapshot(name, exe, true)
+}
+
+func (g *Git) inspectSnapshot(name, exe string, observe bool) SnapshotInspection {
 	if os.Getenv("AIGIT_NO_SNAPSHOT") != "" {
-		return nil
+		return SnapshotInspection{}
 	}
 	data, err := os.ReadFile(filepath.Join(g.DataDir(), name, "status-snapshot.json"))
 	var saved snapshot
 	if err != nil || Decode(data, &saved) != nil || saved.Format != 2 || saved.Answer.Kind() != '{' {
-		return nil
-	}
-	if age := time.Now().Unix() - saved.ReadAt; age < 0 || age > 60 {
-		return nil
+		return SnapshotInspection{}
 	}
 	basis := saved.Basis
 	var file string
 	var info stamp
 	if Decode(basis.Program[0], &file) != nil || Decode(basis.Program[1], &info) != nil {
-		return nil
+		return SnapshotInspection{}
 	}
-	program, err := filepath.EvalSymlinks(g.Plugins().Find(name))
-	if err != nil || program != file || !matchesFile(file, &info) {
-		return nil
+	if !observe {
+		exe = g.Plugins().Find(name)
 	}
+	if exe == "" {
+		return SnapshotInspection{}
+	}
+	program, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return SnapshotInspection{}
+	}
+	actual, err := observedFile(program)
+	if err != nil || actual == nil {
+		return SnapshotInspection{}
+	}
+	valid := program == file && *actual == info
 	env := map[string]string{}
 	for _, pair := range os.Environ() {
 		k, v, _ := strings.Cut(pair, "=")
@@ -103,27 +127,44 @@ func (g *Git) StatusSnapshot(name string) jsontext.Value {
 			env[k] = v
 		}
 	}
-	if !maps.Equal(env, basis.Env) {
-		return nil
-	}
-	for path, stamp := range basis.Files {
-		if !matchesFile(path, stamp) {
-			return nil
+	valid = valid && maps.Equal(env, basis.Env)
+	for path, want := range basis.Files {
+		if !filepath.IsAbs(path) {
+			return SnapshotInspection{}
 		}
-	}
-	for name, want := range basis.Refs {
-		if !strings.HasPrefix(name, "refs/") || filepath.ToSlash(filepath.Clean(name)) != name {
-			return nil
+		got, err := observedFile(path)
+		if err != nil {
+			return SnapshotInspection{}
 		}
-		got, err := g.ReadRef(name)
-		if err != nil || !same(got, want) {
-			return nil
-		}
+		valid = valid && same(got, want)
+		basis.Files[path] = got
 	}
-	for _, l := range basis.Locks {
-		if !idle(l.Path, l.Guard) {
-			return nil
+	for ref, want := range basis.Refs {
+		if !strings.HasPrefix(ref, "refs/") || filepath.ToSlash(filepath.Clean(ref)) != ref {
+			return SnapshotInspection{}
 		}
+		got, err := g.ReadRef(ref)
+		if err != nil {
+			return SnapshotInspection{}
+		}
+		valid = valid && same(got, want)
+		basis.Refs[ref] = got
 	}
-	return saved.Answer
+	free := make([]bool, len(basis.Locks))
+	for i, l := range basis.Locks {
+		free[i] = idle(l.Path, l.Guard)
+		valid = valid && free[i]
+	}
+	var out SnapshotInspection
+	if observe {
+		signature, err := json.Marshal([]any{program, actual, env, basis.Files, basis.Refs, basis.Locks, free}, json.Deterministic(true))
+		if err != nil {
+			return SnapshotInspection{}
+		}
+		out.Signature = string(signature)
+	}
+	if age := time.Now().Unix() - saved.ReadAt; valid && age >= 0 && age <= 60 {
+		out.Answer = saved.Answer
+	}
+	return out
 }

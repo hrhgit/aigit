@@ -1,0 +1,797 @@
+[
+  {
+    "name": "late landing and overlapping cards",
+    "input": {
+      "now": 200,
+      "since": 100,
+      "repo": "/repo",
+      "decisions": [],
+      "errors": [],
+      "localMachine": "local",
+      "turns": [
+        {
+          "agent": "codex",
+          "session": "s",
+          "dir": "/w",
+          "start": 130,
+          "end": null,
+          "state": "running",
+          "last_seen": 199,
+          "text": "检查改动",
+          "reply": null
+        },
+        {
+          "agent": "codex",
+          "session": "s",
+          "dir": "/w",
+          "start": 101,
+          "end": 120,
+          "state": "done",
+          "last_seen": 120,
+          "text": "检查改动",
+          "reply": null
+        }
+      ],
+      "titles": [
+        {
+          "agent": "codex",
+          "session": "s",
+          "title": "检查",
+          "dir": "/w"
+        }
+      ],
+      "cards": [
+        {
+          "id": "first",
+          "agent": "codex/s",
+          "auto": false,
+          "goal": "修正",
+          "start": 100,
+          "end": 135,
+          "state": "closed",
+          "landed": [
+            "m1"
+          ],
+          "actual": [
+            "b"
+          ]
+        },
+        {
+          "id": "second",
+          "dir": "/w",
+          "goal": "检查",
+          "auto": false,
+          "start": 129,
+          "state": "active",
+          "pending": [
+            "b"
+          ]
+        },
+        {
+          "id": "old",
+          "start": 1,
+          "end": 25,
+          "state": "closed"
+        }
+      ],
+      "reported": [],
+      "machines": [],
+      "machineNames": {},
+      "shared": null,
+      "changes": {
+        "a": {
+          "title": "改动一",
+          "machine": "local",
+          "agent": "codex/s",
+          "start": 104,
+          "last": 161,
+          "open": false,
+          "conflict": null,
+          "conflicts": 1,
+          "rejected": 2,
+          "versions": {
+            "v": 109
+          },
+          "landings": [
+            {
+              "commit": "m1",
+              "made": 109,
+              "time": 160,
+              "agent": "codex/s"
+            }
+          ]
+        },
+        "b": {
+          "title": "处理中",
+          "machine": "local",
+          "agent": "codex/s",
+          "start": 140,
+          "last": 150,
+          "open": true,
+          "conflict": [
+            "x"
+          ],
+          "conflicts": 1,
+          "rejected": 2,
+          "versions": {
+            "v2": 149
+          },
+          "landings": []
+        }
+      },
+      "commits": {
+        "m1": {
+          "subject": "修正",
+          "files": [
+            "a",
+            "b"
+          ],
+          "files_total": 2
+        }
+      },
+      "unshared": [
+        "m1"
+      ],
+      "distance": {}
+    },
+    "expected": {
+      "ok": true,
+      "time": 200,
+      "since": 100,
+      "repo": "/repo",
+      "recording": true,
+      "has_overview": true,
+      "has_conflicts": true,
+      "machines": [
+        {
+          "machine": "local",
+          "name": null,
+          "local": true,
+          "site": null,
+          "written": null,
+          "main": null,
+          "ahead": null,
+          "behind": null,
+          "turns": true,
+          "sessions": null
+        }
+      ],
+      "sessions": [
+        {
+          "machine": "local",
+          "agent": "codex",
+          "session": "s",
+          "dir": "/w",
+          "title": "检查",
+          "turns": [
+            {
+              "start": 101,
+              "end": 120,
+              "state": "done",
+              "last_seen": 120,
+              "text": "检查改动",
+              "reply": null,
+              "landings": [
+                {
+                  "commit": "m1",
+                  "time": 160,
+                  "subject": "修正",
+                  "files": [
+                    "a",
+                    "b"
+                  ],
+                  "files_total": 2,
+                  "shared": false,
+                  "conflicts": 1,
+                  "rejected": 2
+                }
+              ]
+            },
+            {
+              "start": 130,
+              "end": null,
+              "state": "running",
+              "last_seen": 199,
+              "text": "检查改动",
+              "reply": null,
+              "landings": []
+            }
+          ],
+          "changes": [
+            {
+              "change": "b",
+              "title": "处理中",
+              "start": 140,
+              "end": 150,
+              "open": true,
+              "conflict": [
+                "x"
+              ],
+              "landings": [],
+              "turn": 130
+            }
+          ],
+          "cards": [
+            {
+              "id": "first",
+              "agent": "codex/s",
+              "auto": false,
+              "goal": "修正",
+              "start": 100,
+              "end": 135,
+              "state": "closed",
+              "landed": [
+                "m1"
+              ],
+              "actual": [
+                "b"
+              ]
+            },
+            {
+              "id": "second",
+              "dir": "/w",
+              "goal": "检查",
+              "auto": false,
+              "start": 129,
+              "state": "active",
+              "pending": [
+                "b"
+              ]
+            }
+          ]
+        }
+      ],
+      "tasks": [
+        {
+          "id": "second",
+          "auto": false,
+          "goal": "检查",
+          "state": "active",
+          "reason": null,
+          "waiting_for": null,
+          "wait": null,
+          "confirmed": null,
+          "live_landings": null,
+          "machine": "local",
+          "agent": "codex",
+          "session": "s",
+          "dir": "/w",
+          "start": 129,
+          "end": null,
+          "last": 199,
+          "published": null,
+          "minutes": null,
+          "done_when": null,
+          "plan": null,
+          "bounds": [],
+          "alters": [],
+          "tests": [],
+          "after": [],
+          "follows": null,
+          "to": null,
+          "model": null,
+          "effort": null,
+          "on": null,
+          "order": null,
+          "result": null,
+          "result_from": null,
+          "lessons": [],
+          "files": [],
+          "actual": [
+            "x"
+          ],
+          "actual_total": 1,
+          "conflict": [
+            "x"
+          ],
+          "turns": [
+            {
+              "start": 130,
+              "end": null,
+              "state": "running",
+              "last_seen": 199,
+              "text": "检查改动",
+              "reply": null,
+              "landings": []
+            }
+          ],
+          "landings": [],
+          "changes": [
+            {
+              "change": "b",
+              "title": "处理中",
+              "start": 140,
+              "end": 150,
+              "open": true,
+              "conflict": [
+                "x"
+              ],
+              "landings": [],
+              "turn": null
+            }
+          ],
+          "left": [],
+          "replaced_by": null
+        },
+        {
+          "id": "first",
+          "auto": false,
+          "goal": "修正",
+          "state": "closed",
+          "reason": null,
+          "waiting_for": null,
+          "wait": null,
+          "confirmed": null,
+          "live_landings": null,
+          "machine": "local",
+          "agent": "codex",
+          "session": "s",
+          "dir": null,
+          "start": 100,
+          "end": 135,
+          "last": 160,
+          "published": null,
+          "minutes": null,
+          "done_when": null,
+          "plan": null,
+          "bounds": [],
+          "alters": [],
+          "tests": [],
+          "after": [],
+          "follows": null,
+          "to": null,
+          "model": null,
+          "effort": null,
+          "on": null,
+          "order": null,
+          "result": null,
+          "result_from": null,
+          "lessons": [],
+          "files": [],
+          "actual": [
+            "a",
+            "b"
+          ],
+          "actual_total": 2,
+          "conflict": [],
+          "turns": [
+            {
+              "start": 101,
+              "end": 120,
+              "state": "done",
+              "last_seen": 120,
+              "text": "检查改动",
+              "reply": null,
+              "landings": [
+                {
+                  "commit": "m1",
+                  "time": 160,
+                  "subject": "修正",
+                  "files": [
+                    "a",
+                    "b"
+                  ],
+                  "files_total": 2,
+                  "shared": false,
+                  "conflicts": 1,
+                  "rejected": 2
+                }
+              ]
+            }
+          ],
+          "landings": [
+            {
+              "commit": "m1",
+              "time": 160,
+              "subject": "修正",
+              "files": [
+                "a",
+                "b"
+              ],
+              "files_total": 2,
+              "shared": false,
+              "conflicts": 1,
+              "rejected": 2
+            }
+          ],
+          "changes": [],
+          "left": [],
+          "replaced_by": null
+        }
+      ],
+      "decisions": [],
+      "errors": []
+    }
+  },
+  {
+    "name": "reported turns and unknown commit",
+    "input": {
+      "now": 200,
+      "since": 100,
+      "repo": "/repo",
+      "decisions": [],
+      "errors": [],
+      "localMachine": null,
+      "turns": null,
+      "titles": [],
+      "cards": [],
+      "reported": [
+        {
+          "machine": "far",
+          "turns": [
+            {
+              "agent": "codex",
+              "session": "s",
+              "dir": "/w",
+              "start": 1,
+              "end": 50,
+              "state": "done",
+              "last_seen": 50,
+              "text": "检查改动",
+              "reply": null
+            },
+            {
+              "agent": "codex",
+              "session": "s",
+              "dir": "/w",
+              "start": 101,
+              "end": 188,
+              "state": "done",
+              "last_seen": 188,
+              "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字末",
+              "reply": null
+            }
+          ],
+          "sessions": [
+            {
+              "agent": "codex",
+              "session": "s",
+              "title": "异地"
+            }
+          ],
+          "sessions_at": 180
+        }
+      ],
+      "machines": [
+        {
+          "machine": "far",
+          "main": "m1",
+          "written": 170,
+          "name": "其他机器"
+        },
+        {
+          "machine": "other",
+          "forgotten": true
+        }
+      ],
+      "machineNames": {},
+      "shared": "both",
+      "changes": {
+        "a": {
+          "title": "改动一",
+          "machine": "far",
+          "agent": "codex/s",
+          "start": 104,
+          "last": 161,
+          "open": false,
+          "conflict": null,
+          "conflicts": 1,
+          "rejected": 2,
+          "versions": {
+            "v": 109
+          },
+          "landings": [
+            {
+              "commit": "m1",
+              "made": 109,
+              "time": 160,
+              "agent": "codex/s"
+            }
+          ]
+        }
+      },
+      "commits": {},
+      "unshared": null,
+      "distance": {
+        "m1\u0000both": {
+          "ahead": 1,
+          "behind": 2
+        }
+      }
+    },
+    "expected": {
+      "ok": true,
+      "time": 200,
+      "since": 100,
+      "repo": "/repo",
+      "recording": false,
+      "has_overview": false,
+      "has_conflicts": false,
+      "machines": [
+        {
+          "machine": "far",
+          "name": "其他机器",
+          "local": false,
+          "site": null,
+          "written": 170,
+          "main": "m1",
+          "ahead": 1,
+          "behind": 2,
+          "turns": true,
+          "sessions": {
+            "at": 180,
+            "count": 1
+          }
+        }
+      ],
+      "sessions": [
+        {
+          "machine": "far",
+          "agent": "codex",
+          "session": "s",
+          "dir": "/w",
+          "title": "异地",
+          "turns": [
+            {
+              "start": 101,
+              "end": 188,
+              "state": "done",
+              "last_seen": 188,
+              "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+              "reply": null,
+              "landings": [
+                {
+                  "commit": "m1",
+                  "time": 160,
+                  "subject": null,
+                  "files": null,
+                  "files_total": null,
+                  "shared": null,
+                  "conflicts": 1,
+                  "rejected": 2
+                }
+              ]
+            }
+          ],
+          "changes": [],
+          "cards": []
+        }
+      ],
+      "tasks": [
+        {
+          "id": "chg-a",
+          "auto": true,
+          "goal": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+          "state": "closed",
+          "reason": "done",
+          "wait": null,
+          "machine": "far",
+          "agent": "codex",
+          "session": "s",
+          "dir": "/w",
+          "start": 104,
+          "end": 161,
+          "last": 161,
+          "published": null,
+          "minutes": null,
+          "done_when": null,
+          "plan": null,
+          "bounds": [],
+          "alters": [],
+          "tests": [],
+          "after": [],
+          "follows": null,
+          "to": null,
+          "model": null,
+          "effort": null,
+          "on": null,
+          "order": null,
+          "result": null,
+          "result_from": null,
+          "lessons": [],
+          "files": [],
+          "actual": [],
+          "actual_total": 0,
+          "conflict": [],
+          "turns": [
+            {
+              "start": 101,
+              "end": 188,
+              "state": "done",
+              "last_seen": 188,
+              "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+              "reply": null,
+              "landings": [
+                {
+                  "commit": "m1",
+                  "time": 160,
+                  "subject": null,
+                  "files": null,
+                  "files_total": null,
+                  "shared": null,
+                  "conflicts": 1,
+                  "rejected": 2
+                }
+              ]
+            }
+          ],
+          "landings": [
+            {
+              "commit": "m1",
+              "time": 160,
+              "subject": null,
+              "files": null,
+              "files_total": null,
+              "shared": null,
+              "conflicts": 1,
+              "rejected": 2
+            }
+          ],
+          "changes": [],
+          "left": [],
+          "replaced_by": null
+        }
+      ],
+      "decisions": [],
+      "errors": []
+    }
+  },
+  {
+    "name": "missing records and unassigned change",
+    "input": {
+      "now": 200,
+      "since": 100,
+      "repo": "/repo",
+      "decisions": [],
+      "errors": [
+        {
+          "what": "agent turns",
+          "message": "不可用"
+        }
+      ],
+      "localMachine": "local",
+      "turns": null,
+      "titles": [],
+      "cards": [],
+      "reported": [],
+      "machines": [],
+      "machineNames": {},
+      "shared": null,
+      "changes": {
+        "cc": {
+          "title": "改动一",
+          "machine": null,
+          "agent": null,
+          "start": 104,
+          "last": 161,
+          "open": true,
+          "conflict": [
+            "a"
+          ],
+          "conflicts": 1,
+          "rejected": 2,
+          "versions": {},
+          "landings": []
+        }
+      },
+      "commits": {},
+      "unshared": null,
+      "distance": {}
+    },
+    "expected": {
+      "ok": true,
+      "time": 200,
+      "since": 100,
+      "repo": "/repo",
+      "recording": false,
+      "has_overview": true,
+      "has_conflicts": true,
+      "machines": [
+        {
+          "machine": "local",
+          "name": null,
+          "local": true,
+          "site": null,
+          "written": null,
+          "main": null,
+          "ahead": null,
+          "behind": null,
+          "turns": true,
+          "sessions": null
+        }
+      ],
+      "sessions": [
+        {
+          "machine": "local",
+          "agent": "",
+          "session": "",
+          "dir": null,
+          "title": null,
+          "turns": [],
+          "changes": [
+            {
+              "change": "cc",
+              "title": "改动一",
+              "start": 104,
+              "end": 161,
+              "open": true,
+              "conflict": [
+                "a"
+              ],
+              "landings": [],
+              "turn": null
+            }
+          ],
+          "cards": []
+        }
+      ],
+      "tasks": [
+        {
+          "id": "chg-cc",
+          "auto": true,
+          "goal": "改动一",
+          "state": "active",
+          "reason": null,
+          "wait": null,
+          "machine": "local",
+          "agent": "",
+          "session": "",
+          "dir": null,
+          "start": 104,
+          "end": null,
+          "last": 161,
+          "published": null,
+          "minutes": null,
+          "done_when": null,
+          "plan": null,
+          "bounds": [],
+          "alters": [],
+          "tests": [],
+          "after": [],
+          "follows": null,
+          "to": null,
+          "model": null,
+          "effort": null,
+          "on": null,
+          "order": null,
+          "result": null,
+          "result_from": null,
+          "lessons": [],
+          "files": [],
+          "actual": [
+            "a"
+          ],
+          "actual_total": 1,
+          "conflict": [
+            "a"
+          ],
+          "turns": [],
+          "landings": [],
+          "changes": [
+            {
+              "change": "cc",
+              "title": "改动一",
+              "start": 104,
+              "end": 161,
+              "open": true,
+              "conflict": [
+                "a"
+              ],
+              "landings": [],
+              "turn": null
+            }
+          ],
+          "left": [],
+          "replaced_by": null
+        }
+      ],
+      "decisions": [],
+      "errors": [
+        {
+          "what": "agent turns",
+          "message": "不可用"
+        }
+      ]
+    }
+  }
+]

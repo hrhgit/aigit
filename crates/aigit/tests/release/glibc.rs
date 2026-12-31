@@ -517,7 +517,7 @@ fn ts_plugins_are_built_for_every_target_without_the_rust_toolchain() {
         run_package_sh(
             &[
                 "--plugin",
-                "web",
+                "site",
                 "--target",
                 triple,
                 "--out",

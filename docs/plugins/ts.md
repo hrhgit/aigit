@@ -1,6 +1,6 @@
 # 用 TypeScript 写插件
 
-2026-12-31。以网页为主的插件用 TypeScript，现有 [`aigit-web`](../../aigit-plus/aigit-web/) 和 [`aigit-site`](../../aigit-pro/aigit-site/)，共用库在 [`aigit-web-kit/ts/`](../../aigit-plus/aigit-web-kit/ts/)。
+2026-12-31。[`aigit-site`](../../aigit-pro/aigit-site/) 用 TypeScript，库在 [`aigit-web-kit/ts/`](../../aigit-plus/aigit-web-kit/ts/)。
 
 ## 选型结论：Deno
 
@@ -26,35 +26,36 @@
 ## 放在哪
 
 - 整个仓库根目录下放一份 [`deno.json`](../../deno.json)（开启 `strict`）和 [`.deno-version`](../../.deno-version)（锁死 Deno 版本，CI 与本机共用）。
-- 插件仍是一个目录一个，入口在 `<插件目录>/src/main.ts`，如 `aigit-plus/aigit-web/src/main.ts`。
-- 共用库在 `aigit-plus/aigit-web-kit/ts/`，工作记录静态页在 `aigit-plus/aigit-web-kit/page/`，通过 `import ... with { type: "text" }` 直接编进单文件程序，由 `aigit-web` 与 `aigit-site` 共用。
+- 插件仍是一个目录一个，入口在 `<插件目录>/src/main.ts`，如 `aigit-pro/aigit-site/src/main.ts`。
+- 共用库在 `aigit-plus/aigit-web-kit/ts/`，工作记录静态页在 `aigit-plus/aigit-web-kit/page/`，`aigit-site` 用 `import ... with { type: "text" }` 编入页面。`aigit-web` 的 `status` 和 `_tick` 经常被单独调用，为省去启动 Deno 的时间，后端改用 [Go](go.md)，用 `go:embed` 编入同一份页面。
 - 在 `release/plugins/<名字>.json` 里用 `"ts"` 写明入口与目录，打包脚本、`aigit plugins dev`、`release.yml` 和 `aigit-test-kit` 都从这里认，不另写名单：
 
 ```json
-"entrypoints": ["aigit-web"],
-"ts": {"aigit-web": "aigit-plus/aigit-web"},
+"entrypoints": ["aigit-site"],
+"ts": {"aigit-site": "aigit-pro/aigit-site"},
 ```
 
 ## 三条规矩
 
 1. **开启 `strict`，读进来的 JSON 必须校验。** 外部命令或磁盘文件读出的 JSON 经 `aigit-web-kit/ts/kit/decode.ts` 校验，必填字段缺失或类型不对直接报错，不能悄悄变成 `undefined` 或空值。
 2. **错误带结构化错误码。** 使用 `KitError(code, message)`，分支判断只认错误码或结构化字段，不比对给人看的说明文字。
-3. **共同格式两边对齐。** 日志、版本、`--version` 参数解析、提交说明行读取 `aigit-plus/aigit-plugin-kit/samples/` 里的同一批样例核对；多机现状单与消息目录分别读取 `aigit-pro/aigit-multi-kit/samples/` 和 `aigit-pro/aigit-max/aigit-max-kit/samples/` 里的样例核对；改动格式时同时更新。
+3. **共同格式两边对齐。** 日志、版本、`--version` 参数解析读取 `aigit-plus/aigit-plugin-kit/samples/` 里的同一批样例核对；多机现状单与消息目录分别读取 `aigit-pro/aigit-multi-kit/samples/` 和 `aigit-pro/aigit-max/aigit-max-kit/samples/` 里的样例核对；工作记录两边都读 [work.json](../../aigit-plus/aigit-web-kit/samples/work.json)，改动格式时同时更新。
 
 ## 编译、测试、检查
 
 ```sh
-deno check aigit-plus/aigit-web-kit/ts/ aigit-plus/aigit-web/src/ aigit-pro/aigit-site/src/
-deno lint && deno fmt --check
-aigit test exec -- deno test -A aigit-plus/aigit-web-kit/ts/ aigit-plus/aigit-web/src/ aigit-pro/aigit-site/src/
-aigit test exec -- cargo test -p aigit-test-kit --test web --test site  # 现有黑盒集成测试
-aigit plugins dev web                                       # 从源码编好并热装到本机
-release/package.sh --plugin web                             # 打成独立插件包
+aigit test exec -- deno check aigit-plus/aigit-web-kit/ts/ aigit-pro/aigit-site/src/
+aigit test exec -- deno lint
+aigit test exec -- deno fmt --check
+aigit test exec -- deno test -A aigit-plus/aigit-web-kit/ts/ aigit-pro/aigit-site/src/
+aigit test exec -- cargo test -p aigit-test-kit --test site  # 现有黑盒集成测试
+aigit plugins dev site                                       # 从源码编好并热装到本机
+release/package.sh --plugin site                             # 打成独立插件包
 ```
 
 - 打包和 `aigit plugins dev` 通过 `target/ts/` 下的临时入口向程序注入版本号、提交号和 `dirty` 标志，不修改源码树。平时直接 `deno run` 时版本为 `unknown`。
 - `.aigit/config` 的 `block.ts` 负责主干 TypeScript 检查（`deno check`、`deno lint` 与 `deno test --junit-path=target/ts/junit.xml`），没装 Deno 时以退出码 `127` 按命令未运行处理。
-- 现有黑盒测试（`aigit-plus/aigit-web/tests/`、`aigit-pro/aigit-site/tests/`）留在 Rust 里原样运行，不因换语言重写；`aigit-test-kit` 按 `release/plugins/*.json` 的 `"ts"` 字段按需编译单文件程序并按源码时间戳缓存。
+- 现有黑盒测试（`aigit-pro/aigit-site/tests/`）留在 Rust 里原样运行，不因换语言重写；`aigit-test-kit` 按 `release/plugins/*.json` 的 `"ts"` 字段按需编译单文件程序并按源码时间戳缓存。
 
 ## 要装什么
 

@@ -389,7 +389,7 @@ fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() 
     assert_eq!(manifest["version"], "0.4.1-dev.12+deadbeef");
     assert_eq!(manifest["requires"], json!({"card": "^0.4.0"}));
     assert_eq!(manifest["daemon"], true);
-    assert!(manifest.get("ts").is_none(), "{manifest}");
+    assert!(manifest.get("go").is_none(), "{manifest}");
 
     let (code, out, err) = run_package_sh(
         &["--dry-run", "--plugin", "web", "--dev", "--target", LINUX],
@@ -436,5 +436,5 @@ fn the_default_set_is_everything_but_frozen_plugins() {
         "{logs}"
     );
     let web = std::fs::read_to_string(bundle.join("plugins/web/plugin.json")).unwrap();
-    assert!(!web.contains("\"ts\"") && !web.contains("frozen"), "{web}");
+    assert!(!web.contains("\"go\"") && !web.contains("frozen"), "{web}");
 }

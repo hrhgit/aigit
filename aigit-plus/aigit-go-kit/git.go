@@ -34,6 +34,52 @@ func Discover(start string) (*Git, error) {
 	return discover(start, false)
 }
 
+// DiscoverCommon 供只用公共目录的短命令使用。底座在公共目录调用，
+// status 通常在工作目录根调用。这两处按 Git 的布局直接定位，其他情形交给 Git。
+func DiscoverCommon(start string) (*Git, error) {
+	root, err := filepath.Abs(start)
+	if err != nil {
+		return Discover(start)
+	}
+	root = realPath(root)
+	gitDir := filepath.Join(root, ".git")
+	info, err := os.Lstat(gitDir)
+	switch {
+	case os.IsNotExist(err):
+		gitDir, root = root, ""
+	case err != nil:
+		return Discover(start)
+	case info.Mode().IsRegular():
+		path, err := os.ReadFile(gitDir)
+		value, ok := strings.CutPrefix(string(path), "gitdir: ")
+		if err != nil || !ok {
+			return Discover(start)
+		}
+		gitDir = gitPath(root, value)
+	case !info.IsDir():
+		return Discover(start)
+	}
+	common := gitDir
+	if path, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		common = gitPath(gitDir, string(path))
+	} else if !os.IsNotExist(err) {
+		return Discover(start)
+	}
+	head, err := os.Stat(filepath.Join(gitDir, "HEAD"))
+	if err != nil || !head.Mode().IsRegular() || !isDir(filepath.Join(common, "objects")) || !isDir(filepath.Join(common, "refs")) {
+		return Discover(start)
+	}
+	return &Git{CommonDir: common, GitDir: gitDir, WorkTree: root}, nil
+}
+
+func gitPath(base, value string) string {
+	path := strings.TrimRight(value, "\r\n")
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(base, path)
+	}
+	return realPath(path)
+}
+
 // DiscoverWorktree 也接受工作目录内的文件，和 Rust 插件的目录查找一致。
 func DiscoverWorktree(start string) (*Git, error) {
 	return discover(start, true)

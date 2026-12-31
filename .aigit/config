@@ -52,6 +52,9 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = **/*.go
 	paths = go.mod
 	paths = go.sum
+	paths = aigit-plus/aigit-web/src/page/
+	paths = aigit-plus/aigit-web-kit/page/
+	paths = aigit-plus/aigit-web-kit/samples/
 	paths = aigit-plus/aigit-plugin-kit/samples/
 	# kittest 编译 aigit、aigit-multi、aigit-versions 和它们的仓库内依赖。
 	paths = Cargo.toml
@@ -73,11 +76,11 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 # 用 TypeScript（Deno）写的插件。没装 Deno 时按命令未运行处理。
 [aigit-test "block.ts"]
 	cmd = "command -v deno >/dev/null || { echo '缺少 Deno，见 docs/plugins/ts.md' >&2; exit 127; }; \
-		deno check aigit-plus/aigit-web-kit/ts/ aigit-plus/aigit-web/src/ aigit-pro/aigit-site/src/ && \
+		deno check aigit-plus/aigit-web-kit/ts/ aigit-pro/aigit-site/src/ && \
 		deno lint && \
 		deno fmt --check || exit $?; \
 		mkdir -p target/ts && \
-		exec deno test -A --junit-path=target/ts/junit.xml aigit-plus/aigit-web-kit/ts/ aigit-plus/aigit-web/src/ aigit-pro/aigit-site/src/"
+		exec deno test -A --junit-path=target/ts/junit.xml aigit-plus/aigit-web-kit/ts/ aigit-pro/aigit-site/src/"
 	report = target/ts/junit.xml
 	rerun = "pattern=$(printf '%s\\n' {name} | sed -e 's/[][\\.^$*+?(){}|]/\\\\&/g' -e 's/^/^/' -e 's/$/$/') && \
 		mkdir -p target/ts && \
@@ -86,7 +89,7 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = deno.json
 	paths = .deno-version
 	paths = aigit-plus/aigit-web-kit/page/
-	paths = aigit-plus/aigit-web/src/page/
+	paths = aigit-plus/aigit-web-kit/samples/
 	paths = aigit-plus/aigit-plugin-kit/samples/
 	paths = aigit-pro/aigit-multi-kit/samples/
 	paths = aigit-pro/aigit-max/aigit-max-kit/samples/

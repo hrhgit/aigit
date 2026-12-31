@@ -1,4 +1,4 @@
-// 与 aigit-plugin-kit/samples/cases.json 及严格解码/笔记/锁的核对测试。
+// 与 aigit-plugin-kit/samples/cases.json 及严格解码/锁的核对测试。
 
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -20,8 +20,6 @@ import {
   parseLoggedArgs,
   tidyLogText,
 } from "./log.ts";
-import { latestParagraphs, parseTestsNote } from "./notes.ts";
-import { settingsAnswer } from "./aigit.ts";
 import { formatVersionText, parseVersionArgs } from "./version.ts";
 import { probeLockBusy, tryLockExclusive } from "./lock.ts";
 
@@ -112,32 +110,6 @@ Deno.test("samples: foldLogRows matches cases.json", () => {
   }
 });
 
-Deno.test("samples: settingsAnswer matches cases.json", () => {
-  const got = settingsAnswer([
-    {
-      key: "aigit-multi.fact.x",
-      scope: "repo",
-      type: "switch",
-      default: "true",
-      min: 0,
-      on: "v1:both",
-      off: "off",
-      group: "共享",
-      title: "开关",
-    },
-    {
-      key: "aigit-multi.factRefresh.x",
-      scope: "repo",
-      type: "number",
-      default: "60",
-      min: 0,
-      group: "共享",
-      title: "间隔",
-    },
-  ]);
-  assert.deepEqual(got, CASES.settings);
-});
-
 Deno.test("decode: strict JSON helpers reject missing or wrong-typed fields", () => {
   const obj = asObject(
     parseJson('{"a": "ok", "b": 42, "c": true, "d": ["x"], "e": null}', "test"),
@@ -156,28 +128,6 @@ Deno.test("decode: strict JSON helpers reject missing or wrong-typed fields", ()
   assert.throws(() => reqBool(obj, "a", "test"), KitError);
   assert.throws(() => reqArray(obj, "a", "test"), KitError);
   assert.throws(() => parseJson("{bad", "test"), KitError);
-});
-
-Deno.test("notes: latestParagraphs and parseTestsNote", () => {
-  const note = [
-    "tests: fail",
-    "- culprit: 1234567",
-    "",
-    "other: hi",
-    "",
-    "tests: fail",
-    "tests-culprit: ABCDEF0123",
-    "culprit=deadbeef",
-  ].join("\n");
-  const paras = latestParagraphs(note);
-  assert.equal(paras.length, 2);
-  assert.equal(paras[0]?.source, "other");
-  assert.equal(paras[1]?.source, "tests");
-  const parsed = parseTestsNote(note);
-  assert.deepEqual(parsed, {
-    outcome: "fail",
-    culprits: ["abcdef0123", "deadbeef"],
-  });
 });
 
 Deno.test("lock: exclusive lock blocks concurrent lock and releases cleanly", () => {

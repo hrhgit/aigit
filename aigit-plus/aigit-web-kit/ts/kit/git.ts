@@ -1,12 +1,10 @@
-// 跑 git：找仓库、读/写配置、快速解引用、批量查版本文件差异与日志切分。
+// 跑 git：找仓库、列引用、批量读取提交和文件。
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { isOid, KitError } from "./error.ts";
+import { KitError } from "./error.ts";
 import { LOCATION_VARS, onPath } from "./exe.ts";
-
-export const MAIN_REF = "refs/aigit/main";
 
 const DISCOVERY_ENV_VARS = [
   "GIT_DIR",
@@ -383,56 +381,6 @@ export function discoverDirs(start: string, keepEnv = false): RepoDirs {
   };
 }
 
-export function lookupPackedRef(
-  commonDir: string,
-  name: string,
-): string | null {
-  try {
-    const text = Deno.readTextFileSync(path.join(commonDir, "packed-refs"));
-    for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith("#") || line.startsWith("^")) continue;
-      const parts = line.trim().split(/\s+/);
-      if (parts.length >= 2 && parts[1] === name && isOid(parts[0]!)) {
-        return parts[0]!;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function resolveLooseOrPacked(
-  gitDir: string,
-  commonDir: string,
-  name: string,
-  depth: number,
-): string | null {
-  if (depth <= 0) return null;
-  let raw: string | null = null;
-  for (const base of [gitDir, commonDir]) {
-    try {
-      raw = Deno.readTextFileSync(path.join(base, name));
-      break;
-    } catch {
-      // continue
-    }
-  }
-  if (raw !== null) {
-    const trimmed = raw.trim();
-    if (trimmed.startsWith("ref:")) {
-      return resolveLooseOrPacked(
-        gitDir,
-        commonDir,
-        trimmed.slice(4).trim(),
-        depth - 1,
-      );
-    }
-    return isOid(trimmed) ? trimmed : null;
-  }
-  return lookupPackedRef(commonDir, name);
-}
-
 /**
  * 读取提交说明末段里所有 `键: 值` 行的值（与内核 `aigit-core::git::trailers` 及
  * `aigit-plugin-kit/samples/operations.json` 规则完全一致）：
@@ -515,24 +463,12 @@ export function parseCatFileBatch(
   return results;
 }
 
-/** 与 `aigit_plugin_kit::git::split_log_records` 一致：按 `\x1e` 切分记录并跳过 git 添加的前导换行。 */
-export function splitLogRecords(text: string): string[] {
-  const out: string[] = [];
-  for (const raw of text.split("\x1e")) {
-    const rec = raw.replace(/^\r?\n/, "");
-    if (rec.length > 0) out.push(rec);
-  }
-  return out;
-}
-
 export class Git {
   readonly commonDir: string;
-  readonly dataDir: string;
   readonly worktree: string | null;
 
   constructor(commonDir: string, worktree: string | null = null) {
     this.commonDir = commonDir;
-    this.dataDir = path.join(commonDir, "aigit");
     this.worktree = worktree;
   }
 
@@ -576,93 +512,6 @@ export class Git {
       );
     }
     return out;
-  }
-
-  config(key: string): string | null {
-    const out = this.run(["config", "--get", key]);
-    if (out.code === 0) return gitOutText(out);
-    if (out.code === 1) return null;
-    throw new KitError(
-      "config",
-      `读取 git 配置 ${key} 失败：${out.stderr.trim()}`,
-    );
-  }
-
-  configLocal(key: string): string | null {
-    const out = this.run(["config", "--local", "--get", key]);
-    if (out.code === 0) return gitOutText(out);
-    if (out.code === 1) return null;
-    throw new KitError(
-      "config",
-      `读取本地配置 ${key} 失败：${out.stderr.trim()}`,
-    );
-  }
-
-  setLocalConfig(key: string, value: string): void {
-    this.checked(["config", "--local", key, value]);
-  }
-
-  unsetLocalConfig(key: string): boolean {
-    const out = this.run(["config", "--local", "--unset-all", key]);
-    if (out.code === 0) return true;
-    if (out.code === 5) return false;
-    throw new KitError("config", `清理配置 ${key} 失败：${out.stderr.trim()}`);
-  }
-
-  configAll(key: string): string[] {
-    const out = this.run(["config", "--null", "--get-all", key]);
-    if (out.code === 0) return gitOutRecords(out);
-    if (out.code === 1) return [];
-    throw new KitError("config", `读取配置 ${key} 失败：${out.stderr.trim()}`);
-  }
-
-  configRegexpOpt(pattern: string): Array<[string, string | null]> {
-    const out = this.run(["config", "--null", "--get-regexp", pattern]);
-    if (out.code === 1) return [];
-    if (out.code !== 0) {
-      throw new KitError(
-        "config",
-        `读取配置 ${pattern} 失败：${out.stderr.trim()}`,
-      );
-    }
-    const pairs: Array<[string, string | null]> = [];
-    for (const rec of gitOutRecords(out)) {
-      const nl = rec.indexOf("\n");
-      if (nl < 0) {
-        pairs.push([rec, null]);
-      } else {
-        pairs.push([rec.slice(0, nl), rec.slice(nl + 1)]);
-      }
-    }
-    return pairs;
-  }
-
-  configRegexp(pattern: string): Array<[string, string]> {
-    return this.configRegexpOpt(pattern).map(([k, v]) => [k, v ?? ""]);
-  }
-
-  resolveRefFast(name: string): string | null {
-    if (isDir(path.join(this.commonDir, "reftable"))) {
-      const out = this.run(["rev-parse", "--verify", "--quiet", name]);
-      const id = gitOutText(out);
-      return out.code === 0 && isOid(id) ? id : null;
-    }
-    return resolveLooseOrPacked(this.commonDir, this.commonDir, name, 8);
-  }
-
-  async commitAsync(name: string): Promise<string | null> {
-    const out = await this.runAsync([
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${name}^{commit}`,
-    ]);
-    const id = gitOutText(out);
-    return out.code === 0 && id.length > 0 ? id : null;
-  }
-
-  mainCommitAsync(): Promise<string | null> {
-    return this.commitAsync(MAIN_REF);
   }
 
   /** 一次 `git for-each-ref` 列出多个前缀下的全部本地引用（按引用名字典序排列）。 */
@@ -710,59 +559,5 @@ export class Git {
     const input = encoder.encode(`${specs.join("\n")}\n`);
     const out = await this.checkedAsync(["cat-file", "--batch"], input);
     return parseCatFileBatch(out.stdout, specs.length, kind);
-  }
-
-  /** 一次读取多对 (commit, base) 的文件变化，与 Rust `Git::diff_names_batch` 输出完全一致。 */
-  async diffNamesBatchAsync(
-    versions: ReadonlyArray<[string, string]>,
-    limit: number | null,
-  ): Promise<Array<[string[], number]>> {
-    if (versions.length === 0) return [];
-    let inputStr = "";
-    for (const [commit, base] of versions) {
-      inputStr += `${commit} ${base}\n`;
-    }
-    const out = await this.checkedAsync(
-      [
-        "diff-tree",
-        "--stdin",
-        "--always",
-        "--format=%x00%H",
-        "--name-only",
-        "--no-ext-diff",
-        "--no-relative",
-        "--no-renames",
-        "-r",
-        "-z",
-      ],
-      encoder.encode(inputStr),
-    );
-    const text = decoder.decode(out.stdout).replace(/^\0+/, "");
-    const records = text.split("\0\0");
-    const results: Array<[string[], number]> = [];
-    for (let i = 0; i < versions.length; i++) {
-      const [commit] = versions[i]!;
-      const rawRec = records[i] ?? "";
-      const fields = rawRec.endsWith("\0")
-        ? rawRec.slice(0, -1).split("\0")
-        : rawRec.split("\0");
-      if (fields[0] !== commit) {
-        throw new KitError("git", `版本 ${commit} 的文件差异缺失或顺序错误`);
-      }
-      const names: string[] = [];
-      let total = 0;
-      for (let j = 1; j < fields.length; j++) {
-        let p = fields[j]!;
-        if (limit === null || total < limit) {
-          if (total === 0 && p.startsWith("\n")) {
-            p = p.slice(1);
-          }
-          names.push(p);
-        }
-        total++;
-      }
-      results.push([names, total]);
-    }
-    return results;
   }
 }

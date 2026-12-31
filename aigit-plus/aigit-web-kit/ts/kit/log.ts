@@ -4,7 +4,6 @@ import path from "node:path";
 import type { KitError } from "./error.ts";
 import { discoverDirs } from "./git.ts";
 import { tryLockExclusiveWithinSync, writeAtomic } from "./lock.ts";
-import { writeStderr } from "./out.ts";
 
 export const LOG_DIR = "log";
 export const BARE_LOG_DIR = "aigit-log";
@@ -172,15 +171,6 @@ export function logFallback(dir: string): void {
 export function logFailed(err: KitError): void {
   if (runState?.settingsProbe) return;
   logWrite("error", err.code, err.message);
-}
-
-export function logWarn(text: string, code?: string, at?: string): void {
-  writeStderr(text);
-  logWrite("warn", code ?? null, text, at);
-}
-
-export function logNote(code: string, text: string, at?: string): void {
-  logWrite("info", code, text, at);
 }
 
 export function logWrite(

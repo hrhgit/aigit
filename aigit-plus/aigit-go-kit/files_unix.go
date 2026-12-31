@@ -31,3 +31,19 @@ func lock(file *os.File, wait bool) (bool, error) {
 func unlock(file *os.File) error { return syscall.Flock(int(file.Fd()), syscall.LOCK_UN) }
 
 func busy(error) bool { return false }
+
+func exeStamp(_ string, info os.FileInfo) (fileStamp, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileStamp{}, false
+	}
+	return fileStamp{fileID{uint64(st.Dev), uint64(st.Ino)}, info.Size(), info.ModTime().UnixNano()}, true
+}
+
+func ProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}

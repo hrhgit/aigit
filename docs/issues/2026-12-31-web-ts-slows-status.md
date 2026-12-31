@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-web
 seen: 2026-12-31 claude-code-dev 59182d0d
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-31 claude-code-dev 59182d0d
 **影响：** aigit status 被 agent 和测试反复调用，本机带插件一次约 600 毫秒。aigit-site 迁完后也是同样的启动开销。
 
 **已知原因：** 每次都要启动整个 Deno 运行时，程序 68 到 111 MB。迁移时只比了服务的启动和空闲内存，没有比这几个短命令。
+
+**处理：** aigit-web 后端改用 Go，短命令按需定位公共目录，只有 _serve 组装页面和启动采集。macOS arm64 高负载下，服务运行时三版轮测 18 次，status 中位数从 TypeScript 的 457.06 毫秒降到 123.01 毫秒，同轮 Rust 为 88.33 毫秒。_tick 从 338.19 毫秒降到 68.40 毫秒，Rust 为 36.82 毫秒。Go 版两条命令分别比 Rust 多用约 6.6 和 4.7 毫秒 CPU。程序从 68.35 MiB 缩到 5.47 MiB。详见[三版实测](../../worklog/2026/2026-12-31-web-go.md#三版实测)。

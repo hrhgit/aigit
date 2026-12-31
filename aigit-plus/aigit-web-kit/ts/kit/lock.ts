@@ -1,5 +1,5 @@
 // 跨平台 OS 文件锁（Unix flock + FD_CLOEXEC，Windows LockFileEx，与 Rust File::try_lock 互斥）
-// 以及原子写文件与 AIGIT_RUN_LOCK 监听。
+// 以及日志的原子写入。
 
 import path from "node:path";
 import { KitError } from "./error.ts";
@@ -138,60 +138,6 @@ export function probeLockBusy(lockPath: string): boolean {
     return true;
   } finally {
     file.close();
-  }
-}
-
-/** 监听 AIGIT_RUN_LOCK：启动者退出或被杀后，共享锁探通即判定运行结束。 */
-export class RunLockWatch {
-  private readonly lockPath: string;
-  private nextCheckMs = 0;
-
-  private constructor(lockPath: string) {
-    this.lockPath = lockPath;
-  }
-
-  static fromEnv(): RunLockWatch | null {
-    const value = Deno.env.get("AIGIT_RUN_LOCK");
-    if (!value) return null;
-    return new RunLockWatch(value);
-  }
-
-  /** 每秒最多探测一次。能拿到共享锁就立即释放，返回 true 表示启动者已结束。 */
-  ended(): boolean {
-    const now = Date.now();
-    if (now < this.nextCheckMs) return false;
-    this.nextCheckMs = now + 1000;
-    let file: Deno.FsFile;
-    try {
-      file = Deno.openSync(this.lockPath, {
-        read: true,
-        write: Deno.build.os === "windows",
-      });
-    } catch (err) {
-      if (err instanceof Deno.errors.NotFound) return true;
-      if (
-        Deno.build.os === "windows" &&
-        err instanceof Deno.errors.PermissionDenied
-      ) {
-        return true;
-      }
-      return false;
-    }
-    try {
-      if (!file.tryLockSync(false)) {
-        return false;
-      }
-      try {
-        file.unlockSync();
-      } catch {
-        // ignore
-      }
-      return true;
-    } catch {
-      return false;
-    } finally {
-      file.close();
-    }
   }
 }
 

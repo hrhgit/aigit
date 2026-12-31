@@ -69,14 +69,6 @@ export function reqInt(obj: JsonObject, key: string, ctx: string): number {
   return v;
 }
 
-export function reqNumber(obj: JsonObject, key: string, ctx: string): number {
-  const v = requirePresent(obj, key, ctx);
-  if (typeof v !== "number" || !Number.isFinite(v)) {
-    throw new KitError("json", `${ctx}.${key} 应为数字`);
-  }
-  return v;
-}
-
 export function reqArray(obj: JsonObject, key: string, ctx: string): JsonArray {
   const v = requirePresent(obj, key, ctx);
   return asArray(v, `${ctx}.${key}`);

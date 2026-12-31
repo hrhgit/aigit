@@ -27,10 +27,6 @@ export class KitError extends Error {
   }
 }
 
-export function isCode(err: unknown, code: string): boolean {
-  return err instanceof KitError && err.code === code;
-}
-
 export function toKitError(err: unknown, fallbackCode = "io"): KitError {
   if (err instanceof KitError) return err;
   if (err instanceof Error) return new KitError(fallbackCode, err.message);
@@ -40,11 +36,6 @@ export function toKitError(err: unknown, fallbackCode = "io"): KitError {
 /** 现在的 Unix 秒数。 */
 export function nowSecs(): number {
   return Math.floor(Date.now() / 1000);
-}
-
-/** 提交号、改动号截短给人看（最多前 8 个字符，按 Unicode 码点切）。 */
-export function shortId(id: string): string {
-  return takeChars(id, 8);
 }
 
 /** 按 Unicode 码点取前 n 个字符。 */
@@ -58,18 +49,6 @@ export function takeChars(text: string, maxChars: number): string {
     count++;
   }
   return text.slice(0, i);
-}
-
-/** 按 Unicode 码点计算字符数。 */
-export function charCount(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length;) {
-    const cp = text.codePointAt(i);
-    if (cp === undefined) break;
-    i += cp > 0xffff ? 2 : 1;
-    count++;
-  }
-  return count;
 }
 
 /** Unix 秒数写成 `2026-12-30 06:38:49 UTC`。 */

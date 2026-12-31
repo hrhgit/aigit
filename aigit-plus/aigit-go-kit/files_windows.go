@@ -28,3 +28,31 @@ func unlock(file *os.File) error {
 func busy(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
+
+func exeStamp(path string, info os.FileInfo) (fileStamp, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return fileStamp{}, false
+	}
+	defer func() { _ = file.Close() }()
+	var st windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &st) != nil {
+		return fileStamp{}, false
+	}
+	index := uint64(st.FileIndexHigh)<<32 | uint64(st.FileIndexLow)
+	modified := int64(st.LastWriteTime.HighDateTime)<<32 | int64(st.LastWriteTime.LowDateTime)
+	return fileStamp{fileID{uint64(st.VolumeSerialNumber), index}, info.Size(), modified}, true
+}
+
+func ProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
+	}
+	defer func() { _ = windows.CloseHandle(handle) }()
+	state, err := windows.WaitForSingleObject(handle, 0)
+	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
+}

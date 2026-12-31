@@ -1,8 +1,8 @@
-// 整理工作记录：git 共享距离计算、未共享提交列表，以及 re-export。
+// 整理工作记录：git 共享距离计算，以及 re-export。
 
 import type { JsonValue } from "../kit/error.ts";
 import { isJsonObject } from "../kit/decode.ts";
-import { type Git, gitOutText, MAIN_REF } from "../kit/git.ts";
+import { type Git, gitOutText } from "../kit/git.ts";
 import { distanceKey } from "./build.ts";
 
 export { buildWork, distanceKey, type WorkInput } from "./build.ts";
@@ -13,20 +13,6 @@ export {
   type Landing,
   makeChange,
 } from "./log.ts";
-
-export async function unsharedAsync(
-  git: Git,
-  shared: string,
-): Promise<string[] | null> {
-  try {
-    const out = await git.runAsync(["rev-list", `${shared}..${MAIN_REF}`]);
-    if (out.code !== 0) return null;
-    const text = gitOutText(out);
-    return text.length === 0 ? [] : text.split(/\r?\n/);
-  } catch {
-    return null;
-  }
-}
 
 async function distanceAsync(
   git: Git,

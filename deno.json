@@ -11,21 +11,13 @@
   "lint": {
     "include": [
       "aigit-plus/aigit-web-kit/ts/",
-      "aigit-plus/aigit-web/src/",
       "aigit-pro/aigit-site/src/"
-    ],
-    "exclude": [
-      "aigit-plus/aigit-web/src/page/"
     ]
   },
   "fmt": {
     "include": [
       "aigit-plus/aigit-web-kit/ts/",
-      "aigit-plus/aigit-web/src/",
       "aigit-pro/aigit-site/src/"
-    ],
-    "exclude": [
-      "aigit-plus/aigit-web/src/page/"
     ]
   }
 }

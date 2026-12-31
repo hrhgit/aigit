@@ -8,13 +8,13 @@
 |---|---|
 | 主要调 `aigit`、`git`，读写 JSON，做点网络或定时的事 | **Go** |
 | 每次工具调用都要经过，或要直接用 Rust 库（如 `aigit-graph` 的代码分析） | Rust |
-| 以网页为主 | TypeScript，还没有先例，第一个做的人先把打包走通 |
+| 以网页为主 | 见 [TypeScript](ts.md) 的 `aigit-site`。`aigit-web` 还要频繁响应 `status` 和 `_tick`，后端用 Go |
 
 好处主要是冷编译快，以及改 `aigit-plugin-kit` 时少一个要跟着重编的包。测试时间大多花在启动 `aigit` 和 `git` 上，换语言不会变快。
 
-负责人 2026-12-30 点名迁移的插件中，files、platform、issue、line、github、daemon、dispatch、card、versions、server、multi、board、message 迁 Go，web、site 迁 TypeScript。其余已有插件不动。
+负责人 2026-12-30 点名迁移的插件中，files、platform、issue、line、github、daemon、dispatch、card、versions、server、multi、board、message 迁 Go。2026-12-31 调整，web 后端迁 Go，site 继续用 TypeScript。其余已有插件不动。
 
-已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue`、`aigit-line`、`aigit-github`、`aigit-daemon`、`aigit-dispatch`、`aigit-versions` 和 `aigit-server`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
+已迁完的有 `aigit-files`、`aigit-platform`、`aigit-issue`、`aigit-line`、`aigit-github`、`aigit-daemon`、`aigit-dispatch`、`aigit-web`、`aigit-versions` 和 `aigit-server`。原有 Rust 黑盒测试保留在各自的 `tests/`，由 `aigit-test-kit` 按发行清单的 `go` 字段编出程序。
 
 ## 放在哪
 
@@ -49,7 +49,7 @@ func main() {
 
 1. **读 JSON 用 `kit.Decode`，不直接用 `json.Unmarshal`。** Go 会把缺的字段悄悄变成 0 或空，“不知道”就成了“没有”。`kit.Decode` 把不是指针的字段都当必填，缺了就报错。可能没有的写成指针，用 `kit.Says` 问开关是不是明确写了真。缺字段和 `null` 都能当成零值时才标 `kit:"optional"`。只允许省略、明确写 `null` 要报错的非指针字段标 `kit:"default"`。必须有键、值可以是 `null` 的指针字段标 `kit:"nullable"`。
 2. **错误带错误码。** 用 `kit.Errorf("错误码", …)`，判断时用 `kit.IsCode`，不比对说明文字。`no_prose_match` 测试只查 Rust，Go 这边靠评审。
-3. **共同的格式改了，两边一起改。** Rust 和 Go 的共用库读同一批[样例](../../aigit-plus/aigit-plugin-kit/samples/README.md)，只改一边，另一边的测试会失败。
+3. **共同的格式改了，两边一起改。** Rust 和 Go 的共用库读同一批[样例](../../aigit-plus/aigit-plugin-kit/samples/README.md)，只改一边，另一边的测试会失败。网页的 Go 和 TypeScript 实现用同一批[工作记录样例](../../aigit-plus/aigit-web-kit/samples/work.json)核对完整输出。
 
 ## 编译、测试、检查
 

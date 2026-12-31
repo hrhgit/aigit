@@ -24,13 +24,6 @@ export function httpHeader(req: HttpRequest, name: string): string | null {
   return null;
 }
 
-export function httpParam(req: HttpRequest, name: string): string | null {
-  for (const [k, v] of req.query) {
-    if (k === name) return v;
-  }
-  return null;
-}
-
 function httpReason(status: number): string {
   switch (status) {
     case 200:
@@ -192,54 +185,6 @@ export async function writeHttpResponse(
   await writeConnAll(conn, full, timeoutMs);
 }
 
-export function writeJsonHttpResponse(
-  conn: Deno.Conn,
-  status: number,
-  value: unknown,
-  timeoutMs = 30_000,
-): Promise<void> {
-  return writeHttpResponse(
-    conn,
-    status,
-    "application/json; charset=utf-8",
-    JSON.stringify(value),
-    timeoutMs,
-  );
-}
-
-/** 不让别的网页把页面嵌进去、骗人点按钮。 */
-export const SECURITY_HEADERS: Record<string, string> = {
-  "Cache-Control": "no-store",
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "frame-ancestors 'none'",
-  "Connection": "close",
-};
-
-export function textResponse(
-  status: number,
-  contentType: string,
-  body: string | Uint8Array,
-): Response {
-  const bytes = typeof body === "string" ? encoder.encode(body) : body;
-  return new Response(bytes as BodyInit, {
-    status,
-    headers: {
-      "Content-Type": contentType,
-      "Content-Length": String(bytes.byteLength),
-      ...SECURITY_HEADERS,
-    },
-  });
-}
-
-export function jsonResponse(status: number, value: unknown): Response {
-  return textResponse(
-    status,
-    "application/json; charset=utf-8",
-    JSON.stringify(value),
-  );
-}
-
 /** 请求的 Host 是不是本机名字（127.0.0.1 / localhost / [::1]，端口不看，供 ssh -L 转发）。 */
 export function localHost(host: string | null): boolean {
   if (!host) return false;
@@ -349,66 +294,6 @@ export function formatSocketAddr(hostname: string, port: number): string {
     : `${hostname}:${port}`;
 }
 
-/** 本机 HTTP/1.1 请求（Host 固定 127.0.0.1，用于 CLI 调 /api/health 和 /api/stop）。 */
-export async function httpSend(
-  addr: string,
-  method: string,
-  reqPath: string,
-  headers: ReadonlyArray<[string, string]>,
-  body: Uint8Array,
-  timeoutMs: number,
-): Promise<{ status: number; body: string }> {
-  const target = parseHostPort(addr);
-  if (!target) throw new KitError("io", `无效的地址：${addr}`);
-
-  const conn = await withTimeout(
-    Deno.connect({ hostname: target.hostname, port: target.port }),
-    timeoutMs,
-    "连接超时",
-  );
-  try {
-    let head =
-      `${method} ${reqPath} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body.byteLength}\r\nConnection: close\r\n`;
-    for (const [k, v] of headers) {
-      head += `${k}: ${v}\r\n`;
-    }
-    head += "\r\n";
-    const headBytes = encoder.encode(head);
-    const reqBytes = new Uint8Array(headBytes.length + body.length);
-    reqBytes.set(headBytes, 0);
-    reqBytes.set(body, headBytes.length);
-
-    await withTimeout(writeAll(conn, reqBytes), timeoutMs, "写入超时");
-    const raw = await withTimeout(readAll(conn), timeoutMs, "读取超时");
-    const text = decoder.decode(raw);
-    const sep = text.indexOf("\r\n\r\n");
-    const respHead = sep >= 0 ? text.slice(0, sep) : text;
-    const respBody = sep >= 0 ? text.slice(sep + 4) : "";
-    const statusLine = respHead.split("\r\n")[0] ?? "";
-    const statusNum = Number(statusLine.split(/\s+/)[1]);
-    if (!Number.isInteger(statusNum) || statusNum < 100) {
-      throw new KitError("io", "回答的状态行不对");
-    }
-    return { status: statusNum, body: respBody };
-  } finally {
-    try {
-      conn.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-export function httpCall(
-  addr: string,
-  method: string,
-  reqPath: string,
-  headers: ReadonlyArray<[string, string]>,
-  timeoutMs: number,
-): Promise<{ status: number; body: string }> {
-  return httpSend(addr, method, reqPath, headers, new Uint8Array(0), timeoutMs);
-}
-
 async function writeAll(conn: Deno.Conn, data: Uint8Array): Promise<void> {
   let off = 0;
   while (off < data.length) {
@@ -416,26 +301,6 @@ async function writeAll(conn: Deno.Conn, data: Uint8Array): Promise<void> {
     if (n <= 0) break;
     off += n;
   }
-}
-
-async function readAll(conn: Deno.Conn): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const buf = new Uint8Array(8192);
-  while (true) {
-    const n = await conn.read(buf);
-    if (n === null || n === 0) break;
-    const copy = buf.slice(0, n);
-    chunks.push(copy);
-    total += n;
-  }
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-  return out;
 }
 
 function withTimeout<T>(

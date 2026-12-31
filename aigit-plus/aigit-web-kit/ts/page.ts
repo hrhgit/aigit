@@ -5,7 +5,6 @@ import workCssPart from "../page/work.css" with { type: "text" };
 import workHtml from "../page/work.html" with { type: "text" };
 import workJs from "../page/work.js" with { type: "text" };
 
-export const BASE_CSS: string = baseCss;
 export const WORK_HTML: string = workHtml;
 export const WORK_JS: string = workJs;
 export const WORK_CSS: string = baseCss + workCssPart;
