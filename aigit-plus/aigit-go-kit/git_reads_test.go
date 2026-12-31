@@ -119,3 +119,64 @@ func TestSharedReadsAndMovingMain(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedObjectReadsHaveBoundedStorage(t *testing.T) {
+	root := t.TempDir()
+	cmd := exec.Command("git", "init", "-q", root)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	g, err := Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeObjectReaders()
+	reader := g.reader()
+	var child *exec.Cmd
+	var ids []string
+	peak := 0
+	for round := range 40 {
+		data := bytes.Repeat([]byte{byte(round)}, 512*1024)
+		id, err := g.WriteBlob(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := g.Objects([]string{id, id})
+		if err != nil || !bytes.Equal(rows[0], data) || !bytes.Equal(rows[1], data) {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		ids = append(ids, id)
+		if !bytes.Equal(reader.bodies[id], data) {
+			t.Fatalf("round %d: current object was not cached", round)
+		}
+		if round == 0 {
+			child = reader.cmd
+		}
+		if child == nil || child != reader.cmd {
+			t.Fatal("cat-file was restarted")
+		}
+		size := 0
+		for _, body := range reader.bodies {
+			size += len(body)
+		}
+		peak = max(peak, size)
+	}
+	t.Logf("peak retained object bytes: %d", peak)
+	if peak > objectCacheBytes {
+		t.Fatal("retained more than 8 MiB")
+	}
+
+	// 超过上限的一批里，新旧对象混在一起，结果仍须完整且有序。
+	rows, err := g.Objects(ids)
+	if err != nil || len(rows) != len(ids) {
+		t.Fatalf("got %d objects: %v", len(rows), err)
+	}
+	for round, row := range rows {
+		if !bytes.Equal(row, bytes.Repeat([]byte{byte(round)}, 512*1024)) {
+			t.Fatalf("incorrect object %d", round)
+		}
+	}
+	if len(reader.bodies) != 0 || reader.retained != 0 {
+		t.Fatal("kept oversized batch")
+	}
+}

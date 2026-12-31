@@ -14,13 +14,57 @@ import (
 // 引用也可能移动，两者都不能记住。
 var objectReaders sync.Map // common dir -> *objectReader
 
+// 和 Rust 共用库一样，每个对象库只限制批次结束后留下的数据。
+const objectCacheBytes = 8 * 1024 * 1024
+
 type objectReader struct {
 	sync.Mutex
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
-	bodies map[string][]byte
-	trees  map[string]string
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	out      *bufio.Reader
+	bodies   map[string][]byte
+	trees    map[string]string
+	retained int
+}
+
+func (r *objectReader) resetCache() {
+	r.bodies = make(map[string][]byte)
+	r.trees = make(map[string]string)
+	r.retained = 0
+}
+
+func (r *objectReader) rememberBody(name string, data []byte) {
+	// 对象号可能从整份 Git 输出中切出，只保留名字本身。
+	r.bodies[strings.Clone(name)] = data
+	r.retained += len(name) + cap(data)
+}
+
+func (r *objectReader) rememberTree(name, tree string) {
+	r.trees[strings.Clone(name)] = strings.Clone(tree)
+	r.retained += len(name) + len(tree)
+}
+
+// 读完整批再换表。刚查的这一批能装下就留下，读取进程继续共用。
+func (r *objectReader) finishBatch(names []string) {
+	if r.retained <= objectCacheBytes {
+		return
+	}
+	bodies, trees := r.bodies, r.trees
+	r.resetCache()
+	for _, name := range names {
+		if data, ok := bodies[name]; ok {
+			r.rememberBody(name, data)
+			delete(bodies, name)
+		}
+		if tree, ok := trees[name]; ok {
+			r.rememberTree(name, tree)
+			delete(trees, name)
+		}
+		if r.retained > objectCacheBytes {
+			r.resetCache()
+			break
+		}
+	}
 }
 
 func (g *Git) reader() *objectReader {
@@ -47,8 +91,7 @@ func (r *objectReader) start(dir string) error {
 	}
 	r.in, r.out, r.cmd = in, bufio.NewReader(out), cmd
 	if r.bodies == nil {
-		r.bodies = make(map[string][]byte)
-		r.trees = make(map[string]string)
+		r.resetCache()
 	}
 	return nil
 }
@@ -112,7 +155,7 @@ func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
 			return Errorf("git", "无法解读对象头 %s", head)
 		}
 		if trees {
-			r.trees[name] = fields[0]
+			r.rememberTree(name, fields[0])
 			continue
 		}
 		size, err := strconv.Atoi(fields[2])
@@ -126,7 +169,7 @@ func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
 		if end, err := r.out.ReadByte(); err != nil || end != '\n' {
 			return io.ErrUnexpectedEOF
 		}
-		r.bodies[name] = data
+		r.rememberBody(name, data)
 	}
 	return nil
 }
@@ -135,6 +178,7 @@ func (g *Git) fixedObjects(names []string) ([][]byte, error) {
 	r := g.reader()
 	r.Lock()
 	defer r.Unlock()
+	defer r.finishBatch(names)
 	seen := map[string]bool{}
 	var need []string
 	for _, name := range names {
@@ -175,6 +219,7 @@ func (t *TreeReader) Tree(commit string) (string, error) {
 	if tree, ok := r.trees[commit]; ok {
 		return tree, nil
 	}
+	defer r.finishBatch([]string{commit})
 	if err := r.ask(t.git.CommonDir, []string{commit}, true); err != nil {
 		return "", err
 	}
