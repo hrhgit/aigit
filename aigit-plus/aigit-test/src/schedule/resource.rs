@@ -235,7 +235,7 @@ pub(super) fn can_start(job: &Job, jobs: &[Job]) -> Result<bool> {
 /// others may be waiting for what they hold. New jobs go by submission time
 /// plus expected duration, so a short one passes a long one that has not
 /// waited out the difference. An unknown duration counts as a typical one.
-pub(super) fn line_up(mut waiting: Vec<&Job>) -> Vec<&Job> {
+fn line_up(mut waiting: Vec<&Job>) -> Vec<&Job> {
     // Planning a local selection alone does not make the first command
     // a continuation.
     let fresh = |job: &Job| {
