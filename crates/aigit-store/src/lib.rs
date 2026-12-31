@@ -1,4 +1,4 @@
-//! A process-local handle to a shared, append-only ordered store.
+//! A process-local handle to a shared ordered store.
 //! The event sequence, records and all secondary indexes advance together.
 //! A reader pins the root, not the writer. Nested writes are savepoints.
 #[cfg(test)]
@@ -9,7 +9,7 @@ mod journal;
 
 use index::{Changes, Tree};
 pub use journal::UnsupportedFormat;
-use journal::{Journal, Snapshot};
+use journal::{Journal, Location, Snapshot};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
@@ -104,7 +104,7 @@ impl View {
 }
 
 pub struct Database {
-    journal: Journal,
+    location: Location,
     view: RefCell<View>,
     pinned: Cell<bool>,
 }
@@ -119,7 +119,7 @@ impl Database {
     /// either is unknown, including when opening offline disk images.
     pub fn open_in_session(path: &Path, create: bool, session: Option<u64>) -> io::Result<Self> {
         Ok(Self {
-            journal: Journal::open(path, create, session)?,
+            location: Location::open(path, create, session)?,
             view: RefCell::default(),
             pinned: Cell::new(false),
         })
@@ -128,21 +128,20 @@ impl Database {
     /// Published and retained lengths when recovery discarded bytes. Equal
     /// lengths indicate an unpublished suffix beyond the last live frame.
     pub fn recovered_tail(&self) -> Option<(u64, u64)> {
-        self.journal.rewind
+        self.location.rewind
     }
 
-    fn refresh(&self) -> io::Result<()> {
-        if self.pinned.get() {
-            return Ok(());
-        }
-        let durable = self.journal.durable();
+    fn pin(&self, journal: &Journal) -> io::Result<Pin<'_>> {
+        let durable = journal.durable();
         let mut view = self.view.borrow_mut();
-        self.journal.refresh(&mut view.snapshot)?;
-        let tree = view.tree();
+        let snapshot = journal.snapshot(std::mem::take(&mut view.snapshot))?;
+        let tree = Tree::open(snapshot.bytes());
         tree.validate(durable)?;
         view.sequence = tree.sequence;
         view.durable = durable;
-        Ok(())
+        view.snapshot = snapshot;
+        self.pinned.set(true);
+        Ok(Pin(self))
     }
 
     /// Pin both the record index and event watermarks for the closure.
@@ -153,9 +152,8 @@ impl Database {
         if self.pinned.get() {
             return f(self);
         }
-        self.refresh()?;
-        self.pinned.set(true);
-        let _pin = Pin(self);
+        let _lease = self.location.read_lease()?;
+        let _pin = self.pin(self.location.current()?.as_ref())?;
         f(self)
     }
 
@@ -170,10 +168,9 @@ impl Database {
             assert_eq!(durability, Durability::Buffered);
             return self.savepoint(f);
         }
-        let writer = self.journal.writer()?;
-        self.refresh()?;
-        self.pinned.set(true);
-        let _pin = Pin(self);
+        let (_lease, journal) = self.location.for_write()?;
+        let writer = journal.writer()?;
+        let _pin = self.pin(&journal)?;
         self.view.borrow_mut().layers.push(Changes::new());
         let result = f(self)?;
         let mut view = self.view.borrow_mut();
@@ -182,13 +179,13 @@ impl Database {
         let changed = !edits.is_empty() || sequence != view.tree().sequence;
         let end = if changed {
             let frame = view.tree().frame(edits, sequence)?;
-            self.journal.append(&writer, &view.snapshot, &frame)?
+            journal.append(&writer, &view.snapshot, &frame)?
         } else {
             view.snapshot.bytes().len()
         };
         drop(writer);
         if durability == Durability::Sync && (changed || sequence > view.durable) {
-            self.journal.sync(end, sequence)?;
+            journal.sync(end, sequence)?;
         }
         Ok(result)
     }
@@ -212,8 +209,7 @@ impl Database {
     }
 
     pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        self.refresh()?;
-        Ok(self.view.borrow().get(key)?.map(<[u8]>::to_vec))
+        self.read(|db| Ok(db.view.borrow().get(key)?.map(<[u8]>::to_vec)))
     }
 
     /// Half-open interval in byte order. Limits apply after overlaying
@@ -224,8 +220,7 @@ impl Database {
         reverse: bool,
         limit: usize,
     ) -> io::Result<Vec<Record>> {
-        self.refresh()?;
-        self.view.borrow().scan(range, reverse, limit)
+        self.read(|db| db.view.borrow().scan(range, reverse, limit))
     }
 
     pub fn put(&self, key: Vec<u8>, value: Vec<u8>) {
@@ -253,20 +248,23 @@ impl Database {
 
     /// (last event visible in this snapshot, last event confirmed on disk).
     pub fn watermarks(&self) -> io::Result<(u64, u64)> {
-        self.refresh()?;
-        let view = self.view.borrow();
-        Ok((view.sequence, view.durable))
+        self.read(|db| {
+            let view = db.view.borrow();
+            Ok((view.sequence, view.durable))
+        })
     }
 
     pub fn sync_events(&self) -> io::Result<()> {
-        self.refresh()?;
-        let view = self.view.borrow();
-        // A savepoint can still roll back numbers allocated in this transaction.
-        let committed = view.tree().sequence;
-        if committed > view.durable {
-            self.journal.sync(view.snapshot.bytes().len(), committed)?;
-        }
-        Ok(())
+        self.read(|db| {
+            let view = db.view.borrow();
+            // A savepoint can still roll back numbers allocated in this transaction.
+            let committed = view.tree().sequence;
+            if committed > view.durable {
+                db.location
+                    .sync(&view.snapshot, committed, !view.layers.is_empty())?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -274,7 +272,11 @@ struct Pin<'a>(&'a Database);
 
 impl Drop for Pin<'_> {
     fn drop(&mut self) {
-        self.0.view.borrow_mut().layers.clear();
+        let mut view = self.0.view.borrow_mut();
+        view.layers.clear();
+        if journal::PIN_FILE {
+            view.snapshot = Snapshot::default();
+        }
         self.0.pinned.set(false);
     }
 }

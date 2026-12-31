@@ -116,6 +116,35 @@ impl Replay<'_> {
         Ok(())
     }
 
+    fn compact(&mut self) -> io::Result<()> {
+        let db = Database::open(self.path, false)?;
+        let generation = read_word(self.path, 64)?;
+        // Measure one leaf rewrite, then leave less than a frame of room
+        // before the threshold. Deletion restores the model's exact keys.
+        let pad = |size| {
+            db.write(Durability::Buffered, |tx| -> io::Result<()> {
+                tx.put(b"padding".to_vec(), vec![0; size]);
+                Ok(())
+            })
+        };
+        let start = read_word(self.path, END)?;
+        pad(0)?;
+        let end = read_word(self.path, END)?;
+        pad((512 * 1024 - end - (end - start) - 1) as usize)?;
+        db.write(Durability::Buffered, |tx| -> io::Result<()> {
+            tx.delete(b"padding".to_vec());
+            Ok(())
+        })?;
+        db.write(Durability::Buffered, |_| -> io::Result<()> { Ok(()) })?;
+        assert_eq!(read_word(self.path, 64)?, generation + 1);
+        assert_eq!(db.get(b"padding")?, None);
+        self.stable = self.frames.len() - 1;
+        self.frames[self.stable].0 = read_word(self.path, END)?;
+        assert_eq!(read_word(self.path, 24)?, self.frames[self.stable].0);
+        self.saved_water = read_word(self.path, DURABLE)?;
+        Ok(())
+    }
+
     // No mappings remain open. Keep bytes beyond the selected END so an
     // incorrect reader that accepts the abandoned tail can be detected.
     fn fault(&mut self, cmd: &Value) -> io::Result<()> {
@@ -186,6 +215,7 @@ impl Replay<'_> {
         while let Some(cmd) = steps.next() {
             match cmd["op"].as_str().unwrap() {
                 "write" => self.write(cmd)?,
+                "compact" => self.compact()?,
                 "sync" if cmd["pinned"].as_bool().unwrap() => {
                     let (db, frame) = reader.unwrap();
                     self.sync(db, frame)?;

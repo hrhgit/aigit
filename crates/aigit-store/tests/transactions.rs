@@ -145,7 +145,21 @@ fn processes_assign_unique_events_and_check_the_previous_value() -> io::Result<(
                     std::process::id().to_be_bytes().repeat(512),
                 );
                 tx.put(b"latest".to_vec(), seq.to_be_bytes().to_vec());
+                // Rewrite one large key to cross several compaction thresholds
+                // while all workers keep using their original handles.
+                tx.put(b"mirror".to_vec(), seq.to_be_bytes().repeat(8192));
                 Ok(())
+            })?;
+            db.read(|reader| -> io::Result<()> {
+                let (latest, durable) = reader.watermarks()?;
+                assert!(durable <= latest);
+                assert_eq!(
+                    reader.get(b"mirror")?.unwrap(),
+                    latest.to_be_bytes().repeat(8192)
+                );
+                assert_eq!(reader.get(b"latest")?.unwrap(), latest.to_be_bytes());
+                assert!(reader.get(&latest.to_be_bytes())?.is_some());
+                reader.sync_events()
             })?;
         }
         return db.sync_events();
@@ -170,6 +184,8 @@ fn processes_assign_unique_events_and_check_the_previous_value() -> io::Result<(
         assert!(child.wait()?.success());
     }
     assert_eq!(db.watermarks()?, (160, 160));
+    db.write(Buffered, |_| -> io::Result<()> { Ok(()) })?;
+    assert!(path.metadata()?.len() < 2 * 1024 * 1024);
     let mut counts = BTreeMap::new();
     let events = db.scan(b"\0"..b"\x01", false, usize::MAX)?;
     assert_eq!(events.len(), 160);

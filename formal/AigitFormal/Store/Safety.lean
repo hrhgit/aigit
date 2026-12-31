@@ -6,7 +6,7 @@ namespace Store
 def Boundary (frames : History) (n : Nat) : Prop :=
   ∃ pre : History, pre <+: frames ∧ (events pre).length = n
 
-private theorem events_prefix {a b : History} (h : a <+: b) : events a <+: events b := by
+theorem events_prefix {a b : History} (h : a <+: b) : events a <+: events b := by
   obtain ⟨tail, rfl⟩ := h
   exact ⟨events tail, by simp [events]⟩
 
@@ -94,6 +94,10 @@ theorem step_inv (h : Inv s) (a : Action) : Inv (step s a) := by
       exact { h with water := mark, pending := fun k hk => h.pending k (List.mem_of_mem_erase hk) }
     · exact h
   | saveWater => exact { h with saved := h.water }
+  | compact =>
+    exact ⟨List.prefix_refl _, h.water.extend h.stable, h.water.extend h.stable,
+      fun n hn => (h.pending n hn).extend h.stable, h.sample.extend h.stable,
+      h.pinned, h.pinWater.extend h.stable, h.pinBound⟩
   | reboot k =>
     have ext : s.stable <+: s.live.take (s.stable.length + k) :=
       List.prefix_take_iff.mpr ⟨h.stable, Nat.le_add_right _ _⟩
@@ -107,6 +111,7 @@ theorem run_inv (h : Inv s) (actions : List Action) : Inv (run s actions) := by
 
 private theorem step_stable (h : Inv s) (a : Action) : s.stable <+: (step s a).stable := by
   cases a with
+  | compact => exact h.stable
   | flush usePin _ =>
     simp only [step]
     split

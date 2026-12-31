@@ -167,6 +167,52 @@ fn durable(lab: &Lab) -> i64 {
     storage::durable(lab)
 }
 
+#[test]
+fn waiting_process_resumes_from_the_same_cursor_after_compaction() {
+    use aigit_store::{Database, Durability};
+    use std::fs;
+
+    let lab = Lab::new("events-wait-compact");
+    // Pause after an empty poll but before the waiter syncs the unissued note.
+    let (_, since) = seed_events(&lab, 1);
+    let gate = lab.root.join("first-poll");
+    fs::create_dir(&gate).unwrap();
+    let pause = format!("durable_checked={}", gate.display());
+    let path = lab.data().join("state.db");
+    let (result, seq) = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["events", "--since", &since.to_string(), "--wait", "30"],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        lab.wait_until("first events poll", || {
+            gate.join("reached").exists() || waiter.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        let db = Database::open(&path, false).unwrap();
+        for n in 0..12 {
+            db.write(Durability::Buffered, |tx| -> std::io::Result<()> {
+                tx.put(vec![255], vec![n; 96 * 1024]);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        let seq = storage::append_many(&lab, &[("note".into(), None, "{}".into())], true)[0];
+        fs::write(gate.join("go"), "").unwrap();
+        (waiter.join().unwrap(), seq)
+    });
+    assert_eq!(result.code, 0, "{} {}", result.err, result.out);
+    assert_eq!(seq, since + 1);
+    assert_eq!(result.json["events"].as_array().unwrap().len(), 1);
+    assert_eq!(result.json["events"][0]["seq"], seq);
+    assert_eq!(result.json["next"], seq);
+    assert_eq!(durable(&lab), seq);
+}
+
 // M11: a reader that saw the durable mark low and was overtaken while it
 // waited for the write lock does not pull the mark back down.
 #[test]

@@ -3,8 +3,9 @@ One Native journal, one writer under its file lock, any number of outstanding
 syncs and one distinguished reader. A frame contains all the edits and events
 of a transaction. Payloads and root values are opaque names. Events are stored
 at fresh one-based positions as in store::native::append_event. Clients writing
-arbitrary event keys, counter overflow and replacement of the file are out of
-scope.
+arbitrary event keys and counter overflow are out of scope. History records
+logical commits. Compaction packs their final root and all events into one
+physical frame, as checked in Store.Compaction.
 
 A successful sync flushes the captured data before advancing SYNCED and
 flushing that checkpoint. Only then can DURABLE advance. Header words may
@@ -56,6 +57,7 @@ inductive Action where
   | flush (usePin force : Bool)
   | complete (seq : Nat)
   | saveWater
+  | compact
   | reboot (extra : Nat)
   deriving DecidableEq, Repr
 
@@ -80,6 +82,7 @@ def step (s : State) : Action → State
       { s with water := max s.water n, pending := s.pending.erase n }
     else s
   | .saveWater => { s with saved := s.water }
+  | .compact => { s with stable := s.live, saved := s.water }
   | .reboot extra =>
     let intact := s.live.take (s.stable.length + extra)
     { live := intact, stable := s.stable, water := s.saved, saved := s.saved }

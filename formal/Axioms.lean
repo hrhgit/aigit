@@ -65,6 +65,9 @@ import AigitFormal
 #print axioms Store.reopen_ignores_tail
 #print axioms Store.stale_header_witness
 #print axioms Store.changed_payload_witness
+#print axioms Store.pack_observation
+#print axioms Store.cut_preserves_observation
+#print axioms Store.late_sync_after_compact
 -- Dispatch authority, handoff, pending work and receipts
 #print axioms Delivery.Dispatch.monotone
 #print axioms Delivery.Dispatch.stale_result

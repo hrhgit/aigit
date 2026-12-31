@@ -141,6 +141,20 @@ impl<'a> Page<'a> {
         }
     }
 
+    // Walk leaves without a sentinel upper bound. Every byte string, including
+    // the empty key and arbitrarily long runs of 0xff, is a legitimate key.
+    fn copy_records(self, frame: &mut Frame, entries: &mut Vec<Link>) -> std::io::Result<()> {
+        for i in 0..self.count {
+            if self.level == 0 {
+                let (key, value) = record(self.bytes, self.record_offset(i)?, self.pos)?;
+                entries.push(frame.record(key, value));
+            } else {
+                self.child(i)?.copy_records(frame, entries)?;
+            }
+        }
+        Ok(())
+    }
+
     fn visit(
         self,
         range: &Range<&[u8]>,
@@ -243,26 +257,23 @@ impl<'a> Tree<'a> {
     }
 
     pub fn frame(self, changes: Changes, sequence: u64) -> std::io::Result<Vec<u8>> {
-        let mut frame = Frame {
-            base: self.bytes.len(),
-            data: vec![0; frame::HEADER],
-        };
+        let mut frame = Frame::new(self.bytes.len());
         let edits: Vec<_> = changes.into_iter().collect();
-        let (mut level, mut links) = match self.root_page()? {
+        let (level, links) = match self.root_page()? {
             None => (0, frame.leaf(None, &edits)?),
             Some(root) => (root.level, frame.rewrite(root, &edits)?),
         };
-        while links.len() > 1 {
-            level = level
-                .checked_add(1)
-                .ok_or_else(|| invalid("tree level overflow"))?;
-            links = frame.pages(level, &links);
+        frame.finish(self.bytes, sequence, level, links)
+    }
+
+    pub fn compact(self) -> std::io::Result<Vec<u8>> {
+        let mut frame = Frame::new(0);
+        let mut entries = Vec::new();
+        if let Some(page) = self.root_page()? {
+            page.copy_records(&mut frame, &mut entries)?;
         }
-        let root = links.first().map_or(0, |link| link.page);
-        frame.push(root);
-        frame.data.extend_from_slice(&sequence.to_le_bytes());
-        frame::seal(self.bytes, &mut frame.data);
-        Ok(frame.data)
+        let links = frame.pages(0, &entries);
+        frame.finish(&[], self.sequence, 0, links)
     }
 }
 
@@ -294,6 +305,41 @@ struct Link {
 }
 
 impl Frame {
+    fn new(base: usize) -> Self {
+        Self {
+            base,
+            data: vec![0; frame::HEADER],
+        }
+    }
+
+    fn finish(
+        mut self,
+        prefix: &[u8],
+        sequence: u64,
+        mut level: u8,
+        mut links: Vec<Link>,
+    ) -> std::io::Result<Vec<u8>> {
+        while links.len() > 1 {
+            level = level
+                .checked_add(1)
+                .ok_or_else(|| invalid("tree level overflow"))?;
+            links = self.pages(level, &links);
+        }
+        self.push(links.first().map_or(0, |link| link.page));
+        self.data.extend_from_slice(&sequence.to_le_bytes());
+        frame::seal(prefix, &mut self.data);
+        Ok(self.data)
+    }
+
+    fn record(&mut self, key: &[u8], value: &[u8]) -> Link {
+        let record = self.position();
+        self.push(key.len());
+        self.push(value.len());
+        self.data.extend_from_slice(key);
+        self.data.extend_from_slice(value);
+        Link { record, page: 0 }
+    }
+
     fn position(&self) -> usize {
         self.base + self.data.len()
     }
@@ -342,14 +388,7 @@ impl Frame {
                 }
             }
             if let Some(value) = value {
-                entries.push(Link {
-                    record: self.position(),
-                    page: 0,
-                });
-                self.push(key.len());
-                self.push(value.len());
-                self.data.extend_from_slice(key);
-                self.data.extend_from_slice(value);
+                entries.push(self.record(key, value));
             }
         }
         if let Some(page) = old {

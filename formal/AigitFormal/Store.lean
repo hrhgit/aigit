@@ -1,4 +1,4 @@
-import AigitFormal.Store.Recovery
+import AigitFormal.Store.Compaction
 import Lean.Data.Json
 
 /-! Executable journal scenarios. Each command expands to the same actions
@@ -14,6 +14,7 @@ private inductive Command where
   | release
   | sync (usePin : Bool)
   | saveWater
+  | compact
   | reboot (extra : Nat)
   | truncate
   | corrupt (index : Nat)
@@ -33,6 +34,7 @@ private def Command.actions (s : State) : Command → List Action
   | .release => [.unpin]
   | .sync usePin => syncActions s usePin
   | .saveWater => [.saveWater]
+  | .compact => [.compact]
   | .reboot extra => [.reboot extra]
   | .truncate | .invalidWater | .corrupt _ | .staleEnd => []
 
@@ -47,6 +49,7 @@ private def Command.fields : Command → List (String × Json)
   | .release => [("op", "release")]
   | .sync usePin => [("op", "sync"), ("pinned", toJson usePin)]
   | .saveWater => [("op", "save_water")]
+  | .compact => [("op", "compact")]
   | .reboot extra => [("op", "reboot"), ("extra", toJson extra)]
   | .truncate => [("op", "truncate")]
   | .corrupt i => [("op", "corrupt"), ("index", toJson i)]
@@ -118,6 +121,12 @@ def golden : Json := toJson [
   scenario "checkpoint_ahead_of_end_and_water" [write 29 [291], .sync false,
     write 30 [301], .staleEnd, write 31 [311], .sync false],
   scenario "sync_without_new_events" [write 32 [321], .sync false, .saveWater,
-    .writeSync 33, write 34 [], .reboot 0, write 35 [351], .sync false]]
+    .writeSync 33, write 34 [], .reboot 0, write 35 [351], .sync false],
+  scenario "compact_with_water_behind_then_reboot" [
+    write 36 [361], .sync false, write 37 [371, 372], .compact, write 38 [381],
+    .reboot 0, write 39 [391], .sync false, .saveWater, .compact, .staleEnd],
+  scenario "compact_then_torn_tail_and_silent_write" [
+    write 40 [401], write 41 [411], .compact, write 42 [421], .truncate,
+    .writeSync 43, .compact, write 44 [], .reboot 0, write 45 [451], .sync false]]
 
 end Store

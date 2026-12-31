@@ -1,6 +1,6 @@
 # 撤回、恢复、停放、存储和派工的 Lean 验证
 
-Lean 在各模型的前提下证明规则。Rust 测试读取模型给出的动作与预期结果，在临时仓库、工作目录或数据库里执行，核对文件、Git 历史、数据库和命令返回的事实。42 组场景覆盖下面列出的顺序，重放时无需安装 Lean。
+Lean 在各模型的前提下证明规则。Rust 测试读取模型给出的动作与预期结果，在临时仓库、工作目录或数据库里执行，核对文件、Git 历史、数据库和命令返回的事实。44 组场景覆盖下面列出的顺序，重放时无需安装 Lean。
 
 ## 撤回和重新打开改动（7 组）
 
@@ -22,13 +22,15 @@ Lean 在各模型的前提下证明规则。Rust 测试读取模型给出的动�
 
 跨机接收时，多机程序只找本机需要占位的记录，停放插件再扫所有停放。假定两边读同一段历史，停放和放回提交有正确配套的说明行。每个仍需本机占位的编号都要得到成功确认，才能推进主干（`outstanding_requires_hold`）。检查截至回调返回，后续占位过期在范围外。见[接收方证明](AigitFormal/Park/Receiver.lean)。
 
-## Native 存储（11 组）
+## Native 存储（13 组）
 
 同一文件的写入依次进行，事件号按顺序分配且不溢出。假定对齐的页头字分别保留旧值或新值，成功同步保住此前写入的数据和文件长度。同步先保存完整帧，再确认字节位置 SYNCED，最后发布事件进度 DURABLE。读者固定的快照不随写入改变，对外交出的事件覆盖完整事务，旧同步晚返回不会调低进度，已交出的事件号仍对应原内容（`pinned_snapshot`、`output_whole_transactions`、`reversed_completions`、`issued_not_reused`）。[模型](AigitFormal/Store/Model.lean)和[证明](AigitFormal/Store/Safety.lean)
 
 每帧用原内容和重开时能读到的内容建模。假定校验能识别内容变化，重复使用原位置前旧内容已经清掉。核对停在第一个缺口，确认范围内损坏就拒绝，成功结果总能对应一次保留完整前缀的重启（`first_gap`、`truncated_rejected`、`recovery_refines_reboot`）。`stale_header_witness` 展示事件已保存而进度落后，`changed_payload_witness` 展示等长替换在水位前后分别被拒绝和丢弃。[恢复证明](AigitFormal/Store/Recovery.lean)
 
-重放用两个句柄固定读者、交错同步、强制同步没有新事件的写入、回退页头、截短文件、改写等长事件，并从修复后的状态继续写入。树的字节编码、实际校验和重用残留由 Rust 测试覆盖，硬件的实际掉电行为是模型前提。见[存储重放](../crates/aigit-store/tests/store_golden.rs)和[掉电组合](../crates/aigit-store/tests/power_cuts.rs)。
+回收时把最后的根和全部事件合为一帧，保留原事件进度。假定同目录改名原子生效，目录同步后新名字持久，旧读者手里的页保持可读。临时文件写到任意位置、已验证、刚换名及目录同步后，重开读到相同的根、事件、进度和可交付内容。旧快照迟到的同步不能把旧位置写进新文件（`pack_observation`、`cut_preserves_observation`、`late_sync_after_compact`）。[回收证明](AigitFormal/Store/Compaction.lean)
+
+重放覆盖进度落后时回收再重启、回收后截断新尾帧与无事件写入。重放用两个句柄固定读者、交错同步、强制同步没有新事件的写入、回退页头、截短文件、改写等长事件，并从修复后的状态继续写入。树的字节编码、实际校验和重用残留由 Rust 测试覆盖，硬件的实际掉电行为是模型前提。见[存储重放](../crates/aigit-store/tests/store_golden.rs)和[掉电组合](../crates/aigit-store/tests/power_cuts.rs)。
 
 ## 派工、换机和待办回执（派工 2 组，收件 4 组）
 

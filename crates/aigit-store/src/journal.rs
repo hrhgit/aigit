@@ -9,6 +9,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod compact;
+mod platform;
+pub(crate) use compact::Location;
+pub(crate) use platform::PIN_FILE;
+
 const MAGIC: &[u8; 8] = b"AIGITDB2";
 const HEADER: usize = 4096;
 const WINDOW: usize = 256 * 1024;
@@ -17,7 +22,9 @@ const DURABLE: usize = 16;
 const SYNCED: usize = 24;
 const CHECKED: usize = 32;
 const WRITING: usize = 40;
-// 64..128 reserved for generation, predecessor and cutover in a replacement file.
+const GENERATION: usize = 64;
+const NEXT_CHECK: usize = 72;
+const INSTALLING: usize = 80;
 
 /// Opening a different file format is distinct from damage to a known journal.
 #[derive(Debug)]
@@ -36,6 +43,7 @@ impl std::error::Error for UnsupportedFormat {}
 pub(crate) struct Snapshot {
     data: Option<MmapRaw>,
     end: usize,
+    generation: u64,
 }
 
 impl Snapshot {
@@ -55,7 +63,6 @@ pub(crate) struct Journal {
     file: File,
     header: MmapRaw,
     session: Option<u64>,
-    pub rewind: Option<(u64, u64)>,
 }
 
 pub(crate) struct Writer<'a>(&'a File);
@@ -67,7 +74,7 @@ impl Drop for Writer<'_> {
 }
 
 impl Journal {
-    pub fn open(path: &Path, create: bool, session: Option<u64>) -> io::Result<Self> {
+    fn open(path: &Path, create: bool, session: Option<u64>) -> io::Result<Self> {
         let mut file = File::options()
             .read(true)
             .write(true)
@@ -101,16 +108,11 @@ impl Journal {
                 UnsupportedFormat,
             ));
         }
-        let mut journal = Self {
+        Ok(Self {
             file,
             header,
             session,
-            rewind: None,
-        };
-        if !journal.checked(&meta) {
-            journal.rewind = journal.recover()?;
-        }
-        Ok(journal)
+        })
     }
 
     fn word(&self, offset: usize) -> &AtomicU64 {
@@ -160,6 +162,23 @@ impl Journal {
         self.store(CHECKED, stamp.unwrap_or(0));
     }
 
+    fn checkpoint(bytes: &[u8], synced: u64, durable: u64) -> io::Result<frame::Cursor> {
+        if synced > bytes.len() as u64 {
+            return Err(damaged((HEADER + bytes.len()) as u64, "文件短于已同步的帧"));
+        }
+        let mut cursor = frame::Cursor::default();
+        let confirmed = &bytes[..synced as usize];
+        while cursor.end < confirmed.len() {
+            cursor
+                .advance(confirmed)
+                .map_err(|e| damaged((HEADER + cursor.end) as u64, e))?;
+        }
+        if durable > cursor.sequence {
+            return Err(damaged(DURABLE as u64, "事件落盘水位超过已同步帧的事件号"));
+        }
+        Ok(cursor)
+    }
+
     /// Only a cold opener takes the writer lock. A concurrent opener might
     /// already have repaired the journal while we waited for it.
     fn recover(&self) -> io::Result<Option<(u64, u64)>> {
@@ -172,12 +191,8 @@ impl Journal {
         let synced = self.load(SYNCED);
         let published = self.load(END);
         let available = meta.len() - HEADER as u64;
-        if synced > available {
-            return Err(damaged(meta.len(), "文件短于已同步的帧"));
-        }
         let limit = usize::try_from(published.max(synced).min(available))
             .map_err(|_| invalid("journal length is not representable"))?;
-        let mut cursor = frame::Cursor::default();
         // SAFETY: the writer lock excludes appends and repairs. Drop the
         // mapping before modifying any discarded bytes. Skip the mutable header.
         let mapping = if available == 0 {
@@ -186,15 +201,7 @@ impl Journal {
             Some(unsafe { MmapOptions::new().offset(HEADER as u64).map(&self.file)? })
         };
         let bytes = mapping.as_deref().unwrap_or_default();
-        let confirmed = &bytes[..synced as usize];
-        while cursor.end < confirmed.len() {
-            cursor
-                .advance(confirmed)
-                .map_err(|e| damaged((HEADER + cursor.end) as u64, e))?;
-        }
-        if durable > cursor.sequence {
-            return Err(damaged(DURABLE as u64, "事件落盘水位超过已同步帧的事件号"));
-        }
+        let mut cursor = Self::checkpoint(bytes, synced, durable)?;
         while cursor.end < limit && cursor.advance(&bytes[..limit]).is_ok() {}
         let residue = bytes[cursor.end..].iter().any(|&byte| byte != 0);
         drop(mapping);
@@ -233,7 +240,7 @@ impl Journal {
         Ok(())
     }
 
-    pub fn refresh(&self, snapshot: &mut Snapshot) -> io::Result<()> {
+    pub fn snapshot(&self, previous: Snapshot) -> io::Result<Snapshot> {
         let end = usize::try_from(self.load(END))
             .map_err(|_| invalid("published journal length is not representable"))?;
         let file_len = self.file.metadata()?.len();
@@ -243,7 +250,10 @@ impl Journal {
         if end != 0 && end < frame::MIN_LEN {
             return Err(invalid("published journal is shorter than a frame"));
         }
-        if end > snapshot.capacity() {
+        let generation = self.load(GENERATION);
+        let data = if previous.generation == generation && end <= previous.capacity() {
+            previous.data
+        } else if end != 0 {
             let mapping = MmapOptions::new()
                 .offset(HEADER as u64)
                 .map_raw_read_only(&self.file)?;
@@ -252,10 +262,15 @@ impl Journal {
                     "published journal length exceeds mapped file length",
                 ));
             }
-            snapshot.data = Some(mapping);
-        }
-        snapshot.end = end;
-        Ok(())
+            Some(mapping)
+        } else {
+            None
+        };
+        Ok(Snapshot {
+            data,
+            end,
+            generation,
+        })
     }
 
     pub fn append(
@@ -278,7 +293,10 @@ impl Journal {
         if new_end > snapshot.capacity() {
             let reserved = (HEADER + new_end.next_multiple_of(WINDOW)) as u64;
             if file.metadata()?.len() < reserved {
-                file.set_len(reserved)?;
+                // SetEndOfFile cannot resize a mapped file on Windows. A write
+                // past EOF extends it without unmapping other readers' views.
+                file.seek(SeekFrom::Start(reserved - 1))?;
+                file.write_all(&[0])?;
             }
         }
         file.seek(SeekFrom::Start((HEADER + snapshot.end) as u64))?;
@@ -339,7 +357,7 @@ fn unchanged_file_on_the_same_boot_can_skip_the_recovery_lock_and_scan() -> io::
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("state.db");
     let db = Database::open_in_session(&path, true, Some(1))?;
-    let hot = || -> io::Result<bool> { Ok(db.journal.checked(&db.journal.file.metadata()?)) };
+    let hot = || -> io::Result<bool> { Ok(db.location.current()?.checked(&path.metadata()?)) };
     assert!(hot()?);
     db.write(Durability::Buffered, |tx| -> io::Result<()> {
         tx.next_event();
@@ -354,6 +372,6 @@ fn unchanged_file_on_the_same_boot_can_skip_the_recovery_lock_and_scan() -> io::
     drop(peer);
     let after_boot = Database::open_in_session(&path, false, Some(2))?;
     assert!(!hot()?);
-    assert!(after_boot.journal.checked(&path.metadata()?));
+    assert!(after_boot.location.current()?.checked(&path.metadata()?));
     Ok(())
 }

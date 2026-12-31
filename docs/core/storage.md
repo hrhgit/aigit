@@ -66,6 +66,8 @@ Aigit-Label: task=login
 | 路径 | 归谁 | 存什么 |
 |---|---|---|
 | `state.db` | 内核 | AIGITDB2 日志与索引 |
+| `state.db.lock` | 内核 | 保护换代期间的文件名，原地保留 |
+| `state.db.<随机号>.compact` | 内核 | 回收期间的临时副本，换名成功后成为正式库 |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`runner-selection.lock`、`runner-locks/<entry>.lock`、`branch.lock`、`event-locks/<编码>.event.lock` | 命令行 | 检查派发选择、条目检查、`main` 分支对齐和每个订阅者各自的投递锁。自动跟随按工作目录使用各自的 `aigit-work.lock` |

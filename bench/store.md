@@ -1,5 +1,7 @@
 # 自研存储引擎实测
 
+前置恢复与旧页回收采用 AIGITDB2，见[回收前后的空间、停顿和命令速度](store-compaction.md)。
+
 `bench/store.py` 用两个 release 版真实 `aigit`，在隔离的临时 Git 中心和真实 worktree 上比较 SQLite 与 AIGITDB1。每档从屏障同时放行所有目录，分别测 `publish`、`sync` 和等待落地完成的 `land`。脚本在计时外核对事件、版本、队列、落地记录、主干 Git 历史与工作目录内容。
 
 ## 环境与程序
