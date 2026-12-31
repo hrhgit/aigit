@@ -276,3 +276,87 @@ fn nextest_and_cargo_agree_on_literal_outputs() {
         assert_eq!(Resource::configured(&cmd, script), default);
     }
 }
+
+#[test]
+fn replay_tmp() {
+    use std::io::Write;
+    #[derive(serde::Deserialize)]
+    struct In { at: u64, est: Option<u64>, run: u64, who: String, key: String }
+    let dir = std::path::PathBuf::from(std::env::var("REPLAY").unwrap());
+    let input: Vec<In> = serde_json::from_slice(&std::fs::read(dir.join("in.json")).unwrap()).unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dir.join("trace.jsonl")).unwrap());
+    let hash = |s: &str| s.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    for variant in ["session", "session-nested", "three", "three-nested", "one", "one-nested"] {
+        let nested = variant.ends_with("-nested");
+        // 未知用时按记录里的真实有无来，资源按变体划分
+        let resource = |i: &In| build(&match variant.split('-').next().unwrap() {
+            "session" => i.who.clone(),
+            "three" => format!("r{}", hash(&i.who).wrapping_add(hash(&i.key)) % 3),
+            _ => "r".into(),
+        });
+        let mut now;
+        let mut next = 0;
+        let mut jobs: Vec<Job> = vec![];
+        let mut ends: Vec<(String, u64, u64)> = vec![]; // id, 剩余完成时刻, 序号
+        let (mut steps, mut starts, mut crowded) = (0, 0, 0);
+        let input = if variant.starts_with("session") { &input[..] } else { &input[input.len() - 700..] };
+        loop {
+            let arrive = input.get(next).map(|i| i.at);
+            // 还有嵌套命令没完的，外层不能先结束
+            let end = ends.iter().filter(|(id, ..)| !jobs.iter().any(|j| j.parent.as_ref() == Some(id)))
+                .map(|e| e.1).min();
+            now = match (arrive, end) {
+                (None, None) => break,
+                (Some(a), None) => a,
+                (None, Some(e)) => e,
+                (Some(a), Some(e)) => a.min(e),
+            };
+            if arrive == Some(now) {
+                let i = &input[next];
+                let order = jobs.iter().map(|j| j.order + 1).max().unwrap_or(0).max(next as u64);
+                let parent = nested.then(|| jobs.iter().rev().find(|j| {
+                    j.state == State::Running && (order % 3 == 0 || j.agent.as_deref() == Some(&i.who)) && order % 2 == 0
+                })).flatten().cloned();
+                let mut j = job(order, parent.as_ref(), State::Waiting, resource(i));
+                j.submitted_at_ms = i.at;
+                j.estimated_ms = i.est;
+                j.agent = Some(i.who.clone());
+                j.pid = next as u32;
+                jobs.push(j);
+                next += 1;
+            } else {
+                let done: Vec<String> = ends.iter().filter(|(id, at, _)| *at <= now && !jobs.iter().any(|j| j.parent.as_ref() == Some(id)))
+                    .map(|e| e.0.clone()).collect();
+                ends.retain(|e| !done.contains(&e.0));
+                jobs.retain(|j| !done.contains(&j.id));
+            }
+            // 每有一个开始就重新看一遍，和真的轮询一样
+            loop {
+                let waiting: Vec<usize> = (0..jobs.len()).filter(|i| jobs[*i].state == State::Waiting).collect();
+                if waiting.is_empty() { break; }
+                let can: Vec<bool> = waiting.iter().map(|i| can_start(&jobs[*i], &jobs).unwrap()).collect();
+                let line: Vec<&str> = resource::line_up(waiting.iter().map(|i| &jobs[*i]).collect()).iter().map(|j| j.id.as_str()).collect();
+                let snap: Vec<_> = jobs.iter().map(|j| serde_json::json!({
+                    "id": j.id, "parent": j.parent, "order": j.order, "at": j.submitted_at_ms, "est": j.estimated_ms,
+                    "waiting": j.state == State::Waiting,
+                    "res": match j.resource.as_ref().unwrap() { Resource::Build(s) => s, _ => unreachable!() },
+                })).collect();
+                serde_json::to_writer(&mut out, &serde_json::json!({"variant": variant, "jobs": snap, "can": can, "line": line})).unwrap();
+                out.write_all(b"\n").unwrap();
+                steps += 1;
+                crowded += usize::from(waiting.len() > 1);
+                let Some(at) = can.iter().position(|c| *c) else { break };
+                let j = &mut jobs[waiting[at]];
+                j.state = State::Running;
+                j.timing.started_at_ms = Some(now);
+                ends.push((j.id.clone(), now + input[j.pid as usize].run, 0));
+                starts += 1;
+            }
+            if jobs.iter().all(|j| j.state == State::Waiting) && !jobs.is_empty() { panic!("stuck") }
+            // 互相等着的由旧规则自己解开；解不开就停
+            if arrive.is_none() && ends.is_empty() && !jobs.is_empty() { panic!("stuck") }
+        }
+        println!("{variant}: 快照 {steps}，两个以上在等 {crowded}，开始 {starts}/{}", input.len());
+        assert_eq!(starts, input.len());
+    }
+}
