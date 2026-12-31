@@ -2,6 +2,8 @@
 
 [AIGit 自主版本管理设计讨论稿](plan-native/README.md)持续记录新系统的已定方向、待定问题和相关实验。
 
+2026-12-31 的[`aigit-agent` 底座方案](plan-agent/README.md)讲插件怎么听会话的时机、怎么参与决定，以及落地规则怎样搬出底座（设计稿，待确认）。
+
 2026-12-26 的[并行协作改进计划](plan-collaboration/README.md)列出检查失败归属、定向测试、状态展示、快速编译诊断和汇合验收。
 
 [统一设置设计稿](ideas/settings.md)讲哪些设置归仓库、哪些归机器，以及还没做的插件清单、共享范围和 `aigit-web` 里的设置页。已经能用的部分见 [plus/settings.md](plus/settings.md)。
