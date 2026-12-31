@@ -13,3 +13,9 @@ seen: 2026-12-31 claude-code-dev 20cd3fe6
 **影响：** aigit status 带插件约 660 到 930 毫秒，其中任务卡和派工最慢。落地越多越慢。
 
 **已知原因：** delivery.rs 的 in_landing 每个版本各发一次 merge 请求，并各起一次 git 查树。同样的基线、版本和落地提交每次都重算。可以把请求合成一批，或记住已核对过的结果，合并规则变了要重算。aigit-card 正在迁 Go，迁完再改。
+**迁到 Go 后复现。** 在同一接入目录里，甲开一张卡并发布，乙加另一个文件再一起落地。每轮换甲的会话，分别跑 1 和 20 轮。预热后用 plugin_git_budget::data_growth_does_not_start_more_processes 数子进程（含间接调用，不含入口）。
+
+| 命令 | aigit 及插件 | Git | 增长原因 |
+|---|---:|---:|---|
+| aigit-card ls --json | 4 → 23 | 1 → 20 | delivery.go 每版各查一次树、各起一次 request merge |
+| aigit-card ls --all --summary --json | 4 → 23 | 1 → 20 | 摘要也用同一套交付判断 |
