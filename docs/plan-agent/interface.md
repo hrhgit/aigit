@@ -1,184 +1,136 @@
-# 底座接口 v1
+# 插件怎么接
 
-所有时机共用一条命令、一种登记和一份格式，取代现有的 `turnStart` 和 `onWrite`。
+接进来的方式有四种，收到的[事件](events.md)、能给的回答、能用的操作完全一样。
+
+| 方式 | 适合 | 怎么运行 |
+|---|---|---|
+| 脚本 | 大多数规则 | 在底座里运行，见 [scripts.md](scripts.md) |
+| 长开的程序 | 事件多、要连别的服务 | 底座第一次用到时启动 `aigit-<名字> agent-serve`，一直开着，一行一个 JSON。闲 10 分钟后关掉 |
+| 每次一启 | 最省事，写个 shell 脚本就行 | 每个事件运行一次 `aigit-<名字> agent-event`，标准输入给事件，标准输出收回答 |
+| 自己连上来 | 网页、常驻服务 | `aigit agent listen --json`，或用共用库直接连 |
+
+Go 和 Rust 的共用库各有一份客户端，连接、重连和格式检查都写好了。
 
 ## 登记
 
 ```sh
-git config --add aigit-agent.on.card  '{"v":1,"at":"turn_start"}'
-git config --add aigit-agent.on.card  '{"v":1,"at":"tool_start","kind":["write"]}'
-git config --add aigit-agent.on.guard '{"v":1,"at":"tool_ask","command":["git push"]}'
-git config --add aigit-agent.on.docs  '{"v":1,"at":"tool_end","path":["docs/**"]}'
+git config --add aigit-agent.on.guard '{"v":1,"match":{"type":"tool.ask","command":"git push"},"answer":true}'
+git config --add aigit-agent.on.docs  '{"v":1,"match":{"type":"tool.end","path":"docs/**"}}'
+git config       aigit-agent.run.guard serve
+git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 ```
 
-键是 `aigit-agent.on.<名字>`，一个值登记一条，可以有多条。插件在自己的 `install` 里写入，在 `uninstall` 里撤掉。
+插件在自己的 `install` 里登记，在 `uninstall` 里撤掉，所以装上就生效，卸掉就没了。已经连着的程序也可以随时加减要听的内容，断开后失效。
 
 | 字段 | 说明 |
 |---|---|
-| `v` | 接口版本 |
-| `at` | 哪个时机 |
-| `kind` | 只听这几类工具，不写表示全部 |
-| `command` | 只听以这些词开头的命令，例如 `git push` |
-| `path` | 只听要写这些路径的调用，写法同 `.gitignore` |
-| `ok` | 仅 `tool_end`：只听成功（`true`）或失败（`false`）的 |
-| `output` | 要不要带上命令输出，默认不带 |
+| `match` | [条件](events.md#条件)，对不上就不打扰它 |
+| `answer` | `true` 表示 agent 要等它的回答。默认 `false`，只是听，不耽误 agent |
+| `timeout` | 最多等几秒。默认 5 秒，`turn.end` 最多 600 秒，都不超过宿主自己的上限 |
+| `want` | 要带上的大块内容：`output` 命令输出、`input` 工具的全部参数、`prompt` 用户原话、`reply` 最后一段话 |
 
-写了几个条件就要同时满足。条件由底座在自己进程里比对，**对不上就不启动插件**，所以登记得越窄越不耽误 agent。本文用 `tool_start:write` 作简写，表示“`tool_start` 时机，`write` 类工具”。
+只听的，断线或底座重启后从上次的编号接着给，不漏。要回答的不补，过了那一刻就没有意义了。
 
-登记随现有的配置缓存读取。版本不认识、时机写错时，底座跳过这一条，记进日志，并在 `aigit agent status` 里报出来。
+## 能回答什么
 
-### 命令怎么比对
+```json
+{"text": "这个文件刚被主干改过第 40–52 行。"}
+{"deny": "改完代码还没跑过测试，先跑 cargo test。"}
+{"rewrite": {"command": "aigit test exec -- cargo test"}}
+{"continue": "还有两个文件没改完。"}
+```
 
-按词比对，不在整行文字里搜。`git push` 对得上 `git push origin main`，对不上 `echo "git push"`。
-
-- 前面的环境变量和 `cd 目录 &&` 不影响比对。用 `&&` 或 `;` 连起来的几条，有一条对上就算。
-- `aigit test exec -- cargo test` 这类包装，由提供它的插件登记开头几个词，例如 `aigit-agent.wrap.test = aigit test exec --`，底座去掉后按里面的命令比对。
-- 太复杂、拆不开的命令，`tool.commands` 为 `null`，按没对上处理。要连这种也管，就只登记 `kind`，自己看 `tool.command`。
-- 只看得见 agent 写出来的命令。它运行一个脚本，脚本里再执行 `git push`，这里看不到。所以它适合提醒和编排，不能当安全防线。
-
-工具类别看事实，不看工具名：
-
-| 类别 | 什么时候算 |
-|---|---|
-| `read` | 确定不写文件 |
-| `write` | 知道要写哪些文件 |
-| `overwrite` | 会整份覆盖已有文件，同时也算 `write` |
-| `run` | 执行命令，或不知道会写哪些文件 |
-
-## 时机
-
-| 时机 | 什么时候 | 能回 |
+| 回答 | 用在 | 效果 |
 |---|---|---|
-| `session_start` | 会话开始、恢复或压缩后重新开始 | `text` |
-| `turn_start` | 用户发来一次请求 | `text` |
-| `tool_ask` | 工具要执行，还没决定放不放行 | `deny`、`rewrite` |
-| `tool_start` | 底座已放行，工具马上执行 | `text` |
-| `tool_end` | 工具执行完，或后台命令报告结束 | `text`、`changed` |
-| `task` | 一个工具转到后台，或后台任务结束 | 无 |
-| `turn_end` | 这一轮停下 | 无，要说的话用 `tell` |
-| `session_end` | 会话结束 | 无 |
+| `text` | 等回答的事件，`turn.end` 除外 | 当场附一段话 |
+| `deny` | `tool.ask` | 拦下，给出理由 |
+| `rewrite` | `tool.ask` | 只改工具参数里写到的那几项，其余不动 |
+| `continue` | `turn.end`、子 agent 的 `actor.end` | 让它接着做 |
+| 什么都不写 | 都行 | 没意见 |
 
-**`tool_ask` 和 `tool_start` 分开**，是为了防止一个具体的错误：甲插件占住目录，乙插件同时拦下这次调用。工具没有执行，也就不会有 `tool_end` 来放开目录。因此 `tool_ask` 里只判断、不留下任何状态，占位等动作放到 `tool_start`。放行后若被宿主或用户拒绝，占位仍靠到期时间释放，和现在一样。
+这些只对当前这一刻有效，宿主接不住就没了。要保证送到，用 [`say`](messages.md)。
 
-“模型即将再次被调用”暂不开放。它每一步都会触发，现在只用来推断前台命令是否转到后台，底座推断后发 `task` 即可。
+### 几家一起回答
 
-## 插件收到什么
-
-底座在工作目录里运行 `aigit-<名字> agent-event --json`，从标准输入给一份 JSON：
-
-```json
-{
-  "protocol": 1,
-  "id": "5f0c…",
-  "moment": "tool_start",
-  "at": 1798720000,
-  "host": "claude",
-  "session": "9e8c…",
-  "actor": {"id": "a53f…", "parent": null, "sub": true},
-  "dir": "/w/a",
-  "visitor": false,
-  "can": ["text"],
-  "tool": {
-    "kind": ["run"], "name": "Bash", "id": "toolu_1",
-    "command": "aigit test exec -- cargo test", "asked": "cargo test",
-    "commands": [["cargo", "test"]],
-    "writes": null, "background": false, "ok": null
-  },
-  "tasks": [{"id": "toolu_0", "actor": "a53f…", "since": 1798719000}],
-  "others": [{"host": "codex", "session": "01a2…", "writing": true}]
-}
-```
-
-| 字段 | 说明 |
-|---|---|
-| `id` | 这次事件的编号。底座不重发，插件可用它对日志 |
-| `actor` | 谁在做。`sub` 表示子 agent，`parent` 不确定时为 `null` |
-| `visitor` | 会话属于别的目录，只是这次动到了 `dir` |
-| `can` | 这家宿主此刻接得住的回答。里面没有的回了也不生效 |
-| `tool.command` | 真正要执行的命令。被改写过时，`asked` 是原来那条 |
-| `tool.commands` | 拆开并去掉包装后的各条命令，拆不开时为 `null` |
-| `tool.writes` | 要写的路径，相对 `dir`。`null` 表示不知道，`[]` 表示确定不写 |
-| `tasks` | 本目录还开着的工具和后台任务，不含刚结束的这个 |
-| `others` | 同目录的其他主会话，`writing` 表示这一轮写过文件且还没结束 |
-| `seen` | 仅写文件时给出：本次各路径上次被这个 agent 读到时的提交 |
-| `prompt` | 仅 `turn_start`：用户的原话，宿主不给时为 `null` |
-| `turn` | 仅 `turn_end`：`outcome`（`normal`、`failed`、`unknown`）、`background`、`reply` |
-
-命令输出可能有几百 KB，默认不给。登记里写了 `"output":true`，才在 `tool.output` 里带上。Cargo 报错分析随协作规则插件搬走后靠它取得原文。
-
-不知道的事实写 `null`，不猜。字段只加不改。
-
-## 插件回什么
-
-```json
-{"ok": true, "protocol": 1, "text": "这个文件刚被主干改过第 40–52 行。"}
-{"ok": true, "protocol": 1, "deny": "主干改了第 40–52 行，请先重读再写。"}
-{"ok": true, "protocol": 1, "rewrite": "aigit test exec -- cargo test"}
-{"ok": true, "protocol": 1, "changed": ["src/a.rs", "src/b.rs"]}
-```
-
-没有要说的就只回 `{"ok":true,"protocol":1}`。一份回答里 `deny` 和 `rewrite` 只能有一个。
-
-`changed` 是事实，不是要求：这次调用实际改了哪些文件。执行命令时底座自己不知道，要比对整个目录才查得出，而协作规则插件记版本时正好查过。底座用它送出挂在这些文件上的话。执行命令改到的文件，还要清掉原来记的写入者，免得 `tell --to-writers` 找错人，规则和现在相同。没有插件回它时按不知道处理。
-
-## 几个插件一起回答
-
-同一时机的插件并行运行，结果与谁先答完无关：
+同时问，按下面的规则合并，结果和谁先答完无关：
 
 | 情况 | 结果 |
 |---|---|
-| 有人拦 | 拦下，把各家理由按插件名排好一起给 agent |
-| 没人拦，一家改写 | 按改写后的命令执行 |
-| 没人拦，两家改写得不一样 | 执行原命令，记进日志和 `aigit agent status` |
-| 几家都附话 | 按插件名排好合在一起，每家最多 1000 字 |
-| 几家都报 `changed` | 取并集 |
+| 有人拦 | 拦下，各家理由按名字排好一起给 |
+| 几家改写不同的参数 | 都改 |
+| 几家把同一个参数改得不一样 | 不改，记下来并在 `aigit agent status` 里报出来 |
+| 几家都附话或要求接着做 | 按名字排好，合成一条 |
+| 有人超时、出错、格式不对 | 当它没意见，其余照常 |
 
-需要先后的事写进同一个插件，接口不提供插件之间的先后。
+不提供谁先谁后的设置。真有先后的，第二家改听第一家做完后发出的事件，例如 `card.done`。
 
-## 一次调用怎么走
+### 先问后做
 
-1. 底座取目录锁，过滤迟到的事件，更新会话和任务记录，然后**放开锁**。
-2. 并行运行听这个时机的插件，等它们答完。
-3. 底座重新取锁，核对会话没有换代。已经换代的，丢掉这批当场回答。
-4. 从待送的话里挑出此刻该说的，和回答合并，写给宿主。写成功才算送到。
+`tool.ask` 里只做判断，不要留下任何动作。甲占住目录、乙同时把这次调用拦下，工具没执行，就没有 `tool.end` 来放开目录。要动手的放到 `tool.start`，那时已经确定会执行。
 
-第 2 步不能拿着锁。插件会在里面调 `aigit agent tell`，它要取同一把锁，拿着锁等就会互相等死。协作规则插件在 `turn_end` 里等落地结果，再用 `tell` 留话，第 4 步正好在同一次回复里交出去。
+## 能做什么
 
-插件可以调任何 aigit 命令，只有一种例外：不能对正在处理的这个会话执行 `steer` 或续开，那会等自己。底座识别后直接报错。
+操作只有一套。命令行写作 `aigit agent <操作>`，脚本里是同名函数，程序里发 `{"op":"start",…}`。
 
-## 当场的话和要送到的话
+### 会话
 
-`text` 只对这一次有效。宿主接不住、会话换代或写出失败，它就没了，底座不补送。要保证送到，用 `aigit agent tell`，它有接收人、去重、撤回和送达核对，规则不变。
-
-## 插件出错
-
-| 情况 | 底座怎么做 |
+| 操作 | 做什么 |
 |---|---|
-| 找不到程序、退出码不为 0、回答格式不对 | 当它没有回答，会话照常进行 |
-| 超时 | 停掉这个插件的进程组，当它没有回答 |
-| `tool_ask` 出错 | 放行 |
+| `sessions` | 列出会话和状态，可用条件筛选 |
+| `start` | 启动新会话，或给 `session` 续开原来的。可指定目录、模型、强度、首条消息、标签，要不要人看着 |
+| `stop` | 停下当前这一轮，`--end` 结束会话 |
+| `say` | [送话](messages.md) |
+| `tag` | 给会话贴标签或撕掉 |
+| `whoami` | 这条命令是哪个会话跑的 |
 
-每种情况都记进 `aigit logs agent`，并在 `aigit agent status` 里按插件列出最近一次错误。协作规则插件某次没跑成，漏记的版本由下一次整目录记录或命令行的核对补上。
+标签是给编排用的。派工时启动会话并贴上 `card=7a5b`，之后别的规则就能只听这张卡的事件、只给它送话，不用靠环境变量传来传去。
 
-时限先定为：`turn_end` 620 秒（宿主自己的上限是 630 秒），`tool_end` 60 秒，其余 5 秒。`turn_end` 实际等多久由协作规则插件自己的设置决定，默认仍为 4 秒。
+### 查
 
-## 底座另外要补的查询
-
-| 命令 | 给谁用 |
+| 操作 | 做什么 |
 |---|---|
-| `aigit agent seen [--agent <会话>] --json` | 协作规则插件判断主干改动影响了谁读过的文件 |
-| `aigit agent tasks --json` | 收到内核事件时，没有会话事件可看，查本目录还有什么在跑 |
+| `turns` | 每次请求的原话、起止和结果 |
+| `recent` | 会话最近说了什么、调了什么工具，读宿主自己的记录 |
+| `files` | 哪个会话读过、写过哪些文件，什么时候，从事件算出 |
+| `tasks` | 还开着的工具和后台任务 |
+| `messages` | 一句话走到哪了 |
+| `hosts`、`models`、`quota`、`stop-reason` | 各家的能力、模型、额度、停下的原因 |
 
-## 速度
+### 事件和定时
 
-每个听了这个时机的插件要多起一个进程。2026-12-31 在 2 核 Linux 上只量启动，中位数为 Rust 2.7 毫秒、Go 5.1 毫秒。
+| 操作 | 做什么 |
+|---|---|
+| `listen` | 一直听，可以从某个编号开始 |
+| `wait` | 等到对上条件的那一个就返回，可设时限 |
+| `emit` | 发一个自己的事件，名字必须以插件名开头 |
+| `timer` | 到点或每隔一阵发 `timer.fired`，底座重启后仍有效 |
 
-| 操作 | 现在的进程 | 换接口后 |
-|---|---|---|
-| 读文件 | 适配器 | 不变 |
-| 改一个文件 | 适配器、`aigit`，另加任务卡 | 多一个协作规则插件 |
-| 执行命令，前后合计 | 适配器两次、`aigit` | 多协作规则插件两次、测试插件一次 |
+`wait` 可以给 `since`，从某个编号之后找起。先启动会话、再等它结束时，不会因为它结束得太快而漏掉。
 
-没有插件听、也没有话要送时，底座走现有的快速返回。协作规则插件用 Rust 写，因为每次写文件都要经过它。
+### 回答的样子
 
-目标是写文件最多慢 10 毫秒，执行命令前后合计最多慢 15 毫秒，用 [hookbench.py](../../aigit-plus/aigit-agent/bench/hookbench.py) 在同一台机器上对照中位数。以上是目标，还没有实测。
+成功是 `{"ok":true,…}`。失败是 `{"ok":false,"error":"<固定代码>","message":"给人看的话"}`，程序只看 `error`。宿主做不到的报 `unsupported`，并列出这家能做的，见[做不到时怎么办](hosts.md#做不到时怎么办)。
+
+会改变东西的操作都可以带 `id`，同一个 `id` 重发只做一次，断线后可以放心重试。
+
+## 别的机器上的会话
+
+地址前加机器名，例如 `mac:codex/01a2…`。底座自己不联网，由多机一侧的插件登记为转运方，把操作送到那台机器的底座，再把事件送回来：
+
+```sh
+git config aigit-agent.remote.<名字> v1
+```
+
+没有转运方时报 `no_remote`。这一项先定下格式，等本机部分稳定后再实现。
+
+## 查出了什么问题
+
+编排多了，最难的是弄清“为什么它被拦了”“为什么没提醒”。
+
+```sh
+aigit agent why <事件编号>     # 谁听到了，各自回了什么、花了多久，最后怎样合并
+aigit agent why --last 20      # 最近 20 次有人插手的事件
+aigit agent status             # 会话、待送的话、出错的规则、登记写错的地方
+```
+
+拦下和附上的话都带规则名，agent 和人当场就知道是哪条规则。

@@ -1,0 +1,103 @@
+# 事件
+
+底座把各家的动静翻成同一套事件，按发生先后编号记下来。脚本、插件和命令行看到的都是这一份。
+
+## 有哪些
+
+| 事件 | 什么时候 | agent 在等吗 |
+|---|---|---|
+| `session.start` | 会话新开、续开，或压缩后重新开始，由 `source` 区分 | 等 |
+| `session.idle` | 会话停下来了，现在可以叫醒 | |
+| `session.limit` | 因额度、限流或欠费停下，知道时带恢复时间 | |
+| `session.end` | 会话结束 | |
+| `turn.start` | 用户发来一次请求，或会话被叫醒 | 等 |
+| `turn.step` | 模型即将再被调用一次 | 等 |
+| `turn.end` | 这一轮要停下 | 等 |
+| `tool.ask` | 工具要执行，还没决定放不放行 | 等 |
+| `tool.start` | 已放行，马上执行 | 等 |
+| `tool.end` | 工具执行完 | 等 |
+| `task.start`、`task.end` | 一个工具转到后台，后台任务结束 | |
+| `actor.start`、`actor.end` | 子 agent 开始、结束 | 结束时等 |
+| `user.wait` | 会话停在那里等人批准或回答 | |
+| `message.sent`、`message.delivered`、`message.unsure`、`message.dropped` | [一句话](messages.md)走到了哪一步 | |
+| `timer.fired` | 定的时间到了 | |
+
+“等”表示 agent 会停在那里等回答，这时才能附话、拦下或改写。其余的只能听。
+
+还有两类不是底座产生的，走同一条路：
+
+- **`aigit.*`**：内核事件，例如 `aigit.landed`。底座已经在 `aigit.onEvent` 上，原样转过来，不解释内容。
+- **`<插件名>.*`**：插件自己发的，例如 `card.done`。规则因此能把几个插件串起来，插件之间不用互相认识。
+
+## 一个事件长什么样
+
+```json
+{
+  "v": 1, "seq": 18231, "id": "5f0c…", "type": "tool.ask", "at": 1798720000123,
+  "session": "claude/9e8c…", "actor": null, "turn": "t12",
+  "repo": "/w/.git", "dir": "/w/a", "tags": {"card": "7a5b"}, "cause": null,
+  "can": ["text", "deny", "rewrite"],
+  "data": {
+    "tool": "Bash", "call": "toolu_1", "kind": ["run"],
+    "command": "aigit test exec -- cargo test", "asked": "cargo test",
+    "commands": [["cargo", "test"]],
+    "reads": [], "writes": null, "background": false
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `seq` | 本机递增的编号。断线后从上次的编号接着读 |
+| `session` | `宿主/会话号`，全机唯一的地址 |
+| `actor` | 子 agent 的编号，主 agent 为 `null` |
+| `tags` | 贴在会话上的[标签](interface.md#会话)，例如它在做哪张任务卡 |
+| `cause` | 这件事由谁引起，例如某条规则或某个会话的一次操作。用来防止自己触发自己 |
+| `can` | 这家宿主此刻接得住的回答 |
+| `data.commands` | 拆开并去掉包装后的各条命令，拆不开为 `null` |
+| `data.writes` | 要写或写了的文件。`null` 表示不知道，`[]` 表示确定没写 |
+
+各类事件的 `data` 各有字段，统一写在一份 JSON Schema 里，Go 的类型、脚本里的补全提示和文档都由它生成。
+
+命令输出、文件内容、用户原话可能很大或不必人人都看，默认不带。要用的在[登记时写明](interface.md#登记)。
+
+## 底座保证什么
+
+- **同一会话的事件按发生先后来。** 迟到的标 `late: true`，只作记录，不再问谁，也不改会话状态。
+- **有开始就有结束。** 会话被强行关掉、宿主没报后台命令结束时，底座补一个结束事件，写明 `outcome: "unknown"`。监听的人不用自己猜。
+- **不知道就写 `null`。** 宿主没给的，不从别处推断后当成事实。
+- **同一件事只来一次。** hook 重试沿用原来的 `id`，底座据此去重。
+- **字段只加不改。** 不认识的字段照样传，不丢。
+
+## 条件
+
+挑事件、触发规则、决定一句话何时送、等某件事发生，写法相同：
+
+```js
+{ type: "tool.end", kind: "run", command: "cargo test", ok: false }
+{ type: "tool.start", path: ["src/api/**"], tag: { card: "7a5b" } }
+{ type: "session.limit", host: ["claude", "codex"] }
+{ type: "card.done", data: { result: "blocked" } }
+```
+
+写了几项就要同时满足，一项里给几个值则对上一个就行。
+
+| 项 | 说明 |
+|---|---|
+| `type` | 事件名，可写 `tool.*` |
+| `host`、`session`、`dir`、`tag` | 哪家、哪个会话、哪个目录、带什么标签 |
+| `actor` | `main` 或 `sub`，不写表示都要 |
+| `kind` | `read` 确定不写文件，`write` 知道要写哪些，`overwrite` 整份覆盖已有文件，`run` 执行命令或不知道会写什么 |
+| `path` | 读或写到这些路径，写法同 `.gitignore` |
+| `command` | 以这些词开头的命令 |
+| `ok`、`outcome` | 成功没有，怎样停下的 |
+| `data` | 其他字段等于某值，插件自己的事件也能用 |
+| `not` | 里面写的全都对上时，排除 |
+
+条件只做这些简单的比对，在底座里几微秒就能算完，对不上就什么都不启动。更复杂的判断写在脚本里。
+
+**命令按词比对。** `git push` 对得上 `cd x && git push origin main`，对不上 `echo "git push"`。前面的环境变量不影响。`aigit test exec --` 这类包装由提供它的插件登记，底座去掉后再比。它只看得见 agent 写出来的命令，脚本里面又执行了什么看不到。
+
+## 留多久
+
+事件默认留 7 天，每个仓库最多 64 MB，先到先删。每次请求的原话、起止和结果另外长期保存，和现在的 `aigit agent turns` 一样。

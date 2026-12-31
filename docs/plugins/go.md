@@ -7,7 +7,8 @@
 | 情形 | 用什么 |
 |---|---|
 | 主要调 `aigit`、`git`，读写 JSON，做点网络或定时的事 | **Go** |
-| 每次工具调用都要经过，或要直接用 Rust 库（如 `aigit-graph` 的代码分析） | Rust |
+| 每次工具调用都要起一个进程，或要直接用 Rust 库（如 `aigit-graph` 的代码分析） | Rust |
+| `aigit-agent` 底座 | **Go**，从头写，见[底座方案](../plan-agent/README.md) |
 | 以网页为主 | 页面在浏览器里，后端用 **Go**（`aigit-web` 和 `aigit-site` 共用 `aigit-web-kit`） |
 
 好处主要是冷编译快，以及改 `aigit-plugin-kit` 时少一个要跟着重编的包。测试时间大多花在启动 `aigit` 和 `git` 上，换语言不会变快。
