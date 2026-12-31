@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-plugin-kit
 seen: 2026-12-29 claude-code-dev 1e7e6abe
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 claude-code-dev 1e7e6abe
 **影响：** 这台机器上共用库的测试总有一项红。只影响恰好等于 32 位最小整数的布尔配置，实际用不到。
 
 **已知原因：** 测试假定 git 认 32 位最小整数，git 2.43.0 不认。从哪一版 git 起认，没有查。
+
+**修复：** 最低版本已提到 git 2.45。2026-12-31 换成 2.56.1 后这条测试通过。
