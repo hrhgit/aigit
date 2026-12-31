@@ -20,6 +20,8 @@ git config       aigit-agent.run.guard serve
 git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 ```
 
+[包装命令](events.md#条件)登记在 `aigit-agent.wrap.<名字>`，值就是那几个词，例如 `aigit test exec --`。
+
 插件在自己的 `install` 里登记，在 `uninstall` 里撤掉，所以装上就生效，卸掉就没了。已经连着的程序也可以随时加减要听的内容，断开后失效。
 
 | 字段 | 说明 |
@@ -69,6 +71,8 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 `tool.ask` 里只做判断，不要留下任何动作。甲占住目录、乙同时把这次调用拦下，工具没执行，就没有 `tool.end` 来放开目录。要动手的放到 `tool.start`，那时已经确定会执行。
 
 ## 能做什么
+
+第 1 步已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay` 和 `schema`，其余按[先后](move.md#先后)加。
 
 操作只有一套。命令行写作 `aigit agent <操作>`，脚本里是同名函数，程序里发 `{"op":"start",…}`。
 

@@ -4,12 +4,12 @@ package wire
 
 import (
 	"bufio"
-	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -23,8 +23,8 @@ const Version = 1
 // maxRaw 是一次 hook 原文的上限。
 const maxRaw = 64 << 20
 
-// NewID 给一次请求或一次崩溃编号。
-func NewID() string { return rand.Text()[:16] }
+// NewID 给一次请求或一次崩溃编号。只求不重复，不用来保密，所以不带上加密那一套。
+func NewID() string { return fmt.Sprintf("%016x", rand.Uint64()) }
 
 // Request 是一次请求。
 type Request struct {

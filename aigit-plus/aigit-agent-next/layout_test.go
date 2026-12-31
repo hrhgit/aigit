@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json/v2"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +39,33 @@ func TestWhoDependsOnWhom(t *testing.T) {
 	for host := range serve.Hosts {
 		if _, ok := wire.Env[host]; !ok {
 			t.Errorf("hook 程序不认识宿主 %s", host)
+		}
+	}
+}
+
+// 底座不认识任何插件。
+func TestNamesNoPlugin(t *testing.T) {
+	names, err := filepath.Glob("../../aigit-p*/aigit-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, err := filepath.Glob("*/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range append(sources, "main.go", "client.go") {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range names {
+			name := filepath.Base(dir)
+			if strings.HasPrefix(name, "aigit-agent") || strings.HasSuffix(name, "-kit") || strings.HasSuffix(source, "_test.go") {
+				continue
+			}
+			if strings.Contains(string(data), name) {
+				t.Errorf("%s 里写了插件 %s", source, name)
+			}
 		}
 	}
 }

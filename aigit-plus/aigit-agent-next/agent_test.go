@@ -26,7 +26,11 @@ import (
 func TestMain(m *testing.M) {
 	name, isPlugin := strings.CutPrefix(strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe"), "aigit-")
 	if !isPlugin || len(os.Args) != 2 || os.Args[1] != "agent-event" {
-		os.Exit(m.Run())
+		code := m.Run()
+		if built.path != "" {
+			_ = os.RemoveAll(built.path)
+		}
+		os.Exit(code)
 	}
 	os.Exit(plugin(name))
 }
@@ -91,7 +95,7 @@ func newScene(t *testing.T) *scene {
 		}
 	}
 	if built.path == "" {
-		// 只编一次，放在测试进程退出也不用管的临时目录里。
+		// 只编一次，全部跑完再删。
 		dir, err := os.MkdirTemp("", "aa-build")
 		if err != nil {
 			t.Fatal(err)
