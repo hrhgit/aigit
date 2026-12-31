@@ -27,6 +27,38 @@ fn slow_test_plugin(lab: &Lab, delay_secs: &str) {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn startup_request_is_reaped_before_ready() {
+    let lab = Lab::new("startup-stream");
+    let center = lab.root.join("watch-center");
+    lab.write_exec(
+        &center,
+        &format!(
+            r#"#!/bin/sh
+if [ "$*" = 'request --stream' ]; then
+    '{real}' "$@" || exit $?
+    touch "$0.closed"
+else
+    exec '{real}' "$@"
+fi
+"#,
+            real = common::aigit_bin().display(),
+        ),
+    );
+    let start = lab.exec(
+        common::web_bin(),
+        &lab.repo(),
+        &["start", "--json"],
+        &[("AIGIT_EXE", center.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(start.json["running"], true, "{start:?}");
+    assert!(center.with_extension("closed").is_file());
+    assert_eq!(lab.web(&["status"])["pid"], start.json["pid"]);
+    lab.web(&["stop"]);
+}
+
 /// #24：崩溃遗留旧 `server.json` 后立刻重启，新 `_serve` 持锁运行 `Hub::new` 期间：
 /// 1. `status` 不能报旧 PID 的假 `unreachable` 警报，应识别为启动中；
 /// 2. `stop` 必须停掉新服务而不是误杀旧 PID 后报 `stuck`。

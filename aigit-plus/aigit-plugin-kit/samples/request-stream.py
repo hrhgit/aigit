@@ -16,7 +16,7 @@ with (root / "calls").open("a", buffering=1) as log:
         if op == "merge" and not (root / "once").exists():
             (root / "once").touch()
             sys.exit(1)
-        if op in ("publish", "close"):
+        if op in ("publish", "close", "enqueue") or (op == "advance" and "commit" in req):
             sys.stdout.write('{"ok":')
             sys.exit(1)
         if op == "advance":

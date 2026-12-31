@@ -335,6 +335,7 @@ fn stop_with_intercept(scene: &Scene, mode: &str) -> std::process::Output {
     crate::common::write_stdin(&mut child, event.to_string().as_bytes(), false);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(scene.root.join("fault")).unwrap(), mode);
     out
 }
 

@@ -2,45 +2,23 @@ use crate::common::{AFTER_B, BAD, FIXED, Lab, OLD};
 use serde_json::Value;
 use std::fs;
 
+pub fn wrapper(lab: &Lab, stage: &str) -> std::path::PathBuf {
+    lab.wrapper(&format!("stage='{stage}'\n{}", include_str!("advance.sh")))
+}
+
 /// Interpose only on the first advance. Forward it to the real CLI and keep
 /// the real result for assertions while the worker retries.
 pub fn race(lab: &Lab, run_other_landing: impl FnOnce() -> String) -> Value {
-    let wrapper = lab.wrapper(
-        r#"
-case " $* " in
-    *" request "*)
-        request=$(cat)
-        case "$request" in
-            *'"op":"advance"'*)
-                if mkdir "$root/gate" 2>/dev/null; then
-                    printf '%s' "$request" > "$root/gate/candidate"
-                    remaining=2000
-                    while [ ! -f "$root/gate/go" ] && [ "$remaining" -gt 0 ]; do
-                        remaining=$((remaining - 1))
-                        sleep 0.01
-                    done
-                    [ -f "$root/gate/go" ] || exit 1
-                    status=0
-                    printf '%s' "$request" | "$real" "$@" > "$root/gate/result" || status=$?
-                    git rev-parse --git-dir >/dev/null
-                    git rev-parse refs/aigit/main > "$root/gate/main-after"
-                    cat "$root/gate/result"
-                    exit "$status"
-                fi
-                ;;
-        esac
-        printf '%s' "$request" | "$real" "$@"
-        ;;
-    *) exec "$real" "$@" ;;
-esac
-"#,
-    );
+    let wrapper = wrapper(lab, "race");
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| lab.through(&wrapper));
         let gate = lab.root.join("gate");
         lab.wait("worker is about to advance the judged tree", || {
-            gate.join("candidate").is_file()
+            gate.join("candidate").is_file() || worker.is_finished()
         });
+        if worker.is_finished() {
+            panic!("worker exited before advance: {:?}", worker.join().unwrap());
+        }
         let next = run_other_landing();
         fs::write(gate.join("go"), []).unwrap();
         let result = worker.join().unwrap();
@@ -168,31 +146,7 @@ fn recovery_replays_the_same_stop_if_the_original_advance_can_still_finish() {
     lab.land(&a, &[("api.txt", BAD)]);
     lab.fast();
     lab.enable();
-    let wrapper = lab.wrapper(
-        r#"
-case " $* " in
-    *" request "*)
-        request=$(cat)
-        case "$request" in
-            *'"op":"advance"'*)
-                printf '%s' "$request" > "$root/request"
-                kill -KILL "$PPID"
-                remaining=2000
-                while [ ! -f "$root/go" ] && [ "$remaining" -gt 0 ]; do
-                    remaining=$((remaining - 1))
-                    sleep 0.01
-                done
-                [ -f "$root/go" ] || exit 1
-                printf '%s' "$request" | "$real" "$@" > "$root/response"
-                exit 0
-                ;;
-        esac
-        printf '%s' "$request" | "$real" "$@"
-        ;;
-    *) exec "$real" "$@" ;;
-esac
-"#,
-    );
+    let wrapper = wrapper(&lab, "interrupted");
     let old = lab.through(&wrapper);
     assert_eq!(old.code, -1, "{old:?}");
     let request: Value =
@@ -212,6 +166,64 @@ esac
     lab.repair(&a);
     lab.reconcile();
     assert_eq!(lab.count("Aigit-Unpark"), 1);
+}
+
+#[test]
+fn broken_stream_preserves_unconfirmed_stop_and_checks_the_real_main_after_acceptance() {
+    for stage in ["undelivered", "lost"] {
+        let lab = Lab::new(stage);
+        let a = lab.connect("a");
+        let bad = lab.land(&a, &[("api.txt", BAD)]);
+        lab.fast();
+        lab.enable();
+        let script = wrapper(&lab, stage);
+        let stopped = lab.through(&script);
+        assert_eq!(stopped.code, 0, "{stopped:?}");
+        let requests = || {
+            fs::read_to_string(lab.root.join("advances"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["commit"].clone())
+                .collect::<Vec<_>>()
+        };
+        let candidates = requests();
+        assert_eq!(candidates.len(), 1);
+        assert!(lab.hold(&a));
+        if stage == "undelivered" {
+            assert_eq!(
+                stopped.json["problem"]["reason"], "result_unknown",
+                "{stopped:?}"
+            );
+            assert_eq!(lab.main_commit(), bad);
+            assert_eq!(lab.count("Aigit-Park"), 0);
+            assert!(lab.reconcile()["stopped"].is_string());
+        } else {
+            assert!(stopped.json["stopped"].is_string(), "{stopped:?}");
+        }
+        assert_eq!(lab.main_commit(), candidates[0]);
+        lab.settle();
+        assert!(lab.hold(&a));
+        lab.repair(&a);
+        let restored = lab.through(&wrapper(&lab, "lost"));
+        assert_eq!(restored.code, 0, "{restored:?}");
+        assert!(restored.json["unparked"].is_string(), "{restored:?}");
+        let candidates = requests();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(lab.main_commit(), candidates[1]);
+        let answers = fs::read_to_string(lab.root.join("answers")).unwrap();
+        assert_eq!(answers.lines().count(), if stage == "lost" { 2 } else { 1 });
+        for line in answers.lines() {
+            assert_eq!(
+                serde_json::from_str::<Value>(line).unwrap()["advanced"],
+                true
+            );
+        }
+        lab.reconcile();
+        assert_eq!(lab.count("Aigit-Park"), 1);
+        assert_eq!(lab.count("Aigit-Unpark"), 1);
+        assert_eq!(lab.on_main("api.txt"), FIXED.trim_end());
+        assert!(!lab.hold(&a));
+    }
 }
 
 #[test]
@@ -243,33 +255,15 @@ fn restart_reconciles_each_interrupted_step_using_trunk_and_the_hold_journal() {
             lab.settle();
             lab.repair(&a);
         }
-        let wrapper = lab.wrapper(&format!(
-            r#"
-stage='{stage}'
-case " $* " in
-    *" request "*)
-        request=$(cat)
-        case "$request" in
-            *'"op":"advance"'*)
-                case "$stage" in *-before-advance) kill -KILL "$PPID"; exit 0 ;; esac
-                printf '%s' "$request" | "$real" "$@"
-                case "$stage" in *-after-advance) kill -KILL "$PPID" ;; esac
-                exit 0
-                ;;
-        esac
-        printf '%s' "$request" | "$real" "$@"
-        ;;
-    *" hold --release "*) "$real" "$@"; [ "$stage" != release ] || kill -KILL "$PPID" ;;
-    *" hold park-"*) "$real" "$@"; [ "$stage" != hold ] || kill -KILL "$PPID" ;;
-    *" test repair-close "*) "$real" "$@"; [ "$stage" != repair-close ] || kill -KILL "$PPID" ;;
-    *" test repair-open "*) "$real" "$@"; [ "$stage" != repair-open ] || kill -KILL "$PPID" ;;
-    *" publish --catch-up "*) "$real" "$@"; [ "$stage" != catch-up ] || kill -KILL "$PPID" ;;
-    *) exec "$real" "$@" ;;
-esac
-"#
-        ));
+        let wrapper = wrapper(&lab, stage);
         let crashed = lab.through(&wrapper);
         assert_eq!(crashed.code, -1, "{stage}: {crashed:?}");
+        assert_eq!(fs::read_to_string(lab.root.join("crashed")).unwrap(), stage);
+        if stage.ends_with("-after-advance") {
+            let answer: Value =
+                serde_json::from_slice(&fs::read(lab.root.join("response")).unwrap()).unwrap();
+            assert_eq!(answer["advanced"], true, "{stage}: {answer}");
+        }
         lab.reconcile();
         lab.settle();
         assert_eq!(lab.count("Aigit-Park"), 1, "{stage}");

@@ -5,7 +5,6 @@ use crate::common;
 
 use common::{
     Scene, base, hold_keys, kernel_holds as held, post_tool, tell, wait_for, wait_hook_seq_after,
-    write_exec,
 };
 use serde_json::json;
 use std::fs;
@@ -308,16 +307,7 @@ fn hold_released_before_enqueue_on_commit_and_turn_end() {
     scene.git(&dir_a, &["commit", "-qm", "feat: m02 order"]);
 
     let log_file = scene.root.join("aigit-order.log");
-    let real_aigit = common::bin_dir().join("aigit");
-    let wrapper = scene.root.join("wrap-aigit.sh");
-    write_exec(
-        &wrapper,
-        &format!(
-            "#!/bin/sh\necho \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
-            log_file.display(),
-            real_aigit.display()
-        ),
-    );
+    let wrapper = common::make_aigit_logger(&scene.root, &log_file);
 
     let mut post = post_tool(
         &dir_a,
@@ -350,7 +340,7 @@ fn hold_released_before_enqueue_on_commit_and_turn_end() {
         .unwrap_or_else(|| panic!("expected hold --release in {lines:?}"));
     let enq_idx = lines
         .iter()
-        .position(|l| l.contains("request"))
+        .position(|l| l.starts_with("request ") && l.contains(r#""op":"enqueue""#))
         .unwrap_or_else(|| panic!("expected request enqueue in {lines:?}"));
     assert!(rel_idx < enq_idx, "{lines:?}");
 }

@@ -3,44 +3,13 @@
 
 use crate::common;
 
-#[cfg(unix)]
-use common::bin_dir;
 use common::{Scene, alarm_kinds, wait_for};
 #[cfg(unix)]
 use serde_json::Value;
 use serde_json::json;
 use std::fs;
 use std::io::Write;
-#[cfg(unix)]
-use std::path::Path;
 use std::process::{Command, Stdio};
-
-#[cfg(unix)]
-fn make_aigit_logger(dir: &Path, log_file: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let real_aigit = bin_dir().join("aigit");
-    let wrapper = dir.join("aigit-log-wrap");
-    let script = format!(
-        "#!/bin/sh\n\
-         if [ \"$1\" = \"request\" ]; then\n\
-           body=$(cat)\n\
-           printf 'request %s\\n' \"$body\" >> '{}'\n\
-           printf '%s' \"$body\" | exec '{}' \"$@\"\n\
-         else\n\
-           printf '%s\\n' \"$*\" >> '{}'\n\
-           exec '{}' \"$@\"\n\
-         fi\n",
-        log_file.display(),
-        real_aigit.display(),
-        log_file.display(),
-        real_aigit.display(),
-    );
-    fs::write(&wrapper, script).unwrap();
-    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&wrapper, perms).unwrap();
-    wrapper
-}
 
 fn run_plugins(scene: &Scene) {
     wait_for("aigit plugin run finishes", || {
@@ -85,7 +54,7 @@ fn on_event_main_advanced_skips_wake_for_idle_zero_todo_dirs() {
     }
 
     let log_file = scene.root.join("on-event-aigit.log");
-    let wrapper = make_aigit_logger(&scene.root, &log_file);
+    let wrapper = common::make_aigit_logger(&scene.root, &log_file);
     let ev = json!({"seq": 500, "kind": "main_advanced", "data": {"to": "1".repeat(40)}});
     let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
     cmd.arg("on-event")

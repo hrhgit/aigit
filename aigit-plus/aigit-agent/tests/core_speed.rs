@@ -21,33 +21,6 @@ fn gits_of_hook(scene: &Scene, name: &str, hook_name: &str, payload: &Value) -> 
     gits
 }
 
-#[cfg(unix)]
-fn make_aigit_logger(dir: &Path, log_file: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let real_aigit = bin_dir().join("aigit");
-    let wrapper = dir.join("aigit-log-wrap");
-    let script = format!(
-        "#!/bin/sh\n\
-         if [ \"$1\" = \"request\" ]; then\n\
-           body=$(cat)\n\
-           printf 'request %s\\n' \"$body\" >> '{}'\n\
-           printf '%s' \"$body\" | exec '{}' \"$@\"\n\
-         else\n\
-           printf '%s\\n' \"$*\" >> '{}'\n\
-           exec '{}' \"$@\"\n\
-         fi\n",
-        log_file.display(),
-        real_aigit.display(),
-        log_file.display(),
-        real_aigit.display(),
-    );
-    fs::write(&wrapper, script).unwrap();
-    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&wrapper, perms).unwrap();
-    wrapper
-}
-
 // 除宿主登记核对外，写文件之后插件自己和有库模式下的 `aigit publish --path` 都不起 git：
 // 仓库在哪里插件自己找，HEAD 读 aigit 的回答，配置只在要用时读，
 // `publish --path` 直接在进程里沿路径写 blob 与树（不再调 `git add`）。
@@ -132,7 +105,7 @@ fn turn_end_uses_queue_wait_and_skips_redundant_entry_queries() {
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 22; }\n");
 
     let log_file = scene.root.join("turn-aigit.log");
-    let wrapper = make_aigit_logger(&scene.root, &log_file);
+    let wrapper = common::make_aigit_logger(&scene.root, &log_file);
     let stop = json!({
         "session_id": "s1",
         "cwd": scene.dir("a"),

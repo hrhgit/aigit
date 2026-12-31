@@ -58,7 +58,11 @@ func (s service) runServer(nonce string) (*kit.ExeWatch, error) {
 		Last    int64   `json:"last_event"`
 		Machine *string `json:"machine"`
 	}
-	if err := kit.Request(dir, object{"op": "main"}, &main); err != nil {
+	// 仅启动时查询一次。后续由 hub 订阅事件，进入服务循环前收回子进程。
+	startup := kit.Stream{Dir: dir}
+	err = startup.Ask(object{"op": "main"}, &main)
+	startup.Close()
+	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())

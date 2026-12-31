@@ -6,7 +6,7 @@ Measures the 6 landing opportunities and exact-version progress/blocking reasons
 and `aigit-agent-claude` in isolated throwaway repos with an `AIGIT_EXE` wrapper
 and `GIT_TRACE2_EVENT`. Never touches real hosts, credentials, remotes, or user config.
 """
-import argparse, collections, datetime, glob, json, os, platform, shutil, subprocess, sys, tempfile, time
+import argparse, collections, datetime, glob, json, os, platform, shlex, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 try:
     import fcntl
@@ -74,8 +74,22 @@ def find_subcmd(args, start=0, skip=('-C', '--git-dir', '--work-tree')):
     return 'unknown' if start else ''
 
 def wrap_aigit(args):
-    """Non-POSIX fallback pass-through wrapper when /bin/sh is unavailable."""
+    """Trace stream exchanges on all platforms, and single calls where /bin/sh is unavailable."""
     real, tdir = os.environ['LANDFLOW_REAL_AIGIT'], os.environ.get('LANDFLOW_TRACE_DIR', '')
+    if args == ['request', '--stream'] and tdir:
+        with subprocess.Popen([real, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            for line in sys.stdin.buffer:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+                answer = proc.stdout.readline()
+                base = os.path.join(tdir, f'req-{os.getpid()}-{time.monotonic_ns()}')
+                Path(base + '.in').write_bytes(line)
+                Path(base + '.out').write_bytes(answer)
+                if not answer:
+                    break
+                sys.stdout.buffer.write(answer)
+                sys.stdout.buffer.flush()
+        return proc.returncode
     if args == ['request'] and tdir:
         raw_in = sys.stdin.buffer.read()
         proc = subprocess.run([real, *args], input=raw_in, capture_output=True)
@@ -97,8 +111,13 @@ def make_wrapper(root):
         Path(path).write_text(f'@echo off\r\n"{sys.executable}" -I "{os.path.abspath(__file__)}" --wrap-aigit %*\r\n', encoding='utf-8')
         return path
     path = os.path.join(root, 'aigit-wrap')
+    # Forward and record each reply before reading again. A pipeline with tee
+    # can wait forever for more input if the real process exits mid-request.
+    stream = shlex.join([sys.executable, '-I', os.path.abspath(__file__), '--wrap-aigit'])
     Path(path).write_text(
-        '#!/bin/sh\nif [ "$1" = "request" ] && [ "$#" -eq 1 ]; then\n'
+        '#!/bin/sh\n'
+        f'if [ "$1" = request ] && [ "$2" = --stream ]; then exec {stream} "$@"; fi\n'
+        'if [ "$1" = "request" ] && [ "$#" -eq 1 ]; then\n'
         '  f="$LANDFLOW_TRACE_DIR/req-$$"\n  while [ -e "$f.in" ]; do f="${f}x"; done\n'
         '  cat > "$f.in"\n  "$LANDFLOW_REAL_AIGIT" "$@" < "$f.in" > "$f.out"\n  rc=$?\n  cat "$f.out"\n  exit $rc\nfi\n'
         'IFS=$(printf \'\\037\')\nprintf "%s\\n" "$*" >> "$LANDFLOW_TRACE_DIR/cmds.log"\nexec "$LANDFLOW_REAL_AIGIT" "$@"\n',

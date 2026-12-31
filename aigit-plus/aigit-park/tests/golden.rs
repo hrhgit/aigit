@@ -102,24 +102,7 @@ fn revised() -> String {
 // Save the actual serialized advance so the test can deliver it on either
 // side of a worker restart, including after another publication by the author.
 fn interrupt(lab: &Lab) {
-    let wrapper = lab.wrapper(
-        r#"
-case " $* " in
-    *" request "*)
-        request=$(cat)
-        case "$request" in
-            *'"op":"advance"'*)
-                printf '%s' "$request" > "$root/delayed"
-                kill -KILL "$PPID"
-                exit 0
-                ;;
-        esac
-        printf '%s' "$request" | "$real" "$@"
-        ;;
-    *) exec "$real" "$@" ;;
-esac
-"#,
-    );
+    let wrapper = races::wrapper(lab, "delayed");
     let out = lab.through(&wrapper);
     assert_eq!(out.code, -1, "{out:?}");
     let candidate = read_commit(&lab.root.join("delayed"));

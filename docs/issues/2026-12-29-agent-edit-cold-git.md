@@ -3,6 +3,7 @@ status: open
 area: aigit-agent
 seen: 2026-12-29 ruihuas-MacBook-Air.local 17938109
 seen: 2026-12-29 claude-code-dev e524d67b
+seen: 2026-12-31 ruihuas-MacBook-Air.local bb81e2b1
 ---
 
 # 首次普通 Edit 的 PreToolUse 会启动 Git

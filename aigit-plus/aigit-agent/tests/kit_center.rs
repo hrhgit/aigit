@@ -44,7 +44,7 @@ fn footprint_fetch_versions_propagates_changes_errors_without_serial_show() {
              echo \"$*\" >> '{}'\n\
              case \"$1\" in\n\
                dirs) printf '%s\\n' '{}' ;;\n\
-               request) IFS= read -r input; printf '{{\"ok\":false,\"error\":\"{}\",\"message\":\"boom\"}}\\n' ;;\n\
+               request) while IFS= read -r input || [ -n \"$input\" ]; do printf '{{\"ok\":false,\"error\":\"{}\",\"message\":\"boom\"}}\\n'; done ;;\n\
                show) printf '{{\"ok\":true,\"version\":null}}\\n' ;;\n\
                *) printf '{{\"ok\":false,\"error\":\"unexpected\",\"message\":\"$*\"}}\\n' ;;\n\
              esac\n",
@@ -126,24 +126,25 @@ if sys.argv[1] == "dirs":
     print(json.dumps({{"ok": True, "dirs": [{{"dir": {local_dir:?}, "change": None}}]}}))
     sys.exit(0)
 if sys.argv[1] == "request":
-    req = json.loads(sys.stdin.readline())
-    assert req["protocol"] == 2
-    assert req["op"] == "changes"
-    changes = []
-    for cid in req["ids"]:
-        if cid == "remote-chg":
-            changes.append({{
-                "id": cid,
-                "ok": True,
-                "dir": {{"machine": "other-host", "path": {local_dir:?}, "gone": None}},
-            }})
-        elif cid == "local-closed-chg":
-            changes.append({{
-                "id": cid,
-                "ok": True,
-                "dir": {{"machine": "this-host", "path": {local_dir:?}, "gone": False}},
-            }})
-    print(json.dumps({{"ok": True, "changes": changes}}))
+    for line in sys.stdin:
+        req = json.loads(line)
+        assert req["protocol"] == 2
+        assert req["op"] == "changes"
+        changes = []
+        for cid in req["ids"]:
+            if cid == "remote-chg":
+                changes.append({{
+                    "id": cid,
+                    "ok": True,
+                    "dir": {{"machine": "other-host", "path": {local_dir:?}, "gone": None}},
+                }})
+            elif cid == "local-closed-chg":
+                changes.append({{
+                    "id": cid,
+                    "ok": True,
+                    "dir": {{"machine": "this-host", "path": {local_dir:?}, "gone": False}},
+                }})
+        print(json.dumps({{"ok": True, "changes": changes}}), flush=True)
     sys.exit(0)
 sys.exit(1)
 "#
@@ -205,8 +206,9 @@ if sys.argv[1] == "dirs":
     print(json.dumps({"ok": True, "dirs": []}))
     sys.exit(0)
 if sys.argv[1] == "request":
-    print(json.dumps({"ok": False, "error": "db", "message": "disk locked"}))
-    sys.exit(1)
+    for line in sys.stdin:
+        print(json.dumps({"ok": False, "error": "db", "message": "disk locked"}), flush=True)
+    sys.exit(0 if "--stream" in sys.argv else 1)
 sys.exit(1)
 "#,
     )
@@ -268,8 +270,9 @@ if sys.argv[1] == "publish":
     }))
     sys.exit(0)
 if sys.argv[1] == "request":
-    print(json.dumps({"ok": False, "error": "db", "message": "peer query broken"}))
-    sys.exit(1)
+    for line in sys.stdin:
+        print(json.dumps({"ok": False, "error": "db", "message": "peer query broken"}), flush=True)
+    sys.exit(0 if "--stream" in sys.argv else 1)
 sys.exit(1)
 "#,
     )

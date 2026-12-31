@@ -60,9 +60,10 @@ fn write_show_spy(root: &Path) -> (PathBuf, PathBuf) {
              if [ \"$1\" = \"show\" ]; then\n\
                printf 'cli-show\\n' >> '{log}'\n\
              elif [ \"$1\" = \"request\" ]; then\n\
-               body=$(cat)\n\
+               while IFS= read -r body || [ -n \"$body\" ]; do\n\
                case \"$body\" in *'\"op\":\"show\"'*) printf 'req-show\\n' >> '{log}' ;; esac\n\
-               printf '%s\\n' \"$body\" | '{real}' \"$@\"\n\
+               printf '%s\\n' \"$body\"\n\
+               done | exec '{real}' \"$@\"\n\
                exit $?\n\
              fi\n\
              exec '{real}' \"$@\"\n",

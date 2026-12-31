@@ -212,8 +212,9 @@ for line in sys.stdin:
         r#"#!/usr/bin/env python3
 import json, sys
 if sys.argv[1] == "request":
-    print(json.dumps({"ok": False, "error": "usage", "message": "bad request"}))
-    sys.exit(1)
+    for line in sys.stdin:
+        print(json.dumps({"ok": False, "error": "usage", "message": "bad request"}), flush=True)
+    sys.exit(0 if "--stream" in sys.argv else 1)
 sys.exit(2)
 "#,
     )
@@ -228,8 +229,9 @@ sys.exit(2)
         r#"#!/usr/bin/env python3
 import json, sys
 if sys.argv[1] == "request":
-    print(json.dumps({"ok": False, "error": "db", "message": "corrupt sqlite"}))
-    sys.exit(1)
+    for line in sys.stdin:
+        print(json.dumps({"ok": False, "error": "db", "message": "corrupt sqlite"}), flush=True)
+    sys.exit(0 if "--stream" in sys.argv else 1)
 sys.exit(99)
 "#,
     )
@@ -591,9 +593,14 @@ fn implicit_stream_isolation_recovery_and_exit() {
             .unwrap_err();
         assert_eq!(refusal.code, "changed");
         assert_eq!(refusal.data["pid"], retried["pid"]);
-        for op in ["publish", "close"] {
-            let error = request(&root, &json!({"op":op,"expect":{"queued":false}})).unwrap_err();
-            assert_eq!(error.code, "result_unknown");
+        for write in [
+            json!({"op":"publish","expect":{"queued":false}}),
+            json!({"op":"close","expect":{"queued":false}}),
+            json!({"op":"enqueue","change":"c","version":"v"}),
+            json!({"op":"advance","commit":"v"}),
+        ] {
+            let error = request(&root, &write).unwrap_err();
+            assert_eq!(error.code, "result_unknown", "{write}");
         }
         request(&root, &main).unwrap();
         std::process::exit(0);
@@ -618,6 +625,9 @@ fn implicit_stream_isolation_recovery_and_exit() {
     assert_eq!(log.lines().filter(|op| *op == "merge").count(), 2);
     assert_eq!(log.lines().filter(|op| *op == "publish").count(), 1);
     assert_eq!(log.lines().filter(|op| *op == "close").count(), 1);
+    assert_eq!(log.lines().filter(|op| *op == "enqueue").count(), 1);
+    // One explicit refusal above and one interrupted write.
+    assert_eq!(log.lines().filter(|op| *op == "advance").count(), 2);
     assert_eq!(log.lines().filter(|op| *op == "eof").count(), 3);
     fs::remove_dir_all(root).unwrap();
 }

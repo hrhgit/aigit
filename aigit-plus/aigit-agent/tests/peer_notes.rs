@@ -265,16 +265,17 @@ if sys.argv[1] == "publish":
     }))
     sys.exit(0)
 if sys.argv[1] == "request":
-    print(json.dumps({
-        "ok": True,
-        "changes": [{
-            "id": "deadbeef12345678",
+    for line in sys.stdin:
+        print(json.dumps({
             "ok": True,
-            "opened_seq": 2,
-            "latest": {"commit": "v0", "tree": "t0", "base": "m1", "head": "m1"},
-            "dir": {"machine": "local", "path": "/gone/wt/old", "gone": True}
-        }]
-    }))
+            "changes": [{
+                "id": "deadbeef12345678",
+                "ok": True,
+                "opened_seq": 2,
+                "latest": {"commit": "v0", "tree": "t0", "base": "m1", "head": "m1"},
+                "dir": {"machine": "local", "path": "/gone/wt/old", "gone": True}
+            }]
+        }), flush=True)
     sys.exit(0)
 sys.exit(1)
 "#,

@@ -16,9 +16,10 @@ fn check_batched_lookups(lab: &Lab, changes: usize) {
         &wrapper,
         r#"#!/bin/sh
 if test "$1" = request; then
-    request=$(cat)
-    printf '%s\n' "$request" >> "$HOME/lookups.jsonl"
-    printf '%s' "$request" | "$LOOKUP_AIGIT" "$@"
+    while IFS= read -r request || [ -n "$request" ]; do
+        printf '%s\n' "$request" >> "$HOME/lookups.jsonl"
+        printf '%s\n' "$request"
+    done | exec "$LOOKUP_AIGIT" "$@"
     exit $?
 fi
 exec "$LOOKUP_AIGIT" "$@"

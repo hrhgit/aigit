@@ -9,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 const INTERCEPT: &str = include_str!("intercept.py");
 
 fn start(scene: &Scene, event: Value, mode: &str) -> Child {
+    let _ = fs::remove_file(scene.root.join("fault"));
     let wrapper = scene.root.join("interrupt");
     write_exec(&wrapper, INTERCEPT);
     let mut cmd = Command::new(crate::common::claude_bin());
@@ -30,6 +31,13 @@ fn start(scene: &Scene, event: Value, mode: &str) -> Child {
 fn hook(scene: &Scene, event: Value, mode: &str) -> Output {
     let out = start(scene, event, mode).wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
+    if mode != "normal" {
+        assert_eq!(
+            fs::read_to_string(scene.root.join("fault")).as_deref().ok(),
+            Some(mode),
+            "{out:?}"
+        );
+    }
     out
 }
 
@@ -427,6 +435,7 @@ fn hook_crash_on_either_side_of_acceptance_recovers_from_state_alone() {
         event["background_tasks"] = json!([]);
         let child = start(&scene, event, mode);
         assert!(!child.wait_with_output().unwrap().status.success());
+        assert_eq!(fs::read_to_string(scene.root.join("fault")).unwrap(), mode);
         let pending = scene.state("a")["landing"]["pending"].clone();
         assert_eq!(pending["version"], version, "{pending}");
         assert!(pending["dir_id"].is_string());

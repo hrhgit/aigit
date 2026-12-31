@@ -28,6 +28,30 @@ pub fn bin_dir() -> PathBuf {
     agent.parent().expect("bin dir").to_path_buf()
 }
 
+/// Log each operation when it is sent, including later requests on the same stream.
+pub fn make_aigit_logger(dir: &Path, log_file: &Path) -> PathBuf {
+    let wrapper = dir.join("aigit-log-wrap");
+    write_exec(
+        &wrapper,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = request ]; then
+    while IFS= read -r body || [ -n "$body" ]; do
+        printf 'request %s\n' "$body" >> '{log}'
+        printf '%s\n' "$body"
+    done | exec '{real}' "$@"
+else
+    printf '%s\n' "$*" >> '{log}'
+    exec '{real}' "$@"
+fi
+"#,
+            log = log_file.display(),
+            real = bin_dir().join("aigit").display(),
+        ),
+    );
+    wrapper
+}
+
 /// `aigit` is another package's program: let cargo rebuild it if its sources changed,
 /// at most once per test process.
 fn ensure_aigit() {
