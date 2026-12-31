@@ -26,7 +26,13 @@ type assignment struct {
 	Files      []string `json:"files"`
 	Alters     []string `json:"alters"`
 	Tests      []string `json:"tests"`
-	Watch      *struct {
+	Parts      []struct {
+		Name  string   `json:"name"`
+		What  string   `json:"what"`
+		State string   `json:"state"`
+		Wait  []string `json:"waited_by"`
+	} `json:"parts" kit:"optional"`
+	Watch *struct {
 		Reason string `json:"reason"`
 	} `json:"watch"`
 	Handoff *struct {
@@ -46,7 +52,7 @@ func (a *assignment) prompt(session, why string, verified *repair) string {
 	} else if why != "" {
 		follow = fmt.Sprintf("任务卡 %[1]s 还没完：%[2]s。\n接着做完，不要停下来提问。做不下去就运行 `aigit card stop %[1]s --blocked \"<原因>\"`。做完才运行 `aigit card done %[1]s --result \"<一句结果>\"`。", a.ID, why)
 		if session != "" && !a.Updated {
-			return follow
+			return follow + a.partsLeft()
 		}
 		follow = "\n\n" + follow
 	}
@@ -65,12 +71,13 @@ func (a *assignment) prompt(session, why string, verified *repair) string {
 		title string
 		items []string
 	}{
-		{"边界，不能越过", a.Bounds}, {"预计改的文件", a.Files}, {"会改变的约定", a.Alters}, {"预期会变的测试", a.Tests},
+		{"边界，不能越过", a.Bounds}, {"预计改的文件（开工前的估计，需要就照常改别的）", a.Files}, {"会改变的约定", a.Alters}, {"预期会变的测试", a.Tests},
 	} {
 		if len(list.items) > 0 {
 			fmt.Fprintf(&text, "%s：\n- %s\n", list.title, strings.Join(list.items, "\n- "))
 		}
 	}
+	text.WriteString(a.partsText())
 	if a.Handoff != nil && a.Handoff.History.Kind() == '[' && len(a.Handoff.History) > 2 {
 		fmt.Fprintf(&text, "上一台机器交接的工作记录（改动已接入当前目录）\n%s\n", a.Handoff.History)
 	}
@@ -80,6 +87,41 @@ func (a *assignment) prompt(session, why string, verified *repair) string {
 	if a.Follows != nil {
 		fmt.Fprintf(&text, "接着任务卡 %[1]s 做，先用 `aigit card show %[1]s` 看它。\n", *a.Follows)
 	}
-	fmt.Fprintf(&text, "\n这张卡已经是你当前的任务卡，不用另写。做不下去就运行 `aigit card stop %[1]s --blocked \"<原因>\"`。中途要等另一张卡就运行 `aigit card edit %[1]s --after <卡号>` 后退出。做完才运行 `aigit card done %[1]s --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上，没做完或没验证的用 `--left` 写上。", a.ID)
+	fmt.Fprintf(&text, "\n这张卡已经是你当前的任务卡，不用另写。做不下去就运行 `aigit card stop %[1]s --blocked \"<原因>\"`。做完才运行 `aigit card done %[1]s --result \"<一句结果>\"`，走不通的路用 `--lesson` 写上，没做完或没验证的用 `--left` 写上。", a.ID)
 	return text.String() + follow
+}
+
+func (a *assignment) partsText() string {
+	if len(a.Parts) == 0 {
+		return ""
+	}
+	var text strings.Builder
+	text.WriteString("这件事分成几个模块，按你觉得合适的顺序做：\n")
+	for _, p := range a.Parts {
+		fmt.Fprintf(&text, "- %s", p.Name)
+		if p.What != "" {
+			fmt.Fprintf(&text, "：%s", p.What)
+		}
+		if p.State != "open" {
+			text.WriteString("（已标记做完）")
+		} else if len(p.Wait) > 0 {
+			text.WriteString("（有别的任务在等，方便的话先做）")
+		}
+		text.WriteString("\n")
+	}
+	fmt.Fprintf(&text, "每做完一个模块就运行 `aigit card done %s --part <模块名>`，它会直接落地，然后接着做下一个。标记后发现还要改就照常改。\n", a.ID)
+	return text.String()
+}
+
+func (a *assignment) partsLeft() string {
+	var names []string
+	for _, p := range a.Parts {
+		if p.State == "open" {
+			names = append(names, p.Name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n还没标记做完的模块：%s。每做完一个运行 `aigit card done %s --part <模块名>`。", strings.Join(names, "、"), a.ID)
 }

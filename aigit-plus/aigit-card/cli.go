@@ -55,7 +55,7 @@ type action struct {
 	ids                                  []string
 	plan                                 plan
 	by, replaces, appendTo               *string
-	also                                 []string
+	also, parts                          []string
 	op                                   operation
 	options                              watchOptions
 	all, summary, ack, allMachines       bool
@@ -136,7 +136,15 @@ func (b *arguments) planFlags(p *plan) {
 	b.Flags.StringArrayVar(&p.Files, "file", nil, "预计要改的文件或目录，仓库相对路径")
 	b.Flags.StringArrayVar(&p.Alters, "alters", nil, "会改变的接口、格式或数值含义")
 	b.Flags.StringArrayVar(&p.Tests, "test-change", nil, "已有测试的预期怎么变")
-	b.Flags.StringArrayVar(&p.After, "after", nil, "要等哪张卡做完并落地才开始")
+	texts := b.Flags.StringArray("part", nil, "分成几个模块，做完一个就落地，写成 名字=说明，一条写一个")
+	b.apply = append(b.apply, func() {
+		parts, err := parseParts(*texts)
+		if err != nil {
+			b.Misused("%s", kit.AsError(err).Message)
+		}
+		p.Parts = parts
+	})
+	b.Flags.StringArrayVar(&p.After, "after", nil, "要等哪张卡做完并落地才开始，只等一个模块写 卡号:模块名")
 	b.str(&p.Follows, "follows", "接着哪张已结束的卡做")
 	b.str(&p.To, "to", "派给哪家 agent")
 	b.model(&p.Model, &p.Effort, &p.Speed)
@@ -172,7 +180,8 @@ func (a *action) flags(b *arguments) {
 			b.str(&op.Result, "result", "原因")
 			return
 		}
-		b.require(&op.Result, "result", "做成了什么")
+		b.str(&op.Result, "result", "做成了什么")
+		f.StringArrayVar(&a.parts, "part", nil, "只标记这个模块做完并马上落地，卡继续开着")
 		f.StringArrayVar(&op.Lesson, "lesson", nil, "走不通的路")
 		f.StringArrayVar(&op.Left, "left", nil, "没做完或没验证的事")
 	case "continue", "move":
@@ -261,6 +270,12 @@ func (a *action) validate(b *arguments) {
 		if !b.Flags.Changed(name) {
 			b.Misused("需要 --%s", name)
 		}
+	}
+	if a.name == "done" && len(a.parts) == 0 && a.op.Result == nil {
+		b.Misused("需要 --result")
+	}
+	if a.name == "done" {
+		b.conflict("part", "result", "lesson", "left")
 	}
 	lo, hi := 0, 0
 	switch a.name {

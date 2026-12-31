@@ -88,7 +88,8 @@ func (cs *cards) prepare(h *history) error {
 	for _, c := range cs.items {
 		if c.State == waiting {
 			for _, id := range c.After {
-				if prev := cs.previous(id); prev != nil && prev.Reason == done {
+				id, name := cutAfter(id)
+				if prev := cs.previous(id); prev != nil && (prev.Reason == done || name != "") {
 					needed = true
 					w := cs.worker(prev)
 					local = local || w.machine == nil && w.On == nil
@@ -118,10 +119,17 @@ func (cs *cards) prepare(h *history) error {
 	return nil
 }
 
-func (cs *cards) prerequisite(id string) string {
+func (cs *cards) prerequisite(ref string) string {
+	id, name := cutAfter(ref)
 	p := cs.previous(id)
 	if p == nil {
 		return "waiting"
+	}
+	// 没标记的模块等整张卡做完。标记过的只看它自己，卡停了或放弃了也不影响已经落地的。
+	if name != "" {
+		if status := cs.partStatus(p, name); status != "waiting" {
+			return status
+		}
 	}
 	if p.Reason == dropped || p.Reason == replaced {
 		return string(p.Reason)

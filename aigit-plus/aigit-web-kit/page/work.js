@@ -479,6 +479,14 @@ const h3 = (t, n) => `<h3>${t}${n > 0 ? `<span>${n}</span>` : ""}</h3>`;
 const PILL = { running: ["进行中", "run"], waiting: ["后台还在跑", "run"], done: ["已停下", ""], failed: ["中断", "you"], lost: ["没看到结束", ""] };
 const period = (a, b) => when(a) + (hm(a) === hm(b) ? "" : " – " + (new Date(a * 1000).getDate() === new Date(b * 1000).getDate() ? hm(b) : when(b)));
 
+const PART_STATE = { ready: "已落地", waiting: "已做完，等落地", reverted: "被撤回", parked: "被停放", dropped: "已放弃", replaced: "已放弃" };
+const partText = (p) => p.name + (p.state ? `（${PART_STATE[p.state] || "未做完"}）` : "") + (p.what ? `：${p.what}` : "");
+// 前置写成“卡号”或“卡号:模块名”。
+function splitRef(ref) {
+  const at = ref.indexOf(":");
+  return at < 0 ? [ref, ""] : [ref.slice(0, at), ref.slice(at + 1)];
+}
+
 function taskDetail(task) {
   const [word, pillCls] = cardState(task);
   const restGoal = linesOf(task.goal).slice(1).join("\n");
@@ -512,6 +520,7 @@ function taskDetail(task) {
 
   const kvs = [
     ["正在等", task.waiting_for?.join("、")],
+    ["模块", (task.parts || []).map(partText).join("\n")],
     ["定时等待", task.wait && [waitLabel(task.wait), task.wait.since && `始于 ${waitTime(task.wait.since)}`].filter(Boolean).join(" · ")],
     ["对方机器", task.confirmed == null ? "" : task.confirmed ? "已确认" : "待确认"],
     ["仍在主干的提交", task.live_landings?.join("、")],
@@ -527,13 +536,13 @@ function taskDetail(task) {
     h += h3("任务说明", 0) + `<div class="kv">${kvs.map(([k, v]) => `<div class="kv-row text"><b>${esc(k)}</b>${rich(v)}</div>`).join("")}</div>`;
   }
 
-  const links = [...(task.after || []).map((id) => ["等", id]), ...(task.follows ? [["接着", task.follows]] : []), ...(task.replaced_by ? [["改由", task.replaced_by]] : [])];
+  const links = [...(task.after || []).map((ref) => { const [id, part] = splitRef(ref); return [part ? `等模块 ${part}` : "等", id]; }), ...(task.follows ? [["接着", task.follows]] : []), ...(task.replaced_by ? [["改由", task.replaced_by]] : [])];
   if (links.length) {
     h += h3("关联任务", links.length) + `<div class="refs">${links.map(([kind, id]) => {
       const ref = taskById[id];
       return ref
-        ? `<button type="button" class="ref-btn" data-id="${esc(ref.key)}">${kind} ${esc(id)} · ${esc(ref.title.slice(0, 24))}</button>`
-        : `<span class="ref-btn">${kind} ${esc(id)}</span>`;
+        ? `<button type="button" class="ref-btn" data-id="${esc(ref.key)}">${esc(kind)} ${esc(id)} · ${esc(ref.title.slice(0, 24))}</button>`
+        : `<span class="ref-btn">${esc(kind)} ${esc(id)}</span>`;
     }).join("")}</div>`;
   }
 

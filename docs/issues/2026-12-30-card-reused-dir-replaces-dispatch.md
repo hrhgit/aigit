@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-30 ruihuas-MacBook-Air.local bdb4b45c
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 ruihuas-MacBook-Air.local bdb4b45c
 **影响：** 原派工还在写文件，卡已不能记下完成情况，依赖它的后续工作也可能停住。本轮按实际进程日志与主干文件核对交付。
 
 **已知原因：** Card::owns 在缺少会话号时按目录匹配，Cards::current 允许认领这张派工卡，手动开卡会把认领到的上一张卡记为 Replaced。主干已有启动时绑定会话号的逻辑，绑定前仍有这段窗口。
+
+**修复（2026-12-31）：** 派工卡还没报会话号时，只有带着本次执行号的会话才能认作它的执行者。同目录的旧会话开手动卡，不再关掉它。

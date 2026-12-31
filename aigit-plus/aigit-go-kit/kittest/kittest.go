@@ -18,6 +18,8 @@ import (
 
 // Repo 是一个隔离的临时仓库，有自己的 HOME、git 配置和 PATH。
 type Repo struct {
+	// Env 加在隔离环境之后，给需要指定会话的用例用。
+	Env  []string
 	Root string // 临时目录
 	Dir  string // 仓库
 	bin  string
@@ -173,7 +175,7 @@ func (r *Repo) Run(dir, program string, args ...string) Out {
 	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(program, args...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, r.env(), &stdout, &stderr
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, append(r.env(), r.Env...), &stdout, &stderr
 	if err := cmd.Run(); cmd.ProcessState == nil {
 		r.t.Fatalf("没能启动 %s：%v", program, err)
 	}

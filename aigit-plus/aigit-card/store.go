@@ -129,6 +129,9 @@ func (p *plan) update(q plan) {
 	if len(q.Tests) > 0 {
 		p.Tests = q.Tests
 	}
+	if len(q.Parts) > 0 {
+		p.Parts = q.Parts
+	}
 	if len(q.After) > 0 {
 		p.After = q.After
 		if p.Append != nil && !slices.Contains(p.After, *p.Append) {

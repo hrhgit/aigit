@@ -145,7 +145,7 @@ func (r repository) list(app *kit.App, all, summary bool, token *string) error {
 		if !all && c.State == closed || !cs.visible(c) {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s %s %s %s%s%s%s", c.ID, c.label(), *first(c.Agent, c.To, ptr("会话未知")), headline(c.Goal, c.Auto), cs.effectiveWait(c).tag(at), c.leftTag(), location(c.machine)))
+		lines = append(lines, fmt.Sprintf("%s %s %s %s%s%s%s", c.ID, c.label(), *first(c.Agent, c.To, ptr("会话未知")), headline(c.Goal, c.Auto), cs.effectiveWait(c).tag(at), cs.partsTag(c)+c.leftTag(), location(c.machine)))
 		if !app.JSON {
 			continue
 		}

@@ -77,7 +77,7 @@ func (cs *cards) create(h *history, p plan, by, replaces, appendTo, agent *strin
 		if len(p.After) > 0 {
 			c.State = waiting
 		}
-		if prev := cs.current(agent, dir); prev != nil && prev != old && !prev.awaiting() {
+		if prev := cs.current(agent, dir); prev != nil && prev != old && !prev.awaiting() && !prev.unclaimedRun() {
 			prev.finish(replaced, nil, nil, nil)
 			prev.End = &at
 			prev.ClosedAt = snap.boundary(prev, at)

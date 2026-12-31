@@ -23,7 +23,7 @@ type history struct {
 	snap             *snapshot
 	probe            *probe
 	start, end       int64
-	included         map[landingMerge]bool
+	matches          map[landingMerge]*landingMatch
 }
 
 func (t *turn) identity() string      { return t.Agent + "/" + t.Session }
@@ -178,6 +178,10 @@ func (c *card) summary() object {
 	row["landed"] = c.landed
 	row["live_landings"] = c.live
 	row["delivery"] = c.completeDelivery()
+	delete(row, "parts_done")
+	if parts := c.deliveredParts(); parts != nil {
+		row["parts_done"] = parts
+	}
 	if c.fromReply {
 		row["result_from"] = "reply"
 	}

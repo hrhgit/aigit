@@ -243,7 +243,7 @@ func (h *history) snapshot() (*snapshot, error) {
 }
 
 func (h *history) invalidate() {
-	h.included = nil
+	h.matches = nil
 	h.snap = nil
 	h.probe = nil
 }

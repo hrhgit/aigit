@@ -26,7 +26,7 @@ type batch struct {
 }
 
 type missingWork struct {
-	owner      *card
+	owner      *ledger
 	version    version
 	successors []string
 }
@@ -60,13 +60,11 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 			if c.machine == nil {
 				c.actual = nil
 				c.actualTotal = 0
-				c.pending = nil
-				c.landed = nil
-				c.live = nil
-				c.localDelivery = nil
+				c.ledger = ledger{}
 				if c.On == nil {
 					c.localDelivery = &delivery{}
 				}
+				c.resetParts()
 				c.last = c.Start
 			}
 		}
@@ -94,7 +92,7 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 				cs.trunk.onTrunk(l.MainCommit)
 			}
 		}
-		latest := map[*card]int{}
+		own := map[*card][]int{}
 		path := ch.path()
 		for pos, v := range ch.Versions {
 			if v.Who.Agent == nil && path == "" || start != nil && v.Created < min(start.current.Start, start.since) {
@@ -109,13 +107,12 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 			}
 			c.last = max(c.last, v.Created)
 			if start == nil {
-				latest[c] = pos
+				own[c] = append(own[c], pos)
 				for _, l := range ch.Landings {
 					if l.Version != v.Commit {
 						continue
 					}
-					c.localDelivery.add(l)
-					c.landed = addUnique(c.landed, l.MainCommit)
+					c.land(l)
 					if l.Live && (cs.trunk == nil || !cs.trunk.parked[l.MainCommit]) {
 						c.live = addUnique(c.live, l.MainCommit)
 					}
@@ -125,9 +122,15 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 				batches[v.Commit] = batch{c, v.Base}
 			}
 		}
-		for c, pos := range latest {
-			if unresolved := checks.checkLatest(c, ch, pos); unresolved != nil {
-				missing = append(missing, *unresolved)
+		for c, list := range own {
+			unresolved := []*missingWork{checks.checkLatest(&c.ledger, c.To != nil, ch, list[len(list)-1])}
+			for i := range c.PartsDone {
+				unresolved = append(unresolved, checks.checkPart(c, &c.PartsDone[i], ch, list))
+			}
+			for _, m := range unresolved {
+				if m != nil {
+					missing = append(missing, *m)
+				}
 			}
 		}
 	}
@@ -158,31 +161,31 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 	return nil
 }
 
-func (h *landingChecks) checkLatest(c *card, ch change, pos int) *missingWork {
+func (h *landingChecks) checkLatest(l *ledger, dispatched bool, ch change, pos int) *missingWork {
 	v := ch.Versions[pos]
-	if slices.ContainsFunc(ch.Landings, func(l landedVersion) bool { return l.Version == v.Commit }) {
+	if slices.ContainsFunc(ch.Landings, func(row landedVersion) bool { return row.Version == v.Commit }) {
 		return nil
 	}
 	var successors []string
 	covered := false
-	for _, l := range ch.Landings {
-		if !slices.ContainsFunc(ch.Versions[pos+1:], func(s version) bool { return s.Commit == l.Version }) {
+	for _, row := range ch.Landings {
+		if !slices.ContainsFunc(ch.Versions[pos+1:], func(s version) bool { return s.Commit == row.Version }) {
 			continue
 		}
-		successors = append(successors, l.MainCommit)
-		if h.inLanding(v.Base, v.Commit, l.MainCommit) {
+		successors = append(successors, row.MainCommit)
+		if h.inLanding(v.Base, v.Commit, row.MainCommit) || h.rewritten(v.Base, v.Commit, row.MainCommit) {
 			covered = true
-			c.localDelivery.add(l)
+			l.localDelivery.add(row)
 		}
 	}
 	if !covered {
 		if ch.State == "open" {
-			c.pending = append(c.pending, ch.ID)
+			l.pending = append(l.pending, ch.ID)
 		} else if pos+1 < len(ch.Versions) && len(ch.Landings) > 0 {
-			if c.To == nil {
-				return &missingWork{c, v, successors}
+			if !dispatched {
+				return &missingWork{l, v, successors}
 			}
-			c.localDelivery = nil
+			l.localDelivery = nil
 		}
 	}
 	return nil

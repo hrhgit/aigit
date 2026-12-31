@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"slices"
+	"strings"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
@@ -16,12 +17,19 @@ type caller struct {
 
 func (cs *cards) references(p *plan) error {
 	p.After = slices.Clone(p.After)
-	for i, id := range p.After {
+	for i, ref := range p.After {
+		id, name := cutAfter(ref)
 		prev, err := cs.find(id)
 		if err != nil {
 			return err
 		}
 		p.After[i] = prev.ID
+		if name = strings.TrimSpace(name); name != "" {
+			if err = cs.worker(prev).requirePart(prev.ID, name); err != nil {
+				return err
+			}
+			p.After[i] += ":" + name
+		}
 	}
 	if p.Follows != nil {
 		prev, err := cs.find(*p.Follows)
@@ -127,7 +135,7 @@ func (cs *cards) edit(c *card, p plan, by *caller) (string, error) {
 	if c.Append != nil && p.assigns() {
 		return "", kit.Errorf("usage", "追加卡沿用原会话，调整模型请在暂停后用 card continue")
 	}
-	content := p.Goal != nil || p.Plan != nil || p.DoneWhen != nil || len(p.Bounds)+len(p.Files)+len(p.Alters)+len(p.Tests) > 0
+	content := p.Goal != nil || p.Plan != nil || p.DoneWhen != nil || len(p.Bounds)+len(p.Files)+len(p.Alters)+len(p.Tests)+len(p.Parts) > 0
 	merged := c.plan
 	merged.update(p)
 	var note string

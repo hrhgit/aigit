@@ -248,7 +248,8 @@ func (cs *cards) rows() []object {
 	needed := map[string]bool{}
 	for _, c := range cs.items {
 		if c.State != closed {
-			for _, id := range c.After {
+			for _, ref := range c.After {
+				id, _ := cutAfter(ref)
 				needed[id] = true
 			}
 		}

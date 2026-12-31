@@ -102,7 +102,7 @@ func (r repository) deliverEdit(observed *card) error {
 	for _, field := range []struct {
 		label string
 		v     *string
-	}{{"目标", c.Goal}, {"做法", c.Plan}, {"边界", ptr(strings.Join(c.Bounds, "、"))}, {"完成标准", c.DoneWhen}} {
+	}{{"目标", c.Goal}, {"做法", c.Plan}, {"边界", ptr(strings.Join(c.Bounds, "、"))}, {"完成标准", c.DoneWhen}, {"模块", ptr(c.partNames())}} {
 		if field.v != nil {
 			text += "\n" + field.label + "：" + *field.v
 		}

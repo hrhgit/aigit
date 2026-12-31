@@ -101,6 +101,12 @@ func (c *card) owns(agent *string, dir string) bool {
 	return c.Dir != "" && c.Dir == dir
 }
 
+// 派工刚开工、还没报会话号时，只有带着本次执行号的才是它。
+// 同目录的旧会话只按目录对得上，不能把它当成自己的卡。
+func (c *card) unclaimedRun() bool {
+	return c.here() && c.Agent == nil && !equal(c.Execution, agentEnv("AIGIT_CARD_EXECUTION"))
+}
+
 func (c *card) label() string {
 	if c.Reason == none {
 		return string(c.State)
@@ -272,7 +278,7 @@ func (w *wait) tag(at int64) string {
 
 func (c *card) public() object {
 	row := asObject(c)
-	for _, key := range []string{"moving", "handoff_orders", "move_results", "edit_pending"} {
+	for _, key := range []string{"moving", "handoff_orders", "move_results", "edit_pending", "own_stop"} {
 		delete(row, key)
 	}
 	if c.Reason == none {

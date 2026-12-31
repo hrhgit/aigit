@@ -9,6 +9,8 @@ pub fn isolate_test_env(cmd: &mut Command) {
     for name in [
         "AIGIT_EXE",
         "AIGIT_AGENT",
+        "AIGIT_CARD_ID",
+        "AIGIT_CARD_EXECUTION",
         "CODEX_THREAD_ID",
         "CLAUDE_CODE_SESSION_ID",
         "ANTIGRAVITY_ROOT_CONVERSATION_ID",

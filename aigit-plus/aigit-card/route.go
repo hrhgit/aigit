@@ -81,6 +81,15 @@ func (cs *cards) route(app *kit.App, a *action, h *history, note string, unlock 
 		targets = append(targets, target{local[0], me})
 		local = nil
 	}
+	for _, t := range targets {
+		own := (a.name == "stop" || a.name == "drop") && t.card.By != nil && equal(t.card.By, cs.agent())
+		if t.card.machine == nil && t.card.On != nil && t.card.OwnStop != own {
+			t.card.OwnStop = own
+			if err := t.card.save(cs.root); err != nil {
+				return false, err
+			}
+		}
+	}
 	if err := h.collect(cs); err != nil {
 		return false, err
 	}

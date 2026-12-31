@@ -411,3 +411,87 @@ fn active_edits_reach_the_session_once_and_do_not_invalidate_the_running_attempt
     assert_eq!(card(&b, &id)["reason"], "dropped");
     assert_eq!(card(&b, &other)["state"], "waiting");
 }
+
+#[test]
+fn a_landed_part_on_another_machine_releases_the_card_waiting_here() {
+    let (_seed, [a, b]) = pair("parts");
+    let id = dispatch(&a, &["--part", "接口=先交这个", "--part", "网页"]);
+    let next = |name: &str| {
+        let after = format!("{id}:{name}");
+        a.aigit(
+            &a.repo,
+            &["card", "new", "--goal", "等模块", "--after", &after],
+        )["card"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (first, second) = (next("接口"), next("网页"));
+    relay(&a, &b);
+    let run = start(&b, &id);
+    assert_eq!(
+        run["parts"][0],
+        json!({"name":"接口","what":"先交这个","state":"open","waited_by":[]})
+    );
+    let away = a.aigit_raw(&a.repo, &["card", "done", &id, "--part", "接口"], &[], None);
+    assert_eq!(away.json["error"], "remote", "{away:?}");
+    b.write(&b.repo, "api.txt", "v1");
+    let marked = b.aigit(&b.repo, &["card", "done", &id, "--part", "接口"]);
+    assert_eq!(marked["land"]["ok"], true, "{marked}");
+    relay(&b, &a);
+    sync(&a);
+    let here = card(&a, &id);
+    assert_eq!(here["state"], "active", "{here}");
+    assert_eq!(here["parts"][0]["state"], "ready", "{here}");
+    assert_eq!(here["parts"][1]["state"], "open", "{here}");
+    assert_eq!(here["parts"][1]["waited_by"], json!([second]));
+    assert_eq!(card(&a, &first)["state"], "active");
+    assert_eq!(card(&a, &second)["state"], "waiting");
+}
+
+/// 回归：2026-12-30-card-own-stop-reported-back。
+#[test]
+fn stopping_your_own_remote_card_is_not_reported_back() {
+    let (_seed, [a, b]) = pair("own-stop");
+    let send = || {
+        let out = a.aigit_raw(
+            &a.repo,
+            &[
+                "card",
+                "new",
+                "--goal",
+                "先备好",
+                "--to",
+                "claude",
+                "--model",
+                "a",
+                "--effort",
+                "low",
+                "--on",
+                "beta",
+            ],
+            &[("AIGIT_AGENT", "codex/sender")],
+            None,
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+        out.json["card"]["id"].as_str().unwrap().to_owned()
+    };
+    let (own, other) = (send(), send());
+    relay(&a, &b);
+    for (id, agent) in [(&own, "codex/sender"), (&other, "codex/someone")] {
+        let out = a.aigit_raw(
+            &a.repo,
+            &["card", "stop", id],
+            &[("AIGIT_AGENT", agent)],
+            None,
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+    }
+    relay(&a, &b);
+    sync(&a);
+    for (id, pending) in [(&own, false), (&other, true)] {
+        let shown = card(&a, id);
+        assert_eq!(shown["reason"], "stopped", "{shown}");
+        assert_eq!(shown["report_pending"], pending, "{shown}");
+    }
+}

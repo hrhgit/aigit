@@ -95,6 +95,9 @@ func (a *action) run(app *kit.App) error {
 	if a.name == "ls" || a.name == "show" || a.name == "say" {
 		return r.read(app, a, h)
 	}
+	if len(a.parts) > 0 {
+		return r.finishParts(app, a, h)
+	}
 	return r.write(app, a, h)
 }
 

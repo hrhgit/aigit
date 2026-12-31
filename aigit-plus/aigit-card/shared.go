@@ -124,6 +124,9 @@ func (cs *cards) observe(c *card, row object) {
 		}
 		row["waiting_for"] = after
 	}
+	if len(c.Parts) > 0 {
+		row["parts"] = cs.partRows(c)
+	}
 	pending := cs.observeOperations(c, row)
 	if c.To == nil {
 		return
@@ -219,6 +222,7 @@ func (cs *cards) adopt(me string) (bool, error) {
 		c.ExecutionResults = src.ExecutionResults
 		c.AssignedBy = src.machine
 		c.Handoff = src.Handoff
+		c.PartsDone = src.PartsDone
 		c.ManualRecordClean = src.ManualRecordClean
 		c.Message = src.Message
 		c.Order = src.Order
@@ -272,6 +276,7 @@ func (c *card) follow(w *card) bool {
 		equal(c.Model, w.Model) &&
 		equal(c.Effort, w.Effort) &&
 		equal(c.Speed, w.Speed) &&
+		reflect.DeepEqual(c.PartsDone, w.PartsDone) &&
 		reflect.DeepEqual(c.Launch, w.Launch)
 	if w.older(c) || same {
 		return clearHandoff
@@ -289,12 +294,20 @@ func (c *card) follow(w *card) bool {
 	c.ReplacedBy = w.ReplacedBy
 	c.ExecutionResults = w.ExecutionResults
 	c.Delivery = w.completeDelivery()
+	c.PartsDone = w.PartsDone
 	c.plan = w.plan
 	c.On = first(w.On, w.machine)
 	c.Revision = w.Revision
 	c.Launch = w.Launch
 	if notify {
 		c.markReport()
+		// 发卡的会话自己停的、放弃的，不用再告诉它一遍。
+		if c.OwnStop && (c.Reason == stopped || c.Reason == blocked || c.Reason == dropped) {
+			c.ReportPending = false
+		}
+	}
+	if c.State == paused || c.State == closed {
+		c.OwnStop = false
 	}
 	return true
 }

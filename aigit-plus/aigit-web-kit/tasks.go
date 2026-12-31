@@ -152,6 +152,9 @@ func taskFields(card Object) Object {
 			row[key] = []any{}
 		}
 	}
+	if parts, ok := card["parts"].([]any); ok {
+		row["parts"] = parts
+	}
 	return row
 }
 

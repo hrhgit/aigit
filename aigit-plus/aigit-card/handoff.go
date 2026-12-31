@@ -158,6 +158,7 @@ func (r repository) pass(c *card, on string) error {
 		DeliveryUnknown: c.localDelivery == nil && c.Dir != "",
 	}
 	c.Handoff = &transfer{Base: base, Version: v, History: append(value(c.Handoff).History, rec)}
+	c.PartsDone = c.deliveredParts()
 	c.Generation++
 	c.Append = nil
 	c.On = &on

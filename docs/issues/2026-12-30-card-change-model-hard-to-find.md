@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-30 claude-code-dev bd7751f8
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev bd7751f8
 **影响：** 会误以为只能停掉重发，丢掉卡上的记录，或者发出重复的卡。
 
 **已知原因：** 参数缺少说明文字，报错在 aigit-plus/aigit-card/src/main.rs。1a2c1abb 起可以跨机修改，要核对派工中的卡换模型后会不会真的用新模型。
+
+**修复（2026-12-31）：** 任务卡迁到 Go 时已经补上：各参数都有说明，对已开工的卡改模型会给出可直接运行的 `card move` 和 `card continue --model` 命令。这次核对了帮助和报错，没有再改。

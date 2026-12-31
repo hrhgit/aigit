@@ -271,7 +271,7 @@ func (cs *cards) reportChange(app *kit.App, a *action, h *history, c *card, answ
 	if err != nil {
 		return err
 	}
-	lines := []string{fmt.Sprintf("%s %s %s%s%s", c.ID, c.label(), c.headline(), cs.effectiveWait(c).tag(now()), c.leftTag())}
+	lines := []string{fmt.Sprintf("%s %s %s%s%s", c.ID, c.label(), c.headline(), cs.effectiveWait(c).tag(now()), cs.partsTag(c)+c.leftTag())}
 	row := h.detail(c)
 	answer["card"] = row
 	answer["told"] = told

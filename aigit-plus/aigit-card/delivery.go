@@ -25,11 +25,17 @@ func (r *landingChecks) close() {
 	}
 }
 
-func (r *landingChecks) inLanding(base, version, commit string) bool {
+// 把一版的改动合到落地树上，看它在不在里面。
+type landingMatch struct {
+	tree, merged string
+	conflicts    []string
+}
+
+func (r *landingChecks) match(base, version, commit string) *landingMatch {
 	if r.reader == nil {
 		reader, err := r.git.OpenTrees()
 		if err != nil {
-			return false
+			return nil
 		}
 		r.reader = reader
 		r.trees = map[string]string{}
@@ -39,29 +45,49 @@ func (r *landingChecks) inLanding(base, version, commit string) bool {
 		var err error
 		tree, err = r.reader.Tree(commit)
 		if err != nil {
-			return false
+			return nil
 		}
 		r.trees[commit] = tree
 	}
 	key := landingMerge{base, version, tree}
-	if included, ok := r.included[key]; ok {
-		return included
+	if found, ok := r.matches[key]; ok {
+		return found
 	}
-	// 后一版可以删掉前一版的内容。把前版合到落地树上，树不变才算带上了。
 	var answer struct {
-		Tree      *string  `json:"tree"`
+		Tree      string   `json:"tree"`
 		Conflicts []string `json:"conflicts"`
 	}
 	err := kit.Request(r.work, object{"op": "merge", "base": base, "tree": tree, "theirs": version, "on_disk": true}, &answer)
 	if err != nil {
+		return nil
+	}
+	if r.matches == nil {
+		r.matches = map[landingMerge]*landingMatch{}
+	}
+	found := &landingMatch{tree, answer.Tree, answer.Conflicts}
+	r.matches[key] = found
+	return found
+}
+
+// 后一版可以删掉前一版的内容。把前版合到落地树上，树不变才算带上了。
+func (r *landingChecks) inLanding(base, version, commit string) bool {
+	m := r.match(base, version, commit)
+	return m != nil && len(m.conflicts) == 0 && m.merged == m.tree
+}
+
+// 同一目录里接着改了同几行，合回去就会冲突，说明旧内容已被新内容取代。
+// 能干净合回去的是被丢掉的，文件整个没了的也不算取代。
+func (r *landingChecks) rewritten(base, version, commit string) bool {
+	m := r.match(base, version, commit)
+	if m == nil || len(m.conflicts) == 0 {
 		return false
 	}
-	if r.included == nil {
-		r.included = map[landingMerge]bool{}
+	changed, err := r.diffNames(m.tree, m.merged)
+	if err != nil || slices.ContainsFunc(changed, func(p string) bool { return !slices.Contains(m.conflicts, p) }) {
+		return false
 	}
-	included := equal(answer.Tree, &tree) && len(answer.Conflicts) == 0
-	r.included[key] = included
-	return included
+	kept, err := r.git.Run(nil, append([]string{"ls-tree", "-z", "--name-only", m.tree, "--"}, m.conflicts...)...)
+	return err == nil && strings.Count(string(kept), "\x00") == len(m.conflicts)
 }
 
 func (r repository) diffNames(from, to string) ([]string, error) {

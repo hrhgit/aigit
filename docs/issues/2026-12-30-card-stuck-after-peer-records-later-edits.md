@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2026-12-30 claude-code-dev a5bb7dac
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev a5bb7dac
 **影响：** 卡要手动 drop 才收得掉，等它的后续卡不会开工。各用各的目录就碰不到。
 
 **已知原因：** 按代码核对得出，没单独做重现用例：中间版本的内容后来又改过，in_landing 判它没进主干，整张卡的交付就算未知（history.rs 的 missing_manual）。
+
+**修复（2026-12-31）：** 核对时区分“丢掉”和“接着改过”：旧版合回落地内容时在同几行冲突，说明已被新内容取代，算交付。能干净合回去的仍算丢掉，继续等。

@@ -146,21 +146,26 @@ func (r repository) turnStart() error {
 	}
 	agent := start.Agent + "/" + start.Session
 	c := cs.current(&agent, start.Dir)
+	if c != nil && c.Agent == nil && c.To != nil {
+		// 只有带着本次执行号的会话才是做这张派工卡的。
+		mine := false
+		err = r.updateCard(c.ID, func(fresh *card) (bool, error) {
+			mine = fresh.expectExecutor(agentEnv("AIGIT_CARD_EXECUTION"), start.Dir, &agent) == nil
+			if mine {
+				fresh.Agent = &agent
+			}
+			*c = *fresh
+			return mine, nil
+		})
+		if err != nil {
+			return err
+		}
+		if !mine {
+			c = nil
+		}
+	}
 	text := "改任何代码或文件前请先开任务卡：`aigit card new --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。只是问答不用写。"
 	if c != nil {
-		if c.Agent == nil && c.To != nil {
-			err = r.updateCard(c.ID, func(fresh *card) (bool, error) {
-				ok := fresh.expectExecutor(agentEnv("AIGIT_CARD_EXECUTION"), start.Dir, &agent) == nil
-				if ok {
-					fresh.Agent = &agent
-				}
-				*c = *fresh
-				return ok, nil
-			})
-			if err != nil {
-				return err
-			}
-		}
 		if c.EditPending {
 			cs.notifyEdit(c)
 		}
@@ -168,6 +173,9 @@ func (r repository) turnStart() error {
 			return err
 		}
 		text = fmt.Sprintf("当前任务卡 %s：%s。接着做不用管它，换了一件事就写新卡，做完写一句结果：`aigit card done --result …`。", c.ID, oneLine(value(c.Goal)))
+		if c.To != nil {
+			text = "" // 派工内容里已经写明了。
+		}
 		other := func(v *card) bool { return v.fresh() && !v.owns(&agent, start.Dir) }
 		if slices.ContainsFunc(cs.items, other) {
 			h := r.history()
@@ -192,16 +200,27 @@ func (r repository) turnStart() error {
 			for _, v := range cs.items {
 				if v.Start > since && v.State == active {
 					if row := relation(c, v); row != nil && row.Why == "files" {
-						text += "\n" + row.display()
+						text = strings.TrimPrefix(text+"\n"+row.display(), "\n")
 						break
 					}
 				}
 			}
 		}
 	}
-	hookResponse(&text)
+	if c == nil && r.history().asked(agent, start.Start) {
+		text = "" // 同一个会话只在第一次请求时提醒开卡。
+	}
+	if text == "" {
+		hookResponse(nil)
+	} else {
+		hookResponse(&text)
+	}
 	_, err = cs.notify(nil)
 	return err
+}
+
+func (h *history) asked(agent string, before int64) bool {
+	return slices.ContainsFunc(h.bySession[agent], func(t *turn) bool { return t.Start < before })
 }
 
 func (r repository) origin() error {

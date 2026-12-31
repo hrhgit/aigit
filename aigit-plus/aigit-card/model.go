@@ -8,6 +8,7 @@ type plan struct {
 	Files    []string `json:"files"`
 	Alters   []string `json:"alters"`
 	Tests    []string `json:"tests"`
+	Parts    []part   `json:"parts,omitempty" kit:"optional"`
 	Minutes  *uint32  `json:"minutes"`
 	After    []string `json:"after"`
 	Follows  *string  `json:"follows"`
@@ -144,6 +145,8 @@ type card struct {
 	AssignedBy        *string            `json:"assigned_by,omitzero" kit:"optional"`
 	Handoff           *transfer          `json:"handoff,omitzero" kit:"optional"`
 	Delivery          *delivery          `json:"delivery,omitzero" kit:"optional"`
+	PartsDone         []partDone         `json:"parts_done,omitempty" kit:"optional"`
+	OwnStop           bool               `json:"own_stop,omitzero" kit:"optional"`
 	ManualRecordClean *bool              `json:"manual_record_clean,omitzero" kit:"optional"`
 	Moving            *moving            `json:"moving,omitzero" kit:"optional"`
 	HandoffOrders     *handoffOrders     `json:"handoff_orders,omitzero" kit:"optional"`
@@ -154,16 +157,16 @@ type card struct {
 	Wait              *wait              `json:"wait,omitzero" kit:"optional"`
 	Auto              bool               `json:"auto,omitzero" kit:"optional"`
 	// 以下只在查卡时计算。
-	localDelivery                 *delivery
-	running                       *bool
-	ephemeral                     bool
-	actual, pending, landed, live []string
-	turns                         []*turn
-	machine                       *string
-	unavailable                   bool
-	last                          int64
-	actualTotal                   int
-	fromReply                     bool
+	ledger      `json:"-"`
+	running     *bool
+	ephemeral   bool
+	actual      []string
+	turns       []*turn
+	machine     *string
+	unavailable bool
+	last        int64
+	actualTotal int
+	fromReply   bool
 }
 
 type turn struct {
