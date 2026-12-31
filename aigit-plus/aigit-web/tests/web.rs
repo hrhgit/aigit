@@ -295,7 +295,7 @@ fn only_local_names_and_addresses_are_served() {
     let mut text = String::new();
     stream.read_to_string(&mut text).unwrap();
     assert!(text.starts_with("HTTP/1.1 403"), "{text}");
-    let (code, _) = aigit_web::http::call(addr, "POST", "/api/stop", &[], SOON).unwrap();
+    let (code, _) = aigit_web_kit::http::call(addr, "POST", "/api/stop", &[], SOON).unwrap();
     assert_eq!(code, 403);
     assert_eq!(lab.web(&["status"])["running"], true);
     assert_eq!(lab.web(&["stop"])["stopped"], true);
@@ -323,7 +323,7 @@ fn stop_requires_token_and_blocks_cross_origin_and_poke_is_removed() {
     let addr = lab.start();
     let token = page_token(addr);
 
-    let (code, body) = aigit_web::http::call(
+    let (code, body) = aigit_web_kit::http::call(
         addr,
         "POST",
         "/api/poke",
@@ -333,9 +333,9 @@ fn stop_requires_token_and_blocks_cross_origin_and_poke_is_removed() {
     .unwrap();
     assert_eq!(code, 404, "/api/poke 应已移除：{body}");
 
-    let (code, body) = aigit_web::http::call(addr, "POST", "/api/stop", &[], SOON).unwrap();
+    let (code, body) = aigit_web_kit::http::call(addr, "POST", "/api/stop", &[], SOON).unwrap();
     assert_eq!(code, 403, "无口令拒绝：{body}");
-    let (code, body) = aigit_web::http::call(
+    let (code, body) = aigit_web_kit::http::call(
         addr,
         "POST",
         "/api/stop",
@@ -344,7 +344,7 @@ fn stop_requires_token_and_blocks_cross_origin_and_poke_is_removed() {
     )
     .unwrap();
     assert_eq!(code, 403, "错口令拒绝：{body}");
-    let (code, body) = aigit_web::http::call(
+    let (code, body) = aigit_web_kit::http::call(
         addr,
         "POST",
         "/api/stop",
@@ -356,7 +356,7 @@ fn stop_requires_token_and_blocks_cross_origin_and_poke_is_removed() {
     )
     .unwrap();
     assert_eq!(code, 403, "跨站 Origin 拒绝：{body}");
-    let (code, body) = aigit_web::http::call(
+    let (code, body) = aigit_web_kit::http::call(
         addr,
         "POST",
         "/api/stop",
@@ -368,7 +368,7 @@ fn stop_requires_token_and_blocks_cross_origin_and_poke_is_removed() {
     )
     .unwrap();
     assert_eq!(code, 403, "cross-site 拒绝：{body}");
-    let (code, body) = aigit_web::http::call(
+    let (code, body) = aigit_web_kit::http::call(
         addr,
         "POST",
         "/api/stop",

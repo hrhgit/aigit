@@ -8,17 +8,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub fn web_bin() -> &'static str {
-    static BIN: OnceLock<String> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let marker = aigit_test_kit::target_bin_dir().join("aigit-web");
-        aigit_test_kit::build_bin(&marker, "aigit-web", "aigit-web")
-            .to_string_lossy()
-            .into_owned()
-    })
+    aigit_test_kit::cargo_bin!("aigit-web")
 }
 
 /// 和 `aigit-web` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
@@ -157,7 +150,7 @@ impl Drop for Lab {
 
 /// GET 一个地址，给出状态码和正文。
 pub fn get(addr: SocketAddr, path: &str) -> (u16, String) {
-    aigit_web::http::call(addr, "GET", path, &[], Duration::from_secs(10)).unwrap()
+    aigit_web_kit::http::call(addr, "GET", path, &[], Duration::from_secs(10)).unwrap()
 }
 
 pub fn get_json(addr: SocketAddr, path: &str) -> Value {

@@ -29,7 +29,7 @@ fn turn(start: i64, end: Value, state: &str, text: &str) -> Value {
 #[test]
 fn a_request_its_landing_and_its_end_reach_the_page() {
     let lab = Lab::new("work");
-    let now = aigit_web::now();
+    let now = aigit_plugin_kit::now();
     let long = "长".repeat(600);
     let replies = answers(
         &lab,
@@ -102,7 +102,7 @@ fn a_request_its_landing_and_its_end_reach_the_page() {
 #[test]
 fn work_reuses_card_rows_until_the_card_revision_changes() {
     let lab = Lab::new("work-card-revision");
-    let now = aigit_web::now();
+    let now = aigit_plugin_kit::now();
     answers(
         &lab,
         "agent",
@@ -185,7 +185,7 @@ cat '{}'
 #[test]
 fn work_reuses_unchanged_turns_and_replaces_full_text_even_when_preview_matches() {
     let lab = Lab::new("work-turn-revision");
-    let now = aigit_web::now();
+    let now = aigit_plugin_kit::now();
     let response = |revision: &str| {
         let text = format!("{}{revision}", "文".repeat(1200));
         json!({"ok":true, "revision":revision, "turns":[turn(now, Value::Null, "running", &text)]})

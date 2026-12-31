@@ -93,6 +93,26 @@ fn files_is_in_default_and_standalone_packages() {
 }
 
 #[test]
+fn web_is_in_default_and_standalone_packages() {
+    for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
+        let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(
+            included_line(&out)
+                .split_whitespace()
+                .any(|bin| bin == "aigit-web"),
+            "{out}"
+        );
+
+        let (code, out, err) =
+            run_package_sh(&["--dry-run", "--plugin", "web", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(out.contains("release/plugins/web.json"), "{out}");
+        assert_eq!(included_line(&out).trim(), "aigit-web", "{out}");
+    }
+}
+
+#[test]
 fn plugin_plan_selects_only_declared_programs_and_resources() {
     let lab = Lab::empty("package-plugin-opts");
     let release_root = lab.root.join("releases");
@@ -308,12 +328,11 @@ fn plugin_archive_contains_its_executable_and_manifest() {
 #[test]
 fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() {
     let root = repo_root();
-    let target = json!({"name": "aigit-web", "kind": ["bin"]});
     let metadata = json!({
         "workspace_root": root,
-        "workspace_members": ["web"],
+        "workspace_members": ["aigit"],
         "packages": [
-            {"id": "web", "name": "aigit-web", "version": "0.4.0", "targets": [target]},
+            {"id": "aigit", "name": "aigit", "version": "0.4.0", "targets": []},
         ],
     });
     let mut child = Command::new("python3")
@@ -350,6 +369,7 @@ fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() 
     assert_eq!(manifest["version"], "0.4.1-dev.12+deadbeef");
     assert_eq!(manifest["requires"], json!({"card": "^0.4.0"}));
     assert_eq!(manifest["daemon"], true);
+    assert!(manifest.get("ts").is_none(), "{manifest}");
 
     let (code, out, err) = run_package_sh(
         &["--dry-run", "--plugin", "web", "--dev", "--target", LINUX],
@@ -395,4 +415,6 @@ fn the_default_set_is_everything_but_frozen_plugins() {
         !logs.contains("\"go\"") && !logs.contains("frozen"),
         "{logs}"
     );
+    let web = std::fs::read_to_string(bundle.join("plugins/web/plugin.json")).unwrap();
+    assert!(!web.contains("\"ts\"") && !web.contains("frozen"), "{web}");
 }

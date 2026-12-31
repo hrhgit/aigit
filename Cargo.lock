@@ -439,6 +439,7 @@ name = "aigit-test-kit"
 version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
+ "aigit-web-kit",
  "libc",
  "serde_json",
  "tempfile",
@@ -453,18 +454,6 @@ dependencies = [
  "aigit-test-kit",
  "clap",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aigit-web"
-version = "0.4.0"
-dependencies = [
- "aigit-plugin-kit",
- "aigit-test-kit",
- "aigit-web-kit",
- "clap",
- "getrandom",
  "serde_json",
 ]
 
