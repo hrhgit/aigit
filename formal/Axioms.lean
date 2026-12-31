@@ -434,6 +434,17 @@ import AigitFormal
 #print axioms WarmCopy.move_all_le
 #print axioms WarmCopy.per_unit_le_pick
 #print axioms WarmCopy.per_unit_can_be_less
+#print axioms WarmCost.separate
+#print axioms WarmCost.no_repeat
+#print axioms WarmCost.once
+#print axioms WarmCost.retry
+#print axioms WarmCost.least_build_work
+#print axioms WarmCost.break_even
+#print axioms WarmCost.mixed
+#print axioms WarmCost.capacity
+#print axioms WarmCost.deadline
+#print axioms WarmCost.cheaper_but_later
+#print axioms WarmCost.prediction
 -- Scheduling tests without fixed places (docs/plan-native/test-scheduling.md)
 #print axioms TestSchedule.places_block
 #print axioms TestSchedule.wait_bound

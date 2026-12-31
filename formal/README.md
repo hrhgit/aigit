@@ -16,7 +16,7 @@ cd formal && ./check.sh
 
 ## 从现成目录复制编译结果（`AigitFormal/WarmCopy.lean`）
 
-还没实现的方案，先证道理。证了结果和从头编一样要哪几条前提、少一条会怎样误报通过，以及什么时候不会多编。只证模型，没有对照文件。前提在实际里怎么对齐、预计省多少，见[复制现成目录](../docs/plan-native/warm-copy.md)。
+[WarmCopy](AigitFormal/WarmCopy.lean) 给出和从头编译结果一致的条件、路径漏记的反例与按项选择的编译成本下界。见[复制现成目录](../docs/plan-native/warm-copy.md)。[WarmCost](AigitFormal/WarmCost.lean) 进一步证明多语言请求共用结果时的最低编译工作量、总 CPU 收支条件、用时下界和预估偏差的影响。这两份证明针对模型，实际工具的测量和反例见[多语言并发与总成本](../docs/plan-native/warm-cost.md)。
 
 ## 测试怎么排（`AigitFormal/TestSchedule.lean`）
 
