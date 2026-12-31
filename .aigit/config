@@ -90,10 +90,6 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = release/package.sh
 	paths = release/plugin_package.py
 	paths = release/plugins/
-
-[aigit-card]
-	modelAlias = sol codex codex/gpt-6.2-sol high
-
 [aigit-setup "dispatch"]
 	enabled = true
 [aigit-setup "issue"]
@@ -104,3 +100,6 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	logs = true
 [aigit-multi "factRefresh"]
 	logs = 86400
+[aigit-card]
+	modelAlias = sol codex codex/gpt-6.2-sol high
+	modelAlias = astra codex auto/gpt-6.3-astra high
