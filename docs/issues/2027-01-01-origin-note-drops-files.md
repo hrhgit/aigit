@@ -15,3 +15,5 @@ seen: 2027-01-01 claude-code-dev d3392e06
 **已知原因：** delivery/access.rs 按整个提交记录说过没有，而 texts::files 最多列 12 个。origin::handoff 只在会话开始时取同目录的来源，合并途中的主干改动还不算跟上，也没有来源。改法和证明见 docs/plan-local/notice-rules.md。
 
 **进展：** 第一种已修，只有列出过名字的文件才算说过，当前碰到的排在前面。第二、三种还在。
+
+**2027-01-01 负责人定：** 来源写任务卡和那次落地，不写会话，见 docs/plan-local/notice-rules.md 的“来源写什么”。
