@@ -180,3 +180,42 @@ func TestRepeatedObjectReadsHaveBoundedStorage(t *testing.T) {
 		t.Fatal("kept oversized batch")
 	}
 }
+
+func TestReadCommitsReusesReaderAndChecksActualType(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "no-global-config"))
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s %v", args, out, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base")
+	base := git("rev-parse", "HEAD")
+	tree := git("rev-parse", "HEAD^{tree}")
+	missing := strings.Repeat("1", len(base))
+	g, err := Discover(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeObjectReaders()
+	got, err := g.ReadCommits([]string{base, tree, missing}, false)
+	body, present := got[base]
+	if err != nil || len(got) != 1 || !present || body != nil {
+		t.Fatalf("types: %q, %v", got, err)
+	}
+	reader := g.reader().cmd
+	got, err = g.ReadCommits([]string{base, tree, missing}, true)
+	if err != nil || len(got) != 1 || !bytes.HasPrefix(got[base], []byte("tree "+tree+"\n")) {
+		t.Fatalf("contents: %q, %v", got, err)
+	}
+	if reader == nil || g.reader().cmd != reader {
+		t.Fatal("cat-file was restarted")
+	}
+}

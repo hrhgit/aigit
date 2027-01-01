@@ -13,10 +13,7 @@ import (
 func (p *peer) closeGone() error {
 	m := p.sheet.Active
 	var gone []string
-	for _, id := range slices.Sorted(maps.Keys(p.open)) {
-		if p.open[id].Dir.Owner(p.local) != p.machine {
-			continue
-		}
+	for _, id := range p.owners[p.machine] {
 		if m != nil {
 			if _, exists := m.Offer.Changes[id]; exists {
 				continue
@@ -27,6 +24,7 @@ func (p *peer) closeGone() error {
 	if len(gone) == 0 {
 		return nil
 	}
+	slices.Sort(gone)
 	if m == nil {
 		for _, id := range gone {
 			if err := p.close(id, "closed"); err != nil {
@@ -36,7 +34,7 @@ func (p *peer) closeGone() error {
 		return nil
 	}
 	if m.Synced != nil {
-		ready, err := p.reachable(*m.Synced, p.main)
+		ready, err := p.reachable(*m.Synced)
 		if err != nil {
 			return err
 		}
@@ -82,7 +80,7 @@ func (p *peer) closeEvidence(m *multi.Manifest, gone []string) (map[string]*clos
 		if cause == nil || cause.waiting {
 			continue
 		}
-		seen, err := p.reachable(sha, p.main)
+		seen, err := p.reachable(sha)
 		if err != nil {
 			return nil, err
 		}
@@ -202,5 +200,6 @@ func (p *peer) close(id, reason string) error {
 		return nil
 	}
 	p.out.Closed = append(p.out.Closed, id)
-	return p.dropStaging(id, "")
+	p.staging.drop(id, "")
+	return nil
 }

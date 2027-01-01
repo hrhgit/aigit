@@ -112,6 +112,17 @@ type Sheet struct {
 
 // ParseSheet 只取草稿分块。事实仍由对应的提供方解读。
 func ParseSheet(data []byte, read func([]string) ([]byte, error)) (*Sheet, error) {
+	sheet, err := parseHeader(data)
+	if err != nil {
+		return nil, err
+	}
+	if err = sheet.loadOffer(read); err != nil {
+		return nil, err
+	}
+	return sheet, nil
+}
+
+func parseHeader(data []byte) (*Sheet, error) {
 	var obj map[string]jsontext.Value
 	if err := kit.Decode(data, &obj); err != nil {
 		if jsontext.Value(data).IsValid() {
@@ -161,18 +172,22 @@ func ParseSheet(data []byte, read func([]string) ([]byte, error)) (*Sheet, error
 			return nil, err
 		}
 	}
-	if len(m.Versions) > 0 {
+	return &Sheet{Active: &m}, nil
+}
+
+func (s *Sheet) loadOffer(read func([]string) ([]byte, error)) error {
+	if m := s.Active; m != nil && len(m.Versions) > 0 {
 		raw, err := read(m.Versions)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err = kit.Decode(raw, &m.Offer); err != nil {
-			return nil, err
+			return err
 		}
 		slices.Sort(m.Offer.Pins)
 		m.Offer.Pins = slices.Compact(m.Offer.Pins)
 	}
-	return &Sheet{Active: &m}, nil
+	return nil
 }
 
 var unescape = strings.NewReplacer("%0A", "\n", "%0D", "\r", "%00", "\x00", "%25", "%")
@@ -265,24 +280,58 @@ func (s *Sheets) Load(g *kit.Git, ids []string) error {
 	if err != nil {
 		return err
 	}
+	// 先核对每张单的头，再合读不同分块。拼接仍按每张单声明的顺序，
+	// 同一块在单内出现多次时也要保留每个位置。
+	pending := make(map[string]*Sheet, len(keys))
+	parts := map[string][]byte{}
 	for i, raw := range blobs {
 		oid := keys[i]
 		if raw == nil {
 			s.Errors[oid] = kit.Errorf("manifest", "读现状单 %s 失败：缺少 manifest.json", oid)
 			continue
 		}
-		sheet, err := ParseSheet(raw, func(parts []string) ([]byte, error) {
-			objects, err := g.Objects(parts)
-			if err != nil {
-				return nil, err
+		sheet, err := parseHeader(raw)
+		if err != nil {
+			s.Errors[oid] = err
+			continue
+		}
+		if m := sheet.Active; m != nil {
+			for _, id := range m.Versions {
+				if !kit.ValidOID(id) {
+					s.Errors[oid] = kit.Errorf("git", "对象号无效：%s", id)
+					break
+				}
 			}
-			return ReadParts(objects)
+			if s.Errors[oid] != nil {
+				continue
+			}
+			for _, id := range m.Versions {
+				parts[id] = nil
+			}
+		}
+		pending[oid] = sheet
+	}
+	names := slices.Sorted(maps.Keys(parts))
+	objects, err := g.Objects(names)
+	if err != nil {
+		return err
+	}
+	for i, id := range names {
+		parts[id] = objects[i]
+	}
+	for oid, sheet := range pending {
+		err := sheet.loadOffer(func(ids []string) ([]byte, error) {
+			blocks := make([][]byte, len(ids))
+			for i, id := range ids {
+				blocks[i] = parts[id]
+			}
+			return ReadParts(blocks)
 		})
 		if err != nil {
 			s.Errors[oid] = err
-		} else {
-			s.Parsed[oid] = sheet
+			continue
 		}
+		s.Parsed[oid] = sheet
 	}
 	return nil
 }

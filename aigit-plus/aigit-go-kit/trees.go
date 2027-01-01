@@ -115,8 +115,17 @@ func closeObjectReaders() {
 	})
 }
 
+type objectQuery int
+
+const (
+	objectBody objectQuery = iota
+	objectTree
+	commitBody
+	commitInfo
+)
+
 // 一批只 flush 一次。Git 在读到 flush 以后才输出，管道两端不会互等。
-func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
+func (r *objectReader) ask(dir string, names []string, query objectQuery, commits map[string][]byte) (err error) {
 	if len(names) == 0 {
 		return nil
 	}
@@ -132,9 +141,12 @@ func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
 	}()
 	var input strings.Builder
 	for _, name := range names {
-		if trees {
+		switch query {
+		case objectTree:
 			input.WriteString("info " + name + "^{tree}\n")
-		} else {
+		case commitInfo:
+			input.WriteString("info " + name + "\n")
+		default:
 			input.WriteString("contents " + name + "\n")
 		}
 	}
@@ -154,8 +166,14 @@ func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
 		if len(fields) != 3 || !ValidOID(fields[0]) {
 			return Errorf("git", "无法解读对象头 %s", head)
 		}
-		if trees {
+		if query == objectTree {
 			r.rememberTree(name, fields[0])
+			continue
+		}
+		if query == commitInfo {
+			if fields[1] == "commit" {
+				commits[name] = nil
+			}
 			continue
 		}
 		size, err := strconv.Atoi(fields[2])
@@ -169,7 +187,13 @@ func (r *objectReader) ask(dir string, names []string, trees bool) (err error) {
 		if end, err := r.out.ReadByte(); err != nil || end != '\n' {
 			return io.ErrUnexpectedEOF
 		}
-		r.rememberBody(name, data)
+		if query == commitBody {
+			if fields[1] == "commit" {
+				commits[name] = data
+			}
+		} else {
+			r.rememberBody(name, data)
+		}
 	}
 	return nil
 }
@@ -187,7 +211,7 @@ func (g *Git) fixedObjects(names []string) ([][]byte, error) {
 			need = append(need, name)
 		}
 	}
-	if err := r.ask(g.CommonDir, need, false); err != nil {
+	if err := r.ask(g.CommonDir, need, objectBody, nil); err != nil {
 		return nil, err
 	}
 	result := make([][]byte, len(names))
@@ -195,6 +219,28 @@ func (g *Git) fixedObjects(names []string) ([][]byte, error) {
 		result[i] = bytes.Clone(r.bodies[name])
 	}
 	return result, nil
+}
+
+// ReadCommits 只返回实际存在的提交。只需确认类型时不读正文。
+// 调用方按对象号去重，结果限本批使用，缺失项不跨批缓存。
+func (g *Git) ReadCommits(ids []string, contents bool) (map[string][]byte, error) {
+	for _, id := range ids {
+		if !ValidOID(id) {
+			return nil, Errorf("git", "对象号无效：%s", id)
+		}
+	}
+	query := commitInfo
+	if contents {
+		query = commitBody
+	}
+	found := make(map[string][]byte, len(ids))
+	r := g.reader()
+	r.Lock()
+	defer r.Unlock()
+	if err := r.ask(g.CommonDir, ids, query, found); err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 // TreeReader 和 ObjectSpecs 共用进程，插件退出时一并关闭。
@@ -220,7 +266,7 @@ func (t *TreeReader) Tree(commit string) (string, error) {
 		return tree, nil
 	}
 	defer r.finishBatch([]string{commit})
-	if err := r.ask(t.git.CommonDir, []string{commit}, true); err != nil {
+	if err := r.ask(t.git.CommonDir, []string{commit}, objectTree, nil); err != nil {
 		return "", err
 	}
 	if tree, ok := r.trees[commit]; ok {

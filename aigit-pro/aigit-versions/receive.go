@@ -12,14 +12,18 @@ import (
 )
 
 type receiver struct {
-	repo                *kit.Git
-	center              *kit.Stream
-	open                map[string]multi.Change
-	local, main, prefix string
-	staging             map[string]string
-	ancestry            map[[2]string]bool
-	sheets              multi.Sheets
-	out                 multi.Received
+	repo        *kit.Git
+	center      *kit.Stream
+	open        map[string]multi.Change
+	local, main string
+	staging     staging
+	owners      map[string][]string
+	closed      map[string]bool
+	commits     map[string]bool
+	parents     map[string][]string
+	ancestry    map[string]bool
+	sheets      multi.Sheets
+	out         multi.Received
 }
 
 type peer struct {
@@ -52,44 +56,68 @@ func (p *peer) record() {
 func receive(g *kit.Git, center *kit.Stream, open map[string]multi.Change, req request, input receiveInput) (*multi.Received, error) {
 	r := &receiver{
 		repo: g, center: center, open: open, local: req.Machine, main: req.Main,
-		prefix: multi.Staging(input.Remote), ancestry: make(map[[2]string]bool),
+		owners: map[string][]string{}, closed: map[string]bool{},
+		commits: map[string]bool{}, parents: map[string][]string{}, ancestry: map[string]bool{},
 	}
-	var err error
-	r.staging, err = g.ListRefs(r.prefix)
-	if err != nil {
+	if err := r.staging.read(g, multi.Staging(input.Remote)); err != nil {
 		return nil, err
+	}
+	for id, change := range open {
+		owner := change.Dir.Owner(r.local)
+		if owner != r.local {
+			r.owners[owner] = append(r.owners[owner], id)
+		}
 	}
 	ids := make([]string, 0, len(input.Targets))
 	for _, target := range input.Targets {
-		ids = append(ids, target[1])
+		if input.Sources[target[0]] == target[1] {
+			ids = append(ids, target[1])
+		}
 	}
-	if err = r.sheets.Load(g, ids); err != nil {
+	if err := r.sheets.Load(g, ids); err != nil {
 		return nil, err
 	}
 	var planned []*peer
+	unknown := map[string]bool{}
 	for _, target := range input.Targets {
 		machine, oid := target[0], target[1]
+		if input.Sources[machine] != oid {
+			continue
+		}
 		p := &peer{receiver: r, machine: machine, oid: oid, sheet: r.sheets.Parsed[oid]}
-		if why := r.sheets.Errors[oid]; why != nil {
-			p.problem("读取机器 %s 已收下的现状单失败：%s", short(machine), why)
-			p.record()
+		if p.sheet == nil {
+			planned = append(planned, p)
 			continue
 		}
 		if m := p.sheet.Active; m != nil {
 			if m.Paused {
 				continue
 			}
-			if err = p.plan(m.Offer.Changes); err != nil {
-				return nil, err
-			}
+			p.plan(m.Offer.Changes, unknown)
 		}
 		planned = append(planned, p)
 	}
+	items, err := multi.Changes(center, slices.Sorted(maps.Keys(unknown)))
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range items {
+		if c.State == "closed" {
+			r.closed[c.ID] = true
+			r.staging.drop(c.ID, "")
+		}
+	}
+	if err = r.prepareVersions(planned); err != nil {
+		return nil, err
+	}
 	for _, p := range planned {
+		if p.sheet == nil {
+			p.problem("读取机器 %s 已收下的现状单失败：%s", short(p.machine), r.sheets.Errors[p.oid])
+			p.record()
+			continue
+		}
 		if m := p.sheet.Active; m != nil {
-			if err = p.keepPins(m.Offer.Pins); err != nil {
-				return nil, err
-			}
+			p.checkPins(m.Offer.Pins)
 			if err = p.publishVersions(m.Offer.Changes); err != nil {
 				return nil, err
 			}
@@ -104,11 +132,13 @@ func receive(g *kit.Git, center *kit.Stream, open map[string]multi.Change, req r
 	if err = r.cleanup(input.Sources); err != nil {
 		return nil, err
 	}
+	if err = r.staging.write(g); err != nil {
+		return nil, err
+	}
 	return &r.out, nil
 }
 
-func (p *peer) plan(changes map[string]multi.ChangeEntry) error {
-	var check []string
+func (p *peer) plan(changes map[string]multi.ChangeEntry, unknown map[string]bool) {
 	for _, id := range slices.Sorted(maps.Keys(changes)) {
 		latest := changes[id].Latest
 		if latest == nil {
@@ -116,159 +146,154 @@ func (p *peer) plan(changes map[string]multi.ChangeEntry) error {
 		}
 		local, known := p.open[id]
 		if !known {
-			check = append(check, id)
+			unknown[id] = true
 		} else if local.Latest != nil && local.Latest.Commit == *latest {
-			if err := p.dropStaging(id, ""); err != nil {
-				return err
-			}
+			p.staging.drop(id, "")
 			continue
 		}
 		p.pending = append(p.pending, id)
 	}
-	items, err := multi.Changes(p.center, check)
-	if err != nil {
-		return err
-	}
-	closed := map[string]bool{}
-	for _, c := range items {
-		if c.State == "closed" {
-			closed[c.ID] = true
-			if err = p.dropStaging(c.ID, ""); err != nil {
-				return err
+}
+
+// 每个草稿只读一次提交头。固定版和基线只需核对类型，
+// 同一对象兼有多个用途时复用已经得到的结果，包括缺失。
+func (r *receiver) prepareVersions(peers []*peer) error {
+	drafts, checks := map[string]bool{}, map[string]bool{}
+	for _, p := range peers {
+		if p.sheet == nil || p.sheet.Active == nil {
+			continue
+		}
+		offer := p.sheet.Active.Offer
+		for _, ver := range offer.Pins {
+			if kit.ValidOID(ver) {
+				checks[ver] = true
+			}
+		}
+		for _, id := range p.pending {
+			ver := *offer.Changes[id].Latest
+			if !r.closed[id] && kit.ValidOID(ver) {
+				drafts[ver] = true
 			}
 		}
 	}
-	p.pending = slices.DeleteFunc(p.pending, func(id string) bool { return closed[id] })
-	return nil
-}
-
-func (r *receiver) dropStaging(id, keep string) error {
-	prefix := r.prefix + id + "/"
-	for ref := range r.staging {
-		if strings.HasPrefix(ref, prefix) && ref != prefix+keep {
-			if _, err := r.repo.Run(nil, "update-ref", "-d", ref); err != nil {
-				return err
-			}
-			delete(r.staging, ref)
-		}
-	}
-	return nil
-}
-
-func (r *receiver) stage(ref, oid string) error {
-	if _, err := r.repo.Run(nil, "update-ref", ref, oid); err != nil {
-		return err
-	}
-	r.staging[ref] = oid
-	return nil
-}
-
-func (p *peer) keepPins(pins []string) error {
-	missing, err := p.repo.MissingCommits(pins)
+	objects, err := r.repo.ReadCommits(slices.Sorted(maps.Keys(drafts)), true)
 	if err != nil {
 		return err
 	}
+	for ver := range drafts {
+		raw, ok := objects[ver]
+		r.commits[ver] = ok
+		if !ok {
+			continue
+		}
+		header, _, _ := strings.Cut(string(raw), "\n\n")
+		for line := range strings.SplitSeq(header, "\n") {
+			if parent, ok := strings.CutPrefix(line, "parent "); ok {
+				r.parents[ver] = append(r.parents[ver], parent)
+			}
+		}
+		if parents := r.parents[ver]; len(parents) == 1 && kit.ValidOID(parents[0]) {
+			checks[parents[0]] = true
+		}
+	}
+	for id := range drafts {
+		delete(checks, id)
+	}
+	found, err := r.repo.ReadCommits(slices.Sorted(maps.Keys(checks)), false)
+	if err != nil {
+		return err
+	}
+	for id := range checks {
+		_, r.commits[id] = found[id]
+	}
+	// 固定版先保护，再发布。已存在的同名引用不重写。
+	for _, p := range peers {
+		if p.sheet != nil && p.sheet.Active != nil {
+			for _, ver := range p.sheet.Active.Offer.Pins {
+				if r.commits[ver] {
+					r.staging.keep(multi.PinGroup(p.machine), ver)
+				}
+			}
+		}
+	}
+	return r.staging.write(r.repo)
+}
+
+func (p *peer) checkPins(pins []string) {
 	for _, id := range pins {
-		ref := p.prefix + multi.PinGroup(p.machine) + "/" + id
-		if !missing[id] && p.staging[ref] != id {
-			if err = p.stage(ref, id); err != nil {
-				return err
-			}
+		if !p.commits[id] {
+			p.problem("机器 %s 的交接固定版本尚未取到", short(p.machine))
+			return
 		}
 	}
-	if len(missing) > 0 {
-		p.problem("机器 %s 的交接固定版本尚未取到", short(p.machine))
-	}
-	return nil
 }
 
-func (r *receiver) reachable(id, main string) (bool, error) {
-	// 同一批草稿常用相同基线，只查一次。
-	pair := [2]string{id, main}
-	if known, ok := r.ancestry[pair]; ok {
+func (r *receiver) reachable(id string) (bool, error) {
+	if known, ok := r.ancestry[id]; ok {
 		return known, nil
 	}
-	missing, err := r.repo.MissingCommits([]string{id})
-	if err != nil || missing[id] {
-		return false, err
+	if _, checked := r.commits[id]; !checked {
+		if !kit.ValidOID(id) {
+			return false, nil
+		}
+		found, err := r.repo.ReadCommits([]string{id}, false)
+		if err != nil {
+			return false, err
+		}
+		_, r.commits[id] = found[id]
 	}
-	seen, err := r.repo.IsAncestor(id, main)
+	if !r.commits[id] {
+		return false, nil
+	}
+	seen, err := r.repo.IsAncestor(id, r.main)
 	if err == nil {
-		r.ancestry[pair] = seen
+		r.ancestry[id] = seen
 	}
 	return seen, err
 }
 
 func (p *peer) publishVersions(changes map[string]multi.ChangeEntry) error {
-	ids := make([]string, 0, len(p.pending))
 	for _, id := range p.pending {
-		ids = append(ids, *changes[id].Latest)
-	}
-	missing, err := p.repo.MissingCommits(ids)
-	if err != nil {
-		return err
-	}
-	var present []string
-	for _, id := range ids {
-		if !missing[id] {
-			present = append(present, id)
+		if p.closed[id] {
+			continue
 		}
-	}
-	objects, err := p.repo.ObjectSpecs(present)
-	if err != nil {
-		return err
-	}
-	index := 0
-	for i, id := range p.pending {
-		ver := ids[i]
-		if missing[ver] {
+		ver := *changes[id].Latest
+		if !p.commits[ver] {
 			p.retry = true
 			continue
 		}
-		raw := objects[index]
-		index++
-		header, _, _ := strings.Cut(string(raw), "\n\n")
-		var parents []string
-		for line := range strings.SplitSeq(header, "\n") {
-			if parent, ok := strings.CutPrefix(line, "parent "); ok {
-				parents = append(parents, parent)
-			}
-		}
+		parents := p.parents[ver]
 		if len(parents) != 1 {
 			p.problem("机器 %s 的改动 %s 版本 %s 有 %d 个父提交（应为 1 个），已跳过", short(p.machine), short(id), short(ver), len(parents))
 			continue
 		}
-		ref := p.prefix + id + "/" + ver
-		ready, err := p.reachable(parents[0], p.main)
+		if !kit.ValidOID(parents[0]) {
+			p.problem("机器 %s 的改动 %s 版本 %s 基线无效", short(p.machine), short(id), short(ver))
+			continue
+		}
+		ready, err := p.reachable(parents[0])
 		if err != nil {
 			return err
 		}
 		if !ready {
-			if err = p.waitForBase(ref, ver); err != nil {
-				return err
-			}
-			if err = p.dropStaging(id, ver); err != nil {
-				return err
-			}
+			p.waitForBase(id, ver)
+			p.staging.drop(id, ver)
 			continue
 		}
-		if err = p.publish(id, ver, ref, changes[id]); err != nil {
+		if err = p.publish(id, ver, changes[id]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *peer) waitForBase(ref, ver string) error {
-	if err := p.stage(ref, ver); err != nil {
-		return err
-	}
+func (p *peer) waitForBase(id, ver string) {
+	p.staging.keep(id, ver)
 	p.out.Waiting++
 	p.waiting = true
-	return nil
 }
 
-func (p *peer) publish(id, ver, ref string, entry multi.ChangeEntry) error {
+func (p *peer) publish(id, ver string, entry multi.ChangeEntry) error {
 	req := map[string]any{"op": "publish", "change": id, "commit": ver, "dir": entry.Dir.Publish(p.machine)}
 	if entry.Head != nil {
 		req["head"] = *entry.Head
@@ -284,56 +309,12 @@ func (p *peer) publish(id, ver, ref string, entry multi.ChangeEntry) error {
 			Base *string `json:"base"`
 		}
 		if refusal.Code == "invalid" && kit.Decode(refusal.Data, &data) == nil && data.Base != nil {
-			return p.waitForBase(ref, ver)
+			p.waitForBase(id, ver)
+			return nil
 		}
 		p.problem("收机器 %s 的改动 %s 失败（%s）：%s", short(p.machine), short(id), refusal.Code, refusal.Message)
 		return nil
 	}
-	if _, err = p.repo.Run(nil, "update-ref", "-d", ref); err != nil {
-		return err
-	}
-	delete(p.staging, ref)
-	return p.dropStaging(id, "")
-}
-
-// 重新核对写入后的引用。任一仍在使用的远端抄本损坏时保留暂存。
-func (r *receiver) cleanup(sources map[string]string) error {
-	staging, err := r.repo.ListRefs(r.prefix)
-	if err != nil || len(staging) == 0 {
-		return err
-	}
-	var ids []string
-	for machine, oid := range sources {
-		if machine != r.local {
-			ids = append(ids, oid)
-		}
-	}
-	if err = r.sheets.Load(r.repo, ids); err != nil {
-		return err
-	}
-	for machine, oid := range sources {
-		if machine == r.local {
-			continue
-		}
-		sheet := r.sheets.Parsed[oid]
-		if sheet == nil {
-			return nil
-		}
-		if m := sheet.Active; m != nil {
-			for _, ver := range m.Offer.Pins {
-				delete(staging, r.prefix+multi.PinGroup(machine)+"/"+ver)
-			}
-			for id, c := range m.Offer.Changes {
-				if c.Latest != nil {
-					delete(staging, r.prefix+id+"/"+*c.Latest)
-				}
-			}
-		}
-	}
-	for _, ref := range slices.Sorted(maps.Keys(staging)) {
-		if _, err = r.repo.Run(nil, "update-ref", "-d", ref); err != nil {
-			return err
-		}
-	}
+	p.staging.drop(id, "")
 	return nil
 }

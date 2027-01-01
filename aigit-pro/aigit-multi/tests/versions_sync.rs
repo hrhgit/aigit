@@ -420,3 +420,119 @@ fn remote_replaced_with_empty_repo_recovers_all_refs_without_closing() {
             .any(|k| k.starts_with(&format!("refs/aigit/v/{cb}/")))
     );
 }
+
+#[test]
+fn shared_handoff_version_survives_pause_offline_and_late_release() {
+    let cluster = Cluster::new("shared-pin", &["alpha", "beta", "gamma"]);
+    let [a, b, c] = cluster.machines.as_slice() else {
+        unreachable!()
+    };
+    for m in [a, b, c] {
+        m.install_origin();
+    }
+
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "first edit\nbase line 2\n");
+    let first = a.publish(&wa);
+    let change = first["status"]["change"]["id"].as_str().unwrap();
+    let wb = b.connect("wb");
+    b.write(&wb, "shared.txt", "beta edit\nbase line 2\n");
+    b.publish(&wb);
+    a.run_once_ok();
+    b.run_once_ok();
+
+    a.write(&wa, "shared.txt", "second edit\nbase line 2\n");
+    let second = a.publish(&wa);
+    let version = second["status"]["version"]["commit"].as_str().unwrap();
+    let stale_pin = "refs/aigit/draft-pins/card-a/1";
+    let card_a = "refs/aigit/draft-pins/card-a/2";
+    let card_b = "refs/aigit/draft-pins/card-b/1";
+    for pin in [stale_pin, card_a, card_b] {
+        a.inner.git(a.repo(), &["update-ref", pin, version]);
+    }
+    a.run_once_ok();
+    b.run_once_ok();
+    c.run_once_ok();
+    let source = a.machine_id();
+    let remote_pin = format!("refs/aigit/v/pin-{source}/{version}");
+    let local_pin = format!("refs/aigit/remote/origin/v/pin-{source}/{version}");
+    let sheet_ref = format!("refs/aigit/machines/{source}");
+    let stale = cluster.remote_refs()[&sheet_ref].clone();
+    let check = || {
+        assert_eq!(
+            b.local_refs(&local_pin).get(&local_pin).map(String::as_str),
+            Some(version)
+        );
+        assert_eq!(
+            b.inner
+                .git(b.repo(), &["show", &format!("{version}:shared.txt")]),
+            "second edit\nbase line 2"
+        );
+        assert!(
+            b.open_changes()
+                .iter()
+                .any(|ch| ch["id"] == change && ch["latest"]["commit"] == version)
+        );
+    };
+    check();
+    assert!(
+        b.events("conflict_found")
+            .iter()
+            .any(|e| e["data"]["paths"] == json!(["shared.txt"]))
+    );
+
+    a.inner.git(a.repo(), &["update-ref", "-d", stale_pin]);
+    a.inner.git(a.repo(), &["update-ref", "-d", card_b]);
+    a.run_once_ok();
+    b.run_once_ok();
+    assert_eq!(cluster.remote_refs()[&remote_pin], version);
+    check();
+
+    a.config("aigit-multi.drafts", "off");
+    a.run_once_ok();
+    assert_eq!(cluster.remote_manifest_json(&source)["drafts_paused"], true);
+    assert!(!cluster.remote_refs().contains_key(&remote_pin));
+    b.run_once_ok();
+    check();
+
+    // 丢掉整张远端单，并让另一台机器触发本轮清理。
+    cluster.delete_remote_ref(&sheet_ref);
+    let other_card = "refs/aigit/draft-pins/card-c/1";
+    c.inner.git(c.repo(), &["update-ref", other_card, version]);
+    c.run_once_ok();
+    b.run_once_ok();
+    let other_pin = format!(
+        "refs/aigit/remote/origin/v/pin-{}/{version}",
+        c.machine_id()
+    );
+    assert_eq!(b.local_refs(&other_pin)[&other_pin], version);
+    check();
+
+    // 旧单重新出现也不能顶掉已经接受的暂停单。
+    a.inner
+        .git(&cluster.remote, &["update-ref", &sheet_ref, &stale]);
+    b.run_once_ok();
+    check();
+
+    a.config("aigit-multi.drafts", "v1:versions");
+    a.run_once_ok();
+    b.run_once_ok();
+    assert_eq!(cluster.remote_refs()[&remote_pin], version);
+    check();
+
+    a.inner.git(a.repo(), &["update-ref", "-d", card_a]);
+    a.run_once_ok();
+    b.run_once_ok();
+    assert!(!cluster.remote_refs().contains_key(&remote_pin));
+    assert!(b.local_refs(&local_pin).is_empty());
+    assert_eq!(b.local_refs(&other_pin)[&other_pin], version);
+    assert!(
+        b.open_changes()
+            .iter()
+            .any(|ch| ch["id"] == change && ch["latest"]["commit"] == version)
+    );
+    c.inner.git(c.repo(), &["update-ref", "-d", other_card]);
+    c.run_once_ok();
+    b.run_once_ok();
+    assert!(b.local_refs(&other_pin).is_empty());
+}
