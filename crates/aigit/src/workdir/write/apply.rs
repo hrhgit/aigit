@@ -315,6 +315,7 @@ pub(super) struct IndexCopy {
     real: PathBuf,
     path: PathBuf,
     original: Option<Vec<u8>>,
+    pub(super) plain_tree: Option<String>,
     stamp: Option<FileStamp>,
     permissions: Option<fs::Permissions>,
     split: bool,
@@ -328,6 +329,12 @@ impl Drop for IndexCopy {
 
 impl IndexCopy {
     pub(super) fn new(wd: &WorkDir) -> Result<Self> {
+        Self::capture(wd, None)
+    }
+
+    /// A plan keeps the original bytes until installation, possibly across
+    /// an external callback. Retain only the comparison, not a second index.
+    pub(super) fn capture(wd: &WorkDir, expected: Option<&str>) -> Result<Self> {
         let real = wd.gitdir.join("index");
         let path = private_index::path(&wd.gitdir, "edit")?;
         let mut file = File::create_new(&path)?;
@@ -335,6 +342,7 @@ impl IndexCopy {
             real,
             path,
             original: None,
+            plain_tree: None,
             stamp: None,
             permissions: None,
             split: false,
@@ -351,15 +359,21 @@ impl IndexCopy {
                 file.write_all(&bytes)?;
                 // Preserve git's racy-clean check for equal-size edits in the same tick.
                 file.set_modified(meta.modified()?)?;
-                copy.original = Some(bytes);
                 drop(file);
-                // Git warns and silently drops unknown optional extensions.
-                // Read the copy before any git command can rewrite it.
-                let shared = wd.git.exec(SHARED_PATH, &copy.env()?, None)?;
-                if shared.code != 0 || !shared.stderr.trim().is_empty() {
-                    return err("git", format!("无法确认索引扩展：{}", shared.stderr.trim()));
+                if let Some(plain) = wd.git.plain_index(&bytes) {
+                    copy.plain_tree = expected
+                        .filter(|tree| plain.matches_tree(tree))
+                        .map(str::to_owned);
+                } else {
+                    // Git warns and silently drops unknown optional extensions.
+                    // Read the copy before any git command can rewrite it.
+                    let shared = wd.git.exec(SHARED_PATH, &copy.env()?, None)?;
+                    if shared.code != 0 || !shared.stderr.trim().is_empty() {
+                        return err("git", format!("无法确认索引扩展：{}", shared.stderr.trim()));
+                    }
+                    copy.split = !shared.stdout.trim().is_empty();
                 }
-                copy.split = !shared.stdout.trim().is_empty();
+                copy.original = Some(bytes);
             }
             Ok(_) => return err("git", "真实索引不是普通文件，无法安全替换"),
             Err(e) if e.kind() == ErrorKind::NotFound => {

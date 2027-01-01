@@ -81,6 +81,32 @@ fn unresolved_stages_stop_sync_before_any_write() {
     }
 }
 
+// These flags leave the entry's tree id unchanged. Treating that id alone as
+// proof of an ordinary index would silently remove the user's protection.
+#[test]
+fn matching_tree_does_not_authorize_removing_index_flags() {
+    let lab = Lab::new("index-protected-flags");
+    let before = lab.main();
+    let protected = ["--assume-unchanged", "--skip-worktree"].map(|flag| {
+        let dir = lab.connect(&flag[2..]);
+        lab.git(&dir, &["update-index", flag, "f.txt"]);
+        let entry = lab.git(&dir, &["ls-files", "-v", "--stage", "f.txt"]);
+        (dir, entry)
+    });
+    peer_lands(&lab, &lab.connect("peer"), "f.txt", 1);
+    assert_ne!(lab.main(), before);
+    for (dir, entry) in protected {
+        assert_eq!(head(&lab, &dir), before);
+        let result = lab.run(&dir, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(result.json["error"], "blocked", "{}", result.out);
+        assert_eq!(
+            lab.git(&dir, &["ls-files", "-v", "--stage", "f.txt"]),
+            entry
+        );
+        assert_eq!(lab.read(&dir, "f.txt"), LINES);
+    }
+}
+
 #[test]
 fn checkout_and_sync_preserve_unrelated_modes_and_index_extensions() {
     let (lab, a, _) = pending_sync("index-extensions");

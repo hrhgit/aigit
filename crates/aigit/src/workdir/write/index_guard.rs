@@ -107,7 +107,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn inspect(wd: &WorkDir, copy: &IndexCopy, head: &str, base: &str, to: &str) -> Result<Self> {
+    fn incoming(wd: &WorkDir, base: &str, to: &str) -> Result<Self> {
         let mut incoming = BTreeMap::new();
         for change in diff_tree_entries(&wd.git, base, to)? {
             let path = path_to_utf8(change.path)?;
@@ -120,32 +120,33 @@ impl Changes {
                 },
             );
         }
-        let mut already_there = BTreeSet::new();
-        let mut risk = Vec::new();
-        let mut can_carry = true;
+        Ok(Self {
+            incoming,
+            already_there: BTreeSet::new(),
+            risk: Vec::new(),
+            can_carry: true,
+        })
+    }
+
+    fn inspect_staged(&mut self, wd: &WorkDir, copy: &IndexCopy, head: &str) -> Result<()> {
         for staged in copy.diff_index_against(&wd.git, head)? {
             if staged.unmerged {
-                can_carry = false;
-            } else if let Some(change) = incoming.get(&staged.path) {
+                self.can_carry = false;
+            } else if let Some(change) = self.incoming.get(&staged.path) {
                 if staged.dst == change.after {
-                    already_there.insert(staged.path);
+                    self.already_there.insert(staged.path);
                     continue;
                 }
-            } else if staged.dst.is_some() && overlaps(&incoming, &staged.path) {
+            } else if staged.dst.is_some() && overlaps(&self.incoming, &staged.path) {
                 // A surviving parent or child cannot coexist with the new
                 // file. write-tree can even hide it (git add -N).
-                can_carry = false;
+                self.can_carry = false;
             } else {
                 continue;
             }
-            risk.push(path_to_utf8(staged.path)?);
+            self.risk.push(path_to_utf8(staged.path)?);
         }
-        Ok(Self {
-            incoming,
-            already_there,
-            risk,
-            can_carry,
-        })
+        Ok(())
     }
 
     fn records(self) -> Vec<IndexPathRecord> {
@@ -168,7 +169,7 @@ impl WorkDir {
         theirs_tree: &str,
         carry: bool,
     ) -> Result<StagedPlan> {
-        let copy = IndexCopy::new(self)?;
+        let copy = IndexCopy::capture(self, Some(head_tree))?;
         let mode = if carry {
             IndexMove::Sync
         } else {
@@ -196,7 +197,7 @@ impl WorkDir {
                 return Ok(Ok(write));
             }
             Some(write) => write.copy,
-            None => IndexCopy::new(self)?,
+            None => IndexCopy::capture(self, Some(from))?,
         };
         if mode == IndexMove::Abandon {
             return err("busy", "放弃改动前核对的 HEAD 或目标已变，请重试");
@@ -213,7 +214,14 @@ impl WorkDir {
         to: &str,
         mode: IndexMove,
     ) -> Result<std::result::Result<IndexWrite, Vec<String>>> {
-        let changes = Changes::inspect(self, &copy, head, base, to)?;
+        let mut changes = Changes::incoming(self, base, to)?;
+        // The raw tree diff gives every before-entry. If our unprotected
+        // index matches that tree, it also proves every touched entry safe.
+        // Equal endpoints skip the tree read, so let Git verify HEAD then.
+        let clean = head == base && base != to && copy.plain_tree.as_deref() == Some(head);
+        if !clean {
+            changes.inspect_staged(self, &copy, head)?;
+        }
         let already_staged = !changes.already_there.is_empty();
         let records = if changes.risk.is_empty() {
             changes.records()
@@ -224,7 +232,7 @@ impl WorkDir {
         } else {
             return Ok(Err(changes.risk));
         };
-        if head == base {
+        if head == base && !clean {
             let unsafe_paths = copy.unexpected_entries(self, &records)?;
             if !unsafe_paths.is_empty() {
                 return Ok(Err(unsafe_paths));
