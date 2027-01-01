@@ -49,6 +49,43 @@ fn traced_gits(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> Vec<String> 
     gits
 }
 
+#[test]
+fn matching_plain_indexes_need_no_ignore_queries_on_cold_scan() {
+    let lab = Lab::new("ignored-cold");
+    let w = lab.connect("w");
+    lab.write(&w, ".gitignore", "f.txt\n");
+    lab.git(&w, &["add", ".gitignore"]);
+    lab.set_line(&w, "f.txt", 2, "cold");
+    let gits = traced_gits(&lab, &w, "trace-cold", &["publish"]);
+    let queries = gits.iter().filter(|g| g.as_str() == "ls-files").count();
+    let expected = if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        2
+    } else {
+        0
+    };
+    assert_eq!(queries, expected, "{gits:?}");
+}
+
+#[test]
+fn same_length_indexes_reconcile_both_directions_in_one_scan() {
+    let lab = Lab::new("ignored-both");
+    let w = lab.connect("w");
+    lab.write(&w, "gone.log", "private only\n");
+    lab.ok(&w, &["publish"]);
+    lab.write(&w, ".gitignore", "*.log\n");
+    lab.write(&w, "kept.log", "force added\n");
+    lab.git(&w, &["add", "-f", ".gitignore", "kept.log"]);
+    let published = lab.ok(&w, &["publish"]);
+    let version = published["published"].as_str().unwrap();
+    let files = tree_files(&lab, &w, version);
+    assert!(!files.iter().any(|name| name == "gone.log"), "{files:?}");
+    assert_eq!(
+        lab.git(&w, &["show", &format!("{version}:kept.log")]),
+        "force added"
+    );
+    assert_eq!(lab.read(&w, "gone.log"), "private only\n");
+}
+
 // 文件先进一个版本并落上主干，再加进 .gitignore 并 git rm --cached 提交，
 // 后续 publish/land 后主干不再保留它，本地文件也还在。
 #[test]

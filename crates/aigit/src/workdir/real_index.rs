@@ -11,6 +11,7 @@
 use super::WorkDir;
 use aigit_core::error::{Result, err};
 use aigit_core::platform;
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::fs::{self, File};
@@ -31,8 +32,17 @@ pub(super) enum RealIndexStamp {
 /// Cached `ls-files --cached --ignored` results from `sync_real_ignored` so
 /// `drop_newly_ignored` does not run duplicate git subprocesses in the same pass.
 pub(super) struct IgnoredCache {
-    pub tmp_ignored: Option<Vec<Vec<u8>>>,
-    pub real_ignored: Option<BTreeSet<Vec<u8>>>,
+    pub tmp_ignored: Vec<Vec<u8>>,
+    pub real_ignored: BTreeSet<Vec<u8>>,
+}
+
+/// Only paths present in exactly one index can require an edit when both
+/// indexes use the worktree's ignore rules. A sparse or skip-worktree entry
+/// could supply a different .gitignore, so require two plain indexes.
+#[derive(Default)]
+struct IgnoreCandidates {
+    real_only: Vec<Vec<u8>>,
+    tmp_only: Vec<Vec<u8>>,
 }
 
 /// Outcome of `WorkDir::sync_real_ignored`.
@@ -88,6 +98,36 @@ fn worktree_path_addable(path: &Path) -> bool {
 }
 
 impl WorkDir {
+    fn ignore_candidates(&self, real_index: &Path, tmp_index: &str) -> Option<IgnoreCandidates> {
+        if !self.git.has_library() {
+            return None;
+        }
+        let real = self.git.plain_index(&fs::read(real_index).ok()?)?;
+        let tmp = self.git.plain_index(&fs::read(tmp_index).ok()?)?;
+        let mut candidates = IgnoreCandidates::default();
+        let mut real_paths = real.paths().peekable();
+        let mut tmp_paths = tmp.paths().peekable();
+        while let (Some(&r), Some(&t)) = (real_paths.peek(), tmp_paths.peek()) {
+            match r.cmp(t) {
+                Ordering::Equal => {
+                    real_paths.next();
+                    tmp_paths.next();
+                }
+                Ordering::Less => {
+                    candidates.real_only.push(r.to_vec());
+                    real_paths.next();
+                }
+                Ordering::Greater => {
+                    candidates.tmp_only.push(t.to_vec());
+                    tmp_paths.next();
+                }
+            }
+        }
+        candidates.real_only.extend(real_paths.map(<[u8]>::to_vec));
+        candidates.tmp_only.extend(tmp_paths.map(<[u8]>::to_vec));
+        Some(candidates)
+    }
+
     /// Bring force-tracked ignored paths from `<gitdir>/index` into `tmp_index`
     /// after `git add -A` when `<gitdir>/index` may have changed since the last
     /// full snapshot.
@@ -98,7 +138,7 @@ impl WorkDir {
     ) -> Result<RealIndexSync> {
         let real_index = self.gitdir.join("index");
         let stamp_before = read_real_index_stamp(&real_index);
-        match &stamp_before {
+        let mut candidates = match &stamp_before {
             RealIndexStamp::Missing => {
                 return Ok(RealIndexSync {
                     cache: None,
@@ -113,28 +153,27 @@ impl WorkDir {
                     next_stamp: None,
                 });
             }
-            RealIndexStamp::Present(_) | RealIndexStamp::Uncertain => {}
-        }
-
-        let real_ignored = self.cached_ignored(&[], None)?;
+            RealIndexStamp::Present(_) => self.ignore_candidates(&real_index, tmp_index),
+            RealIndexStamp::Uncertain => None,
+        };
+        let real_scope = candidates.as_ref().map(|c| c.real_only.as_slice());
+        let mut real_ignored = self.cached_ignored(&[], real_scope)?;
         let stamp_after = read_real_index_stamp(&real_index);
         let stable_stamp = match (&stamp_before, &stamp_after) {
             (RealIndexStamp::Present(a), RealIndexStamp::Present(b)) if a == b => Some(a.clone()),
             _ => None,
         };
-        if real_ignored.is_empty() {
-            return Ok(RealIndexSync {
-                cache: Some(IgnoredCache {
-                    tmp_ignored: None,
-                    real_ignored: Some(BTreeSet::new()),
-                }),
-                next_stamp: Some(stable_stamp),
-            });
+        if stable_stamp.is_none() && candidates.is_some() {
+            // A concurrent git add may have introduced another force-tracked
+            // path. Discard both scopes and leave the stamp uncached.
+            candidates = None;
+            real_ignored = self.cached_ignored(&[], None)?;
         }
 
         let real_set: BTreeSet<Vec<u8>> = real_ignored.into_iter().collect();
         let env = [("GIT_INDEX_FILE", tmp_index)];
-        let tmp_ignored = self.cached_ignored(&env, None)?;
+        let tmp_scope = candidates.as_ref().map(|c| c.tmp_only.as_slice());
+        let tmp_ignored = self.cached_ignored(&env, tmp_scope)?;
         let tmp_set: HashSet<&[u8]> = tmp_ignored.iter().map(Vec::as_slice).collect();
         let missing: Vec<&[u8]> = real_set
             .iter()
@@ -160,8 +199,8 @@ impl WorkDir {
         };
         Ok(RealIndexSync {
             cache: Some(IgnoredCache {
-                tmp_ignored: Some(tmp_ignored),
-                real_ignored: Some(real_set),
+                tmp_ignored,
+                real_ignored: real_set,
             }),
             next_stamp: Some(next_stamp),
         })

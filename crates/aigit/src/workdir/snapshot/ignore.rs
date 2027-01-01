@@ -229,6 +229,9 @@ impl WorkDir {
         env: &[(&str, &str)],
         scope: Option<&[Vec<u8>]>,
     ) -> Result<Vec<Vec<u8>>> {
+        if matches!(scope, Some([])) {
+            return Ok(Vec::new());
+        }
         let mut args = vec![
             "--literal-pathspecs",
             "ls-files",
@@ -263,9 +266,14 @@ impl WorkDir {
         }
         let mut paths = parse_nul_paths(&out.stdout);
         if let Some(dirs) = filter {
+            // A large index delta can exceed the argument limit. Look up
+            // literal paths and their ancestors without a quadratic scan.
+            let selected: HashSet<&[u8]> = dirs.iter().map(Vec::as_slice).collect();
             paths.retain(|p| {
-                dirs.iter()
-                    .any(|d| is_root_spec(d) || path_is_or_under(p, d))
+                selected.contains(p.as_slice())
+                    || p.iter()
+                        .enumerate()
+                        .any(|(i, &b)| b == b'/' && selected.contains(&p[..i]))
             });
         }
         Ok(paths)
@@ -319,13 +327,7 @@ impl WorkDir {
             Some(IgnoredCache {
                 tmp_ignored,
                 real_ignored,
-            }) => {
-                let ignored = match tmp_ignored {
-                    Some(list) => list,
-                    None => self.cached_ignored(&env, scope)?,
-                };
-                (ignored, real_ignored)
-            }
+            }) => (tmp_ignored, Some(real_ignored)),
             None => (self.cached_ignored(&env, scope)?, None),
         };
         if ignored.is_empty() {
