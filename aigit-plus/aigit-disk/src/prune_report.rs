@@ -33,8 +33,6 @@ pub struct PruneDirEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub written: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub pids: Vec<u32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
     /// `ignored` 里缺少安全依据的生成物及原因（`unrecorded` / `changed` / `not_file`）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -60,7 +58,6 @@ impl PruneDirEntry {
             message: message.into(),
             freed: 0,
             written: None,
-            pids: Vec::new(),
             ignored: Vec::new(),
             unproven: Vec::new(),
             change: None,
@@ -83,7 +80,6 @@ impl PruneDirEntry {
             message: message.into(),
             freed: 0,
             written,
-            pids: Vec::new(),
             ignored: Vec::new(),
             unproven: Vec::new(),
             change: None,
@@ -108,7 +104,6 @@ impl PruneDirEntry {
             message: message.into(),
             freed,
             written: Some(written),
-            pids: Vec::new(),
             ignored: Vec::new(),
             unproven: Vec::new(),
             change: None,
@@ -128,10 +123,8 @@ pub enum PruneOutcome {
 pub struct PruneReport {
     pub dry_run: bool,
     pub expire: String,
-    pub no_procs_notice: bool,
     pub dirs: Vec<PruneDirEntry>,
     pub freed: u64,
-    pub skipped_procs: Option<usize>,
     pub notes: Vec<String>,
 }
 
@@ -140,46 +133,29 @@ impl PruneOutcome {
         match self {
             Self::Busy => json!({"ok": true, "busy": true}),
             Self::Done(r) => {
-                let mut notes = r.notes.clone();
-                if let Some(n) = r.skipped_procs
-                    && n > 0
-                {
-                    notes.push(crate::du::format_skipped_procs_note(n));
-                }
                 json!({
                     "ok": true,
                     "dry_run": r.dry_run,
                     "expire": r.expire,
                     "dirs": r.dirs,
                     "freed": r.freed,
-                    "skipped_procs": r.skipped_procs,
-                    "notes": notes,
+                    "skipped_procs": null,
+                    "notes": r.notes,
                 })
             }
         }
     }
 
     pub fn render_text(&self) -> String {
-        self.render_text_with_verbose(false)
-    }
-
-    pub fn render_text_with_verbose(&self, verbose: bool) -> String {
         match self {
             Self::Busy => "aigit-disk：另一圈正在清".into(),
-            Self::Done(r) => render_report_with_verbose(r, verbose),
+            Self::Done(r) => render_report(r),
         }
     }
 }
 
 pub fn render_report(r: &PruneReport) -> String {
-    render_report_with_verbose(r, false)
-}
-
-pub fn render_report_with_verbose(r: &PruneReport, verbose: bool) -> String {
     let mut lines = Vec::new();
-    if r.no_procs_notice {
-        lines.push("这个系统上看不到进程，只看了写入时间、占位和改动状态".into());
-    }
     if r.dirs.is_empty() {
         lines.push("没有可检查的工作目录。".into());
         return lines.join("\n");
@@ -223,12 +199,6 @@ pub fn render_report_with_verbose(r: &PruneReport, verbose: bool) -> String {
 
     for note in &r.notes {
         lines.push(format!("提示：{note}"));
-    }
-    if verbose
-        && let Some(n) = r.skipped_procs
-        && n > 0
-    {
-        lines.push(format!("提示：{}", crate::du::format_skipped_procs_note(n)));
     }
 
     lines.join("\n")

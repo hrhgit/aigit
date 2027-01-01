@@ -1,7 +1,7 @@
 //! `aigit disk prune`：回收做完、内容已全在主干里的整个工作目录（只手动，保留分支）。
 
 use crate::config::{Config, PruneExpire};
-use crate::inuse::{self, REASON_CWD, REASON_HELD, REASON_WORKTREE, Verdict};
+use crate::inuse::{self, REASON_CWD, REASON_HELD, REASON_WORKTREE};
 use crate::measure;
 use crate::prune_exec::{
     check_clean_and_not_busy, not_in_trunk_entry, recheck_before_remove, remove_worktree,
@@ -20,8 +20,6 @@ use crate::trunk;
 use crate::{Repo, Result, err, format_age, now};
 use aigit_plugin_kit::fsutil::{self, DirMap, normalize_path};
 use aigit_plugin_kit::git::{self, WorktreeInfo};
-use aigit_plugin_kit::platform::{self, ProcessTable};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// `aigit disk prune` 的运行选项。
@@ -29,8 +27,6 @@ use std::path::{Path, PathBuf};
 pub struct PruneOptions {
     pub dry_run: bool,
     pub expire: PruneExpire,
-    /// 只有命令行显式指定 `--expire now` 时，才允许尝试管理员授权。
-    pub request_permission: bool,
     /// 非空时只检查这些指定的工作目录；为空时看全部工作目录。
     pub filter_dirs: Vec<PathBuf>,
     /// 本次命令的启动目录（用于识别当前命令是否就站在这个工作目录里）。
@@ -48,38 +44,15 @@ enum EvalResult {
     Keep(PruneDirEntry),
 }
 
+/// 一次回收里复用的改动清单，删过目录后重新读。
+#[derive(Default)]
 pub(crate) struct LivePruneState {
-    procs: Option<Option<ProcessTable>>,
-    ignored_pids: HashSet<u32>,
     changes: Option<DirMap<Option<String>>>,
-    request_permission: bool,
 }
 
 impl LivePruneState {
-    fn new(request_permission: bool) -> Self {
-        let mut ignored_pids = HashSet::new();
-        ignored_pids.insert(std::process::id());
-        Self {
-            procs: None,
-            ignored_pids,
-            changes: None,
-            request_permission,
-        }
-    }
-
     pub(crate) fn invalidate(&mut self) {
-        self.procs = None;
         self.changes = None;
-    }
-
-    fn procs(&mut self, repo: &Repo) -> Result<Option<&ProcessTable>> {
-        if self.procs.is_none() {
-            self.procs = Some(crate::process::read_for_cleanup(
-                repo,
-                self.request_permission,
-            )?);
-        }
-        Ok(self.procs.as_ref().and_then(Option::as_ref))
     }
 
     fn changes(&mut self, repo: &Repo) -> Result<&DirMap<Option<String>>> {
@@ -92,14 +65,6 @@ impl LivePruneState {
 
 /// 执行一次 `aigit disk prune`。
 pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcome> {
-    let process_probe = platform::probe_process_table();
-    if matches!(process_probe, Err(platform::ProcessIssue::Unsupported)) && opts.expire.is_now() {
-        return err(
-            "unsupported",
-            "这个系统上看不到进程，无法判断此刻有没有人在用，不支持 --expire now",
-        );
-    }
-
     let (disk, _lock) = if opts.dry_run {
         (None, None)
     } else {
@@ -130,7 +95,7 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
     let main_commit = repo.main_commit()?;
     let start_norm = normalize_path(&opts.start);
 
-    let mut live = LivePruneState::new(opts.request_permission);
+    let mut live = LivePruneState::default();
     let mut entries = Vec::with_capacity(targets.len());
     let mut total_freed = 0u64;
 
@@ -145,7 +110,6 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
             &start_norm,
             disk.as_ref(),
             &mut live,
-            opts.expire.is_now(),
         )?;
         if entry.verdict == "prune" {
             total_freed = total_freed.saturating_add(entry.freed);
@@ -153,19 +117,11 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         entries.push(entry);
     }
 
-    let skipped_procs = live
-        .procs
-        .as_ref()
-        .and_then(Option::as_ref)
-        .map(|t| t.skipped);
-
     Ok(PruneOutcome::Done(PruneReport {
         dry_run: opts.dry_run,
         expire: opts.expire.raw.clone(),
-        no_procs_notice: matches!(process_probe, Err(platform::ProcessIssue::Unsupported)),
         dirs: entries,
         freed: total_freed,
-        skipped_procs,
         notes,
     }))
 }
@@ -222,7 +178,6 @@ fn process_worktree(
     start_norm: &Path,
     disk: Option<&remove::DiskWorkspace>,
     live: &mut LivePruneState,
-    require_processes: bool,
 ) -> Result<PruneDirEntry> {
     let branch = short_branch(wt.branch.as_deref());
     let dir_str = wt.path.to_string_lossy().into_owned();
@@ -236,7 +191,6 @@ fn process_worktree(
         main_commit,
         start_norm,
         live,
-        require_processes,
     )? {
         EvalResult::Eligible {
             verified,
@@ -271,7 +225,6 @@ fn process_worktree(
         main_commit,
         start_norm,
         live,
-        require_processes,
     )? {
         return Ok(keep);
     }
@@ -314,7 +267,6 @@ fn evaluate_worktree(
     main_commit: Option<&str>,
     start_norm: &Path,
     live: &mut LivePruneState,
-    require_processes: bool,
 ) -> Result<EvalResult> {
     let dir_str = wt.path.to_string_lossy().into_owned();
     let branch_owned = branch.map(str::to_string);
@@ -333,16 +285,8 @@ fn evaluate_worktree(
             "上次回收在移出生成物后中断，尚有未恢复的暂存文件，请先运行不带 -n 的 prune 自动恢复并重判",
         )));
     }
-    // 条件 2：没有开着的改动、没被 hold 占着、没有进程在里面。
-    if let Some(keep) = check_active_signals(
-        repo,
-        wt,
-        branch,
-        start_norm,
-        live,
-        require_processes,
-        !opts.request_permission,
-    )? {
+    // 条件 2：没有开着的改动、没被 hold 占着、当前命令不在里面。
+    if let Some(keep) = check_active_signals(repo, wt, branch, start_norm, live)? {
         return Ok(EvalResult::Keep(keep));
     }
     // 条件 3：没有进行中的 git 操作，且工作区干净（含索引暂存与跳过标记检查）。
@@ -384,17 +328,6 @@ fn evaluate_worktree(
         );
         entry.written = Some(written);
         return Ok(EvalResult::Keep(entry));
-    }
-
-    // For a real explicit `--expire now`, defer the process snapshot until the
-    // final pre-removal check so an administrator prompt cannot appear for a
-    // directory that already failed a later eligibility rule.
-    if opts.dry_run
-        && opts.request_permission
-        && let Some(keep) =
-            check_active_signals(repo, wt, branch, start_norm, live, require_processes, true)?
-    {
-        return Ok(EvalResult::Keep(keep));
     }
 
     let freed = measure::measure_path_excluding(&wt.path, &[]).bytes;
@@ -459,8 +392,6 @@ pub(crate) fn check_active_signals(
     branch: Option<&str>,
     start_norm: &Path,
     live: &mut LivePruneState,
-    require_processes: bool,
-    check_processes: bool,
 ) -> Result<Option<PruneDirEntry>> {
     let dir_str = wt.path.to_string_lossy().into_owned();
     let branch_owned = branch.map(str::to_string);
@@ -481,7 +412,7 @@ pub(crate) fn check_active_signals(
             dir_str,
             branch_owned,
             REASON_HELD,
-            inuse::describe_reason(Some(REASON_HELD), &[]),
+            inuse::describe_reason(Some(REASON_HELD)),
         )));
     }
 
@@ -491,44 +422,7 @@ pub(crate) fn check_active_signals(
             dir_str,
             branch_owned,
             REASON_CWD,
-            "当前命令就在这个工作目录里运行",
-        )));
-    }
-    if !check_processes {
-        return Ok(None);
-    }
-
-    let now_secs = now();
-    let ignored_pids = live.ignored_pids.clone();
-    let process_table = live.procs(repo)?;
-    if let Some(table) = process_table {
-        if table.skipped > 0 {
-            return Ok(Some(PruneDirEntry::keep(
-                dir_str,
-                branch_owned,
-                inuse::REASON_NO_PROCS,
-                inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
-            )));
-        }
-        if let Some(Verdict::Keep { reason, pids }) =
-            inuse::check_dir_processes(&wt.path, &wt.path, table, &ignored_pids, None, now_secs)
-        {
-            let msg = if reason == REASON_CWD {
-                let pid_list: Vec<String> = pids.iter().map(u32::to_string).collect();
-                format!("有进程当前目录在里面（pid {}）", pid_list.join("、"))
-            } else {
-                inuse::describe_reason(Some(reason), &pids)
-            };
-            let mut entry = PruneDirEntry::keep(dir_str, branch_owned, reason, msg);
-            entry.pids = pids;
-            return Ok(Some(entry));
-        }
-    } else if require_processes {
-        return Ok(Some(PruneDirEntry::keep(
-            dir_str,
-            branch_owned,
-            inuse::REASON_NO_PROCS,
-            inuse::describe_reason(Some(inuse::REASON_NO_PROCS), &[]),
+            inuse::describe_reason(Some(REASON_CWD)),
         )));
     }
     Ok(None)

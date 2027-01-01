@@ -45,12 +45,12 @@ fn verify_second_cycle_install_and_remove(
     );
     assert_eq!(lab.exclude_text().matches("# aigit-setup start").count(), 1);
     assert_kept(
-        &lab.prune_ready(&wts, false).json,
+        &lab.prune_ready(false).json,
         "wt-cycle-clean",
         "other_ignored",
     );
     assert_kept(
-        &lab.prune_ready(&wts, false).json,
+        &lab.prune_ready(false).json,
         "wt-cycle-mixed",
         "other_ignored",
     );
@@ -58,7 +58,7 @@ fn verify_second_cycle_install_and_remove(
     // 第 2 轮整套卸载（含幂等重跑）：实跑 prune 回收 wt-cycle-clean、保留 wt-cycle-mixed 与全部设置。
     assert_eq!(lab.setup(&["--remove"]).code, 0);
     assert_eq!(lab.setup(&["--remove"]).json["changed"], false);
-    let pr = lab.prune_ready(&wts, false);
+    let pr = lab.prune_ready(false);
     assert_eq!(find_dir(&pr.json, "wt-cycle-clean")["pruned"], true);
     assert!(!wt_clean.exists() && lab.branch_exists(clean_branch));
     assert_kept(&pr.json, "wt-cycle-mixed", "other_ignored");
@@ -118,12 +118,12 @@ fn repeated_install_uninstall_cycles_preserve_user_settings_and_prune_rules() {
         "keep-ext\n",
     );
     assert_kept(
-        &lab.prune_ready(&wts, true).json,
+        &lab.prune_ready(true).json,
         "wt-cycle-clean",
         "other_ignored",
     );
     assert_kept(
-        &lab.prune_ready(&wts, true).json,
+        &lab.prune_ready(true).json,
         "wt-cycle-mixed",
         "other_ignored",
     );
@@ -135,11 +135,11 @@ fn repeated_install_uninstall_cycles_preserve_user_settings_and_prune_rules() {
     assert!(!wt_clean.join(".claude").exists() && !wt_clean.join(".agents").exists());
     assert_cycle_mixed_intact(&lab, &wt_mixed, false);
     assert_eq!(
-        find_dir(&lab.prune_ready(&wts, true).json, "wt-cycle-clean")["verdict"],
+        find_dir(&lab.prune_ready(true).json, "wt-cycle-clean")["verdict"],
         "prune"
     );
     assert_kept(
-        &lab.prune_ready(&wts, true).json,
+        &lab.prune_ready(true).json,
         "wt-cycle-mixed",
         "other_ignored",
     );
@@ -179,8 +179,8 @@ fn preexisting_visible_claude_settings_stay_visible_and_intact_across_cycles_and
                 .read(&wt_pre, CLAUDE_CFG)
                 .contains("aigit-agent@aigit")
         );
-        assert_kept(&lab.prune_ready(&wts, false).json, "wt-pre-claude", "dirty");
-        assert_kept(&lab.prune_ready(&wts, false).json, "wt-pre-clean", "dirty");
+        assert_kept(&lab.prune_ready(false).json, "wt-pre-claude", "dirty");
+        assert_kept(&lab.prune_ready(false).json, "wt-pre-clean", "dirty");
 
         assert_eq!(lab.setup(&["--remove"]).code, 0, "round {round}");
         assert_json_contains(&wt_pre.join(CLAUDE_CFG), "permissions", &want_perm);
@@ -191,13 +191,13 @@ fn preexisting_visible_claude_settings_stay_visible_and_intact_across_cycles_and
         );
         assert!(!wt_clean.join(".claude").exists() && !wt_clean.join(".demo-host").exists());
         assert_eq!(
-            find_dir(&lab.prune_ready(&wts, true).json, "wt-pre-clean")["verdict"],
+            find_dir(&lab.prune_ready(true).json, "wt-pre-clean")["verdict"],
             "prune"
         );
-        assert_kept(&lab.prune_ready(&wts, true).json, "wt-pre-claude", "dirty");
+        assert_kept(&lab.prune_ready(true).json, "wt-pre-claude", "dirty");
     }
 
-    let final_pr = lab.prune_ready(&wts, false);
+    let final_pr = lab.prune_ready(false);
     assert_eq!(find_dir(&final_pr.json, "wt-pre-clean")["pruned"], true);
     assert!(!wt_clean.exists());
     assert_kept(&final_pr.json, "wt-pre-claude", "dirty");
@@ -284,7 +284,7 @@ fn narrowing_managed_directory_rules_protects_private_files_across_cycles_and_pr
 
     // 2. 卸载 -> 回收：wt-clean 可回收，wt-private 私密文件仍被忽略且整目录保留。
     assert_eq!(lab.setup(&["--remove"]).code, 0);
-    let pr1 = lab.prune_ready(&wts, false);
+    let pr1 = lab.prune_ready(false);
     assert_eq!(find_dir(&pr1.json, "wt-clean")["pruned"], true);
     assert!(!wt_clean.exists());
     assert_private_files_protected(&lab, &wt_priv, &pr1.json);
@@ -292,7 +292,7 @@ fn narrowing_managed_directory_rules_protects_private_files_across_cycles_and_pr
     // 3. 再次重装再卸载：私密文件继续受保护不被暴露或删掉，用户原有 exclude 规则仍在。
     assert_eq!(lab.setup(&["--only", "agent"]).code, 0);
     assert_eq!(lab.setup(&["--remove"]).code, 0);
-    let pr2 = lab.prune_ready(&[&wt_priv], false);
+    let pr2 = lab.prune_ready(false);
     assert_private_files_protected(&lab, &wt_priv, &pr2.json);
     assert!(lab.exclude_text().starts_with(USER_EXCLUDE_HEADER));
     lab.assert_demo_registration();

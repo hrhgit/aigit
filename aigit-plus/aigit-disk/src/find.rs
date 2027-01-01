@@ -43,7 +43,7 @@ impl CacheWhy {
     }
 }
 
-/// 一块缓存属于哪个作用域（用于判定第 2 条 `hold` 和第 4 条 `cwd`）。
+/// 一块缓存属于哪个作用域。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
     Worktree(PathBuf),
@@ -62,14 +62,6 @@ impl CacheScope {
         match self {
             Self::Worktree(_) => None,
             Self::Center { owner, .. } => Some(owner.as_str()),
-        }
-    }
-
-    /// 第 4 条检查进程 `cwd` 所用的范围目录。
-    pub fn cwd_scope_dir(&self) -> &Path {
-        match self {
-            Self::Worktree(p) => p.as_path(),
-            Self::Center { owner_dir, .. } => owner_dir.as_path(),
         }
     }
 }

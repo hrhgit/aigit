@@ -158,7 +158,7 @@ fn build_top_kept(
         .map(|k| KeptSummary {
             path: k.path.clone(),
             bytes: k.bytes,
-            reason: inuse::describe_reason(k.reason, &k.pids),
+            reason: inuse::describe_reason(k.reason),
         })
         .collect();
     for (path, err, _, bytes) in failed {

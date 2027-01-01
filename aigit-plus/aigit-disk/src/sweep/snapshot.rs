@@ -391,7 +391,7 @@ impl Review {
             };
             if let Some(reason) = crate::inuse::protection_reason(&current) {
                 sample.measured.candidate.protection = current.protection;
-                return err(reason, crate::inuse::describe_reason(Some(reason), &[]));
+                return err(reason, crate::inuse::describe_reason(Some(reason)));
             }
             if current.why != c.why {
                 return changed(&c.path);

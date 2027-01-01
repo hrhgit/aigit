@@ -7,7 +7,6 @@ mod event_handoff;
 mod file_declarations;
 mod install_status;
 mod inuse_and_space;
-mod process_access;
 mod prune_demo_host;
 mod prune_recovery;
 mod prune_rules;

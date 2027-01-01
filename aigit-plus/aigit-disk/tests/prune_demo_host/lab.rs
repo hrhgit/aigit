@@ -123,17 +123,11 @@ impl DemoLab {
     }
 
     pub fn prune_one(&self, wt: &Path) -> RunOut {
-        let expire = if platform::supports_process_table() {
-            "now"
-        } else {
-            set_worktree_age(wt, 7_200);
-            "1h"
-        };
         let args = [
             "disk",
             "prune",
             "--expire",
-            expire,
+            "now",
             "--json",
             wt.to_str().unwrap(),
         ];

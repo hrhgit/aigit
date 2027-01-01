@@ -185,23 +185,9 @@ pub fn run_setup(repo: &TestRepo) -> RunOut {
     out
 }
 
-pub fn prune_expire(candidates: &[&Path]) -> &'static str {
-    if platform::supports_process_table() {
-        "now"
-    } else {
-        for wt in candidates {
-            if wt.is_dir() {
-                set_worktree_age(wt, 7_200);
-            }
-        }
-        "1h"
-    }
-}
-
-/// 运行 `aigit disk prune`，只将显式候选目录视为已过期。
-pub fn prune(repo: &TestRepo, candidates: &[&Path], dry_run: bool) -> RunOut {
-    let expire = prune_expire(candidates);
-    let mut args = vec!["disk", "prune", "--expire", expire, "--json"];
+/// 运行 `aigit disk prune`，不等到期。
+pub fn prune(repo: &TestRepo, dry_run: bool) -> RunOut {
+    let mut args = vec!["disk", "prune", "--expire", "now", "--json"];
     if dry_run {
         args.push("-n");
     }

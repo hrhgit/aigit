@@ -53,18 +53,12 @@ fn spawn_prune_with_env(
     wt: &Path,
     extra_env: &[(&str, &str)],
 ) -> std::process::Child {
-    let expire = if platform::supports_process_table() {
-        "now"
-    } else {
-        set_worktree_age(wt, 7_200);
-        "1h"
-    };
     let mut cmd = repo.command(&repo.aigit, &repo.repo);
     cmd.args([
         "disk",
         "prune",
         "--expire",
-        expire,
+        "now",
         wt.to_str().unwrap(),
         "--json",
     ])
@@ -108,13 +102,7 @@ fn run_paused_prune(
 }
 
 fn prune_one(repo: &TestRepo, wt: &Path, dry_run: bool) -> RunOut {
-    let expire = if platform::supports_process_table() {
-        "now"
-    } else {
-        set_worktree_age(wt, 7_200);
-        "1h"
-    };
-    let mut args = vec!["disk", "prune", "--expire", expire, wt.to_str().unwrap()];
+    let mut args = vec!["disk", "prune", "--expire", "now", wt.to_str().unwrap()];
     if dry_run {
         args.push("-n");
     }

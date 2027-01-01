@@ -21,7 +21,8 @@ pub struct CacheReport {
     pub written: i64,
     pub verdict: &'static str,
     pub reason: Option<&'static str>,
-    pub pids: Vec<u32>,
+    /// 不再查进程，固定为空，只为字段不减。
+    pub pids: [u32; 0],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private_example: Option<String>,
 }
@@ -38,7 +39,7 @@ impl CacheReport {
             written: m.written,
             verdict: v.verdict_str(),
             reason: v.reason(),
-            pids: v.pids().to_vec(),
+            pids: [],
             private_example: match &m.candidate.protection {
                 Some(CacheProtection::Private(path)) => Some(path.clone()),
                 _ => None,
@@ -139,7 +140,7 @@ pub fn render_report(r: &SweepReport) -> String {
         ));
     }
     for k in &r.kept {
-        let mut why = inuse::describe_reason(k.reason, &k.pids);
+        let mut why = inuse::describe_reason(k.reason);
         if let Some(example) = &k.private_example {
             why.push_str(&format!("（例如 {example}）"));
         }

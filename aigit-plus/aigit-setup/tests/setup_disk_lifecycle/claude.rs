@@ -41,7 +41,7 @@ fn failed_install_restoring_original_bytes_does_not_revive_a_claim() {
     let manifest = lab.manifest_of(&wt);
     assert!(manifest.is_file());
     assert_eq!(
-        find_dir(&lab.prune_ready(&[&wt], true).json, "wt-reinstall")["verdict"],
+        find_dir(&lab.prune_ready(true).json, "wt-reinstall")["verdict"],
         "prune"
     );
 
@@ -62,7 +62,7 @@ fn failed_install_restoring_original_bytes_does_not_revive_a_claim() {
             assert_eq!(lab.setup(&install).code, 0);
             assert!(!manifest.exists());
         }
-        let prune = lab.prune_ready(&[&wt], false);
+        let prune = lab.prune_ready(false);
         assert_kept(&prune.json, "wt-reinstall", "other_ignored");
         assert_eq!(fs::read(&config).unwrap(), original);
     }
@@ -85,7 +85,7 @@ fn changed_market_invalidates_an_existing_claim_before_prune() {
         let manifest = lab.manifest_of(&wt);
         let before = fs::read(&manifest).unwrap();
         assert_eq!(
-            find_dir(&lab.prune_ready(&[&wt], true).json, "wt-market")["verdict"],
+            find_dir(&lab.prune_ready(true).json, "wt-market")["verdict"],
             "prune"
         );
 
@@ -106,7 +106,7 @@ fn changed_market_invalidates_an_existing_claim_before_prune() {
         assert_eq!(out.code, 1, "{}", out.out);
         assert!(!manifest.exists(), "{}", out.out);
         for dry_run in [true, false] {
-            let prune = lab.prune_ready(&[&wt], dry_run);
+            let prune = lab.prune_ready(dry_run);
             assert_ne!(
                 find_dir(&prune.json, "wt-market")["verdict"],
                 "prune",
@@ -288,14 +288,14 @@ fn claude_project_install_dry_run_rerun_user_settings_prune_and_uninstall() {
     assert_eq!(chk_edited.json["unclaimed"][0]["path"], CLAUDE_CFG);
     assert_eq!(chk_edited.json["unclaimed"][0]["why"], "changed");
 
-    let pr_dry = lab.prune_ready(&[&wt_clean], true);
+    let pr_dry = lab.prune_ready(true);
     assert_eq!(find_dir(&pr_dry.json, "wt-clean")["verdict"], "prune");
     let dry_user = assert_kept(&pr_dry.json, "wt-user", "generated_unproven");
     assert_eq!(dry_user["unproven"][0]["path"], CLAUDE_CFG, "{dry_user}");
     assert_eq!(dry_user["unproven"][0]["why"], "changed", "{dry_user}");
     assert!(wt_clean.is_dir(), "dry-run prune must not delete wt-clean");
 
-    let pr_real = lab.prune_ready(&[&wt_clean], false);
+    let pr_real = lab.prune_ready(false);
     assert_eq!(find_dir(&pr_real.json, "wt-clean")["pruned"], true);
     assert!(!wt_clean.exists() && lab.branch_exists(&clean_branch));
     assert_kept(&pr_real.json, "wt-user", "generated_unproven");

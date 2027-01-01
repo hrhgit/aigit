@@ -53,8 +53,8 @@ fn drive_demo_hook_hold_and_land(lab: &LifecycleLab, wt: &Path) {
             "tool_input": {"path": "src/hook_feature.txt", "run_in_background": true},
         }),
     );
-    assert_kept(&lab.prune_ready(&[wt], true).json, "wt-done-hook", "held");
-    assert_kept(&lab.prune_ready(&[wt], false).json, "wt-done-hook", "held");
+    assert_kept(&lab.prune_ready(true).json, "wt-done-hook", "held");
+    assert_kept(&lab.prune_ready(false).json, "wt-done-hook", "held");
 
     // 写入改动并完成后台任务、触发 turn_end 自动发布并落地主干。
     lab.repo
@@ -137,7 +137,7 @@ fn assert_pre_uninstall_du_and_prune(lab: &LifecycleLab, all_wts: &[&Path]) {
     );
     assert_eq!(du_full["ignored"]["files"], 1, "{du_full}");
     for dry in [true, false] {
-        let pr = lab.prune_ready(all_wts, dry);
+        let pr = lab.prune_ready(dry);
         assert_kept(&pr.json, "wt-done-hook", "other_ignored");
         assert_kept(&pr.json, "wt-done-full-rm", "other_ignored");
         assert_kept(&pr.json, "wt-done-user-mixed", "dirty");
@@ -257,7 +257,7 @@ fn finished_worktrees_via_demo_hooks_protect_user_edits_and_prune_after_uninstal
         "edited demo config must stay"
     );
     assert_eq!(
-        find_dir(&lab.prune_ready(&[&wt_hook], true).json, "wt-done-hook")["verdict"],
+        find_dir(&lab.prune_ready(true).json, "wt-done-hook")["verdict"],
         "prune"
     );
     assert_kept(&lab.prune("1h", true).json, "wt-done-full-rm", "recent");
@@ -321,7 +321,7 @@ fn dropping_agent_via_filter_then_remove_leaves_clean_worktree_prunable() {
     lab.assert_global_settings_intact();
     lab.assert_demo_registration();
     assert_eq!(lab.setup(&["--remove"]).code, 0);
-    let pr = lab.prune_ready(&[&wt_done], true);
+    let pr = lab.prune_ready(true);
     assert_eq!(
         find_dir(&pr.json, "wt-done")["verdict"],
         "prune",

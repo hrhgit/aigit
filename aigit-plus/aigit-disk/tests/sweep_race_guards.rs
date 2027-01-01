@@ -405,25 +405,17 @@ fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
 }
 
 #[test]
-fn cleanup_is_portable_and_immediate_prune_requires_process_table() {
-    let lab = Lab::new("process-table-cleanup");
+fn cleanup_and_immediate_prune_work_on_every_platform() {
+    let lab = Lab::new("portable-cleanup");
     let wt = lab.connect("worker");
     let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
 
     let preview = lab.disk(&["clean", "--now", "-n", "--json"]);
     assert_eq!(preview.code, 0, "{} {}", preview.out, preview.err);
     assert_eq!(preview.json["cleaned"].as_array().unwrap().len(), 1);
-    let mut args = vec!["prune", "--expire", "now", "--json"];
-    if platform::supports_process_table() {
-        args.push("-n");
-        let out = lab.disk(&args);
-        assert_eq!(out.code, 0, "{} {}", out.out, out.err);
-        assert_eq!(out.json["dry_run"], true, "{}", out.out);
-    } else {
-        let out = lab.disk(&args);
-        assert_failed_closed(&out);
-        assert_eq!(out.json["error"], "unsupported", "{}", out.out);
-    }
+    let out = lab.disk(&["prune", "--expire", "now", "-n", "--json"]);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    assert_eq!(out.json["dry_run"], true, "{}", out.out);
     assert!(cache.join("debug/artifact.bin").is_file());
 
     let clean = lab.disk(&["clean", "--json"]);

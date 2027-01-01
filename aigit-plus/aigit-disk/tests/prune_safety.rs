@@ -23,19 +23,6 @@ fn find_dir<'a>(json: &'a Value, suffix: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing dir ending with {suffix} in {json}"))
 }
 
-fn expire_for_prune(candidates: &[&Path]) -> &'static str {
-    if platform::supports_process_table() {
-        "now"
-    } else {
-        for wt in candidates {
-            if wt.is_dir() {
-                set_worktree_age(wt, 7_200);
-            }
-        }
-        "1h"
-    }
-}
-
 #[cfg(unix)]
 fn replace_with_symlink(path: &Path, backup: &Path, target: &Path) {
     fs::rename(path, backup).unwrap();
@@ -80,16 +67,9 @@ fn prune_never_follows_symlink_worktree_or_alias_to_delete_another_worktree() {
     let victim_cache = make_tagged_cache(&wt_victim, "target", 20_000, 4096);
 
     replace_with_symlink(&wt_x, &lab.root.join("wt-x-orig"), &wt_victim);
-    let expire = expire_for_prune(&[]);
     let only_x = lab.disk_in(
         &wt_runner,
-        &[
-            "prune",
-            "--expire",
-            expire,
-            wt_x.to_str().unwrap(),
-            "--json",
-        ],
+        &["prune", "--expire", "now", wt_x.to_str().unwrap(), "--json"],
     );
     assert_eq!(only_x.code, 0, "{} {}", only_x.out, only_x.err);
     let row_x = find_dir(&only_x.json, "wt-x");
@@ -105,7 +85,7 @@ fn prune_never_follows_symlink_worktree_or_alias_to_delete_another_worktree() {
         &[
             "prune",
             "--expire",
-            expire,
+            "now",
             alias.to_str().unwrap(),
             "--json",
         ],
@@ -139,13 +119,12 @@ fn prune_never_wipes_main_locked_or_other_repo_cache_via_replaced_worktree() {
     fs::rename(&wt_slot, lab.root.join("wt-slot-orig")).unwrap();
     fs::rename(&repo2_wt, &wt_slot).unwrap();
 
-    let expire = expire_for_prune(&[&wt_ok]);
     let all = lab.disk_in(
         &wt_runner,
         &[
             "prune",
             "--expire",
-            expire,
+            "now",
             wt_tomain.to_str().unwrap(),
             wt_tolocked.to_str().unwrap(),
             wt_slot.to_str().unwrap(),
@@ -274,12 +253,11 @@ fn prune_keeps_moved_or_corrupt_manifest_custom_root_and_moved_open_or_held() {
     let wt_clean_orig = lab.connect("wt-clean-orig");
     let wt_clean_moved = move_worktree(&lab, &wt_clean_orig, "wt-clean-moved");
 
-    let expire = expire_for_prune(&[&wt_clean_moved]);
     for dry_run in [true, false] {
         let mut args = vec![
             "prune",
             "--expire",
-            expire,
+            "now",
             wt_moved.to_str().unwrap(),
             wt_corrupt.to_str().unwrap(),
             wt_open_moved.to_str().unwrap(),
@@ -364,11 +342,10 @@ fn prune_protects_staged_restored_index_and_untracked_config() {
     lab.write(&wt_untracked, "user_notes.txt", "do not lose\n");
     lab.config_set("status.showUntrackedFiles", "no");
 
-    let expire = expire_for_prune(&[]);
     let res = lab.disk(&[
         "prune",
         "--expire",
-        expire,
+        "now",
         wt_staged.to_str().unwrap(),
         wt_staged_rm.to_str().unwrap(),
         wt_staged_ign.to_str().unwrap(),
@@ -435,11 +412,10 @@ fn prune_protects_skip_worktree_assume_unchanged_and_git_busy_with_sparse_contro
     let wt_rebase = lab.connect("wt-rebase");
     start_paused_rebase(&lab, &wt_rebase);
 
-    let expire = expire_for_prune(&[&wt_sparse_ok]);
     let res = lab.disk(&[
         "prune",
         "--expire",
-        expire,
+        "now",
         wt_skip.to_str().unwrap(),
         wt_assume.to_str().unwrap(),
         wt_sparse_ok.to_str().unwrap(),

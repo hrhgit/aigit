@@ -25,7 +25,7 @@
 ## 第一版性能与实测
 
 - **被事件叫起来、还不到清的时候（`on-event` 门槛）**：找仓库走 `aigit-plugin-kit` 免子进程快路径（0 次 `git rev-parse`），读配置一次 `git config --null --get-regexp '^aigit-disk\.'`（**共起 1 个 git 进程**），再读 `state.json`、按需问剩余空间即退出，不扫任何目录、不调 `aigit`。该跑时脱开拉起 `aigit-disk sweep` 后立即退出 0，不卡事件超时。
-- **一圈清理**：每个工作目录起 1 次 `git ls-files`（配了 `aigit-disk.cache` 且存在被忽略候选目录时再起 1 次 `-x` 匹配）；每块缓存遍历一次，大小、硬链接去重、最后写入时间和跨挂载点检查一次完成；只有准备真实删除前才当场重取占位和进程表。两圈不同时跑。自动清理遇锁留下 `pending`，由持锁者释放后接续。
+- **一圈清理**：每个工作目录起 1 次 `git ls-files`（配了 `aigit-disk.cache` 且存在被忽略候选目录时再起 1 次 `-x` 匹配）；每块缓存遍历一次，大小、硬链接去重、最后写入时间和跨挂载点检查一次完成；只有准备真实删除前才当场重取占位。两圈不同时跑。自动清理遇锁留下 `pending`，由持锁者释放后接续。
 - **`status`**：不扫目录、不建锁、不写文件，1 次 `git config --get-regexp` 读完配置与登记状态，远低于 `aigit.pluginStatusTimeout`（现默认 10 秒，初测时为 2 秒）。
 - **合并（第二版）**：要读文件内容，只在手动的 `dedup` 里做，不进自动的那一圈。
 
@@ -60,7 +60,7 @@
 1. 被忽略、带标记、没人用的目录被清掉；同一个工作目录里的 `.env`、没带标记的被忽略目录、没人管的文件原样留着（`tests/clean_rules.rs`）。
 2. 带标记但没被 git 忽略的目录不动；标记文件开头不是那行签名的不算（`tests/clean_rules.rs`）。
 3. `aigit-disk.cache` 配了 `node_modules`：各层的 `node_modules` 都清；没配时不动，`du` 里列在“其它被忽略的”（`tests/clean_rules.rs`）。
-4. 空间够时一块都不清，`--now` 照清（`tests/clean_rules.rs`）；`hold` 和刚写过的挡住清理（`tests/inuse_and_space.rs`）；进程表读不全不影响清缓存，`prune` 仍要求完整表（`tests/process_access.rs`）。
+4. 空间够时一块都不清，`--now` 照清（`tests/clean_rules.rs`）；`hold` 和刚写过的挡住清理（`tests/inuse_and_space.rs`）；没有标记、只有声明的 `target/` 也会清（`tests/file_declarations.rs`）。
 5. 空间紧时最久没写的先清，回到线以内就停，刚写过的不动（`tests/clean_rules.rs`、`tests/inuse_and_space.rs`）；没得清时出 `low_space`，空间回来后撤掉；连着 3 圈删不掉出 `clean_failed`，修好后撤掉（`tests/inuse_and_space.rs`）。
 6. 清到一半被杀：下一圈先清空 `trash/`；工作目录里没有多出改了名的目录，`aigit status` 里没有多出改动（`tests/edge_and_events.rs`）。
 7. 缓存和数据目录不在同一个文件系统：原地删；缓存是软链接不动并报 `link`；里面挂着别的文件系统的判定由单元测试覆盖（`tests/edge_and_events.rs`、`src/measure.rs`、`src/inuse.rs`）。
@@ -69,4 +69,4 @@
 10. 没装时 `status --json` 给 `installed: false`；`status` 不扫目录、不建锁、不写文件（`tests/install_status.rs`）。
 11. 自动整圈失败（工作目录 index 写坏等）：记入 `round_failure`，失败后 `interval` 内 `on-event` 不重起，连着 3 圈出不带 `dir` 的 `clean_failed` 且 `aigit status` 可见，修好跑成后清除；`state.json` 损坏时 `status` 报 `state` 错误、自动一圈重写恢复（`tests/edge_and_events.rs`）。
 12. 缓存目录里包含本仓库工作目录（如 `aigit-disk.cache = tmp` 且 `tmp/try` 是工作目录，或中心缓存含工作目录）：`du`、`clean -n`、`clean --now` 均保留并标 `worktree`，未提交文件原样留着，同规则配中但无工作目录的旧目录照常清掉（`tests/clean_rules.rs`）。
-13. `prune` 全部六条留下原因（`main`/`locked`/`open_change`/`held`/`open`/`cwd`/`dirty`/`not_in_trunk`/`other_ignored`/`recent`）、`-n` 预演不动盘、跟主干留有“并入主干”合并提交也能删、未并入主干但内容已在主干（含主干后改或同行合并）可删而未落地提交不删、清缓存不重置目录最近写入时间、删后保留分支且已关改动和其它目录不受影响、`git worktree remove` 不加 `--force` 拒绝报错、以及与 `aigit setup` 联动（有清单作证的 hook 随目录删，挡下 `.env`、手改过的配置、旧安装没清单的、安装前就有的同样内容的配置、插件目录里多出或被软链接替换的文件（含上层目录换成软链接）、同一路径重建的工作目录，预演后又改的实跑时挡住，`du` 单列生成物），另覆盖软链接/跨仓库替换工作目录不误删他目录、移动检出与损坏清单保护自定义生成物根、目录暂存但文件还原 / `status.showUntrackedFiles=no` / `skip-worktree` / `assume-unchanged` / 进行中 `rebase` 与 `bisect`、评估到 `stage` 之间确定性替换、移动后中断经 `clean`/`prune -n`/重跑恢复、以及持久 `disk/preserved/` 找回（`tests/prune_rules.rs`、`tests/prune_setup.rs`、`tests/prune_safety.rs`、`tests/prune_recovery.rs`）。
+13. `prune` 全部六条留下原因（`main`/`locked`/`open_change`/`held`/`cwd`/`dirty`/`not_in_trunk`/`other_ignored`/`recent`）、`-n` 预演不动盘、跟主干留有“并入主干”合并提交也能删、未并入主干但内容已在主干（含主干后改或同行合并）可删而未落地提交不删、清缓存不重置目录最近写入时间、删后保留分支且已关改动和其它目录不受影响、`git worktree remove` 不加 `--force` 拒绝报错、以及与 `aigit setup` 联动（有清单作证的 hook 随目录删，挡下 `.env`、手改过的配置、旧安装没清单的、安装前就有的同样内容的配置、插件目录里多出或被软链接替换的文件（含上层目录换成软链接）、同一路径重建的工作目录，预演后又改的实跑时挡住，`du` 单列生成物），另覆盖软链接/跨仓库替换工作目录不误删他目录、移动检出与损坏清单保护自定义生成物根、目录暂存但文件还原 / `status.showUntrackedFiles=no` / `skip-worktree` / `assume-unchanged` / 进行中 `rebase` 与 `bisect`、评估到 `stage` 之间确定性替换、移动后中断经 `clean`/`prune -n`/重跑恢复、以及持久 `disk/preserved/` 找回（`tests/prune_rules.rs`、`tests/prune_setup.rs`、`tests/prune_safety.rs`、`tests/prune_recovery.rs`）。

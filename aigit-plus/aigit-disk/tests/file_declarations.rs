@@ -103,3 +103,22 @@ fn prune_respects_private_files_inside_cache_and_cleans_declared_cache() {
     assert!(rows.iter().any(|dir| dir["pruned"] == true), "{}", out.out);
     assert!(!remove.exists());
 }
+
+/// Go 测试先建出 `target/go`，Cargo 就不再写标记。本仓库靠随仓库提交的声明认出它。
+#[test]
+fn untagged_build_directory_of_this_repository_is_a_cache() {
+    let lab = Lab::new("untagged-target");
+    lab.config_set("aigit-disk.idle", "1");
+    let wt = lab.connect("worker");
+    lab.write(
+        &wt,
+        ".aigit/files/cache",
+        include_str!("../../../.aigit/files/cache"),
+    );
+    lab.write(&wt, "target/debug/app", "built");
+    lab.write(&wt, "target/go/aigit-card", "built");
+    common::set_tree_age(&wt.join("target"), 20_000);
+    let clean = lab.disk(&["clean", "--json"]);
+    assert_eq!(clean.json["cleaned"][0]["why"], "declared", "{}", clean.out);
+    assert!(!wt.join("target").exists());
+}

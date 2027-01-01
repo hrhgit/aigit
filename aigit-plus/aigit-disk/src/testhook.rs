@@ -13,27 +13,6 @@ const ENV_PAUSE: &str = "AIGIT_DISK_TEST_PAUSE";
 const ENV_FAILPOINT: &str = "AIGIT_DISK_FAILPOINT";
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
-/// 仅调试构建中的临时测试仓库可以注入快照，子进程切到其它仓库时不生效。
-#[cfg(debug_assertions)]
-pub(crate) fn process_snapshot(
-    repo: &crate::Repo,
-) -> Option<
-    Result<aigit_plugin_kit::platform::ProcessTable, aigit_plugin_kit::platform::ProcessIssue>,
-> {
-    use aigit_plugin_kit::platform::ProcessIssue;
-    let root = PathBuf::from(std::env::var_os("AIGIT_DISK_TEST_ROOT")?);
-    if !fsutil::dir_key(&root).starts_with(fsutil::dir_key(&std::env::temp_dir()))
-        || !fsutil::same_dir(&root.join("repo/.git"), &repo.common_dir)
-    {
-        return None;
-    }
-    Some(
-        std::fs::read(root.join("processes.json"))
-            .map_err(|_| ProcessIssue::Unavailable)
-            .and_then(|data| serde_json::from_slice(&data).map_err(|_| ProcessIssue::Unavailable)),
-    )
-}
-
 pub(crate) fn pause(point: &str) {
     let Ok(spec) = std::env::var(ENV_PAUSE) else {
         return;

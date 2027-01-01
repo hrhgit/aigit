@@ -11,7 +11,7 @@
 | 篇 | 讲什么 |
 |---|---|
 | `README.md` | 总览、命令与配置表、现状与决定记录 |
-| `rules.md` | 清什么、缓存使用判断、一圈循环、脱开后台跑、删法、删整个工作目录（`prune`）、问不出进程的系统、未实现项、规则在猜的地方、不做的 |
+| `rules.md` | 清什么、缓存使用判断、一圈循环、脱开后台跑、删法、删整个工作目录（`prune`）、未实现项、规则在猜的地方、不做的 |
 | `schema.md` | 状态文件 `state.json`、`du`/`clean`/`prune`/`status` 的固定 JSON 字段、警报与 `reason` 词表 |
 | `perf.md` | 开发机初测、20 工作目录 / 20 万文件重度实测、门槛判断进程数与耗时、要测的情况 |
 
@@ -40,9 +40,9 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 | 命令 | 做什么 |
 |---|---|
 | `aigit disk install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.disk`（经 `aigit plugin add disk --on-event --events version --events landed --events closed --events dir_connected --status`），别的不改 |
-| `aigit disk du [-v\|--verbose] [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看” |
+| `aigit disk du [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看” |
 | `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样，空间够时什么都不清。`-n`（`--dry-run`）不拿锁、不清空 `trash/`、不动手、不写状态，按“假如清掉了”往下算线；`--now` 不看剩余空间和写入时间，没被 `aigit hold` 占着的都清；给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
-| `aigit disk prune [-n] [--expire <时间>] [-v\|--verbose] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
+| `aigit disk prune [-n] [--expire <时间>] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
 | `aigit disk status [--json]` | 严格只读：不扫目录、不建目录、不建锁、不写文件，读上一圈记下的数并现算警报与剩余空间 |
 
 `aigit-disk sweep` 是内部命令（`--help` 中隐藏），由 `on-event` 在通过门槛后脱开拉起执行一圈自动清理，跑完即退出。
@@ -81,6 +81,6 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 1. 名字：插件 `aigit-disk`，命令 `aigit disk`。定了。
 2. 默认清什么：只认自己带标记的和配置里写的；代价是 Node 项目要配一行才清 `node_modules`，`python -m venv` 的 `.venv` 也要配。另一个选法是照 git，被忽略的都算能丢，没有选。
-3. 自动清默认开。2026-12-30 负责人定：按时间来，空间紧时把旧的清掉，不再查进程。此前按进程占用判断，有些系统读不到进程就完全不清，读得到时编译一结束又马上清掉还要用的缓存。
+3. 自动清默认开。2026-12-30 负责人定：按时间来，空间紧时把旧的清掉，不再查进程。此前按进程占用判断，有些系统读不到进程就完全不清，读得到时编译一结束又马上清掉还要用的缓存。2027-01-01 负责人定：`prune` 也不查进程。Linux 上常有几个进程读不全，结果一个目录都回收不了。
 4. 进不进默认安装（`aigit setup` 一起装上）：进。2026-12-30 负责人定，插件默认都启用。
 5. 排进了 `../../plan.md` 的“五步之外在做的”。

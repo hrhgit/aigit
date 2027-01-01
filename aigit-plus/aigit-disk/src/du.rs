@@ -137,25 +137,10 @@ fn measure_all_caches(
     Ok((held_map, all_measured))
 }
 
-/// 单条 `du` 提示，结构化区分是否仅在 `--verbose` 文本输出中显示。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DuNote {
-    pub text: String,
-    pub verbose_only: bool,
-}
-
-/// `aigit disk du` 收集到的完整报告（JSON 数据与结构化提示）。
-#[derive(Debug, Clone)]
-pub struct DuReport {
-    pub json: Value,
-    pub notes: Vec<DuNote>,
-}
-
 /// 收集 `aigit disk du --json` 的完整报告。
-pub fn collect(repo: &Repo) -> Result<DuReport> {
+pub fn collect(repo: &Repo) -> Result<Value> {
     let cfg = Config::load(repo)?;
     let discover = find::discover_all(repo, &cfg)?;
-    let procs = crate::process::snapshot(repo).ok();
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let (held_map, all_measured) = measure_all_caches(&discover)?;
@@ -216,17 +201,14 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
             })
         })
         .collect();
-    let procs_skipped = procs.as_ref().map(|p| p.skipped);
-    let mut notes = build_notes(platform::is_wsl(), cfg.max_size.is_some(), procs_skipped);
+    let mut notes = build_notes(platform::is_wsl(), cfg.max_size.is_some());
     notes.extend(discover.worktrees.iter().filter_map(|wt| {
-        wt.declaration_error.as_ref().map(|error| DuNote {
-            text: format!("{}：{error}", wt.path.display()),
-            verbose_only: false,
-        })
+        wt.declaration_error
+            .as_ref()
+            .map(|error| format!("{}：{error}", wt.path.display()))
     }));
-    let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
 
-    let json = json!({
+    Ok(json!({
         "ok": true,
         "dirs": dir_rows,
         "center": {
@@ -243,40 +225,16 @@ pub fn collect(repo: &Repo) -> Result<DuReport> {
             "untracked": total_untracked,
             "cleanable": grouped.cleanable_bytes,
         },
-        "skipped_procs": procs_skipped,
-        "notes": note_texts,
-    });
-    Ok(DuReport { json, notes })
+        "skipped_procs": null,
+        "notes": notes,
+    }))
 }
 
-pub fn format_skipped_procs_note(n: usize) -> String {
-    format!("进程表有 {n} 个进程的信息未能完整读取")
-}
-
-pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<DuNote> {
-    let mut notes = Vec::new();
-    if is_wsl && !has_max_size {
-        notes.push(DuNote {
-            text: "当前运行在 WSL 中且未设 aigit-disk.maxSize：虚拟盘看到的剩余空间可能大于宿主机实际剩余，建议设置 aigit-disk.maxSize".into(),
-            verbose_only: false,
-        });
+fn build_notes(is_wsl: bool, has_max_size: bool) -> Vec<String> {
+    if !is_wsl || has_max_size {
+        return Vec::new();
     }
-    match procs_skipped {
-        Some(n) if n > 0 => {
-            notes.push(DuNote {
-                text: format_skipped_procs_note(n),
-                verbose_only: true,
-            });
-        }
-        Some(_) => {}
-        None => {
-            notes.push(DuNote {
-                text: "当前无法读取进程表，不影响清缓存；prune 会保留工作目录".into(),
-                verbose_only: false,
-            });
-        }
-    }
-    notes
+    vec!["当前运行在 WSL 中且未设 aigit-disk.maxSize：虚拟盘看到的剩余空间可能大于宿主机实际剩余，建议设置 aigit-disk.maxSize".into()]
 }
 
 fn measure_tracked(wt: &Path) -> Result<TreeStats> {
@@ -344,15 +302,9 @@ fn measure_ignored(wt: &WorktreeScan, exclude_paths: &[PathBuf]) -> (TreeStats, 
     (total, top)
 }
 
-/// 渲染给人看的 `du` 文字版（默认不显示进程表部分缺项的提示）。
-pub fn render(report: &DuReport) -> String {
-    render_with_verbose(report, false)
-}
-
-/// 渲染给人看的 `du` 文字版；`verbose = true` 时显示进程表部分缺项的数量。
-pub fn render_with_verbose(report: &DuReport, verbose: bool) -> String {
+/// 渲染给人看的 `du` 文字版。
+pub fn render(json: &Value) -> String {
     let now_secs = now();
-    let json = &report.json;
     let mut lines = Vec::new();
 
     if let Some(dirs) = json["dirs"].as_array() {
@@ -400,11 +352,8 @@ pub fn render_with_verbose(report: &DuReport, verbose: bool) -> String {
         }
     }
 
-    for note in &report.notes {
-        if !verbose && note.verbose_only {
-            continue;
-        }
-        lines.push(format!("提示：{}", note.text));
+    for note in json["notes"].as_array().into_iter().flatten() {
+        lines.push(format!("提示：{}", note.as_str().unwrap_or("")));
     }
 
     lines.join("\n")
@@ -460,16 +409,10 @@ fn render_cache_line(c: &Value, now_secs: i64) -> String {
     let written = c["written"].as_i64().unwrap_or(0);
     let verdict = c["verdict"].as_str().unwrap_or("keep");
     let reason = c["reason"].as_str();
-    let pids: Vec<u32> = c["pids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
-        .collect();
     let action = if verdict == Verdict::Clean.verdict_str() {
         "可清".to_string()
     } else {
-        format!("留（{}）", inuse::describe_reason(reason, &pids))
+        format!("留（{}）", inuse::describe_reason(reason))
     };
     format!(
         "  缓存 {path}：{}，{}，{action}",
@@ -480,52 +423,12 @@ fn render_cache_line(c: &Value, now_secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DuReport, build_notes, render, render_with_verbose};
-    use serde_json::json;
+    use super::build_notes;
 
     #[test]
-    fn notes_report_wsl_without_max_size_and_skipped_procs() {
-        let n1 = build_notes(true, false, Some(12));
-        assert_eq!(n1.len(), 2);
-        assert!(
-            !n1[0].verbose_only && n1[0].text.contains("WSL") && n1[0].text.contains("maxSize")
-        );
-        assert!(n1[1].verbose_only && n1[1].text.contains("12"));
-
-        let n2 = build_notes(true, true, Some(0));
-        assert!(n2.is_empty());
-
-        let n3 = build_notes(false, false, None);
-        assert_eq!(n3.len(), 1);
-        assert!(!n3[0].verbose_only && n3[0].text.contains("进程表"));
-    }
-
-    #[test]
-    fn render_hides_skipped_procs_by_default_and_shows_when_verbose() {
-        let notes = build_notes(true, false, Some(41));
-        let note_texts: Vec<&str> = notes.iter().map(|n| n.text.as_str()).collect();
-        let report = DuReport {
-            json: json!({
-                "ok": true,
-                "dirs": [],
-                "center": {"dir": "/tmp/repo/.git/aigit", "bytes": 0, "caches": []},
-                "filesystems": [],
-                "totals": {"tracked": 0, "caches": 0, "generated": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
-                "skipped_procs": 41,
-                "notes": note_texts,
-            }),
-            notes,
-        };
-        let normal = render(&report);
-        assert!(normal.contains("WSL"), "非进程跳过提示应保留：\n{normal}");
-        assert!(
-            !normal.contains("信息未能完整读取"),
-            "默认文本输出不应打印进程表部分缺项提示：\n{normal}"
-        );
-        let verbose = render_with_verbose(&report, true);
-        assert!(
-            verbose.contains("41 个进程的信息未能完整读取"),
-            "--verbose 文本输出应照实打印：\n{verbose}"
-        );
+    fn notes_report_wsl_without_max_size() {
+        let notes = build_notes(true, false);
+        assert!(notes.len() == 1 && notes[0].contains("WSL") && notes[0].contains("maxSize"));
+        assert!(build_notes(true, true).is_empty() && build_notes(false, false).is_empty());
     }
 }

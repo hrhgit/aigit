@@ -9,7 +9,7 @@
 - **候选**：`git ls-files --others --ignored --exclude-standard --directory -z` 列出的叶项（去掉 git 因“子项全被忽略”顺带折叠出的父目录）里，真实目录或指向目录的软链接。
 - **带标记的**：候选目录顶上有 `CACHEDIR.TAG`，开头 43 字节正好是 `Signature: 8a477f597d28d172789f06886806bc55`（规范 <https://bford.info/cachedir/>）。只看候选这一层，不往候选里面再找标记。带标记但没被 git 忽略的目录不算缓存，留在它本来的那一块里。
 - **配置的**：`aigit-disk.cache` 有值时，再运行一次 `git ls-files --others --ignored --directory -z -x <写法> …`（不带 `--exclude-standard`，每个值一个 `-x`）；其叶目录里等于某个候选、或者在某个候选下面的，算缓存。模式匹配交给 git，“被 git 忽略”由候选保证。没配就不起这次进程。
-- **声明的**：各工作目录的 `.aigit/files/cache` 用同样的 Git 忽略语法匹配被忽略的目录，也能匹配候选下面的目录。同一路径有声明时，依据为 `declared`。声明本身不改变 Git 的忽略规则。
+- **声明的**：各工作目录的 `.aigit/files/cache` 用同样的 Git 忽略语法匹配被忽略的目录，也能匹配候选下面的目录。同一路径有声明时，依据为 `declared`。本仓库声明了 `/target/`：Go 测试可能先建出 `target/go`，Cargo 见目录已在就不写标记，只认标记会漏掉整块。声明本身不改变 Git 的忽略规则。
 - **私密文件**：块内任何文件命中该工作目录的 `.aigit/files/private`，就保留整块并报 `private` 和一个文件示例。`clean`、`clean --now` 和 `prune` 都适用。无有效私密声明时跳过这项扫描。声明读不了时，保留这个工作目录的全部缓存，报告 `declaration_error`，其他工作目录照常处理。
 - **嵌套去重**：一块缓存在另一块里面的，只留外面那块。
 - **根是软链接**：不动，在报告里列出并标明原因 `link`。
@@ -35,7 +35,7 @@
 
 `clean --now` 跳过第 2、3 条。数据目录里的缓存没有工作目录，第 4 条不适用。
 
-**谁在用由使用的一方登记，不查进程。** 进程表只看得到那一瞬间，有些系统还读不到。宿主插件在 agent 干活时、`aigit run` 在跑命令时都会占住目录。自己跑的长任务，用 `aigit hold` 占住就不会被清。删整个工作目录（`prune`）仍查进程，见下文。
+**谁在用由使用的一方登记，不查进程。** 进程表只看得到那一瞬间，有些系统还读不到。宿主插件在 agent 干活时、`aigit run` 在跑命令时都会占住目录。自己跑的长任务，用 `aigit hold` 占住就不会被清。删整个工作目录（`prune`）也按这条。
 
 ## 清的先后：一圈一个循环
 
@@ -80,7 +80,7 @@ Ubuntu WSL2 上要同时确认 VHDX 已启用 sparse，并且 `fstrim.timer` 真
 必须同时满足下面六条才删，任一条不满足就留下并在 JSON/文字里给出原因码和一句话：
 
 1. **不是主检出、未被锁住、身份核实有效、不含嵌套工作目录**：`git worktree list` 第一段（非裸主检出，原因 `main`）、被 `git worktree lock` 锁住（`locked`），或目录下包含本仓库另一个工作目录（`worktree`），一律不动。同时核验目录根不是软链接（`link`；显式传参也不把软链接解析成别的工作目录），且 `<目录>/.git` 为普通文件并与 `<git 公共目录>/worktrees/<名字>/gitdir` 双向互指（否则 `worktree`），防止已移走或被替换的目录伤及主检出、锁住目录或别的仓库。
-2. **没人用**：没有开着的改动（`aigit dirs --json`，`open_change`），没被 `aigit hold` 占着（`held`），没有进程打开或执行里面的文件（`open`），也没有进程当前目录在里面（含当前命令自己所在的工作目录，保留原有进程路径，占用检查不按 `idle` 放过老进程，`cwd`）。
+2. **没人用**：没有开着的改动（`aigit dirs --json`，`open_change`），没被 `aigit hold` 占着（`held`），当前命令也不在里面运行（`cwd`）。不查别的进程：开着却没在干活的终端或会话看不出来，默认靠 7 天没动过来避开，用 `--expire now` 前自己确认。
 3. **工作区干净且无进行中的 git 操作**：先查该工作目录 git 管理目录里没有进行中的 `rebase`/`merge`/`cherry-pick`/`revert`/`sequencer`/`bisect`；再跑 `git --no-optional-locks status --porcelain --untracked-files=normal --ignore-submodules=none` 为空（不受仓库 `status.showUntrackedFiles=no` 或 `diff.ignoreSubmodules=all` 弱化，暂存后工作区还原同样挡下）；再扫 `git --no-optional-locks ls-files -v -s -z` 核对被标了 `--skip-worktree`（盘上存在时）或 `--assume-unchanged` 的已跟踪文件是否和索引对象一致（真正的稀疏检出缺文件放行；任一不一致均为 `dirty`）。
 4. **内容全在主干里**：与 `du` 的 `in_trunk` 共用同一判定，不要求 `HEAD` 是 `refs/aigit/main` 的祖先（目录跟主干留下的“并入主干”合并提交永远不在主干历史上）：
    - `HEAD` 是主干祖先，或相对 `base = merge-base(HEAD, main)` 改过的路径集合为空 → 是；
@@ -91,7 +91,7 @@ Ubuntu WSL2 上要同时确认 VHDX 已启用 sparse，并且 `fstrim.timer` 真
 5. **被忽略文件只能是缓存或有依据的生成物**：缓存（`CACHEDIR.TAG`、`aigit-disk.cache` 或 `.aigit/files/cache`，且不得是软链接 `link`、跨挂载点 `mount` 或含工作目录 `worktree`）允许跟着删。块内有私密文件（`private`）、无法读全块内文件（`changed`）或无法核对声明（`declaration_error`）时，留下整个工作目录；来自工作目录绑定清单（`aigit-generated.json`）或匹配 `aigit.generated`（见 `../../plugins/conventions.md`）的被忽略路径按下面“生成物的依据”分别放行。还有任何其它被忽略文件（如 `.env`，或未进清单且未写进 `aigit.generated` 的文件）就留下并列出这些路径（`other_ignored`）；挡住的全是缺依据的生成物时原因为 `generated_unproven`，`unproven` 逐个给出路径和原因。
 6. **超过 `--expire` 没人碰**：目录里非缓存、非生成物文件（不含目录自身 mtime，避免清缓存抬高父目录时间）与该工作目录 git 管理目录里 `index`、`HEAD`、`logs/HEAD` 最近一次写入时间早于 `--expire`（`--expire now` 或 `0` 跳过此项；否则 `recent`）。
 
-全都满足时（非 `-n`）：拿排他锁 `disk/lock`（忙则退出 0 报 `busy: true`）、清空 `trash/`（不动 `prune-stage/` 与 `preserved/`），先恢复上次回收中途被杀遗留在 `prune-stage/` 的暂存记录（原工作目录完好且双向匹配则非覆盖放回原处；目录与管理目录均已删除且全部文件摘要与记录一致才清理残留；其余无法核实的移入持久 `preserved/` 并在 `notes` 说明）。动手前当场复核目录身份/锁定/改动/占位/进程/工作区干净与 `HEAD` 变化；把有清单作证的生成物先写 `meta.json` 再挪进 `<数据目录>/disk/prune-stage/<批次>/files/<相对路径>`，挪前与挪后各核一次目录身份、上层非软链、普通文件类型与摘要（对不上就全部放回、留下目录，原因 `generated_unproven`；跨文件系统挪不动时在原处核对）；随后复核身份/干净度/`HEAD` 并用第 5 条重扫一遍被忽略文件（挪走之后外面又写出的文件会被看见并挡住）；再逐块核实缓存仍是真目录且上层非软链后改名进 `trash/` 删掉，最后跑 `git -c status.showUntrackedFiles=normal -c diff.ignoreSubmodules=none worktree remove -- <目录>`（**不加 `--force`**；git 拒绝就照原话报出并标 `remove_failed`，留下该目录）。任一步没做成都把暂存的生成物经非覆盖方式（先核实原目录身份与上层非软链，优先硬链接加删源）放回原处；原处已有新文件或目录已变更的移入持久 `<数据目录>/disk/preserved/<批次>/<目录名>/<相对路径>`（附 `meta.json`，永不随 `clean`/`sweep`/`prune` 清空）并在说明里写出路径供用户找回。**分支留着不删**，删完提示分支名及 `git worktree add` 找回方式。`-n` 不拿锁、不清空 `trash/`、不动任何文件，判断与实跑相同（若该目录在 `prune-stage/` 有上次中断未恢复的暂存文件，`-n` 报 `generated_unproven` 留下）；预演之后又改过或替换的文件，实跑时重新判断会挡住。普通 git 删除不能和任意外部编辑器原子互斥：重扫到 `git worktree remove` 之间新写出的被忽略文件仍会随目录删掉，这个窗口只缩到最短。平台明确不支持进程表时，普通 `--expire` 照时间条件继续并提示占用无法核实；系统拒绝或未能完整读取进程表时，候选会保留或命令报错，不会按“没人使用”处理。`--expire now` 只有平台明确不支持进程查询时才报 `unsupported`。
+全都满足时（非 `-n`）：拿排他锁 `disk/lock`（忙则退出 0 报 `busy: true`）、清空 `trash/`（不动 `prune-stage/` 与 `preserved/`），先恢复上次回收中途被杀遗留在 `prune-stage/` 的暂存记录（原工作目录完好且双向匹配则非覆盖放回原处；目录与管理目录均已删除且全部文件摘要与记录一致才清理残留；其余无法核实的移入持久 `preserved/` 并在 `notes` 说明）。动手前当场复核目录身份/锁定/改动/占位/工作区干净与 `HEAD` 变化；把有清单作证的生成物先写 `meta.json` 再挪进 `<数据目录>/disk/prune-stage/<批次>/files/<相对路径>`，挪前与挪后各核一次目录身份、上层非软链、普通文件类型与摘要（对不上就全部放回、留下目录，原因 `generated_unproven`；跨文件系统挪不动时在原处核对）；随后复核身份/干净度/`HEAD` 并用第 5 条重扫一遍被忽略文件（挪走之后外面又写出的文件会被看见并挡住）；再逐块核实缓存仍是真目录且上层非软链后改名进 `trash/` 删掉，最后跑 `git -c status.showUntrackedFiles=normal -c diff.ignoreSubmodules=none worktree remove -- <目录>`（**不加 `--force`**；git 拒绝就照原话报出并标 `remove_failed`，留下该目录）。任一步没做成都把暂存的生成物经非覆盖方式（先核实原目录身份与上层非软链，优先硬链接加删源）放回原处；原处已有新文件或目录已变更的移入持久 `<数据目录>/disk/preserved/<批次>/<目录名>/<相对路径>`（附 `meta.json`，永不随 `clean`/`sweep`/`prune` 清空）并在说明里写出路径供用户找回。**分支留着不删**，删完提示分支名及 `git worktree add` 找回方式。`-n` 不拿锁、不清空 `trash/`、不动任何文件，判断与实跑相同（若该目录在 `prune-stage/` 有上次中断未恢复的暂存文件，`-n` 报 `generated_unproven` 留下）；预演之后又改过或替换的文件，实跑时重新判断会挡住。普通 git 删除不能和任意外部编辑器原子互斥：重扫到 `git worktree remove` 之间新写出的被忽略文件仍会随目录删掉，这个窗口只缩到最短。各平台规则相同。
 
 ### 生成物的依据
 

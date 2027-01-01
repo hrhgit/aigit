@@ -134,24 +134,6 @@ fn isolated_path(own: &Path) -> OsString {
     std::env::join_paths(std::iter::once(own.to_path_buf()).chain(kept)).unwrap()
 }
 
-/// `aigit-disk` 的 debug 构建在临时仓库里读这份快照，避免联测依赖宿主机的
-/// `/proc` 可见性和 `aigit-platform` 授权流程。
-fn configure_disk_processes(repo: &mut TestRepo) {
-    repo.set_env("AIGIT_PLATFORM_NO_ADMIN_PROMPT", "1");
-    if cfg!(debug_assertions) && platform::supports_process_table() {
-        repo.set_env("AIGIT_DISK_TEST_ROOT", repo.root.display().to_string());
-        let table = aigit_plugin_kit::platform::ProcessTable {
-            procs: Vec::new(),
-            skipped: 0,
-        };
-        fs::write(
-            repo.root.join("processes.json"),
-            serde_json::to_vec(&table).unwrap(),
-        )
-        .unwrap();
-    }
-}
-
 pub struct LifecycleLab {
     pub repo: TestRepo,
     pub home: PathBuf,
@@ -176,7 +158,6 @@ impl LifecycleLab {
 
     fn build(name: &str, with_agy_and_demo: bool) -> Self {
         let mut repo = TestRepo::new("aigit-setup-disk-it", name, setup_bin());
-        configure_disk_processes(&mut repo);
         let (agent_bin, disk_bin) = cached_real_bins();
         let aigit_bin = repo.aigit.clone();
         repo.link_bin(&aigit_bin, "aigit");
@@ -322,27 +303,13 @@ impl LifecycleLab {
         out
     }
 
-    /// 有进程表时可立即回收。否则将指定工作目录的时间拨旧，满足一小时的过期条件。
-    fn prune_expire(wts: &[&Path]) -> &'static str {
-        if platform::supports_process_table() {
-            return "now";
-        }
-        for wt in wts {
-            if wt.is_dir() {
-                set_worktree_age(wt, 7200);
-            }
-        }
-        "1h"
+    pub fn prune_ready(&self, dry_run: bool) -> RunOut {
+        self.prune("now", dry_run)
     }
 
-    pub fn prune_ready(&self, wts: &[&Path], dry_run: bool) -> RunOut {
-        self.prune(Self::prune_expire(wts), dry_run)
-    }
-
-    /// 按平台规则定向回收单个工作目录。
+    /// 定向回收单个工作目录。
     pub fn prune_one_ready(&self, wt: &Path) -> RunOut {
-        let expire = Self::prune_expire(&[wt]);
-        let out = self.disk(&["prune", "--expire", expire, "--json", wt.to_str().unwrap()]);
+        let out = self.disk(&["prune", "--expire", "now", "--json", wt.to_str().unwrap()]);
         assert_eq!(
             out.code, 0,
             "disk prune one failed: {} {}",
