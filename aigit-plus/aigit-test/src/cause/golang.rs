@@ -9,6 +9,7 @@ fn failures(output: &str, testing: bool) -> Option<BTreeSet<String>> {
     let mut failed = BTreeSet::new();
     let mut cases = BTreeSet::new();
     let mut builds = BTreeSet::new();
+    let mut compiling = BTreeSet::new();
     for line in output.lines().filter(|l| !l.trim().is_empty()) {
         let row: Value = serde_json::from_str(line).ok()?;
         let action = row["Action"].as_str()?;
@@ -16,6 +17,8 @@ fn failures(output: &str, testing: bool) -> Option<BTreeSet<String>> {
             let id = row["ImportPath"].as_str()?;
             if action == "build-fail" {
                 builds.insert(id.to_owned());
+            } else {
+                compiling.insert(id.to_owned());
             }
             continue;
         }
@@ -49,7 +52,11 @@ fn failures(output: &str, testing: bool) -> Option<BTreeSet<String>> {
             _ => return None,
         }
     }
-    if started != finished || !cases.is_subset(&failed) || testing && failed.is_empty() {
+    if started != finished
+        || !cases.is_subset(&failed)
+        || !compiling.is_subset(&builds)
+        || testing && failed.is_empty()
+    {
         return None;
     }
     for build in builds {

@@ -47,12 +47,48 @@ fn go_tests_build_and_landed_dependency() {
         check(&lab, &work, "go build -json ./top", build)["cause"],
         "disjoint"
     );
+    let partial = format!(
+        "{failed}\n{}",
+        build
+            .replace("build-fail", "build-output")
+            .replace("leaf", "other")
+    );
+    assert_eq!(check(&lab, &work, test, &partial)["cause"], "unknown");
     let mixed = format!("{failed}\n{}", build.replace("leaf", "other"));
     assert_eq!(check(&lab, &work, test, &mixed)["cause"], "unknown");
     assert_eq!(
         check(&lab, &work, test, &failed[..failed.rfind('\n').unwrap()])["cause"],
         "unknown"
     );
+    // Go emits compiler events on stderr and test events on stdout.
+    lab.land_file(
+        &seed,
+        "top/p_test.go",
+        "package top\nimport \"testing\"\nfunc TestFail(t *testing.T){ t.Fail() }\n",
+    );
+    let clean = lab.connect("real");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("go")
+            .args(args)
+            .current_dir(&clean)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8([out.stderr, out.stdout].concat()).unwrap()
+    };
+    assert_eq!(
+        check(&lab, &clean, test, &run(&["test", "-json", "./top"]))["cause"],
+        "disjoint"
+    );
+    lab.land_file(&seed, "leaf/p.go", "package p\nvar Bad = Missing\n");
+    lab.aigit_ok(&clean, &["merge"]);
+    let actual = run(&["build", "-json", "./top"]);
+    assert_eq!(
+        check(&lab, &clean, "go build -json ./top", &actual)["cause"],
+        "disjoint",
+        "{actual}"
+    );
+    lab.aigit_ok(&work, &["merge"]);
     let start = ask(&lab, &work, json!({"v":1,"command":test}));
     lab.land_file(&work, "leaf/p.go", "package p\nvar Y int\n");
     assert_eq!(

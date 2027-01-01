@@ -141,33 +141,20 @@ pub(super) fn disjoint(
     if !out.status.success() {
         return None;
     }
-    let tracked: BTreeSet<_> = repo
-        .ls_tree(base)
-        .ok()?
-        .into_iter()
-        .filter(|e| matches!(e.mode.as_str(), "100644" | "100755"))
-        .map(|e| PathBuf::from(e.path))
-        .collect();
     let metadata: Metadata = serde_json::from_slice(&out.stdout).ok()?;
     let workspace = metadata.workspace_root.strip_prefix(root).ok()?;
-    if !tracked.contains(&workspace.join("Cargo.lock")) {
-        return None;
-    }
+    let mut inputs = BTreeSet::from([workspace.join("Cargo.lock")]);
     let mut sources = BTreeMap::new();
     let mut build_scripts = BTreeSet::new();
     for package in metadata.packages {
         let source = if let Ok(manifest) = package.manifest_path.strip_prefix(root) {
-            if !tracked.contains(manifest) {
-                return None;
-            }
+            inputs.insert(manifest.to_owned());
             let dir = manifest.parent()?;
             for target in package.targets {
                 let source = git::normalize_repo_path(target.src_path);
                 let path = source.strip_prefix(root).ok()?;
                 if target.kind.iter().any(|kind| kind == "custom-build") {
-                    if !tracked.contains(path) {
-                        return None;
-                    }
+                    inputs.insert(path.to_owned());
                     build_scripts.insert(path.to_path_buf());
                 } else if !path.starts_with(dir) {
                     return None;
@@ -180,6 +167,19 @@ pub(super) fn disjoint(
             Source::ExternalPath
         };
         sources.insert(package.id, source);
+    }
+    // Only ask Git for the build inputs identified by metadata.
+    let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", base, "--"];
+    for path in &inputs {
+        args.push(path.to_str()?);
+    }
+    let tracked = repo.checked(&args).ok()?.records();
+    if tracked.len() != inputs.len()
+        || tracked
+            .iter()
+            .any(|row| !row.starts_with("100644 blob ") && !row.starts_with("100755 blob "))
+    {
+        return None;
     }
     let packages = metadata
         .resolve

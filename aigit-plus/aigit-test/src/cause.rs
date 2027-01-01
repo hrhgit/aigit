@@ -14,6 +14,8 @@ struct Input {
     command: String,
     sample: Option<Sample>,
     output: Option<String>,
+    #[serde(default)]
+    passed: bool,
 }
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Sample {
@@ -124,6 +126,7 @@ pub fn run(start: &Path, repo: &Repo, input: Value) -> Result<Value> {
         command,
         sample,
         output,
+        passed,
     } = serde_json::from_value(input)?;
     if v != 1 {
         return err("protocol", "cause 只支持版本 1");
@@ -151,6 +154,9 @@ pub fn run(start: &Path, repo: &Repo, input: Value) -> Result<Value> {
         return Ok(unknown);
     }
     let mut result = json!({"ok":true,"v":1,"cause":"unknown","tree":before.tree});
+    if passed {
+        return Ok(result);
+    }
     let Some(paths) = before.paths(repo, &client) else {
         return Ok(unknown);
     };
