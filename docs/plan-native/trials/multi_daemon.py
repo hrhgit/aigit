@@ -102,7 +102,9 @@ class Center:
     def settle(self):
         while True:
             s = self.status()
-            if s["subscriptions"]["origin"]["mode"] == "listening" and not s["current_round"]:
+            # The first status may precede registration of origin.
+            origin = s["subscriptions"].get("origin")
+            if origin and origin["mode"] == "listening" and not s["current_round"]:
                 return
             sleep(.1)
 

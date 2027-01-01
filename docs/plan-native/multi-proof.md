@@ -1,6 +1,6 @@
 # 多机同步的安全条件和开销下限
 
-2027-01-02。负责人要求把[多机约束与降耗问题](multi-guarantees.md)都交给 Lean 核对，随后要求按证明的下限并行优化。以下结论以模型给定的代价、检查结果和服务机会为前提。[实测与复现](multi-measurements.md)记录了优化前的程序。汇合时按[本轮验收方法](multi-guarantees.md#本轮怎么验收)逐项核对这些前提和实际开销。
+2027-01-02。负责人要求把[多机约束与降耗问题](multi-guarantees.md)都交给 Lean 核对，随后要求按证明的下限并行优化。以下结论以模型给定的代价、检查结果和服务机会为前提。[实测与复现](multi-measurements.md)记录了优化前的程序。[汇合验收](multi-join.md)按同一批输入核对了前提和实际开销。
 
 ## 不能丢的工作
 
@@ -77,14 +77,20 @@
 - 已验收且还欠 K 条，每次轮到最多办 W 条等量的事，W > 0。持续在线时，最少轮到 ⌈K/W⌉ 次，每次按能力办足就能达到。后面继续来新消息也不会推迟这 K 条。再结合 N 个来源的排队规则，至多 N × ⌈K/W⌉ 个调度时隙。见 `debt`、`optimum`、`deadline`。
 - [Pending.tight](../../formal/AigitFormal/Multi/PendingTight.lean) 给出每种 N > 0、W > 0、K ≥ 0 都能达到上限的队列。比如 N = 3、W = 2、K = 5，每一轮都排在最后，要等到第 3、6、9 个时隙分别处理 2、2、1 条。这里只限定了等候位置的个数和处理时隙，位置本身的位数、工作记录和执行成本都另算。
 
-现行程序在同步轮取件时才比对上一批的位置。若把合并提前到读线程，还要处理本机推送的回信、外部更新和中断时的事实来源。未改动这条路径。
+2027-01-02 实现采用逐批核验和限流。读线程按连接的上一版验收，放进一格队列后才签收。同步轮另按本机推送和持锁读到的跟踪位置决定能否采用。中断后从可核对的跟踪位置补齐。这里的引用可能改写，不能直接套用 Pending 的完整日志假设。
+
+[Slot.bounds、tight](../../formal/AigitFormal/Multi/Slot.lean) 对每条有序连接分开发送、核验、入格、回执、取件、交给同步轮。允许先取后回。按需要分别交付的更新计，任意次序下，已回未取至多 1 批，已验未取至多 2 批，已发还未交给同步轮至多 3 批。第一批已取但仍等轮锁，第二批入格签收，第三批验完堵在入格，三界同时取到。已交给同步轮的工作、引用表、Git 对象和重连另计。对应[真实管道](../../aigit-pro/aigit-multi/src/notify/backlog.rs)的暂停取件、冷热来源和手动同步抢先。
+
+[Slot.replace、compact_facts](../../formal/AigitFormal/Multi/Slot.lean) 对同一归属、固定的非事实内容和已验的完整快照证明，任意初始序号下，省去末份之前序号更小的快照，再接任意后缀，最终序号和内容相同。每个包仍单独验收和回执，多份可以共用一个排队位置。只证明最终状态。涉及逐次副作用的主干、指定版变化、推送回信等仍逐次处理。对应[替换与取走测试](../../aigit-pro/aigit-multi/src/notify/slot.rs)及[真实慢接收](../../aigit-pro/aigit-multi/tests/facts/latest.rs)。
 
 ### 总成本和进程
 
 [Cost.feasible_iff、optimum](../../formal/AigitFormal/Multi/Cost.lean) 在查询时间表不改变发送窗口和必需对象、三项彼此独立时，证明上述主动查询、合批和对象去重可以同时达到任何非负可加代价的最小值。实际若晚查会错过发送窗口、包过大会挡住其他任务，不能直接把三个最小值相加作为可实现的最优解。
 
+[Slot.coupled](../../formal/AigitFormal/Multi/Slot.lean) 给出一族反例。时刻 D 要精确读一次，另有一件事在 0 < E < D 时必须发送。基线后立即出现的新项要在 D 前（含 D）读到并发走，同刻可先读再发。只读一次只能在 D，只发一次只能在 E，前者赶不上后者。读和发合计至少三次。E、D 都读而只在 E 发，或只在 D 读而 E、D 都发，均可达。固定时点、瞬时动作和新项可合发是前提。只有相邻检查间隔要求时，提前读可能重置期限，另用 Joint 核算。
+
 沿用[后台进程证明](background.md#一个进程能管什么)。若要求一直有人接活且任务非空，一个可异步分派的常驻进程足够调度。限期内有 N 个等量的独立工作，每个进程最多完成 W 个，W > 0 时所需执行进程最少为 ⌈N/W⌉。它们能否和调度共用取决于执行方式。单项和同时工作的数量有界时，[Background.peak、work](../../formal/AigitFormal/Background.lean) 可把各项预算相加。输入不限时，总工作量没有常数上界。`Cost.no_fixed_retention` 还证明不可丢又不能重建的不同待办无限增长时，保留它们的存储项数也没有统一上界。保存位置可以在磁盘上，不能据此断定常驻内存必然无限增长。
 
 ## 核验范围
 
-`aigit run -- bash formal/check.sh` 用 Lean 4.36.0 检查证明和既有对照轨迹，另生成本次重放用的 `formal/.lake/multi-trials.json`，离线核对保存的两机结果。本轮新增公开定理 160 条，逐条列入 [Axioms](../../formal/Axioms.lean)。检查输出只出现 Lean 自带的 `propext`、`Classical.choice`、`Quot.sound` 或无公理。另将多机动作或条件故意改坏 52 次，各次都要求相应定理失败。模型和实现的连接由[真实重放和测试](multi-measurements.md)核对，没有把 Rust、Go、Git、宿主或操作系统整个翻译成 Lean。
+`aigit run -- bash formal/check.sh` 用 Lean 4.36.0 检查证明和既有对照轨迹，另生成本次重放用的 `formal/.lake/multi-trials.json`，离线核对保存的两机结果。首次新增公开定理 160 条，汇合另加 Slot 的 6 条，逐条列入 [Axioms](../../formal/Axioms.lean)。检查输出只出现 Lean 自带的 `propext`、`Classical.choice`、`Quot.sound` 或无公理。另将多机动作或条件故意改坏 52 次，各次都要求相应定理失败。模型和实现的连接由[真实重放和测试](multi-measurements.md)核对，没有把 Rust、Go、Git、宿主或操作系统整个翻译成 Lean。

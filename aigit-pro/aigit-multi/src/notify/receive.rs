@@ -1,6 +1,7 @@
 //! 读线程只存 Git 对象。验完一整批才把引用变化交给同步程序。
+use super::slot::{Pending, Update};
 use crate::daemon_support::log_daemon;
-use crate::manifest::ParsedManifest;
+use crate::manifest::{Manifest, ParsedManifest};
 use crate::{Repo, Result, err, manifest, refs};
 use aigit_multi_kit::notify::{
     Batch, Event, PROTOCOL, Selection, Signal, Subscribe, Tips, received,
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 pub(super) const SLOW: Duration = Duration::from_secs(5);
 
 pub(super) enum Message {
-    Update(Batch),
+    Update(Update),
     Incompatible(u64),
     Invalid(String),
 }
@@ -69,6 +70,7 @@ pub(super) fn read(
     sender: SyncSender<Message>,
     // 正在收的这一批从什么时候开始，0 表示没有在收。
     receiving: Arc<AtomicI64>,
+    machine: &str,
 ) -> Result<()> {
     let mut reader = BufReader::new(output);
     let mut line = String::new();
@@ -92,6 +94,7 @@ pub(super) fn read(
     input.write_all(&bytes)?;
     // 仅表示这条连接已核实的前缀。同步轮有自己的位置，本机推送也不改这里。
     let mut verified = request.have;
+    let mut pending = Pending::default();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -106,10 +109,13 @@ pub(super) fn read(
         let started = Instant::now();
         let accepted = accept(&repo, &request.want, &verified, &batch, &mut reader);
         receiving.store(0, Ordering::Relaxed);
-        if let Err(error) = accepted {
-            let _ = sender.send(Message::Invalid(error.message));
-            return Ok(());
-        }
+        let sheet = match accepted {
+            Ok(sheet) => sheet.filter(|s| s.machine != machine),
+            Err(error) => {
+                let _ = sender.send(Message::Invalid(error.message));
+                return Ok(());
+            }
+        };
         if started.elapsed() >= SLOW {
             log_daemon(
                 &repo,
@@ -130,7 +136,7 @@ pub(super) fn read(
                 verified.remove(name);
             }
         }
-        if sender.send(Message::Update(batch)).is_err() {
+        if !pending.submit(&sender, batch, sheet) {
             return Ok(());
         }
         received(&mut input)?;
@@ -143,7 +149,7 @@ fn accept(
     verified: &Tips,
     batch: &Batch,
     reader: &mut impl Read,
-) -> Result<()> {
+) -> Result<Option<Box<Manifest>>> {
     let mut commits = Vec::new();
     let mut sheets = Vec::new();
     let mut machines = Vec::new();
@@ -214,7 +220,14 @@ fn accept(
     if !crate::sources::missing_objects(repo, commits.into_iter())?.is_empty() {
         return err("notify", "订阅包缺少提交");
     }
-    Ok(())
+    if want.facts
+        && batch.changes.len() == 1
+        && let Some(Ok(ParsedManifest::Active(sheet))) = records.into_iter().next()
+        && !sheet.facts.is_empty()
+    {
+        return Ok(Some(sheet));
+    }
+    Ok(None)
 }
 
 // 和 Git 的 fetch.unpackLimit 默认值一样，小批次直接解成松散对象。
@@ -309,6 +322,7 @@ mod tests {
             request,
             sender,
             Arc::new(AtomicI64::new(0)),
+            "local",
         )
         .unwrap();
         assert!(peer.wait().unwrap().success());
@@ -324,6 +338,7 @@ mod tests {
             let Message::Update(batch) = updates.recv().unwrap() else {
                 panic!("expected verified update")
             };
+            let batch = batch.take();
             assert_eq!(batch.changes[name].old.as_ref(), Some(&pair[0]));
             assert_eq!(batch.changes[name].new.as_ref(), Some(&pair[1]));
         }

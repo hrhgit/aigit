@@ -2,6 +2,7 @@
 #[cfg(all(test, unix))]
 mod backlog;
 mod receive;
+mod slot;
 mod transport;
 
 use crate::daemon_support::log_daemon;
@@ -121,7 +122,7 @@ impl Notifications {
                     tries: 0,
                     retry_at: None,
                 };
-                stream.connect(repo, cfg);
+                stream.connect(repo, cfg, &machine);
                 streams.push(stream);
             }
         }
@@ -189,7 +190,7 @@ impl Notifications {
         for stream in &mut self.streams {
             let due = stream.retry_at.is_none_or(|at| Instant::now() >= at);
             if stream.connection.is_none() && stream.status.mode != Mode::Poll && due {
-                stream.connect(repo, cfg);
+                stream.connect(repo, cfg, &self.machine);
                 started |= stream.connection.is_some();
             }
         }
@@ -298,7 +299,13 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    fn open(repo: &Repo, cfg: &Config, name: &str, request: Subscribe) -> Result<Self> {
+    fn open(
+        repo: &Repo,
+        cfg: &Config,
+        name: &str,
+        machine: &str,
+        request: Subscribe,
+    ) -> Result<Self> {
         let mut transport = Transport::new(repo, cfg, name)?;
         let cmd = transport
             .command
@@ -309,13 +316,14 @@ impl Connection {
         let mut child = ProcessGroupChild::spawn(cmd)?;
         let input = child.take_stdin().expect("subscription input");
         let output = child.take_stdout().expect("subscription output");
-        // 每个来源独占一个位置。满时读线程停在发送下一批、写回执之前。
+        // 每来源一格，无法合并的下一批要等到取件后才能入格、回执。
+        let machine = machine.to_owned();
         let (sender, events) = mpsc::sync_channel(1);
         let receiving = Arc::new(AtomicI64::new(0));
         let since = receiving.clone();
         let repo = repo.clone();
         std::thread::spawn(move || {
-            let _ = receive::read(repo, input, output, request, sender, since);
+            let _ = receive::read(repo, input, output, request, sender, since, &machine);
         });
         Ok(Self {
             child,
@@ -328,7 +336,7 @@ impl Connection {
 }
 
 impl Stream {
-    fn connect(&mut self, repo: &Repo, cfg: &Config) {
+    fn connect(&mut self, repo: &Repo, cfg: &Config, machine: &str) {
         self.pushed.clear();
         // 默认就试着订阅，不少远端没有这个入口。照常轮询，连接的间隔逐次加倍。
         let wait = cfg.poll_interval.saturating_mul(1 << self.tries.min(10));
@@ -342,6 +350,7 @@ impl Stream {
                     repo,
                     cfg,
                     &self.name,
+                    machine,
                     Subscribe {
                         protocol: PROTOCOL,
                         want: self.want.clone(),
@@ -396,7 +405,7 @@ impl Stream {
         match connection.events.try_recv() {
             Ok(Message::Update(batch)) => {
                 connection.staged = true;
-                for (name, change) in batch.changes {
+                for (name, change) in batch.take().changes {
                     self.observe(&name, change.old, change.new.as_ref());
                     if let Some(oid) = change.new {
                         self.tips.insert(name, oid);

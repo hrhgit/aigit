@@ -72,7 +72,7 @@ impl Lab {
             want: Self::selection(),
             have: Tips::from([(MAIN.into(), self.commits[0].clone())]),
         };
-        Connection::open(&self.repo, &cfg, name, request).unwrap()
+        Connection::open(&self.repo, &cfg, name, "local", request).unwrap()
     }
 
     fn stream(&self, name: &str, frames: &[String]) -> Stream {
@@ -88,7 +88,7 @@ impl Lab {
             tries: 0,
             retry_at: None,
         };
-        stream.connect(&self.repo, &self.prepare(name, frames));
+        stream.connect(&self.repo, &self.prepare(name, frames), "local");
         assert!(stream.connection.is_some());
         stream
     }
@@ -166,6 +166,7 @@ fn paused_receivers_bound_receipts_per_source() {
                 let Message::Update(batch) = conn.events.recv().unwrap() else {
                     panic!("invalid batch")
                 };
+                let batch = batch.take();
                 assert_eq!(serde_json::to_value(&batch).unwrap().to_string(), *expected);
                 bytes = batch
                     .changes

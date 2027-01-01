@@ -256,6 +256,8 @@ import AigitFormal
 #print axioms Multi.Slot.bounds
 #print axioms Multi.Slot.tight
 #print axioms Multi.Slot.coupled
+#print axioms Multi.Slot.replace
+#print axioms Multi.Slot.compact_facts
 #print axioms Multi.Pending.reader
 #print axioms Multi.Pending.worker
 #print axioms Multi.Pending.preserves

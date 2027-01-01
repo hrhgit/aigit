@@ -28,6 +28,8 @@ def fixture(sources, machines):
     git("add", "file")
     git("commit", "-qm", "seed")
     git("clone", "-q", "--bare", ".", str(origin))
+    # Receive-pack can leave detached maintenance racing the snapshot copy.
+    run(origin, "git", "config", "receive.autogc", "false")
     git("remote", "add", "origin", str(origin))
     git("config", "gc.auto", "0")
     git("config", "maintenance.auto", "false")
@@ -43,6 +45,7 @@ def fixture(sources, machines):
         git("remote", "add", f"source{index}", str(case / f"source{index}.git"))
         git("config", "--add", "aigit-multi.also", f"source{index}")
         run(case, "git", "clone", "--bare", str(origin), f"source{index}.git")
+        run(case / f"source{index}.git", "git", "config", "receive.autogc", "false")
     staging = case / "staging"
     run(case, "git", "clone", str(origin), str(staging))
     for phase in ("idle", "active"):

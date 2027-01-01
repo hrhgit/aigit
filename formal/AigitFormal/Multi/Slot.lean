@@ -1,6 +1,7 @@
 import AigitFormal.Multi.Pipe
 
 /-! One ordered connection, one reader, one slot and one staged delivery.
+Count non-replaceable deliveries. Several verified frames may share a delivery.
 The receipt can race with taking from the slot. Release counts rounds, not effects. -/
 namespace Multi.Slot
 
@@ -74,5 +75,26 @@ theorem coupled {poll due : Nat} (early : 0 < due) (gap : due < poll) :
   have rsize := size rs poll r hp hr
   have tsize := size ts due t hd ht
   omega
+
+/-- For one owner and a fixed non-fact part, the payload is a complete
+snapshot. The receiver may already have a newer sheet from another source. -/
+def update {α : Type} (s x : Int × α) := if s.1 < x.1 then x else s
+
+theorem replace {α : Type} (s a b : Int × α) (newer : a.1 < b.1) :
+    update (update s a) b = update s b := by
+  by_cases h : s.1 < a.1
+  · simp [update, h, newer, Int.lt_trans h newer]
+  · simp [update, h]
+
+/-- Any number of replacements before taking the slot, followed by
+arbitrary later receipts. This compares payloads as well as sequence numbers. -/
+theorem compact_facts {α : Type} (s last : Int × α) (earlier later : List (Int × α))
+    (h : ∀ x ∈ earlier, x.1 < last.1) :
+    (earlier ++ last :: later).foldl update s = (last :: later).foldl update s := by
+  induction earlier generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.cons_append, List.foldl_cons, ih _ (fun y hy => h y (List.mem_cons_of_mem _ hy))]
+    simp only [List.foldl_cons, replace s x last (h x (by simp))]
 
 end Multi.Slot

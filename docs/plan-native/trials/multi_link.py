@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import platform
 import shlex
+import hashlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,7 +38,11 @@ with tempfile.TemporaryDirectory(prefix="multi-link-") as tmp:
     pathlib.Path("plan.json").write_text(plan)
     os.mkfifo("requests")
     threading.Thread(target=relay, daemon=True).start()
-    env = dict(os.environ, PATH=os.path.expanduser("~/.local/aigit/bin:") + os.environ["PATH"])
+    search = os.path.expanduser("~/.local/aigit/bin:") + os.environ["PATH"]
+    if directory := os.environ.get("MULTI_TRIAL_BIN"):
+        binary = pathlib.Path(directory, "aigit-multi").resolve(strict=True)
+        search = str(binary.parent) + os.pathsep + search
+    env = dict(os.environ, PATH=search)
     subprocess.run(["aigit", "run", "--", "python3", "-Bu", "multi_link.py", "plan.json", "--peer"],
                    env=env, check=True)
 """
@@ -119,13 +125,16 @@ def receiver(link, root, batches):
 
 
 def run(link, plan, peer):
+    binary = Path(shutil.which("aigit-multi")).resolve(strict=True)
     local = dict(system=platform.system(), arch=platform.machine(),
+                 binary=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                  git=subprocess.check_output(["git", "--version"], text=True).strip(),
                  multi=subprocess.check_output(["aigit-multi", "--version"], text=True).strip())
     link.send(local)
     remote = link.read()
     if not peer:
-        print(json.dumps(dict(local=local, remote=remote)), flush=True)
+        builds = [{key: host.pop(key) for key in ("binary", "sha256")} for host in (local, remote)]
+        print(json.dumps(dict(local=local, remote=remote, builds=builds)), flush=True)
     for reverse in (False, True):
         action = sender if reverse == peer else receiver
         for name, batches in plan.items():

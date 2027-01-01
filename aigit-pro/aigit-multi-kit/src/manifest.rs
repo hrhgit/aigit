@@ -122,6 +122,21 @@ pub struct Manifest {
 impl Manifest {
     /// 除 `written` 与 `seq` 之外的实质内容是否完全一致（决定要不要重写现状单）。
     pub fn same_content(&self, other: &Self) -> bool {
+        self.same_except_facts(other) && self.facts == other.facts
+    }
+
+    /// 前后都是同一机器的完整快照。事实提供方可以更新内容，不能消失。
+    pub fn supersedes_facts(&self, previous: &Self) -> bool {
+        self.seq > previous.seq
+            && !previous.facts.is_empty()
+            && previous
+                .facts
+                .keys()
+                .all(|name| self.facts.contains_key(name))
+            && self.same_except_facts(previous)
+    }
+
+    fn same_except_facts(&self, other: &Self) -> bool {
         self.format == other.format
             && self.machine == other.machine
             && self.name == other.name
@@ -131,7 +146,6 @@ impl Manifest {
             && self.synced_shared == other.synced_shared
             && self.merge_rules == other.merge_rules
             && self.same_versions(other)
-            && self.facts == other.facts
             && self.drafts_paused == other.drafts_paused
     }
 
@@ -437,6 +451,32 @@ mod tests {
             facts: BTreeMap::new(),
             parts: Default::default(),
         })
+    }
+
+    #[test]
+    fn only_newer_complete_fact_snapshots_replace_one_another() {
+        let mut first = sample_manifest(2, "v1");
+        first.facts.insert("cards".into(), "a".into());
+        let mut next = first.clone();
+        next.seq = 3;
+        next.facts.insert("cards".into(), "b".into());
+        assert!(next.supersedes_facts(&first));
+        assert!(!next.same_content(&first));
+        assert!(!first.supersedes_facts(&next));
+        assert!(!next.supersedes_facts(&next));
+        for edit in [
+            |m: &mut Manifest| m.machine.push('2'),
+            |m: &mut Manifest| m.main.push('1'),
+            |m: &mut Manifest| m.drafts_paused = true,
+            |m: &mut Manifest| m.changes.clear(),
+            |m: &mut Manifest| m.landed.clear(),
+            |m: &mut Manifest| m.pins = Some(Box::new(["fixed".into()].into())),
+            |m: &mut Manifest| m.facts.clear(),
+        ] {
+            let mut changed = next.clone();
+            edit(&mut changed);
+            assert!(!changed.supersedes_facts(&first));
+        }
     }
 
     #[test]
