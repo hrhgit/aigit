@@ -21,6 +21,7 @@ struct GroupedCaches {
     wt_caches: HashMap<PathBuf, Vec<CacheReport>>,
     wt_cache_paths: HashMap<PathBuf, Vec<PathBuf>>,
     center_caches: Vec<CacheReport>,
+    build_caches: Vec<CacheReport>,
 }
 
 fn group_evaluated(evaluated: Vec<(MeasuredCache, Verdict)>) -> GroupedCaches {
@@ -30,6 +31,7 @@ fn group_evaluated(evaluated: Vec<(MeasuredCache, Verdict)>) -> GroupedCaches {
         wt_caches: HashMap::new(),
         wt_cache_paths: HashMap::new(),
         center_caches: Vec::new(),
+        build_caches: Vec::new(),
     };
     for (m, v) in evaluated {
         g.total_caches = g.total_caches.saturating_add(m.bytes);
@@ -47,9 +49,11 @@ fn group_evaluated(evaluated: Vec<(MeasuredCache, Verdict)>) -> GroupedCaches {
                 g.wt_caches.entry(key).or_default().push(report);
             }
             find::CacheScope::Center { .. } => g.center_caches.push(report),
+            find::CacheScope::Build { .. } => g.build_caches.push(report),
         }
     }
     g.center_caches.sort_by(|a, b| a.path.cmp(&b.path));
+    g.build_caches.sort_by(|a, b| a.path.cmp(&b.path));
     g
 }
 
@@ -224,6 +228,11 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         "ok": true,
         "project": project,
         "dirs": dir_rows,
+        "build": {
+            "dir": crate::build::root(&repo.common_dir),
+            "bytes": grouped.build_caches.iter().map(|c| c.bytes).sum::<u64>(),
+            "caches": grouped.build_caches,
+        },
         "center": {
             "dir": repo.data_dir.to_string_lossy(),
             "bytes": center_bytes,
@@ -339,6 +348,10 @@ pub fn render(json: &Value) -> String {
     ));
     for c in center_caches {
         lines.push(render_cache_line(c, now_secs));
+    }
+    if let Some(builds) = json["build"]["caches"].as_array().filter(|v| !v.is_empty()) {
+        lines.push(format!("共享编译结果 {} 份，共 {}", builds.len(),
+            format_bytes(json["build"]["bytes"].as_u64().unwrap_or(0))));
     }
 
     let t = &json["totals"];

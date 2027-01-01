@@ -1,5 +1,6 @@
 //! Integration test entry.
 
+mod build_cache;
 mod clean_rules;
 mod common;
 mod edge_and_events;

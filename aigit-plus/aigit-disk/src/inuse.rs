@@ -138,6 +138,7 @@ pub fn describe_reason(reason: Option<&str>) -> String {
         Some(REASON_RECENT) => "刚被写过".into(),
         Some(REASON_SPACE) => "空间够用，先留着".into(),
         Some(REASON_HELD) => "目录被 aigit hold 占着".into(),
+        Some(crate::build::BUSY) => "共享编译结果正在使用".into(),
         Some(REASON_CWD) => "当前命令就在这个工作目录里运行".into(),
         Some(REASON_LINK) => "缓存根是软链接，不动".into(),
         Some(REASON_MOUNT) => "里面挂着别的文件系统，不动".into(),

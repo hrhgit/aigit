@@ -58,6 +58,9 @@ pub(super) fn process_one(
 
     let path_str = m.candidate.path.to_string_lossy().into_owned();
     if opts.dry_run {
+        if let Err(reason) = crate::build::acquire(&m.candidate) {
+            return keep(acc, m, reason);
+        }
         acc.cleaned.push(CleanedItem {
             path: path_str,
             bytes: m.bytes,
@@ -89,6 +92,10 @@ pub(super) fn process_one(
             )?);
         }
     }
+    let _build_lock = match crate::build::acquire(&sample.measured.candidate) {
+        Ok(guard) => guard,
+        Err(reason) => return keep(acc, &sample.measured, reason),
+    };
     if let Err(error) = checks.review.verify(repo, cfg, &mut sample) {
         let reason = match error.code.as_ref() {
             "changed" => inuse::REASON_CHANGED,

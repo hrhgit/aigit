@@ -194,6 +194,8 @@ fn observe_tree_entry(hasher: &mut DefaultHasher, root: &Path, path: &Path, meta
 
 fn candidate_scope_root<'a>(c: &'a CacheCandidate, repo: &'a Repo) -> Option<&'a Path> {
     match &c.scope {
+        CacheScope::Build { .. } => c.path.starts_with(crate::build::root(&repo.common_dir))
+            .then_some(repo.common_dir.as_path()),
         CacheScope::Worktree(wt) => c
             .path
             .strip_prefix(wt)
@@ -297,7 +299,7 @@ impl Sample {
                 .wt_guard
                 .as_ref()
                 .is_some_and(WorktreeGuard::matches_now),
-            CacheScope::Center { .. } => {
+            CacheScope::Center { .. } | CacheScope::Build { .. } => {
                 self.scope_root(repo).is_some()
                     && fs::symlink_metadata(&repo.common_dir).is_ok_and(|m| m.file_type().is_dir())
             }
@@ -358,6 +360,14 @@ impl Review {
         }
         if !sample.same_root(repo) || sample.tree.is_none() {
             return changed(&c.path);
+        }
+        if matches!(c.scope, CacheScope::Build { .. }) {
+            // This locked generation has just been checked against its complete
+            // flat manifest. A nested worktree would add a .git file or directory.
+            if Sample::take(c.clone(), repo).as_ref() != Some(sample) {
+                return changed(&c.path);
+            }
+            return Ok(());
         }
         let worktrees = repo
             .worktrees()

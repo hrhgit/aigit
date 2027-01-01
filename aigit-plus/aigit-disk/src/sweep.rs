@@ -44,11 +44,7 @@ pub fn evaluate_plan(
     now_secs: i64,
 ) -> Vec<(MeasuredCache, Verdict)> {
     let mut items = measured;
-    items.sort_by(|a, b| {
-        a.written
-            .cmp(&b.written)
-            .then_with(|| a.candidate.path.cmp(&b.candidate.path))
-    });
+    crate::build::order(&mut items, |m| m);
     let mut total_cache_bytes: u64 = items.iter().map(|m| m.bytes).sum();
     let mut out = Vec::with_capacity(items.len());
     for m in items {
@@ -59,7 +55,10 @@ pub fn evaluate_plan(
             .and_then(|wt| held_map.get(wt).copied())
             .unwrap_or(false);
         let tight = tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-        let verdict = inuse::decide(&m, held, tight, false, cfg.idle, now_secs);
+        let mut verdict = inuse::decide(&m, held, tight, false, cfg.idle, now_secs);
+        if verdict.is_clean() && let Err(reason) = crate::build::acquire(&m.candidate) {
+            verdict = Verdict::keep(reason);
+        }
         if verdict.is_clean() {
             total_cache_bytes = total_cache_bytes.saturating_sub(m.bytes);
             tracker.record_freed(&m.candidate.path, m.bytes);
@@ -143,12 +142,7 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
             }
         })
         .collect();
-    samples.sort_by(|a, b| {
-        a.measured
-            .written
-            .cmp(&b.measured.written)
-            .then_with(|| a.measured.candidate.path.cmp(&b.measured.candidate.path))
-    });
+    crate::build::order(&mut samples, |s| &s.measured);
     Ok(Plan {
         credit,
         common_id,
