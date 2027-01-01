@@ -25,7 +25,7 @@
 | `queue wait` | `<号> [--timeout 秒] [--settled]` | 0 落了或已在主干里，1 被拒、取消或出错，2 需人工处理的还要等（带 `auto: true` 会接着等），3 到时限还在排 |
 | `hold` | `[<键>] [--for <秒>] [--release] [--list]`（`--for` 默认 `600` 秒；不带参数或 `--list` 只看不写；不连中心） | 0 成功，1 失败 |
 | `plugin add` / `remove` | `<名字> [--on-event [--events <种类>…]] [--pre-land] [--status]` | 0 成功，1 失败 |
-| `request` | `[--stream]` | 单次：0 成功，1 失败；`--stream`：每行各自说成没成，读到头退出码 0 |
+| `request` | `[--stream [--after-finish]]` | 单次成功返回 0，失败返回 1。流式请求逐行报告结果，读到头返回 0 |
 
 `publish` 的 `carried_version` 是本目录当前携带的版本，未携带时为 `null`。`status.version.commit` 是中心的最新版本。别人代发后，本地内容没变时重复发布仍成功，`published` 为 `null`。自动落地前要核对两个版本一致，有差异先用 `aigit sync` 接上。`--agent-on-change` 只在需要记新版本时写当前身份，单独切换身份不会触发发布。
 
@@ -84,6 +84,8 @@
 **一个进程问很多句：`aigit request --stream`。** 从标准输入一行读一个请求，一行写一个回答，按次序，答完一句才读下一句；空行跳过；读到头就退出（退出码 0），所以内核仍然不常驻。与单次 `aigit request` 一样原样转发，发请求之前不做对齐 `main` 分支、关闭已消失目录或登记事件游标等顺手动作：JSON 解析或协议预检未通过的行只写错码回答（带 `protocol`），不打开中心，也不执行收尾和缓存清理，接着读下一行；合法请求打开或复用中心（`state.db`、`cli/state.db` 或 git 配置与钩子变更时重开）并转发，若内核回答带 `warnings`，原样留在 JSON 里并打印到标准错误，接着先把该行回答写出并刷出（`flush`），再按实际状态执行收尾（拉起排队的后台程序和投递事件的后台程序，不等流结束），最后调 `center.done()` 通知内核清除每请求缓存（`store.done`）。要连着问很多句的插件用它，整批只起一个 aigit。
 
 需要等收尾完成再启动其他程序时，用 `aigit request --stream --after-finish`。每行在收尾和清理完成后再输出同一份回答。只等本轮发起后台工作，不等后台工作结束。普通流仍先回答。
+
+两种流都会在下一条有效请求时重新核对主分支和事件订阅，包括 Git 配置引入的其他文件。补全浅克隆的历史或修改本地父提交关系后，重新判断两个提交的先后关系。
 
 **把别处的提交并进主干：`advance` 与写结论：`verdict`。** `{"op":"advance","commit":…}` 带可选的 `expect.main`、`merge`、`shared`、`message`、`who`，按主干只往前加的规则推进主干并看一遍队列（对不上 `expect.main` 报 `changed`；未带 `shared: true` 时带落地说明行报 `landing_outside`，见 `main-branch.md`；带 `shared: true` 时与 `merge` 互斥，动主干前校验 `main..commit` 对象齐全，只要 `commit` 是当前主干的后代就直接前进且认其中的落地，返回前因同锁跑 `pass`，回答里的 `main` 可能已越过 `commit`）。`{"op":"verdict","by":…,"commit":…,"decision":…}` 写下（`pass`/`fail`/`pending`）或撤掉（`null`）结论，回答 `used` 并看一遍队列。经 `aigit request` 发 `{"op":"main"}` 时，命令行包装层另在回答里补上 `mirror`（`main` 分支对齐状态、`at`、`reason` 等）。
 
