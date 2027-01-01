@@ -141,10 +141,7 @@ fn check_scopes_respect_args_locations_and_aigit_run() {
     let a = scopes("cargo test -p a");
     assert_eq!(a, scopes("aigit run -- cargo test --package a"));
     assert_eq!(a, scopes("aigit --json run -- cargo test -p a"));
-    assert_eq!(
-        a,
-        scopes("aigit run --full 'why not' -- cargo test -p a")
-    );
+    assert_eq!(a, scopes("aigit run --full 'why not' -- cargo test -p a"));
     assert_eq!(
         a,
         scopes("aigit-run --json --full='why not' -- cargo test -p a")
@@ -477,7 +474,10 @@ fn a_run_of_more_packages_answers_for_each_of_them() {
 #[test]
 fn the_command_given_to_aigit_run_keeps_its_own_bytes() {
     for (command, inner) in [
-        ("aigit run -- cargo  check 'a b' 2>&1", "cargo  check 'a b' 2>&1"),
+        (
+            "aigit run -- cargo  check 'a b' 2>&1",
+            "cargo  check 'a b' 2>&1",
+        ),
         (" aigit-run --json -- sh x.sh ", "sh x.sh"),
         ("aigit run --full 'a -- b' -- cargo test", "cargo test"),
         ("aigit run --full='why' --json -- cargo test", "cargo test"),

@@ -469,12 +469,7 @@ fn exec_failure_only_clears_with_matching_targets() {
     let scene = Scene::new("exec-scope", &["a"]);
     scene.session_start("a", "s");
     scene.edit("a", "s", "f.txt", "work");
-    fail_bash(
-        &scene,
-        "a",
-        "s",
-        "aigit run -- cargo test -p api filtered",
-    );
+    fail_bash(&scene, "a", "s", "aigit run -- cargo test -p api filtered");
     for command in [
         "cargo test -p ui",
         "cargo test -p api other",
