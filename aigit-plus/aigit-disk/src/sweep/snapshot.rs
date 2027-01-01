@@ -221,7 +221,7 @@ impl Sample {
     /// 预演只报告测量结果，无需采集删除前用来比对的身份和树指纹。
     pub fn preview(candidate: CacheCandidate, scan: Option<&mut Scan>) -> Option<Self> {
         Some(Self {
-            measured: measure::measure_accounted(candidate, scan, |_, _| {})?,
+            measured: measure::measure_totals(candidate, scan)?,
             dir_chain: None,
             wt_guard: None,
             tree: None,
@@ -284,11 +284,7 @@ impl Sample {
         {
             return 0;
         }
-        let mut complete = true;
-        let bytes =
-            measure::measure_accounted(c.clone(), scan, |_, meta| complete &= meta.is_some())
-                .map_or(0, |m| m.bytes);
-        if complete { bytes } else { 0 }
+        measure::complete_bytes(c.clone(), scan)
     }
 
     pub fn worktree_guard_ok(&self, repo: &Repo) -> bool {

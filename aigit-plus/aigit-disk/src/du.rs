@@ -129,13 +129,13 @@ fn measure_all_caches(
             held_map.insert(wt.path.clone(), inuse::is_worktree_held(&wt.path)?);
         }
         for c in &wt.caches {
-            if let Some(m) = measure::measure_accounted(c.clone(), Some(scan), |_, _| {}) {
+            if let Some(m) = measure::measure_totals(c.clone(), Some(scan)) {
                 all_measured.push(m);
             }
         }
     }
     for c in &discover.center_caches {
-        if let Some(m) = measure::measure_accounted(c.clone(), Some(scan), |_, _| {}) {
+        if let Some(m) = measure::measure_totals(c.clone(), Some(scan)) {
             all_measured.push(m);
         }
     }

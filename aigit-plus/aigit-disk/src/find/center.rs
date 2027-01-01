@@ -1,28 +1,11 @@
 //! 找到标记就停。要核算整仓时，同时合计一路经过的非缓存文件。
 use super::{CacheCandidate, CacheScope, CacheWhy, has_cachedir_tag};
-use crate::measure::{Contents, is_different_fs};
+use crate::measure::{Contents, Layer, is_different_fs};
 use crate::project::{Center, Scan};
 use aigit_plugin_kit::platform::{self, DiskMetadata, DiskReader, EntryType};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
-
-#[derive(Default)]
-struct Layer {
-    files: Contents,
-    children: Vec<(OsString, DiskMetadata)>,
-}
-
-impl Layer {
-    fn add(&mut self, name: Option<OsString>, meta: DiskMetadata) {
-        if !meta.is_dir() {
-            self.files.add_file(meta.disk);
-        }
-        if let Some(name) = name {
-            self.children.push((name, meta));
-        }
-    }
-}
 
 /// 仅读目录名时用目录项类型跳过普通文件。读不全一层时仍按原规则找标记，
 /// 整仓核算自行读取，不能把半份结果当成完整计量。

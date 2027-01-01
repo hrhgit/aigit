@@ -4,6 +4,7 @@
 use crate::find::CacheCandidate;
 use aigit_plugin_kit::platform::{self, DiskMetadata, DiskReader, EntryType, FileDiskInfo};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -113,107 +114,156 @@ pub(crate) fn cache_has_mount(root: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// 量一块缓存；若在发现后已被删掉（`NotFound`）则返回 `None`。
-pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
-    measure_observed(candidate, |_, _| {})
+/// 一层读完后只需保留文件合计、最晚写入时间、子目录和要报告的软链接。
+#[derive(Default)]
+pub(crate) struct Layer {
+    pub files: Contents,
+    pub children: Vec<(OsString, DiskMetadata)>,
+    count: u64,
+    written: u64,
 }
+
+impl Layer {
+    pub fn add(&mut self, name: Option<OsString>, meta: DiskMetadata) {
+        self.written = self.written.max(meta.modified.as_secs());
+        if !meta.is_dir() {
+            self.files.add_file(meta.disk);
+            self.count += 1;
+        }
+        if let Some(name) = name {
+            self.children.push((name, meta));
+        }
+    }
+}
+
+/// 量一块缓存；若在发现后已被删掉（NotFound）则返回 None。
+pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
+    measure_totals(candidate, None)
+}
+
+/// 预演和 du 只要统计量，不需要排列普通文件或为每个文件拼路径。
+pub(crate) fn measure_totals(
+    candidate: CacheCandidate,
+    scan: Option<&mut crate::project::Scan>,
+) -> Option<MeasuredCache> {
+    measure_tree(candidate, scan, None).map(|(measured, _)| measured)
+}
+
+/// 锁内复核缓存合计时，仍只允许用读全的块。
+pub(crate) fn complete_bytes(
+    candidate: CacheCandidate,
+    scan: Option<&mut crate::project::Scan>,
+) -> u64 {
+    measure_tree(candidate, scan, None)
+        .filter(|(_, complete)| *complete)
+        .map_or(0, |(measured, _)| measured.bytes)
+}
+
+type Observer<'a> = dyn FnMut(&Path, Option<&DiskMetadata>) + 'a;
 
 /// 清理时在同一趟遍历中留下复核依据。读不全时通知调用方，不能据此批准删除。
-pub(crate) fn measure_observed(
-    candidate: CacheCandidate,
-    observe: impl FnMut(&Path, Option<&DiskMetadata>),
-) -> Option<MeasuredCache> {
-    measure_accounted(candidate, None, observe)
-}
-
-/// 项目预算和缓存扫描共用这次读取。目录占用只计入项目，缓存报告沿用文件合计。
 pub(crate) fn measure_accounted(
-    mut candidate: CacheCandidate,
+    candidate: CacheCandidate,
     scan: Option<&mut crate::project::Scan>,
     mut observe: impl FnMut(&Path, Option<&DiskMetadata>),
 ) -> Option<MeasuredCache> {
-    let root_meta = DiskMetadata::from(&fs::symlink_metadata(&candidate.path).ok()?);
-    observe(&candidate.path, Some(&root_meta));
-    let mut written = root_meta.modified.as_secs();
+    measure_tree(candidate, scan, Some(&mut observe)).map(|(measured, _)| measured)
+}
 
-    // 根是软链接则不跟随。若被替换成普通文件，另标记为不可核实。
-    candidate.is_symlink |= root_meta.kind == EntryType::Symlink;
-    if candidate.is_symlink || !root_meta.is_dir() {
-        if !candidate.is_symlink {
-            observe(&candidate.path, None);
+/// 树指纹和私密文件示例需要有序的完整路径。批量计量未能读全时，也在此逐项核实。
+fn ordered_layer(reader: &mut DiskReader, dir: &Path, observe: &mut Observer<'_>) -> Layer {
+    let mut layer = Layer::default();
+    let Ok(entries) = reader.read_sorted(dir) else {
+        observe(dir, None);
+        return layer;
+    };
+    let mut path = dir.to_path_buf();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            observe(dir, None);
+            continue;
+        };
+        path.push(&entry.name);
+        observe(&path, entry.metadata.as_ref().ok());
+        path.pop();
+        if let Ok(meta) = entry.metadata {
+            layer.add(meta.is_dir().then_some(entry.name), meta);
         }
-        return Some(MeasuredCache {
-            candidate,
-            root_fs: None,
-            bytes: 0,
-            files: 0,
-            written: i64::try_from(written).unwrap_or(i64::MAX),
-            has_mount: false,
-        });
     }
+    layer
+}
 
-    let root_fs = root_meta.disk.fs_id;
-    let mut stats = TreeStats::default();
-    let mut contents = Contents::default();
-    let id = scan
-        .as_ref()
-        .and_then(|_| platform::file_identity(&candidate.path));
+fn measure_tree(
+    mut candidate: CacheCandidate,
+    scan: Option<&mut crate::project::Scan>,
+    mut visitor: Option<&mut Observer<'_>>,
+) -> Option<(MeasuredCache, bool)> {
+    let ordered = visitor.is_some();
     let mut complete = true;
     let mut observe = |path: &Path, meta: Option<&DiskMetadata>| {
         complete &= meta.is_some();
-        observe(path, meta);
+        if let Some(callback) = &mut visitor {
+            callback(path, meta);
+        }
     };
-    let mut has_mount = false;
+    let root = DiskMetadata::from(&fs::symlink_metadata(&candidate.path).ok()?);
+    observe(&candidate.path, Some(&root));
+    candidate.is_symlink |= root.kind == EntryType::Symlink;
+    let mut measured = MeasuredCache {
+        candidate,
+        root_fs: None,
+        bytes: 0,
+        files: 0,
+        written: i64::try_from(root.modified.as_secs()).unwrap_or(i64::MAX),
+        has_mount: false,
+    };
+    let candidate = &measured.candidate;
+    if candidate.is_symlink || !root.is_dir() {
+        if !candidate.is_symlink {
+            observe(&candidate.path, None);
+        }
+        return Some((measured, complete));
+    }
 
+    let id = scan
+        .as_ref()
+        .and_then(|_| platform::file_identity(&candidate.path));
+    measured.root_fs = root.disk.fs_id;
+    let mut contents = Contents::default();
     let mut reader = DiskReader::default();
     let mut stack = vec![candidate.path.clone()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = reader.read_sorted(&dir) else {
-            observe(&dir, None);
-            continue;
+        let layer = if !ordered && let Ok(layer) = reader.fold_metadata(&dir, Layer::add) {
+            layer
+        } else {
+            ordered_layer(&mut reader, &dir, &mut observe)
         };
-        let mut subdirs = Vec::new();
-        for entry in entries {
-            let Ok(entry) = entry else {
-                observe(&dir, None);
+        measured.written = measured
+            .written
+            .max(i64::try_from(layer.written).unwrap_or(i64::MAX));
+        measured.files += layer.count;
+        contents.merge(layer.files);
+        for (name, meta) in layer.children.into_iter().rev() {
+            if !meta.is_dir() {
                 continue;
-            };
-            let path = dir.join(entry.name);
-            let Ok(meta) = entry.metadata else {
-                observe(&path, None);
-                continue;
-            };
-            observe(&path, Some(&meta));
-            written = written.max(meta.modified.as_secs());
-            if meta.is_dir() {
-                if is_different_fs(root_fs, meta.disk.fs_id) {
-                    has_mount = true;
-                    continue;
-                }
-                contents.directories += meta.disk.disk_bytes;
-                subdirs.push(path);
-            } else {
-                add_file_usage(meta.disk, &mut contents, &mut stats);
             }
+            if is_different_fs(measured.root_fs, meta.disk.fs_id) {
+                measured.has_mount = true;
+                continue;
+            }
+            contents.directories += meta.disk.disk_bytes;
+            stack.push(dir.join(name));
         }
-        stack.extend(subdirs.into_iter().rev());
     }
-
+    measured.bytes = contents.file_bytes();
     if complete
-        && !has_mount
+        && !measured.has_mount
         && !candidate.has_worktree
         && let (Some(scan), Some(id)) = (scan, id)
     {
         scan.record(&candidate.path, id, contents);
     }
-    Some(MeasuredCache {
-        candidate,
-        root_fs,
-        bytes: stats.bytes,
-        files: stats.files,
-        written: i64::try_from(written).unwrap_or(i64::MAX),
-        has_mount,
-    })
+    Some((measured, complete))
 }
 
 /// 量单个路径（文件、软链接或目录），跳过 `exclude_dirs` 中已另算的目录子树。
@@ -409,5 +459,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn totals_match_ordered_visits_across_batches_and_subdirectories() {
+        let root = tmp_dir("cache-order");
+        let cache = root.join("target");
+        fs::create_dir_all(cache.join("nested")).unwrap();
+        for i in (0..900).rev() {
+            fs::write(cache.join(format!("file-{i:04}")), []).unwrap();
+        }
+        let shared = cache.join("nested/shared");
+        fs::write(&shared, [1; 8193]).unwrap();
+        fs::hard_link(&shared, cache.join("alias")).unwrap();
+        fs::hard_link(&shared, cache.join("nested/alias")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing", cache.join("link")).unwrap();
+        let time = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::File::open(&shared).unwrap().set_modified(time).unwrap();
+        let candidate = CacheCandidate {
+            path: cache.clone(),
+            why: CacheWhy::Tag,
+            scope: CacheScope::Worktree(root.clone()),
+            is_symlink: false,
+            has_worktree: false,
+            locked: false,
+            protection: None,
+        };
+        let mut visits = Vec::new();
+        let ordered = measure_accounted(candidate.clone(), None, |path, meta| {
+            assert!(meta.is_some());
+            visits.push(path.strip_prefix(&cache).unwrap().to_path_buf());
+        })
+        .unwrap();
+        assert_eq!(visits[1], Path::new("alias"));
+        assert_eq!(visits[2], Path::new("file-0000"));
+        assert_eq!(visits.last().unwrap(), Path::new("nested/shared"));
+        let summary = measure_cache(candidate.clone()).unwrap();
+        assert_eq!(summary, ordered);
+        assert_eq!(summary.files, 903 + u64::from(cfg!(unix)));
+        assert_eq!(summary.written, mtime_secs(&fs::metadata(shared).unwrap()));
+        assert_eq!(complete_bytes(candidate.clone(), None), summary.bytes);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(complete_bytes(candidate, None), 0);
     }
 }
