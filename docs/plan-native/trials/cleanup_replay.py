@@ -125,7 +125,8 @@ exec "$@"
     for name, entry in entries.items():
         entry['cpu_ns'], entry['wall_ns'] = map(statistics.median, zip(*entry['samples']))
         with tempfile.TemporaryDirectory(dir=root) as scratch:
-            entry['bytes'] = save_entry(name, Path(scratch) / 'entry', root / name, entry, 0, 1)
+            directory = Path(scratch) / NAMES[name] / entry['sha256']
+            entry['bytes'] = save_entry(name, directory, root / name, entry, 0, 1)
     result = json.dumps(entries)
     (root / 'measurements.json').write_text(result)
     print(result, flush=True)
@@ -159,11 +160,12 @@ def best(entries, requests, room):
     return solve(0, 'GR')
 
 
-def predict(ready, entries, policy, hits, ages, room):
+def predict(ready, entries, policy, hits, ages, room, repeated):
     def rank(name):
         entry = entries[name]
         value = Fraction((1 + hits[name]) * entry['wall_ns'], entry['bytes'])
-        return (value if policy == 'value' else 0, ages[name])
+        priority = policy == 'feedback' and name in repeated and entry['bytes'] <= room
+        return priority, value if policy in ('value', 'feedback') else 0, ages[name]
 
     while space(entries, ready) > room:
         if policy == 'group':
@@ -220,6 +222,8 @@ def trial(root, plugin, entries, label, trace, policy, fixed, room):
         builds = []
         kept = []
         ready = set(entries)
+        previous = set()
+        repeated = set()
         start = time.monotonic_ns()
         cpu = time.process_time_ns() + cpu_ns()
         for index, key in enumerate(requests):
@@ -250,7 +254,11 @@ def trial(root, plugin, entries, label, trace, policy, fixed, room):
                 scans.append(times)
                 if index == 0:
                     assert {Path(row['path']) for row in report['cleaned']} == first
-                predict(ready, entries, policy, hits, ages, room)
+                pool = ready.copy()
+                predict(ready, entries, policy, hits, ages, room, repeated)
+                evicted = pool - ready
+                repeated = previous & evicted
+                previous = evicted
                 measured.append(report['project']['bytes'])
                 assert space(entries, ready) <= measured[-1] <= fixed + room
                 count = int(bool(ready)) if policy == 'group' else len(ready)
@@ -269,7 +277,7 @@ def trial(root, plugin, entries, label, trace, policy, fixed, room):
                     preview_ns=None if manual else preview)
 
 
-def compare(root, plugin, repeats):
+def compare(root, plugin, repeats, baseline):
     isolated(root)
     example = {'R': dict(bytes=8, cpu_ns=300), 'G': dict(bytes=6, cpu_ns=20)}
     assert best(example, ['', 'R', 'G'], 8)[0] == 20
@@ -284,13 +292,19 @@ def compare(root, plugin, repeats):
     either = big + small // 2
     budgets = [('none', small // 2), ('small', (small + big) // 2),
                ('either', either), ('both', big + small + small // 2)]
-    trials = [(label, 'RGRG', room) for label, room in budgets] + [('either', 'GGG', either)]
-    print(json.dumps(dict(fixed=fixed, plugin_sha256=digest(plugin))), flush=True)
-    policies = ['old', 'group', 'value', 'best']
+    trials = [(label, 'RGRG', room) for label, room in budgets]
+    trials.extend(('either', trace, either) for trace in ('GGG', 'GRGR', 'GGRR'))
+    versions = dict(fixed=fixed, plugin_sha256=digest(plugin))
+    policies = ['old', 'group', 'feedback', 'best']
+    if baseline:
+        versions['baseline_sha256'] = digest(baseline)
+        policies.insert(2, 'value')
+    print(json.dumps(versions), flush=True)
     for i in range(repeats):
         for label, trace, room in trials:
             for policy in policies if i % 2 == 0 else reversed(policies):
-                row = trial(root, plugin, entries, label, trace, policy, fixed, room)
+                cleaner = baseline if policy == 'value' else plugin
+                row = trial(root, cleaner, entries, label, trace, policy, fixed, room)
                 print(json.dumps(row), flush=True)
 
 
@@ -300,6 +314,7 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare', metavar='REVISION')
     mode.add_argument('--compare', metavar='DISK_PLUGIN', type=Path)
+    parser.add_argument('--baseline', type=Path, help='optional cost-only disk plugin')
     parser.add_argument('--rounds', type=int, default=3)
     args = parser.parse_args()
     root = args.root.resolve()
@@ -310,4 +325,5 @@ if __name__ == '__main__':
     if args.prepare:
         prepare(root, args.prepare)
     else:
-        compare(root, args.compare.resolve(strict=True), args.rounds)
+        baseline = args.baseline.resolve(strict=True) if args.baseline else None
+        compare(root, args.compare.resolve(strict=True), args.rounds, baseline)
