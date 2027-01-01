@@ -475,6 +475,24 @@ fn disk_entries_match_individual_metadata_across_batches() {
             });
         }
         assert_eq!(observed, usage);
+        let mut reported = reader
+            .fold_metadata(path, |entries: &mut Vec<_>, name, meta| {
+                entries.push((name, meta));
+            })
+            .unwrap();
+        let mut want: Vec<_> = expected
+            .iter()
+            .map(|(name, meta)| {
+                let named = meta.is_dir() || meta.kind == platform::EntryType::Symlink;
+                (named.then(|| name.clone()), *meta)
+            })
+            .collect();
+        for entries in [&mut reported, &mut want] {
+            entries.sort_by_key(|(name, meta)| {
+                (name.clone(), meta.disk.hardlink, meta.modified, meta.len)
+            });
+        }
+        assert_eq!(reported, want);
         let mut sorted = reader.read_sorted(path).unwrap();
         for (name, meta) in expected {
             let entry = sorted.next().unwrap().unwrap();
@@ -487,6 +505,9 @@ fn disk_entries_match_individual_metadata_across_batches() {
         }
     }
     fs::remove_dir_all(&root).unwrap();
+    let strict = reader.fold_metadata(&root, |_: &mut (), _, _| {});
+    assert_eq!(strict.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    reader.fold_usage(&root, |_: &mut (), _, _| {}).unwrap();
 }
 
 #[test]

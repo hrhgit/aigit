@@ -36,6 +36,16 @@ import AigitFormal
 #print axioms Workdir.Partial.rollback_counterexample
 #print axioms Workdir.Partial.no_prefix_leak
 -- Parking, restoring and remote author holds
+#print axioms Park.Impact.covers
+#print axioms Park.Impact.optimal
+#print axioms Park.Impact.impossible
+#print axioms Park.Impact.finer
+#print axioms Park.Impact.certified_gap
+#print axioms Park.Impact.matches_iff
+#print axioms Park.Impact.forced_least
+#print axioms Park.Impact.forced_optimal
+#print axioms Park.Impact.Replay.exact_cost
+#print axioms Park.Impact.Replay.arbitrary_gap
 #print axioms Park.landing_sound
 #print axioms Park.at_most_once
 #print axioms Park.prior_judgment
@@ -562,6 +572,18 @@ import AigitFormal
 #print axioms Cleanup.Accounting.must_read
 #print axioms Cleanup.Accounting.least_reads
 #print axioms Cleanup.Accounting.within_requires_all
+#print axioms Cleanup.SinglePass.grouped
+#print axioms Cleanup.SinglePass.once
+#print axioms Cleanup.SinglePass.required
+#print axioms Cleanup.SinglePass.least
+#print axioms Cleanup.SinglePass.saving_iff
+#print axioms Cleanup.SinglePass.shared_scopes
+#print axioms Cleanup.Statistics.unordered
+#print axioms Cleanup.Statistics.batches
+#print axioms Cleanup.Statistics.unstable_link
+#print axioms Cleanup.Ordered.once
+#print axioms Cleanup.Ordered.clear_requires_all
+#print axioms Cleanup.Ordered.order_matters
 #print axioms Cleanup.Offline.choices_spec
 #print axioms Cleanup.Offline.attainable
 #print axioms Cleanup.Offline.least

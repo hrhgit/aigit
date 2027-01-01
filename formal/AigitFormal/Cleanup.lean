@@ -1,6 +1,9 @@
 import AigitFormal.Cleanup.Space
 import AigitFormal.Cleanup.Protocol
 import AigitFormal.Cleanup.Accounting
+import AigitFormal.Cleanup.SinglePass
+import AigitFormal.Cleanup.Statistics
+import AigitFormal.Cleanup.Ordered
 import AigitFormal.Cleanup.Optimal
 import AigitFormal.Cleanup.Forecast
 import AigitFormal.Cleanup.Examples

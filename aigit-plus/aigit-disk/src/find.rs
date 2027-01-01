@@ -1,5 +1,7 @@
 //! 找缓存：从 `git worktree list` 的每个工作目录和中心数据目录里找出全部缓存块。
 
+mod center;
+
 use crate::config::Config;
 use crate::fileclass::DirectoryMatcher;
 use crate::generated::{self, GeneratedEntry};
@@ -153,15 +155,16 @@ pub fn cache_contains_worktree(cache_path: &Path, normalized_worktrees: &[PathBu
 
 /// 统计占用时还要区分生成物和其它忽略项。
 pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
-    discover(repo, cfg, true)
+    discover(repo, cfg, true, None)
 }
 
-/// 清理只处理缓存，省去为其它忽略项再跑一轮 Git 和读取生成物清单。
-pub(crate) fn discover_caches(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
-    discover(repo, cfg, false)
-}
-
-fn discover(repo: &Repo, cfg: &Config, include_generated: bool) -> Result<DiscoverResult> {
+/// 清理只查缓存，du 还需要生成物。整仓计量和发现同在一轮时共用中心样本。
+pub(crate) fn discover(
+    repo: &Repo,
+    cfg: &Config,
+    include_generated: bool,
+    accounting: Option<&mut crate::project::Scan>,
+) -> Result<DiscoverResult> {
     let wts = repo.worktrees()?;
     let wt_norms: Vec<PathBuf> = wts.iter().map(|wt| normalize_path(&wt.path)).collect();
     let mut worktrees = Vec::with_capacity(wts.len());
@@ -171,7 +174,7 @@ fn discover(repo: &Repo, cfg: &Config, include_generated: bool) -> Result<Discov
             worktrees.push(scan);
         }
     }
-    let mut center_caches = scan_center(&repo.data_dir);
+    let mut center_caches = center::scan(&repo.data_dir, accounting);
     crate::build::discover(repo, &mut center_caches);
     for wt in &mut worktrees {
         for c in &mut wt.caches {
@@ -471,81 +474,7 @@ pub fn resolve_matched_pattern(wt: &Path, rel: &str, patterns: &[String]) -> Str
 
 /// 扫描中心数据目录（`<git 公共目录>/aigit`），跳过 `disk/`；找到带标记的目录不再往里走。
 pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
-    let Ok(top) = fs::read_dir(data_dir) else {
-        return Vec::new();
-    };
-    let mut owners: Vec<(String, PathBuf)> = Vec::new();
-    for entry in top.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == crate::NAME {
-            continue;
-        }
-        owners.push((name, entry.path()));
-    }
-    owners.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = Vec::new();
-    for (owner, owner_dir) in owners {
-        let mut stack = vec![owner_dir.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(meta) = fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            let is_symlink = meta.file_type().is_symlink();
-            if is_symlink {
-                if dir.is_dir() && has_cachedir_tag(&dir) {
-                    out.push(CacheCandidate {
-                        path: dir,
-                        why: CacheWhy::Tag,
-                        scope: CacheScope::Center {
-                            owner: owner.clone(),
-                            owner_dir: owner_dir.clone(),
-                        },
-                        is_symlink: true,
-                        has_worktree: false,
-                        locked: false,
-                        protection: None,
-                    });
-                }
-                continue;
-            }
-            if !meta.file_type().is_dir() {
-                continue;
-            }
-            if has_cachedir_tag(&dir) {
-                out.push(CacheCandidate {
-                    path: dir,
-                    why: CacheWhy::Tag,
-                    scope: CacheScope::Center {
-                        owner: owner.clone(),
-                        owner_dir: owner_dir.clone(),
-                    },
-                    is_symlink: false,
-                    has_worktree: false,
-                    locked: false,
-                    protection: None,
-                });
-                continue;
-            }
-            let Ok(children) = fs::read_dir(&dir) else {
-                continue;
-            };
-            // 只有目录和指向目录的软链接可能是缓存。文件系统没给出类型时仍逐个核对。
-            let mut subdirs: Vec<PathBuf> = children
-                .flatten()
-                .filter(|entry| match entry.file_type() {
-                    Ok(kind) => kind.is_dir() || kind.is_symlink(),
-                    Err(_) => true,
-                })
-                .map(|entry| entry.path())
-                .collect();
-            subdirs.sort();
-            for sub in subdirs.into_iter().rev() {
-                stack.push(sub);
-            }
-        }
-    }
-    out
+    center::scan(data_dir, None)
 }
 
 #[cfg(test)]

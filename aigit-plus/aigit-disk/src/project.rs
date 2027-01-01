@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub(crate) struct Usage {
     pub bytes: u64,
+    /// du 的中心文件合计，独立于整仓去重，保留模拟删除前的值。
+    pub center_bytes: Option<u64>,
     caches: HashMap<PathBuf, Contents>,
     // 项目内还有非缓存引用的文件不会因清缓存而释放，不进这张表。
     references: HashMap<(u64, u64), (usize, u64)>,
@@ -18,14 +20,14 @@ pub(crate) struct Usage {
 
 impl Usage {
     pub(crate) fn exclusive(&self, cache: &Path) -> u64 {
-        self.caches.get(cache).map_or(0, |c| c.unique)
+        self.caches.get(cache).map_or(0, Contents::exclusive)
     }
 
     fn from_parts(fixed: Contents, caches: HashMap<PathBuf, Contents>) -> Self {
-        let mut bytes = fixed.unique + fixed.links.values().sum::<u64>();
+        let mut bytes = fixed.directories + fixed.file_bytes();
         let mut references = HashMap::new();
         for cache in caches.values() {
-            bytes += cache.unique;
+            bytes += cache.exclusive();
             for (id, size) in &cache.links {
                 if fixed.links.contains_key(id) {
                     continue;
@@ -39,6 +41,7 @@ impl Usage {
         }
         Self {
             bytes,
+            center_bytes: None,
             caches,
             references,
         }
@@ -49,7 +52,7 @@ impl Usage {
         let Some(cache) = self.caches.remove(path) else {
             return;
         };
-        self.bytes -= cache.unique;
+        self.bytes -= cache.exclusive();
         for id in cache.links.keys() {
             if let Some((count, charged)) = self.references.get_mut(id) {
                 *count -= 1;
@@ -65,6 +68,15 @@ impl Usage {
 #[derive(Default)]
 pub(crate) struct Scan {
     measured: HashMap<PathBuf, (platform::FileIdentity, Contents)>,
+    pub center: Option<Center>,
+    report_center: bool,
+}
+
+/// 找标记时合计经过的目录，在缓存边界停下。清理器自己会改动 disk/，单独量。
+pub(crate) struct Center {
+    pub id: platform::FileIdentity,
+    pub files: Contents,
+    pub pending: Vec<OsString>,
 }
 
 /// 单层计量，文件只留下合计和跨目录去重需要的硬链接。
@@ -84,6 +96,29 @@ impl Directory {
     }
 }
 
+impl Center {
+    /// 把已经走过的层合成一层。只留下真实缓存目录和需要在锁内重查的状态目录。
+    fn into_layer(self, dir: &Path, caches: &HashMap<PathBuf, &PathBuf>) -> Option<Directory> {
+        if platform::file_identity(dir) != Some(self.id) {
+            return None;
+        }
+        let mut layer = Directory {
+            files: self.files,
+            subdirs: Vec::with_capacity(self.pending.len()),
+        };
+        // 根消失、被替换成链接或父路径解析到别处时，回到正常的逐层计量。
+        for name in self.pending {
+            let path = dir.join(&name);
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.is_dir() || (name != crate::NAME && !caches.contains_key(&path)) {
+                return None;
+            }
+            layer.add(Some(name), platform::file_disk_info(&meta));
+        }
+        Some(layer)
+    }
+}
+
 pub(crate) fn measure<'a>(
     repo: &'a Repo,
     worktrees: impl Iterator<Item = &'a PathBuf>,
@@ -93,6 +128,13 @@ pub(crate) fn measure<'a>(
 }
 
 impl Scan {
+    pub(crate) fn for_du() -> Self {
+        Self {
+            report_center: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record(&mut self, path: &Path, id: platform::FileIdentity, contents: Contents) {
         self.measured.insert(path.to_path_buf(), (id, contents));
     }
@@ -121,6 +163,12 @@ impl Scan {
                 }
             }
         }
+        let data = crate::prune_guard::lexical_with_canon_parent(&repo.data_dir);
+        // 中心里另有工作目录时，仍在原位置划分边界。
+        let mut center = self
+            .center
+            .filter(|_| !roots.iter().any(|root| root.starts_with(&data)));
+        let mut center_files: Option<Contents> = None;
         let mut fixed = Contents::default();
         let mut blocks: HashMap<PathBuf, Contents> = HashMap::new();
         let mut reader = platform::DiskReader::default();
@@ -129,24 +177,40 @@ impl Scan {
             let info = platform::file_disk_info(&fs::symlink_metadata(root)?);
             let mut stack = vec![(root.clone(), None, info.disk_bytes)];
             while let Some((dir, mut owner, dir_bytes)) = stack.pop() {
-                if let Some(&cache) = caches.get(&dir) {
-                    if let Some((id, mut measured)) = self.measured.remove(cache)
-                        && platform::file_identity(&dir) == Some(id)
-                    {
-                        measured.unique += dir_bytes;
-                        blocks.insert(cache.clone(), measured);
-                        continue;
-                    }
+                let layer = if let Some(&cache) = caches.get(&dir) {
                     blocks.insert(cache.clone(), Contents::default());
                     owner = Some(cache);
+                    if let Some((id, files)) = self.measured.remove(cache)
+                        && platform::file_identity(&dir) == Some(id)
+                    {
+                        Directory {
+                            files,
+                            subdirs: Vec::new(),
+                        }
+                    } else {
+                        reader.fold_usage(&dir, Directory::add)?
+                    }
+                } else if center.is_some()
+                    && dir == data
+                    && let Some(merged) = center.take().and_then(|c| c.into_layer(&dir, &caches))
+                {
+                    center_files = self.report_center.then(Contents::default);
+                    merged
+                } else {
+                    reader.fold_usage(&dir, Directory::add)?
+                };
+                if let Some(files) = &mut center_files
+                    && dir.starts_with(&data)
+                {
+                    files.unique += layer.files.unique;
+                    files.links.extend(&layer.files.links);
                 }
                 let contents = match owner {
                     Some(cache) => blocks.get_mut(cache).expect("registered cache"),
                     None => &mut fixed,
                 };
-                let layer = reader.fold_usage(&dir, Directory::add)?;
-                contents.unique += dir_bytes + layer.files.unique;
-                contents.links.extend(layer.files.links);
+                contents.directories += dir_bytes;
+                contents.merge(layer.files);
                 for (name, file) in layer.subdirs {
                     let path = dir.join(name);
                     if roots.contains(&path)
@@ -158,7 +222,9 @@ impl Scan {
                 }
             }
         }
-        Ok(Usage::from_parts(fixed, blocks))
+        let mut usage = Usage::from_parts(fixed, blocks);
+        usage.center_bytes = center_files.map(|files| files.file_bytes());
+        Ok(usage)
     }
 }
 

@@ -134,11 +134,12 @@ pub(crate) fn private_protection(
     }
     let mut files = Vec::new();
     let mut complete = true;
-    let measured = crate::measure::measure_observed(cache.clone(), |path, meta| match meta {
-        Some(meta) if !meta.is_dir() => files.push(relative_bytes(root, path)),
-        None => complete = false,
-        _ => {}
-    });
+    let measured =
+        crate::measure::measure_accounted(cache.clone(), None, |path, meta| match meta {
+            Some(meta) if !meta.is_dir() => files.push(relative_bytes(root, path)),
+            None => complete = false,
+            _ => {}
+        });
     let hits = matcher.matches(rules, &files)?;
     let private = files.iter().zip(hits).find_map(|(file, hit)| {
         hit.then(|| CacheProtection::Private(String::from_utf8_lossy(file).into_owned()))
