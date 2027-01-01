@@ -46,6 +46,14 @@ import AigitFormal
 #print axioms Park.Impact.forced_optimal
 #print axioms Park.Impact.Replay.exact_cost
 #print axioms Park.Impact.Replay.arbitrary_gap
+#print axioms Park.Posterior.necessary
+#print axioms Park.Posterior.first_best
+#print axioms Park.Posterior.minimum_bill
+#print axioms Park.Posterior.worst_case
+#print axioms Park.Posterior.prune
+#print axioms Park.Posterior.certificate
+#print axioms Park.Posterior.missing_information
+#print axioms Park.Posterior.budget_iff
 #print axioms Park.landing_sound
 #print axioms Park.at_most_once
 #print axioms Park.prior_judgment
