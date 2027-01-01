@@ -266,7 +266,7 @@ fn upsert_agent_caught_up(
             .retain(|p| !old_told.contains(p) && per_file.spots.contains_key(p));
         note.said = None;
         note.waking_until = None;
-        note.pending = None;
+        note.pending.clear();
         if !kept_old {
             note.since = now();
         }

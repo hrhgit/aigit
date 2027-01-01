@@ -103,11 +103,12 @@ impl DirState {
     // wrote it. Invalidate stale attribution without disturbing who history.
     pub(super) fn forget_writers(&mut self, paths: &[String]) {
         let session = &mut self.session;
-        let before = session.writers.len();
+        let before = session.writers.len() + session.during.len();
         for path in paths {
             session.writers.remove(path);
+            session.during.remove(path);
         }
-        if session.writers.len() != before {
+        if session.writers.len() + session.during.len() != before {
             session
                 .writers_order
                 .retain(|p| session.writers.contains_key(p));
@@ -115,10 +116,23 @@ impl DirState {
         }
     }
 
+    /// `files` changed while a command of `agent` ran.
+    pub(super) fn changed_during(&mut self, agent: &str, files: &[String]) {
+        self.forget_writers(files);
+        for file in files {
+            if self.session.during.len() >= MAX_WRITERS {
+                self.session.during.pop_first();
+            }
+            self.session.during.insert(file.clone(), agent.to_owned());
+            self.session.seen_dirty = true;
+        }
+    }
+
     /// `agent` changed `files`. Evicts by LRU order (`writers_order`).
     pub fn wrote(&mut self, agent: &str, files: &[String]) {
         let mut dirty = false;
         for file in files {
+            dirty |= self.session.during.remove(file).is_some();
             let existed = self.session.writers.contains_key(file);
             if !existed
                 && self.session.writers.len() >= MAX_WRITERS
@@ -149,6 +163,22 @@ impl DirState {
 mod tests {
     use super::super::delivery::note::MAIN;
     use super::*;
+
+    #[test]
+    fn a_file_changed_by_a_command_is_told_to_whoever_ran_it() {
+        let mut s = DirState::fresh("/w");
+        s.register_agent("a", None, true, false, 1);
+        s.register_agent("b", None, true, false, 2);
+        s.session.id = Some("owner".into());
+        let file = ["x".to_string()];
+        s.wrote("a", &file);
+        s.changed_during("b", &file);
+        assert!(s.writers_for(&file).is_empty(), "no claim about the writer");
+        assert!(s.responsible(&file).matches("b"));
+        s.wrote("a", &file);
+        assert!(s.responsible(&file).matches("a") && s.session.during.is_empty());
+        assert!(s.responsible(&["y".into()]).matches("owner"));
+    }
 
     #[test]
     fn seen_and_writers_evict_lru_not_alphabetically() {

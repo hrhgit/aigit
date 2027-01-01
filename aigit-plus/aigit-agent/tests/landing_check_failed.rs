@@ -381,13 +381,23 @@ fn failed_check_persists_across_session_switch_with_and_without_session_end() {
         "new session after SessionEnd must inherit failed-check state"
     );
 
-    // The failed-check todo remains addressed to session 1 and is not
-    // reassigned to a new session automatically.
+    // Session 1's notice is not handed to session 2. But once session 2's own
+    // edit is held back by the same failure, it is told as well, once.
+    let held = |id: &str| {
+        scene.state("a")["inbox"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| {
+                n["key"] == "check-failed"
+                    && n["to"]["ids"].as_array().unwrap().contains(&json!(id))
+            })
+    };
     let s2_edit = scene.edit("a", "s2", "src/lib.rs", "pub fn from_s2() {}\n");
-    assert!(
-        !Scene::said(&s2_edit).contains(EXPECTED_NOTICE),
-        "new session must not receive the prior session's addressed notice: {s2_edit}"
-    );
+    assert!(Scene::said(&s2_edit).contains(EXPECTED_NOTICE), "{s2_edit}");
+    assert!(held("s1"), "session 1 still hears it when it is back");
+    let again = scene.edit("a", "s2", "src/lib.rs", "pub fn from_s2() {}\n");
+    assert!(!Scene::said(&again).contains(EXPECTED_NOTICE), "{again}");
 
     // Abrupt switch to session 3 (no SessionEnd, e.g. agy session switch) also preserves it.
     agy_hook(

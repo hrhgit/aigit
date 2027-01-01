@@ -513,4 +513,25 @@ fn stopping_your_own_remote_card_is_not_reported_back() {
         assert_eq!(shown["reason"], "stopped", "{shown}");
         assert_eq!(shown["report_pending"], pending, "{shown}");
     }
+    // The sender has ended: the result is still left for it.
+    let sender = card(&a, &other)["by"].as_str().unwrap().to_owned();
+    let session = sender.split_once('/').unwrap().1;
+    let ended = json!({"ok": true, "dirs": [
+        {"dir": card(&a, &other)["by_dir"], "session": session, "session_ended": 1}
+    ]});
+    let log = a.root.join("tell.log");
+    a.write_exec(
+        a.bin_dir.join("aigit-agent"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = tell ]; then echo \"$*\" >> \"{}\"; fi\necho '{ended}'\n",
+            log.display()
+        ),
+    );
+    sync(&a);
+    let told = fs::read_to_string(&log).unwrap();
+    assert!(
+        told.contains(&format!("--key card-{other} --to {session} --todo")),
+        "{told}"
+    );
+    assert_eq!(card(&a, &other)["report_pending"], false);
 }

@@ -132,6 +132,7 @@ pub(super) fn before_tool(
     }
     let context = if preview && locked.state.session.has_origins {
         locked.ensure_seen_loaded()?;
+        call.ticket.bind(place);
         let context = delivery::hook::say_files(&mut locked.state, call, &[], &[], &[], false);
         save |= !context.is_empty();
         context
@@ -153,7 +154,7 @@ pub(super) fn before_tool(
         locked.save(false)?;
     }
     drop(locked);
-    let reply = queued.unwrap_or_else(|| context.reply(place));
+    let reply = queued.unwrap_or_else(|| context.reply(place, call.ticket));
     if run_on_write {
         let notes = super::turn_start::on_write(place, event, at, "before", &write_paths);
         if !notes.is_empty() && input.replies.context {

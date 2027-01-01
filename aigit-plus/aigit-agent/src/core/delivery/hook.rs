@@ -145,7 +145,8 @@ fn compose(
         let Some(settle_as) = w.recipient_if_unread(agent, self_session) else {
             continue;
         };
-        let in_flight = w.in_flight(state.session.session_gen, at);
+        let session_gen = state.session.session_gen;
+        let in_flight = w.is_telling(settle_as, None, session_gen, at);
         let at_boundary =
             (commit || event.moment == Moment::SessionStart) && w.from == CORE && w.todo;
         if event.moment == Moment::SessionStart && !(w.todo && (w.due_next_turn || at_boundary)) {
@@ -163,9 +164,9 @@ fn compose(
                 event.moment,
                 Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
             );
-        if w.todo && (at_tool || at_boundary || at_start) {
+        if at_start || (w.todo && (at_tool || at_boundary)) {
             if !in_flight {
-                deliver_boundary_todo(state, i, carry, settle_as, at, &mut wait, message);
+                deliver_boundary_note(state, i, carry, settle_as, at, &mut wait, message);
             }
             continue;
         }
@@ -177,18 +178,23 @@ fn compose(
             &touched
         };
         let current = !matching_untold_paths(w, paths).is_empty();
-        let resume = event.moment == Moment::BeforeModel && w.before_model.contains(settle_as);
+        // Requests wait for the file, a boundary or the model call. A plain
+        // note whose reply was lost has no other moment coming: say it now.
+        let resume = can
+            && !preview
+            && (!w.todo || event.moment == Moment::BeforeModel)
+            && w.before_model.contains(settle_as);
         if w.access.is_none() && !current && !resume {
             apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
             continue;
         }
-        if current && !can && event.moment == Moment::AfterTool {
+        if current && (!can || in_flight) && event.moment == Moment::AfterTool {
             state.inbox.notes[i]
                 .before_model
                 .insert(settle_as.to_string());
         }
         if is_peer {
-            collect_peer_hit(state, i, changed, can, in_flight, &mut peer_hits);
+            collect_peer_hit(state, i, changed, can, settle_as, at, &mut peer_hits);
             continue;
         }
         let line = message.notes.len();
@@ -207,6 +213,7 @@ fn compose(
             read_ranges,
             carry,
             in_flight,
+            resume,
             at,
             &mut wait,
             message,
@@ -229,7 +236,7 @@ fn compose(
     context
 }
 
-fn deliver_boundary_todo(
+fn deliver_boundary_note(
     state: &mut DirState,
     i: usize,
     carry: Carry<'_>,
@@ -245,7 +252,9 @@ fn deliver_boundary_todo(
     else {
         return;
     };
-    if add_note(message, &state.inbox.notes[i], &[], suffix) {
+    let note = &state.inbox.notes[i];
+    let paths = if note.todo { &[][..] } else { &note.paths };
+    if add_note(message, note, paths, suffix) {
         state.mark_said(i, carry.ticket, &[], true, at, agent);
     }
 }
@@ -278,6 +287,7 @@ fn deliver_path_note(
     read_ranges: &[(String, usize, usize)],
     carry: Carry<'_>,
     in_flight: bool,
+    resume: bool,
     at: u64,
     wait: &mut impl FnMut() -> Wait,
     message: &mut Message,
@@ -287,12 +297,22 @@ fn deliver_path_note(
     // A path access starts a pending delivery. Once it is pending, a later
     // read must not move the premise's reference tree again. Only a new edit
     // can establish a newer source version for the sender to confirm.
+    let missed;
     let triggered = if per_file || !note.due.is_empty() {
         changed
+    } else if resume {
+        // Another reader's receipt settled the files this one never heard of.
+        missed = note.paths.clone();
+        &missed
     } else {
         touched
     };
-    if !record_path_trigger(state, i, triggered) || in_flight || !carry.replies.context {
+    // One reply at a time, except for notes settled file by file: other files
+    // of theirs still go out now.
+    if !record_path_trigger(state, i, triggered)
+        || (in_flight && !per_file)
+        || !carry.replies.context
+    {
         apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
         return;
     }
@@ -302,7 +322,7 @@ fn deliver_path_note(
         return;
     };
     let mentioned = if per_file {
-        collect_due_mentioned(&state.inbox.notes[i])
+        untold_due(state, i, agent, at)
     } else {
         state.inbox.notes[i].paths.clone()
     };
@@ -314,22 +334,29 @@ fn deliver_path_note(
     apply_read_clears(&mut state.inbox.notes[i], read, read_ranges, changed);
 }
 
+/// Due files of a note settled file by file that no reply in flight tells yet.
+fn untold_due(state: &DirState, i: usize, reader: &str, at: u64) -> Vec<String> {
+    let note = &state.inbox.notes[i];
+    let session_gen = state.session.session_gen;
+    let mut due = collect_due_mentioned(note);
+    due.retain(|path| !note.is_telling(reader, Some(path), session_gen, at));
+    due
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_peer_hit(
     state: &mut DirState,
     i: usize,
     changed: &[String],
     carry: bool,
-    in_flight: bool,
+    reader: &str,
+    at: u64,
     peer_hits: &mut Vec<(usize, Vec<String>)>,
 ) {
-    if !record_path_trigger(state, i, changed) || in_flight {
+    if !record_path_trigger(state, i, changed) || !carry {
         return;
     }
-    let w = &mut state.inbox.notes[i];
-    if !carry {
-        return;
-    }
-    let mentioned = collect_due_mentioned(w);
+    let mentioned = untold_due(state, i, reader, at);
     if !mentioned.is_empty() {
         peer_hits.push((i, mentioned));
     }

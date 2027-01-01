@@ -101,6 +101,9 @@ pub(super) fn inherit_replaced_triggers(note: &mut Note, old: &Note) {
     {
         note.set_due_tree(Some(tree.to_string()));
     }
+    if !note.due.is_empty() {
+        note.before_model.clone_from(&old.before_model);
+    }
     if old.due_next_turn {
         note.due_next_turn = true;
     }
@@ -151,7 +154,7 @@ pub(super) fn pick_handover(
             || !w.has_explicit_recipients()
             || w.access.is_some()
             || (waking && w.wake_unconfirmed)
-            || (!w.todo && (waking || w.settles_per_file() || w.once))
+            || (!w.todo && (waking || w.once || !w.is_due_at_turn_boundary()))
             || !is_deliverable(state, w, at)
             || !mine(w)
         {

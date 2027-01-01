@@ -55,22 +55,161 @@ fn edit(s: &mut DirState, carry: Carry<'_>) -> Reply {
     say(s, carry, &event(), MAIN, &["f.txt".into()], Wait::default)
 }
 
+/// What [`Receipt::confirm`] does to the notes, without a state file.
+fn confirm(s: &mut DirState, ticket: &Ticket) {
+    for w in &mut s.inbox.notes {
+        if let Some(p) = w.take_pending(&ticket.id) {
+            w.apply_delivered_for(&p.told, p.whole, 1, p.recipient.as_deref());
+        }
+    }
+}
+
+fn lose(s: &mut DirState, ticket: &Ticket) {
+    for w in &mut s.inbox.notes {
+        w.take_pending(&ticket.id);
+    }
+}
+
+fn touch(s: &mut DirState, ticket: &Ticket, reader: &str, file: &str) -> String {
+    let mut ev = event();
+    ev.session = Some(reader.into());
+    let files: Vec<String> = [file.to_owned()]
+        .into_iter()
+        .filter(|f| !f.is_empty())
+        .collect();
+    match say(s, loud(Some(ticket)), &ev, reader, &files, Wait::default) {
+        Reply::Context { text } => text,
+        _ => String::new(),
+    }
+}
+
 #[test]
-fn merged_peer_notes_settle_immediately_without_write_receipt() {
+fn merged_peer_notes_wait_for_the_write_receipt() {
     let mut s = DirState::fresh("/wt/me");
     s.put(peer("11111111aaaa", "/wt/a"), false);
     s.put(peer("22222222bbbb", "/wt/b"), false);
-    let ticket = Ticket::new();
-    let got = edit(&mut s, loud(Some(&ticket)));
-    assert!(matches!(&got, Reply::Context { text } if text.contains("a、b")));
-    assert!(ticket.marked.borrow().is_empty());
-    for w in &s.inbox.notes {
+    let lost = Ticket::new();
+    assert!(touch(&mut s, &lost, "", "f.txt").contains("a、b"));
+    assert_eq!(lost.marked.borrow().len(), 2);
+    assert!(s.inbox.notes.iter().all(|w| w.told.is_empty()));
+    assert_eq!(touch(&mut s, &Ticket::new(), "", "f.txt"), "", "in flight");
+    lose(&mut s, &lost);
+    // The very next reply carries it, whatever that tool touched.
+    let written = Ticket::new();
+    assert!(touch(&mut s, &written, "", "").contains("a、b"));
+    confirm(&mut s, &written);
+    assert!(
+        s.inbox
+            .notes
+            .iter()
+            .all(|w| w.told == ["f.txt"] && w.due.is_empty())
+    );
+    assert_eq!(touch(&mut s, &Ticket::new(), "", "f.txt"), "");
+}
+
+fn plain(to: &[&str], paths: &[&str]) -> Note {
+    Note::new(
+        crate::core::delivery::note::RecipientSpec::ids(to.iter().copied()),
+        TELL,
+        "k",
+        false,
+        paths.iter().map(ToString::to_string).collect(),
+        "看一下".into(),
+    )
+}
+
+#[test]
+fn readers_side_by_side_each_get_their_own_reply() {
+    let mut s = DirState::fresh("/w");
+    s.put(plain(&["one", "two"], &["f.txt"]), false);
+    let (first, second) = (Ticket::new(), Ticket::new());
+    assert!(touch(&mut s, &first, "one", "f.txt").contains("看一下"));
+    assert!(touch(&mut s, &second, "two", "f.txt").contains("看一下"));
+    assert_eq!(s.inbox.notes[0].pending.len(), 2);
+    lose(&mut s, &first);
+    confirm(&mut s, &second);
+    assert!(!s.inbox.notes[0].finished());
+    assert_eq!(touch(&mut s, &Ticket::new(), "two", ""), "");
+    let again = Ticket::new();
+    assert!(touch(&mut s, &again, "one", "").contains("看一下"));
+    confirm(&mut s, &again);
+    assert!(s.inbox.notes[0].finished() && s.inbox.notes[0].before_model.is_empty());
+}
+
+#[test]
+fn a_plain_note_unsaid_at_the_end_comes_at_the_start_of_the_next_turn() {
+    for once in [false, true] {
+        let mut s = DirState::fresh("/w");
+        let mut note = plain(&["s1"], &["f.txt", "g.txt"]);
+        note.once = once;
+        s.put(note, false);
+        s.clear_due();
+        turn::mark_due_next_turn(&mut s, |_| true);
+        let mut ev = event();
+        ev.moment = Moment::TurnStart;
+        let ticket = Ticket::new();
+        let got = say(&mut s, loud(Some(&ticket)), &ev, "s1", &[], Wait::default);
         assert!(
-            w.pending.is_none() && w.told == ["f.txt"] && w.due.is_empty() && w.said.is_some(),
-            "{w:?}"
+            matches!(&got, Reply::Context { text } if text.contains("g.txt")),
+            "{got:?}"
         );
+        confirm(&mut s, &ticket);
+        assert!(s.inbox.notes[0].finished());
     }
-    assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
+}
+
+#[test]
+fn a_plain_note_handed_over_in_a_lost_reply_comes_at_the_next_turn() {
+    let mut s = DirState::fresh("/w");
+    s.put(plain(&["s1"], &["f.txt"]), false);
+    let mut ev = event();
+    ev.moment = Moment::TurnEnd;
+    ev.turn_end = Some(TurnEnd {
+        outcome: TurnOutcome::Normal,
+        background: Some(false),
+        can_continue: true,
+        reply: None,
+        continued: false,
+    });
+    let lost = Ticket::new();
+    let mut carry = loud(Some(&lost));
+    carry.replies.continue_turn = true;
+    let got = turn::hand_over(&mut s, carry, &ev, |_| true, Wait::default());
+    assert!(matches!(got, Reply::Continue { .. }), "{got:?}");
+    lose(&mut s, &lost);
+    ev.moment = Moment::TurnStart;
+    let ticket = Ticket::new();
+    let again = say(&mut s, loud(Some(&ticket)), &ev, "s1", &[], Wait::default);
+    assert!(
+        matches!(&again, Reply::Context { text } if text.contains("看一下")),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn an_unsaid_note_on_no_file_survives_the_turn() {
+    let mut s = DirState::fresh("/w");
+    s.queue_unattached_note("s1", "写进主检出了".into());
+    let lost = Ticket::new();
+    assert!(touch(&mut s, &lost, "s1", "").contains("主检出"));
+    lose(&mut s, &lost);
+    s.clear_due();
+    let ticket = Ticket::new();
+    assert!(touch(&mut s, &ticket, "s1", "").contains("主检出"));
+    confirm(&mut s, &ticket);
+    s.tidy();
+    assert!(s.inbox.notes.is_empty());
+}
+
+#[test]
+fn adding_a_reader_does_not_repeat_it_to_the_others() {
+    let mut note = plain(&["one"], &["f.txt"]);
+    note.apply_delivered_for(&[], true, 1, Some("one"));
+    assert!(note.finished());
+    note.also_to(&crate::core::delivery::note::RecipientSpec::one("one"));
+    assert!(note.finished());
+    note.also_to(&crate::core::delivery::note::RecipientSpec::one("two"));
+    assert!(!note.finished() && note.was_read_by("one") && !note.was_read_by("two"));
 }
 
 #[test]
@@ -90,13 +229,13 @@ fn a_hold_whose_process_is_gone_or_overdue_is_said_again() {
     let ticket = Ticket::new();
     assert_ne!(edit(&mut s, loud(Some(&ticket))), Reply::Nothing);
     assert!(s.inbox.notes[0].in_flight(0, now()));
-    s.inbox.notes[0].pending.as_mut().unwrap().pid = 0;
+    s.inbox.notes[0].pending[0].pid = 0;
     assert!(
         !s.inbox.notes[0].in_flight(0, now()),
         "nobody left to confirm"
     );
-    s.inbox.notes[0].pending.as_mut().unwrap().pid = std::process::id();
-    s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
+    s.inbox.notes[0].pending[0].pid = std::process::id();
+    s.inbox.notes[0].pending[0].until = now().saturating_sub(1);
     assert!(!s.inbox.notes[0].in_flight(0, now()), "overdue");
     assert_eq!(
         say(&mut s, loud(None), &event(), MAIN, &[], Wait::default),
@@ -130,7 +269,7 @@ fn a_changed_note_does_not_match_its_receipt() {
         say(&mut s, loud(Some(&ticket)), &ev, MAIN, &[], Wait::default),
         Reply::Nothing
     );
-    let pending = s.inbox.notes[0].pending.clone().unwrap();
+    let pending = s.inbox.notes[0].pending[0].clone();
     assert!(pending.whole && !s.inbox.notes[0].finished());
     s.inbox.notes[0].text = "办另一件".into();
     assert_ne!(pending.of, fingerprint(&s.inbox.notes[0]));
@@ -146,7 +285,7 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     let note = &mut s.inbox.notes[0];
     note.due = vec!["f.txt".into()];
     let fp = fingerprint(note);
-    note.pending = Some(Pending {
+    note.pending.push(Pending {
         slot: 0,
         id: "legacy".into(),
         pid: std::process::id(),
@@ -163,14 +302,14 @@ fn native_peer_delivery_after_expired_receipt_clears_stale_pending() {
     assert_eq!(edit(&mut s, loud(None)), Reply::Nothing);
 
     // Simulate expired receipt, then delivery of f.txt while g.txt remains untold.
-    s.inbox.notes[0].pending.as_mut().unwrap().until = now().saturating_sub(1);
+    s.inbox.notes[0].pending[0].until = now().saturating_sub(1);
     let native = edit(&mut s, loud(None));
     assert!(matches!(&native, Reply::Context { text } if text.contains("f.txt")));
     let note = s.note(CORE, "peer:11111111aaaa").expect("peer note kept");
     assert_eq!(note.told, vec!["f.txt"]);
     assert!(note.due.is_empty());
     assert!(
-        note.pending.is_none(),
+        note.pending.is_empty(),
         "peer delivery must clear expired pending receipt: {note:?}"
     );
     // Remaining file g.txt still delivers normally.
@@ -216,14 +355,14 @@ fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
         ),
         Reply::Nothing
     );
-    assert!(s.inbox.notes[0].pending.is_some());
+    assert!(s.inbox.notes[0].pending.len() == 1);
 
     // Control: re-confirming the SAME premise (moved == false) preserves the live in-flight receipt.
     assert_eq!(
         s.confirm(TELL, "tests", None, Some("m1".into())),
         Some(true)
     );
-    assert!(s.inbox.notes[0].pending.is_some());
+    assert!(s.inbox.notes[0].pending.len() == 1);
     assert!(s.inbox.notes[0].in_flight(0, now()));
     assert_eq!(
         say(&mut s, loud(None), &turn_start, MAIN, &[], Wait::default),
@@ -238,7 +377,7 @@ fn premise_move_invalidates_inflight_receipt_and_same_premise_preserves_it() {
         Some(true)
     );
     assert!(
-        s.inbox.notes[0].pending.is_none(),
+        s.inbox.notes[0].pending.is_empty(),
         "obsolete pending receipt must be cleared when premise moves"
     );
     assert!(!s.inbox.notes[0].in_flight(0, now()));

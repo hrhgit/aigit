@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
@@ -18,10 +17,9 @@ func (cs *cards) notify(drop []string) ([]object, error) {
 			cs.notifyEdit(c)
 		}
 	}
-	sessions := sync.OnceValues(func() (object, error) { return command(cs.work, "agent", "status", "--summary") })
 	for _, c := range cs.items {
 		if c.ReportPending && c.machine == nil {
-			if err := cs.report(c, sessions); err != nil {
+			if err := cs.report(c); err != nil {
 				warn(err, "任务卡 %s 的结果待重试：%v", c.ID, err)
 			}
 		}
@@ -195,7 +193,7 @@ func (r repository) ack(c *card, agent *string) (bool, error) {
 	return true, err
 }
 
-func (cs *cards) report(observed *card, sessions func() (object, error)) error {
+func (cs *cards) report(observed *card) error {
 	delivery, err := kit.Lock(cs.deliveryLock(observed))
 	if err != nil {
 		return err
@@ -208,37 +206,24 @@ func (cs *cards) report(observed *card, sessions func() (object, error)) error {
 	if !c.ReportPending || !c.sameReport(observed) {
 		return nil
 	}
-	if err := cs.sendResult(c, sessions); err != nil {
+	sent, err := cs.sendResult(c)
+	if err != nil || !sent {
 		return err
 	}
 	return cs.settleReport(c)
 }
 
-func (cs *cards) sendResult(c *card, sessions func() (object, error)) error {
+// sendResult leaves the result with the session that sent the card, which may
+// have ended: it is told when it comes back. Without its directory there is
+// nowhere to leave it, so the report stays pending.
+func (cs *cards) sendResult(c *card) (bool, error) {
 	session, ok := c.reportTarget()
 	if !ok || c.Reason == none {
-		return nil
-	}
-	status, err := sessions()
-	if err != nil {
-		return err
+		return true, nil
 	}
 	dir := *c.ByDir
-	dirs, _ := status["dirs"].([]any)
-	for _, raw := range dirs {
-		d, _ := raw.(object)
-		if d["dir"] == dir &&
-			d["session"] == session &&
-			d["session_ended"] != nil &&
-			!slices.ContainsFunc(cs.items, func(v *card) bool {
-				return v.To != nil &&
-					equal(v.Agent, c.By)
-			}) {
-			return nil
-		}
-	}
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-		return nil
+		return false, nil
 	}
 	outcome := map[reason]string{done: "做完了", dropped: "被放弃了", replaced: "被替换了", failed: "没做成", blocked: "做不下去了", stopped: "被停下了"}[c.Reason]
 	next := "。要接着改就发一张带 `--follows " + c.ID + "` 的新卡"
@@ -252,6 +237,6 @@ func (cs *cards) sendResult(c *card, sessions func() (object, error)) error {
 		result += "\n没做完或没验证的：" + clip(strings.Join(c.Left, "；"), 500)
 	}
 	text := fmt.Sprintf("你派出去的任务卡 %s（%s）%s：%s\n先核对再用：`aigit card show %s` 看改动和落地提交，加 `--recent` 看它最后怎么做的%s。", c.ID, c.headline(), outcome, result, c.ID, next)
-	_, err = command(dir, "agent", "tell", "--key", "card-"+c.ID, "--to", session, "--todo", "--text", text)
-	return err
+	_, err := command(dir, "agent", "tell", "--key", "card-"+c.ID, "--to", session, "--todo", "--text", text)
+	return err == nil, err
 }

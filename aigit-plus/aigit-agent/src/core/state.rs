@@ -245,6 +245,10 @@ pub struct Session {
     /// Write recency order for `writers` (oldest first), persisted in `<key>.seen.json`.
     #[serde(skip)]
     pub writers_order: Vec<String>,
+    /// path -> whose command was running when the file changed. Not proof of
+    /// who wrote it, but someone to tell when `writers` has no answer.
+    #[serde(skip)]
+    pub during: BTreeMap<String, String>,
     /// Whether `seen` / LRU order changed since loading and needs saving to `<key>.seen.json`.
     #[serde(skip)]
     pub seen_dirty: bool,
@@ -336,6 +340,7 @@ impl Session {
         self.seen_order.clear();
         self.writers.clear();
         self.writers_order.clear();
+        self.during.clear();
         self.seen_dirty = dirty;
     }
 

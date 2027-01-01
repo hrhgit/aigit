@@ -25,13 +25,14 @@ fn todo(from: &str, key: &str) -> Note {
 fn a_live_receipt_holds_delivery_but_keeps_status_and_alarm_visible() {
     let mut state = DirState::fresh("/w");
     let mut note = todo(TELL, "review");
-    note.pending = Some(Pending {
+    let receipt = Pending {
         pid: std::process::id(),
         until: 100,
         session_gen: state.session.session_gen,
         of: fingerprint(&note),
         ..Default::default()
-    });
+    };
+    note.pending.push(receipt);
     assert!(!select::is_deliverable(&state, &note, 50));
     assert!(note.is_current_for_status(&state.repo, None, false));
     state.inbox.notes.push(note);
@@ -110,7 +111,7 @@ fn landing_kind_and_state_control_idle_and_unlanded_alarms() {
 fn session_reset_discards_delivery_state_but_keeps_unfinished_todos() {
     let mut state = DirState::fresh("/w");
     let mut note = todo(TELL, "review");
-    note.pending = Some(Pending::default());
+    note.pending.push(Pending::default());
     note.waking_until = Some(50);
     note.wake_unconfirmed = true;
     note.before_model.insert(MAIN.into());
@@ -127,7 +128,7 @@ fn session_reset_discards_delivery_state_but_keeps_unfinished_todos() {
         let kept = s.note(TELL, "review").unwrap();
         assert!(!kept.finished());
         assert!(kept.before_model.is_empty());
-        assert!(kept.pending.is_none() && kept.waking_until.is_none() && !kept.wake_unconfirmed);
+        assert!(kept.pending.is_empty() && kept.waking_until.is_none() && !kept.wake_unconfirmed);
         assert!(kept.due.is_empty() && kept.due_tree().is_none());
     }
 }

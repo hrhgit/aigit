@@ -59,7 +59,8 @@ pub(in crate::core) fn hand_over<'t>(
     Reply::Continue { reason }
 }
 
-/// When `TurnEnd` could not deliver an unfinished todo (e.g. `dsh turn/end`,
+/// When `TurnEnd` could not deliver an unfinished todo or a plain note that is
+/// to be said without a touch (e.g. `dsh turn/end`,
 /// Claude `StopFailure`, Codex `Interrupt`, Agy failed `Stop`, or `continued`),
 /// mark it `due_next_turn` so the next turn start / before-model delivers it (Req 6, F21).
 pub(in crate::core) fn mark_due_next_turn(
@@ -67,7 +68,7 @@ pub(in crate::core) fn mark_due_next_turn(
     mine: impl Fn(&super::note::Note) -> bool,
 ) {
     for w in &mut state.inbox.notes {
-        if w.is_active_todo(&state.repo) && mine(w) {
+        if w.is_active(&state.repo) && w.is_due_at_turn_boundary() && mine(w) {
             w.due_next_turn = true;
         }
     }

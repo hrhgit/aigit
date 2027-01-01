@@ -172,7 +172,9 @@ pub struct Note {
     /// Paths awaiting confirmation of a version or a host write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub due: Vec<String>,
-    /// The host can only display this tool's result before its next model call.
+    /// Readers who touched a file but were not told yet: nothing could carry
+    /// the words, another reply was in flight, or the reply was never written.
+    /// They hear it at the next moment that can carry it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub before_model: std::collections::BTreeSet<String>,
     /// When it was first delivered.
@@ -184,7 +186,8 @@ pub struct Note {
     /// Reading a file silently clears it (e.g. `caught-up`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_clears: bool,
-    /// Delivered at most once across all attached `paths`.
+    /// Delivered at most once across all attached `paths`. Never keeps a turn
+    /// going: unsaid, it comes at the start of the next one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
     /// Optional per-file template & spots rendering.
@@ -200,10 +203,12 @@ pub struct Note {
     /// No confirmation of a reverse call: deliver in context, don't wake again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake_unconfirmed: bool,
-    /// Handed to an external adapter, not yet confirmed written (`delivery/receipt.rs`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending: Option<Pending>,
-    /// Unfinished todo whose `TurnEnd` could not deliver; deliver on next turn start.
+    /// Replies carrying it that are not confirmed written yet
+    /// (`delivery/receipt.rs`). Tools run side by side, so a plain note can be
+    /// in several replies at once, for other readers or other files.
+    #[serde(default, rename = "receipts", skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Pending>,
+    /// `TurnEnd` could not deliver it; deliver on next turn start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_next_turn: bool,
     /// Structured peer metadata for `peer:*` conflict notes.
@@ -267,7 +272,7 @@ impl Note {
             premise: None,
             waking_until: None,
             wake_unconfirmed: false,
-            pending: None,
+            pending: vec![],
             due_next_turn: false,
             peer: None,
             conflict_rejection: false,
@@ -280,6 +285,23 @@ impl Note {
         S: Into<String>,
     {
         self.to = RecipientSpec::ids(ids);
+    }
+
+    /// Add readers; those who already read it stay done.
+    pub(in crate::core) fn also_to(&mut self, more: &RecipientSpec) {
+        let (RecipientSpec::Ids { ids }, RecipientSpec::Ids { ids: more }) = (&mut self.to, more)
+        else {
+            return;
+        };
+        let before = ids.len();
+        for id in more {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        if ids.len() > before {
+            self.slot = None;
+        }
     }
 
     pub fn for_root(&self, slot: u64) -> bool {
@@ -430,6 +452,18 @@ impl Note {
         self.peer.is_some() || self.read_clears
     }
 
+    /// Whether its reader must hear it by the turn boundary even without
+    /// touching a file again. What only matters for a file in use (sources,
+    /// `caught-up`, `peer:*`) waits for that file, and so does a reverted
+    /// landing left over from an ended session.
+    pub(super) fn is_due_at_turn_boundary(&self) -> bool {
+        self.todo
+            || (self.has_explicit_recipients()
+                && self.access.is_none()
+                && !self.settles_per_file()
+                && !reverted::is_note(self))
+    }
+
     pub(in crate::core) fn is_unfinished_todo(&self) -> bool {
         self.todo && !self.finished()
     }
@@ -482,7 +516,7 @@ impl Note {
         if self.in_flight(session_gen, at) {
             return true;
         }
-        self.pending = None;
+        self.pending.clear();
         let before = self.paths.len();
         self.paths
             .retain(|p| std::fs::symlink_metadata(workdir.join(p)).is_ok());
@@ -559,25 +593,36 @@ impl DirState {
     }
 
     pub fn writers_for(&self, paths: &[String]) -> Vec<String> {
+        self.recipients_in(&self.session.writers, paths)
+    }
+
+    /// Whose command these files changed under.
+    pub fn nearest_to(&self, paths: &[String]) -> Vec<String> {
+        self.recipients_in(&self.session.during, paths)
+    }
+
+    fn recipients_in(&self, by_path: &BTreeMap<String, String>, paths: &[String]) -> Vec<String> {
         let mut ids = std::collections::BTreeSet::new();
         for path in paths {
-            for (file, writer) in self
-                .session
-                .writers
-                .range(path.clone()..)
-                .take_while(|(file, _)| file.starts_with(path))
-            {
-                if path_matches(file, path) {
-                    if let Some(id) = self.session.recipient(writer) {
-                        ids.insert(id.to_owned());
-                    }
+            let under = by_path.range(path.clone()..);
+            for (file, agent) in under.take_while(|(file, _)| file.starts_with(path)) {
+                if path_matches(file, path)
+                    && let Some(id) = self.session.recipient(agent)
+                {
+                    ids.insert(id.to_owned());
                 }
             }
         }
         ids.into_iter().collect()
     }
+
+    /// The one to tell about `paths`: who wrote them, else whose command they
+    /// changed under, else the session this hook (landing, check) came from.
     pub fn responsible(&self, paths: &[String]) -> RecipientSpec {
         let mut ids = self.writers_for(paths);
+        if ids.is_empty() {
+            ids = self.nearest_to(paths);
+        }
         if ids.is_empty() {
             ids.push(self.active_owner().unwrap_or(MAIN).to_owned());
         }

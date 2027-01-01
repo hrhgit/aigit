@@ -436,7 +436,7 @@ fn sync_session_id(
         // but an anonymous in-flight reply cannot speak for this session.
         // Leave session_gen alone so concurrent lineage lookups can attach.
         for note in &mut locked.state.inbox.notes {
-            note.pending = None;
+            note.pending.clear();
         }
         locked.state.session.id = Some(new_id.clone());
         locked.state.session.look_agent = None;

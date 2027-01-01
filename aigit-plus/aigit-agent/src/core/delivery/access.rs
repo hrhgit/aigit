@@ -1,5 +1,6 @@
 //! Paths named by a tool. Shell arguments are hints only, never added to seen.
 use super::note::{CORE, Note, recipient_of};
+use super::receipt::Ticket;
 use crate::contract::{HookEvent, Moment, Reply};
 use crate::core::origin::{Origin, Told};
 use crate::core::run::now;
@@ -109,21 +110,26 @@ pub(super) fn queue(state: &mut DirState, place: &Place, event: &HookEvent, touc
     }
     let recipient = recipient_of(event);
     let seen = state.session.seen.get(&state.session.actor(event));
-    let existing: BTreeSet<_> = state
-        .inbox
-        .notes
-        .iter()
-        .filter(|note| note.to.matches(recipient))
-        .filter_map(|note| note.access.as_deref())
-        .collect();
+    let mut existing: BTreeMap<&str, Vec<&Note>> = BTreeMap::new();
+    for note in &state.inbox.notes {
+        if let Some(id) = note.access.as_deref()
+            && note.to.matches(recipient)
+        {
+            existing.entry(id).or_default().push(note);
+        }
+    }
     let mut notes = Vec::new();
     for group in &state.session.origins {
-        if group.was_read_by(recipient) || existing.contains(group.id.as_str()) {
+        if group.was_read_by(recipient) {
             continue;
         }
+        let waiting = existing.get(group.id.as_str());
         let paths: Vec<_> = group
             .paths()
             .filter(|(path, always)| {
+                if group.has_named(recipient, path) {
+                    return false;
+                }
                 // A regular modification of an already seen file is handled by
                 // caught-up. Explicit browsing never clears that protection.
                 let known = !always && seen.is_some_and(|files| files.contains_key(*path));
@@ -131,17 +137,29 @@ pub(super) fn queue(state: &mut DirState, place: &Place, event: &HookEvent, touc
             })
             .map(|(path, _)| path.to_owned())
             .collect();
-        if paths.is_empty() {
-            continue;
+        let mut paths: Vec<String> = paths;
+        if let Some(waiting) = waiting.filter(|_| !paths.is_empty()) {
+            let named: BTreeSet<_> = waiting
+                .iter()
+                .flat_map(|note| group.named(&note.paths))
+                .collect();
+            paths.retain(|path| !named.contains(path));
         }
-        let key = format!("access:{}:{recipient}", group.id);
+        let Some(first) = paths.first() else {
+            continue;
+        };
+        let mut key = format!("access:{}:{recipient}", group.id);
+        if waiting.is_some() {
+            key = format!("{key}:{first}");
+        }
+        let text = group.describe(&paths);
         let mut note = Note::new(
             crate::core::delivery::note::RecipientSpec::one(recipient),
             CORE,
             &key,
             false,
             paths,
-            group.describe(),
+            text,
         );
 
         note.access = Some(group.id.clone());
@@ -171,7 +189,7 @@ pub(in crate::core) fn refresh(state: &mut DirState) {
             return false;
         }
         note.paths.clone_from(&note.due);
-        note.text = group.describe();
+        note.text = group.describe(&note.paths);
         true
     });
 }
@@ -190,10 +208,11 @@ pub(super) fn settle(state: &mut DirState) {
                 index,
                 note.access.clone().unwrap(),
                 note.read_by.keys().cloned().collect::<Vec<_>>(),
+                note.paths.clone(),
             )
         })
         .collect();
-    for (index, id, readers) in completed {
+    for (index, id, readers, paths) in completed {
         if let Some(group) = state
             .session
             .origins
@@ -201,7 +220,7 @@ pub(super) fn settle(state: &mut DirState) {
             .find(|group| group.id == id)
         {
             for reader in readers {
-                group.mark_read_by(&reader);
+                group.mark_told(&reader, &paths);
             }
             state.session.seen_dirty = true;
         }
@@ -224,7 +243,7 @@ impl Context {
         self.message.is_empty()
     }
 
-    pub(in crate::core) fn reply(mut self, place: &Place) -> Reply {
+    pub(in crate::core) fn reply(mut self, place: &Place, ticket: &Ticket) -> Reply {
         if self.message.is_empty() {
             return Reply::Nothing;
         }
@@ -251,7 +270,7 @@ impl Context {
                     told.mark(&group);
                 }
             }
-            told.save(place);
+            ticket.introduce(told);
         }
         Reply::Context {
             text: self.message.text(),

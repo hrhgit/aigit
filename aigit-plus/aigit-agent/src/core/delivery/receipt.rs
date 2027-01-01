@@ -10,9 +10,11 @@
 //! [`IN_FLIGHT_SECS`] passed) and the next hook that can carry the note says
 //! it again; confirming never decides anything again.
 
+use super::access;
 use super::note::Note;
 use crate::contract::{CONTRACT_VERSION, HookInput, Reply, ReplyCapabilities};
 use crate::core::hook;
+use crate::core::origin::Told;
 use crate::core::place::Place;
 use crate::core::run::now;
 use crate::core::state::{self, DirState};
@@ -71,6 +73,8 @@ pub struct Ticket {
     place: RefCell<Option<(PathBuf, String)>>,
     /// `(from, key)` of every note marked under this ticket.
     marked: RefCell<Vec<(String, String)>>,
+    /// Work this reply introduces; known to the reader once it is written.
+    introduces: RefCell<Option<Told>>,
 }
 
 impl Ticket {
@@ -86,6 +90,7 @@ impl Ticket {
             pid,
             place: RefCell::new(None),
             marked: RefCell::new(Vec::new()),
+            introduces: RefCell::new(None),
         }
     }
 
@@ -93,6 +98,10 @@ impl Ticket {
     pub(in crate::core) fn bind(&self, place: &Place) {
         let dir = place.root.to_string_lossy().into_owned();
         *self.place.borrow_mut() = Some((place.data(), dir));
+    }
+
+    pub(in crate::core) fn introduce(&self, told: Told) {
+        *self.introduces.borrow_mut() = Some(told);
     }
 }
 
@@ -176,8 +185,26 @@ impl Note {
     /// Only a live write receipt counts as `sent` in status.
     pub(in crate::core) fn has_live_receipt(&self, session_gen: u64, at: u64) -> bool {
         self.pending
-            .as_ref()
-            .is_some_and(|p| p.is_process_live(at) && p.can_confirm(self, session_gen))
+            .iter()
+            .any(|p| p.is_process_live(at) && p.can_confirm(self, session_gen))
+    }
+
+    /// Whether a reply in flight already tells `reader` (and, for notes settled
+    /// file by file, about `path`). Todos go to one reply at a time.
+    pub(super) fn is_telling(
+        &self,
+        reader: &str,
+        path: Option<&str>,
+        session_gen: u64,
+        at: u64,
+    ) -> bool {
+        self.is_waking(at)
+            || self.pending.iter().any(|p| {
+                p.is_process_live(at)
+                    && p.can_confirm(self, session_gen)
+                    && (self.todo || p.recipient.as_deref().is_none_or(|r| r == reader))
+                    && path.is_none_or(|path| p.told.iter().any(|told| told == path))
+            })
     }
 
     /// Either form of delivery holds the note until settlement or expiry.
@@ -187,7 +214,7 @@ impl Note {
 
     /// Clear any in-flight receipt or wake lease once the note's identity changed.
     pub(super) fn invalidate_inflight(&mut self) {
-        self.pending = None;
+        self.pending.clear();
         self.waking_until = None;
     }
 
@@ -195,6 +222,11 @@ impl Note {
     pub(in crate::core) fn reset_delivery(&mut self) {
         self.invalidate_inflight();
         self.wake_unconfirmed = false;
+    }
+
+    pub(super) fn take_pending(&mut self, id: &str) -> Option<Pending> {
+        let i = self.pending.iter().position(|p| p.id == id)?;
+        Some(self.pending.remove(i))
     }
 
     /// Single delivery-settlement path shared by direct native delivery, merged
@@ -206,10 +238,8 @@ impl Note {
         at: u64,
         recipient: Option<&str>,
     ) {
-        self.invalidate_inflight();
-        if let Some(id) = recipient {
-            self.before_model.remove(id);
-        }
+        self.waking_until = None;
+        self.pending.retain(|p| p.is_process_live(at));
         if whole && let Some(agent) = recipient {
             self.mark_read_by(agent, at);
         }
@@ -220,6 +250,11 @@ impl Note {
         }
         self.due.retain(|p| !self.told.contains(p));
         self.clear_unused_due_tree();
+        if let Some(id) = recipient
+            && (whole || self.due.is_empty())
+        {
+            self.before_model.remove(id);
+        }
         if whole && self.all_explicit_recipients_read() {
             self.finish(at);
         } else {
@@ -229,9 +264,9 @@ impl Note {
 }
 
 impl DirState {
-    /// Note `i` was put in a reply: actionable `todo` notes hold an in-flight
-    /// receipt until the adapter confirms writing the native reply; plain
-    /// informational notes settle immediately in the single hook lock (`ack: false`).
+    /// Note `i` was put in a reply. It counts as said once the adapter confirms
+    /// writing the native reply; until then a lost reply leaves it waiting for
+    /// the next moment that can carry it.
     pub(super) fn mark_said(
         &mut self,
         i: usize,
@@ -241,7 +276,7 @@ impl DirState {
         at: u64,
         recipient: &str,
     ) {
-        let Some(ticket) = ticket.filter(|_| self.inbox.notes[i].todo) else {
+        let Some(ticket) = ticket else {
             self.inbox.notes[i].apply_delivered_for(mentioned, whole, at, Some(recipient));
             return;
         };
@@ -252,11 +287,14 @@ impl DirState {
                 w.due.push(p.clone());
             }
         }
-        if w.todo && whole && mentioned.is_empty() {
+        if whole && mentioned.is_empty() {
             w.due_next_turn = true;
         }
-        match &mut w.pending {
-            Some(p) if p.id == ticket.id => {
+        if !mentioned.is_empty() {
+            w.before_model.insert(recipient.to_owned());
+        }
+        match w.pending.iter_mut().find(|p| p.id == ticket.id) {
+            Some(p) => {
                 for f in mentioned {
                     if !p.told.contains(f) {
                         p.told.push(f.clone());
@@ -264,14 +302,16 @@ impl DirState {
                 }
                 p.whole |= whole;
             }
-            _ => {
-                w.pending = Some(Pending {
+            None => {
+                let of = fingerprint(w);
+                w.pending.retain(|p| p.is_process_live(at));
+                w.pending.push(Pending {
                     id: ticket.id.clone(),
                     pid: ticket.pid,
                     until: at.saturating_add(IN_FLIGHT_SECS),
                     session_gen,
                     slot: self.session.slot,
-                    of: fingerprint(w),
+                    of,
                     told: mentioned.to_vec(),
                     whole,
                     recipient: Some(recipient.to_owned()),
@@ -294,6 +334,7 @@ pub struct Receipt {
     dir: String,
     id: String,
     notes: Vec<(String, String)>,
+    introduces: Option<Told>,
     armed: bool,
 }
 
@@ -304,6 +345,16 @@ impl Receipt {
     pub fn confirm(mut self) -> Result<bool, String> {
         self.armed = false;
         let mut locked = state::lock_light(&self.data, &self.dir)?;
+        if self.introduces.is_some()
+            || locked
+                .state
+                .inbox
+                .notes
+                .iter()
+                .any(|w| w.access.is_some() && w.pending.iter().any(|p| p.id == self.id))
+        {
+            locked.ensure_seen_loaded()?;
+        }
         let at = now();
         let session_gen = locked.state.session.session_gen;
         let mut all = true;
@@ -313,7 +364,7 @@ impl Receipt {
                 continue;
             };
             let w = &mut locked.state.inbox.notes[i];
-            let Some(pending) = w.pending.take_if(|p| p.id == self.id) else {
+            let Some(pending) = w.take_pending(&self.id) else {
                 all = false;
                 continue;
             };
@@ -328,6 +379,10 @@ impl Receipt {
                 all = false;
             }
         }
+        if let Some(told) = self.introduces.take() {
+            told.settle(&mut locked.state);
+        }
+        access::settle(&mut locked.state);
         locked.state.tidy();
         locked.save(false)?;
         Ok(all)
@@ -337,7 +392,7 @@ impl Receipt {
         let mut locked = state::lock_light(&self.data, &self.dir)?;
         let mut changed = false;
         for w in &mut locked.state.inbox.notes {
-            if w.pending.take_if(|p| p.id == self.id).is_some() {
+            if w.take_pending(&self.id).is_some() {
                 changed = true;
             }
         }
@@ -387,6 +442,7 @@ pub fn decide_bound(
             dir,
             id: ticket.id,
             notes,
+            introduces: ticket.introduces.take(),
             armed: true,
         }),
         _ => None,

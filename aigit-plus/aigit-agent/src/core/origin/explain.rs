@@ -3,7 +3,7 @@
 
 use super::Origin;
 use crate::core::place::Place;
-use crate::core::state::{self, DirState};
+use crate::core::state::DirState;
 use crate::core::turn_start::{self, Explained};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,29 +83,17 @@ impl Told {
         }
     }
 
-    /// Merge with what sibling hooks recorded meanwhile. Losing this only
-    /// repeats an introduction, so a failure never affects the reply.
-    pub(in crate::core) fn save(self, place: &Place) {
-        if self.added.is_empty() {
+    /// Merge with what sibling hooks recorded meanwhile, once the reply that
+    /// introduced them is written. Needs the sidecar loaded.
+    pub(in crate::core) fn settle(self, state: &mut DirState) {
+        let session = &mut state.session;
+        if self.added.is_empty() || session.session_gen != self.generation {
             return;
         }
-        if let Err(error) = self.write(place) {
-            aigit_plugin_kit::warn!("aigit-agent: 没能记下介绍过的来源：{error}");
-        }
-    }
-
-    fn write(self, place: &Place) -> Result<(), String> {
-        let mut locked = state::lock_light(&place.data(), &place.root.to_string_lossy())?;
-        if locked.state.session.session_gen != self.generation {
-            return Ok(());
-        }
-        locked.ensure_seen_loaded()?;
-        let session = &mut locked.state.session;
         let told = session.introduced.entry(self.receiver).or_default();
         for (name, points) in self.added {
             told.entry(name).or_default().extend(points);
         }
         session.seen_dirty = true;
-        locked.save(false)
     }
 }

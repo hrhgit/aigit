@@ -46,6 +46,9 @@ struct SeenFile {
     /// Ordered `(path, agent_index)` pairs in LRU write order (oldest first).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     writers: Vec<(String, u32)>,
+    /// Path to the agent whose command it changed under (`Session::during`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    during: BTreeMap<String, String>,
 }
 
 /// Sidecar path beside `<key>.json`: `<key>.seen.json`.
@@ -89,6 +92,7 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
 fn apply_sidecar(file: SeenFile, session: &mut Session) {
     session.reset_file_context(file.origins, false);
     session.introduced = file.introduced;
+    session.during = file.during;
     for (agent, items) in file.seen {
         let mut map = BTreeMap::new();
         let mut order = Vec::with_capacity(items.len());
@@ -130,6 +134,7 @@ pub fn save_if_dirty(
     let has_seen = session.seen.values().any(|m| !m.is_empty());
     if !has_seen
         && session.writers.is_empty()
+        && session.during.is_empty()
         && session.origins.is_empty()
         && session.introduced.is_empty()
     {
@@ -140,6 +145,7 @@ pub fn save_if_dirty(
     let mut file = SeenFile {
         origins: session.origins.clone(),
         introduced: session.introduced.clone(),
+        during: session.during.clone(),
         session: session.sidecar_id().clone(),
         session_gen: session.session_gen,
         ..SeenFile::default()

@@ -176,7 +176,7 @@ fn paused_forward_receipt_does_not_block_peer_publish_or_delivery_with_same_sess
     // Deterministic barrier: alpha emits ack:true and blocks reading stdin.
     let mut a_end = open_turn_end_ack(&a, "alpha todo only", "beta todo only");
     let a_note = a.note_state("work").expect("alpha note on disk");
-    assert_eq!(a_note["pending"]["pid"], a_end.pid(), "{a_note}");
+    assert_eq!(a_note["receipts"][0]["pid"], a_end.pid(), "{a_note}");
     assert_eq!(a.pending("work").unwrap()["sent"], true);
     assert_eq!(b.pending("work").unwrap()["sent"], false);
 
@@ -235,8 +235,8 @@ fn stale_receipts_cannot_cross_confirm_other_workdirs_todo_with_same_session_and
     b.send("work", "beta v1");
     let mut a_old = open_turn_end_ack(&a, "alpha v1", "beta v1");
     let mut b_live = open_turn_end_ack(&b, "beta v1", "alpha v1");
-    let a_pid = a.note_state("work").unwrap()["pending"]["id"].clone();
-    let b_pid = b.note_state("work").unwrap()["pending"]["id"].clone();
+    let a_pid = a.note_state("work").unwrap()["receipts"][0]["id"].clone();
+    let b_pid = b.note_state("work").unwrap()["receipts"][0]["id"].clone();
     assert_ne!(a_pid, b_pid);
 
     a.send("work", "alpha v2");
@@ -248,7 +248,7 @@ fn stale_receipts_cannot_cross_confirm_other_workdirs_todo_with_same_session_and
     assert_eq!(a.pending("work").unwrap()["sent"], false);
     assert_eq!(b.pending("work").unwrap()["text"], "beta v1");
     assert_eq!(b.pending("work").unwrap()["sent"], true);
-    assert_eq!(b.note_state("work").unwrap()["pending"]["id"], b_pid);
+    assert_eq!(b.note_state("work").unwrap()["receipts"][0]["id"], b_pid);
     assert_eq!(b_live.confirm(true)["confirmed"], true);
     assert!(b_live.wait_exit(PROMPT_BOUND));
     assert!(b.pending("work").is_none());

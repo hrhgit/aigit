@@ -34,7 +34,7 @@ fn loud(ticket: Option<&Ticket>) -> Carry<'_> {
 
 fn release_ticket(s: &mut DirState, ticket: &Ticket) {
     for w in &mut s.inbox.notes {
-        let _ = w.pending.take_if(|p| p.id == ticket.id);
+        let _ = w.take_pending(&ticket.id);
     }
 }
 
@@ -47,7 +47,7 @@ fn try_confirm_all(s: &mut DirState, ticket: &Ticket) -> bool {
             continue;
         };
         let w = &mut s.inbox.notes[i];
-        let Some(p) = w.pending.take_if(|p| p.id == ticket.id) else {
+        let Some(p) = w.take_pending(&ticket.id) else {
             all = false;
             continue;
         };
@@ -109,7 +109,7 @@ fn inflight_v1_state() -> (DirState, Ticket) {
 }
 
 #[test]
-fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
+fn multifile_caught_up_settles_per_file_on_its_own_receipt() {
     let mut base = DirState::fresh("/w");
     base.put(two_file_caught_up(), false);
     let after = moment_event(Moment::AfterTool);
@@ -125,7 +125,7 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
     assert!(
         matches!(&r1, Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt"))
     );
-    assert!(t1.marked.borrow().is_empty());
+    assert_eq!(t1.marked.borrow().len(), 1);
     // Each file in a `read_clears` (`caught-up`) note settles independently.
     assert_eq!(
         say(
@@ -138,9 +138,10 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         ),
         Reply::Nothing
     );
+    let t2 = Ticket::new();
     let r2 = say(
         &mut base,
-        loud(Some(&Ticket::new())),
+        loud(Some(&t2)),
         &after,
         MAIN,
         &["g.txt".into()],
@@ -150,6 +151,17 @@ fn multifile_caught_up_settles_immediately_per_file_without_receipt() {
         matches!(&r2, Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")),
         "{r2:?}"
     );
+    // Both are in flight at once, and either may fail alone.
+    release_ticket(&mut base, &t1);
+    assert!(try_confirm_all(&mut base, &t2));
+    assert_eq!(base.note(CORE, "caught-up").unwrap().told, ["g.txt"]);
+    let t3 = Ticket::new();
+    let r3 = say(&mut base, loud(Some(&t3)), &after, MAIN, &[], Wait::default);
+    assert!(
+        matches!(&r3, Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt")),
+        "{r3:?}"
+    );
+    assert!(try_confirm_all(&mut base, &t3));
     assert!(base.note(CORE, "caught-up").is_some_and(Note::finished));
 }
 
@@ -170,7 +182,7 @@ fn caught_up_read_clears_remaining_file_after_first_file_settled() {
         ),
         Reply::Nothing
     );
-    assert!(t1.marked.borrow().is_empty());
+    assert!(try_confirm_all(&mut s, &t1));
     let read_reply = say_read(
         &mut s,
         loud(None),
@@ -187,7 +199,7 @@ fn caught_up_read_clears_remaining_file_after_first_file_settled() {
 }
 
 #[test]
-fn multifile_peer_settles_each_file_immediately_without_receipt() {
+fn multifile_peer_settles_each_file_on_its_own_receipt() {
     let mut s = DirState::fresh("/wt/me");
     let mut w = Note::new(
         crate::core::delivery::note::RecipientSpec::one(""),
@@ -212,7 +224,7 @@ fn multifile_peer_settles_each_file_immediately_without_receipt() {
         say(&mut s, loud(Some(&t1)), &after, MAIN, &["f.txt".into()], Wait::default),
         Reply::Context { text } if text.contains("f.txt") && !text.contains("g.txt")
     ));
-    assert!(t1.marked.borrow().is_empty());
+    assert_eq!(t1.marked.borrow().len(), 1);
     assert!(matches!(
         say(&mut s, loud(Some(&Ticket::new())), &after, MAIN, &["g.txt".into()], Wait::default),
         Reply::Context { text } if text.contains("g.txt") && !text.contains("f.txt")
@@ -415,7 +427,7 @@ fn inflight_reedit_updates_due_tree_and_replacement_scopes_due_and_premise() {
 }
 
 #[test]
-fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
+fn withdrawn_notes_never_resurrect_and_replacements_keep_due_next_turn() {
     let (mut cleared, t1) = inflight_v1_state();
     assert!(cleared.withdraw(TELL, "k"));
     cleared.put(
@@ -475,7 +487,7 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
         Reply::Nothing
     );
 
-    // Replacing todo with new todo keeps due_next_turn; downgrading to plain note drops it.
+    // Replacing todo with new todo keeps due_next_turn; so does downgrading it to a plain note.
     let mut replaced_todo = todo_dir.clone();
     replaced_todo.put(
         Note::new(
@@ -507,14 +519,19 @@ fn withdrawn_or_downgraded_notes_never_resurrect_or_leak_due_next_turn() {
         false,
     );
     assert!(!try_confirm_all(&mut downgraded, &tt));
+    let start = moment_event(Moment::TurnStart);
+    assert!(matches!(
+        say(&mut downgraded, loud(None), &start, MAIN, &[], Wait::default),
+        Reply::Context { text } if text.contains("改成附注")
+    ));
     assert_eq!(
         say(
             &mut downgraded,
             loud(None),
-            &moment_event(Moment::TurnStart),
+            &start,
             MAIN,
             &[],
-            Wait::default,
+            Wait::default
         ),
         Reply::Nothing
     );
@@ -541,7 +558,7 @@ fn legacy_receipt_over_missing_path() -> (DirState, Ticket) {
     let note = &mut s.inbox.notes[0];
     note.due = vec!["Cargo.toml".into()];
     let fp = fingerprint(note);
-    note.pending = Some(Pending {
+    note.pending.push(Pending {
         slot: 0,
         id: ticket.id.clone(),
         pid: ticket.pid,
@@ -578,15 +595,15 @@ fn invalid_receipt_does_not_preserve_missing_paths() {
         let (mut s, ticket) = legacy_receipt_over_missing_path();
         let w = &mut s.inbox.notes[0];
         match reason {
-            "expired" => w.pending.as_mut().unwrap().until = now(),
-            "gone" => w.pending.as_mut().unwrap().pid = 0,
+            "expired" => w.pending[0].until = now(),
+            "gone" => w.pending[0].pid = 0,
             "session" => s.session.session_gen += 1,
             _ => w.text.push('!'),
         }
         s.prune_missing_note_paths();
         let w = &s.inbox.notes[0];
         assert_eq!(w.paths, ["Cargo.toml"], "{reason}");
-        assert!(w.pending.is_none(), "{reason}");
+        assert!(w.pending.is_empty(), "{reason}");
         assert_eq!(w.due, ["Cargo.toml"], "{reason}");
         assert!(!try_confirm_all(&mut s, &ticket), "{reason}");
     }

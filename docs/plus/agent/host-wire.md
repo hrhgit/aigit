@@ -159,7 +159,7 @@ PY
 
 ## 4. 应答回执与失联重送
 
-- **何时 `ack: true`**：仅当 `reply` 携带需要 agent 动手的**待办**（`todo: true`，含轮末 `continue`、边界/挂文件待办）；普通信息附注（`caught-up`、`peer:*`、非 `--todo` 的 `tell` 附注、一次性主检出警告）与开场提醒在单次目录锁内直接结算（`ack: false`）。
+- **何时 `ack: true`**：`reply` 带了待办或普通附注（`caught-up`、`peer:*`、`tell` 附注、来源说明、主检出警告）时都是 `true`，写出后才算说过。空回复和只有开场提醒时是 `false`。
 - **先落盘后回话**：版本发布、占位、落地请求和会话更新在写最终响应前已落盘；回执只结算话，绝不重跑 `decide`、不重复发布或入队。
 - **两步确认与 `confirmed: false`**：收到 `ack: true` 后须先写出并 `flush` 原生回复，再在原连接发 `{"version":1,"written":true}\n`，读 `{"version":1,"ok":true,"confirmed":<bool>}`。写出失败发 `written:false` 或关闭管道。若 `written:false`、话被替换/撤回重挂或 `session_gen` 已变，`aigit-agent` 返回 `confirmed:false`，对应话留待下次送出。
 - **失联重送**：发回执前断管、超时（5 秒）或回执版本错误时，`aigit-agent` 退出 `1` 并立即释放 `Note::pending`；若 `aigit-agent` 异常强杀，在途标记在持锁 `pid` 消失或 **30 秒**（`IN_FLIGHT_SECS`）后自动失效。未确认的话留在 `due`/`due_next_turn`，于下次可带话 hook 重送。
@@ -210,4 +210,4 @@ PY
 
 - **诊断**：`aigit setup --host <id> --check --json` 看 `hosts[]`（含 `program`、`dirs`、`missing_dirs`，用户另行登记的额外宿主带 `external:true`）及 `host_not_registered`/`host_setup_unsupported`/`host_setup_protocol`/`extra_host_failed`；`aigit agent status --json` 看 `session`、`idle`、`woken`、`alarms` 与 `held[]` 的 `sent`（待回执）、`wake_unconfirmed`（唤醒未确认）。`setup`/`wake` 非零退出且 stdout 无非空 `message` 时，`aigit-agent` 截取最多 **4096 字节** stderr。端到端自检见 `python3 aigit-plus/aigit-agent/examples/demo-host/smoke.py --bin-dir <debug目录> --json`。
 - **已知边界**：`written:true` 仅证明交到宿主通道，不证明模型已读；写出原生回复后发回执前崩溃会触发至少一次投递（但绝不重复发布/入队）；无常驻服务，不可唤醒或 `wake_unconfirmed` 的待办留待下次 hook；适配器子进程不得继承管道句柄（否则 5 秒读完等待超时并杀进程组）；仅协议大版本变化时要求新 `session_start`。
-- **性能取舍**：普通 `before_tool`（非前台占位、非后台、非整文件覆写）**必须在适配器内先快速短路退出 0**，做到 0 次 `aigit-agent` 进程；随包四家 Rust 适配器默认进程内执行完整判断（0 次额外 `aigit-agent` 进程），进入完整判断时登记查找走 `config-cache.json`、外置管道复用单线程、非待办附注单锁结算（`ack:false`）、`setup` 按宿主并行并整批传 `dirs`，`ack` 与 `wake` 均在目录锁外。`aigit-agent` `IO_TIMEOUT`（5 秒）只限管道读写，不限 `turn_end` 等落地（`turnEndWait` 默认 4 秒、上限 600 秒 + `confirmWait` 默认 10 秒），外部适配器调用 `host hook` 须给足轮末超时。
+- **性能取舍**：普通 `before_tool`（非前台占位、非后台、非整文件覆写）**必须在适配器内先快速短路退出 0**，做到 0 次 `aigit-agent` 进程；随包四家 Rust 适配器默认进程内执行完整判断（0 次额外 `aigit-agent` 进程），进入完整判断时登记查找走 `config-cache.json`、外置管道复用单线程、`setup` 按宿主并行并整批传 `dirs`，`ack` 与 `wake` 均在目录锁外。`aigit-agent` `IO_TIMEOUT`（5 秒）只限管道读写，不限 `turn_end` 等落地（`turnEndWait` 默认 4 秒、上限 600 秒 + `confirmWait` 默认 10 秒），外部适配器调用 `host hook` 须给足轮末超时。

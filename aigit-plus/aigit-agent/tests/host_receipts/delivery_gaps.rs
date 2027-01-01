@@ -47,21 +47,28 @@ fn loud_after_edit(host: &Host<'_>, id: &str, file: &str, body: &str) -> Value {
 }
 
 fn assert_caught_up_single_file(reply: &Value, expected: &str, absent: &str) {
-    assert_eq!(reply["ack"], false, "{reply}");
+    assert_eq!(reply["ack"], true, "{reply}");
     let body = reply["reply"]["text"].as_str().unwrap();
     assert!(body.contains(expected) && !body.contains(absent), "{reply}");
 }
 
 #[test]
-fn multifile_caught_up_settles_each_file_in_single_lock_without_swallowing_siblings() {
+fn multifile_caught_up_settles_each_file_without_swallowing_siblings() {
     let (scene, prog) = setup_two_file_caught_up("receipt-multifile-one-lock");
     let alpha = Host::with_program(&scene, "a", "alpha", prog);
 
-    let r1 = alpha.response(&loud_after_edit(&alpha, "e1", "f.txt", "a edit f\n"), true);
+    // Both replies are out before either is confirmed, as with parallel tools.
+    let mut f = Guard(alpha.start(&loud_after_edit(&alpha, "e1", "f.txt", "a edit f\n")));
+    let r1 = read_json(&mut f.0);
     assert_caught_up_single_file(&r1, "f.txt", "g.txt");
 
-    let r2 = alpha.response(&loud_after_edit(&alpha, "e2", "g.txt", "a edit g\n"), true);
+    let mut g = Guard(alpha.start(&loud_after_edit(&alpha, "e2", "g.txt", "a edit g\n")));
+    let r2 = read_json(&mut g.0);
     assert_caught_up_single_file(&r2, "g.txt", "f.txt");
+    for mut hook in [f, g] {
+        assert_eq!(send_ack(&mut hook.0, 1, true)["confirmed"], true);
+        assert!(hook.0.wait().unwrap().success());
+    }
 
     let bm = alpha.response(&alpha.request("before_model"), true);
     assert_eq!(bm["ack"], false, "{bm}");

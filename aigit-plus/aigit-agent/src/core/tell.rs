@@ -411,6 +411,9 @@ fn apply_item(
         Form::Say(text) => {
             if parsed.writers || parsed.responsible {
                 parsed.to = state.writers_for(&paths);
+                if parsed.responsible && parsed.to.is_empty() {
+                    parsed.to = state.nearest_to(&paths);
+                }
                 if todo {
                     parsed.to.truncate(1);
                 }

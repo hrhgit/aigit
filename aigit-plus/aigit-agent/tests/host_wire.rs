@@ -43,14 +43,20 @@ fn arbitrary_host_can_preview_a_write_by_path_without_a_hold() {
     pre["foreground_hold"] = json!(false);
     pre["event"]["tool"] =
         json!({"name":"custom_editor","background":false,"writes":["shared.txt"]});
-    let reply = host.response(&pre, true);
-    assert_eq!(reply["ack"], false);
-    assert!(
-        reply["reply"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("shared source")),
-        "{reply}"
-    );
+    // The first reply never reached the host: the source is offered again.
+    for written in [false, true] {
+        let mut hook = host.start(&pre);
+        let reply = receive(&mut hook);
+        assert_eq!(reply["ack"], true, "{reply}");
+        assert!(
+            reply["reply"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("shared source")),
+            "{reply}"
+        );
+        assert_eq!(send_ack(&mut hook, 1, written)["confirmed"], written);
+        assert!(hook.wait().unwrap().success());
+    }
     assert!(!common::kernel_holds(&scene, "b"));
     assert_eq!(host.response(&pre, true)["reply"]["kind"], "nothing");
 }

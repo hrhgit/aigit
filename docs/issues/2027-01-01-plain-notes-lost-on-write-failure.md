@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2027-01-01 claude-code-dev d3392e06
 ---
@@ -13,3 +13,5 @@ seen: 2027-01-01 claude-code-dev d3392e06
 **影响：** 所有不带待办的附注都一样，包括读过的文件又被改、同伴改了同一文件。
 
 **已知原因：** delivery/receipt.rs 的 mark_said 只对待办等回执，普通附注在锁内直接算说过。证明和改法见 docs/plan-local/notice-rules.md。
+
+**修法：** 普通附注和待办一样等写出回执，没收到就在下一次能带话时重说。一条附注可以同时在几份回复里，只挡同一接收者的同一个文件。用例在 `host_receipts.rs` 的 `broken_native_stdout_keeps_the_note_for_the_next_hook`。

@@ -251,7 +251,7 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
         aigit_plugin_kit::warn!("aigit-agent: {e}");
     }
     drop(locked);
-    let reply = context.map_or(reply, |context| context.reply(&call.place));
+    let reply = context.map_or(reply, |context| context.reply(&call.place, call.ticket));
     let reply = match compiler_hint.and_then(|hint| hint.note(call)) {
         Some(hint) => delivery::hook::inline_warnings(call.replies, reply, &[hint.to_owned()]),
         None => reply,
@@ -346,7 +346,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<delivery::access::Co
 
 pub(super) fn has_due_landing_failure(state: &DirState) -> bool {
     state.inbox.notes.iter().any(|w| {
-        (!w.finished() && w.due_next_turn) || (w.from == CORE && w.todo && !w.due.is_empty())
+        w.todo && ((!w.finished() && w.due_next_turn) || (w.from == CORE && !w.due.is_empty()))
     })
 }
 

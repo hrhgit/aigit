@@ -234,12 +234,9 @@ impl DirState {
         }
     }
 
-    /// Drop unreturned host results and unattached one-shot core notes when a
-    /// turn or session ends.
+    /// Drop unreturned host results when a turn or session ends. Notes on no
+    /// file have nothing to trigger them again, so they stay until said.
     pub fn clear_due(&mut self) {
-        self.inbox
-            .notes
-            .retain(|w| !w.for_root(self.session.slot) || w.keep || !w.is_unattached_core_note());
         for w in &mut self.inbox.notes {
             if !w.for_root(self.session.slot) || w.access.is_some() {
                 continue;

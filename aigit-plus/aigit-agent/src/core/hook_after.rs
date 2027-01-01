@@ -131,7 +131,7 @@ pub(super) fn after_tool(
     if tool.writes.is_some() {
         state.wrote(&agent, &step.files);
     } else {
-        state.forget_writers(&step.files);
+        state.changed_during(&agent, &step.files);
     }
     let mut snap = resolve_after_tool_snapshot(
         call,

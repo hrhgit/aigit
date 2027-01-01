@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub use super::peer_texts::{dir_display_name, peer_group, peer_group_template};
 
 /// The most files named in one sentence.
-const MAX_FILES: usize = 12;
+pub const MAX_FILES: usize = 12;
 /// The most paths listed in a main-checkout write warning.
 const MAX_MAIN_CHECKOUT_FILES: usize = 8;
 

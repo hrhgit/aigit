@@ -140,7 +140,7 @@ fn note_out(scene: &Scene, label: &str) -> Receipt {
 }
 
 #[test]
-fn non_todo_note_settles_in_single_lock_without_receipt() {
+fn a_plain_note_counts_as_said_only_after_the_receipt() {
     let scene = Scene::new("receipt-info-one-lock", &["a"]);
     start(&scene, "s1");
     edit(&scene, 0, "f.txt", ReplyCapabilities::default());
@@ -159,10 +159,11 @@ fn non_todo_note_settles_in_single_lock_without_receipt() {
     );
     let (reply, receipt) = edit(&scene, 1, "f.txt", CTX);
     assert!(text(&reply).contains("普通附注"), "{reply:?}");
-    assert!(
-        receipt.is_none(),
-        "non-todo informational notes settle immediately in 1 lock"
-    );
+    drop(receipt.expect("a reply carrying a note has a receipt"));
+    assert!(held(&scene, "info").is_some(), "the lost reply told nobody");
+    let (again, receipt) = edit(&scene, 2, "other.txt", CTX);
+    assert!(text(&again).contains("普通附注"), "{again:?}");
+    assert_eq!(receipt.expect("receipt").confirm(), Ok(true));
     assert!(held(&scene, "info").is_none());
 }
 
@@ -366,24 +367,19 @@ fn external_input_is_checked_before_deciding() {
 }
 
 #[test]
-fn broken_native_stdout_keeps_the_todo_for_the_next_hook() {
-    for host in ["claude", "codex"] {
-        let scene = Scene::new(&format!("native-pipe-{host}"), &["a"]);
+fn broken_native_stdout_keeps_the_note_for_the_next_hook() {
+    for (host, todo) in [
+        ("claude", true),
+        ("codex", true),
+        ("claude", false),
+        ("codex", false),
+    ] {
+        let scene = Scene::new(&format!("native-pipe-{host}-{todo}"), &["a"]);
         scene.host_reply(host, &common::base(&scene.dir("a"), "sa", "SessionStart"));
-        tell(
-            &scene,
-            "a",
-            &[
-                "--key",
-                "k",
-                "--todo",
-                "--to-responsible",
-                "--text",
-                "retry-me",
-                "--path",
-                "f.txt",
-            ],
-        );
+        let mut note = vec!["--key", "k", "--to-responsible", "--text", "retry-me"];
+        note.extend(["--path", "f.txt"]);
+        note.extend(todo.then_some("--todo"));
+        tell(&scene, "a", &note);
         let path = scene.write("a", "f.txt", "one edit\n");
         let payload = common::post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
         repro::broken_stdout(&scene, host, "PostToolUse", &payload);

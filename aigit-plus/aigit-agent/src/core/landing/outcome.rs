@@ -393,18 +393,16 @@ fn apply_env_fault(
         state.withdraw(CORE, &key);
     } else if state.note(CORE, &key).is_none() {
         let files = resolve_files(entry);
-        if !files.is_empty() {
-            let mut note = Note::new(
-                state.responsible(&files),
-                CORE,
-                &key,
-                false,
-                files,
-                texts::land_env_note(&shown),
-            );
-            note.keep = true;
-            state.put(note, false);
-        }
+        let mut note = Note::new(
+            state.responsible(&files),
+            CORE,
+            &key,
+            false,
+            files,
+            texts::land_env_note(&shown),
+        );
+        note.keep = true;
+        state.put(note, false);
     }
     Settled {
         env_fault: Some(EnvFault {
@@ -518,9 +516,6 @@ fn sync_queue_alarms_with(
             continue;
         }
         let paths = resolve_files(alarm);
-        if paths.is_empty() {
-            continue;
-        }
         let text = texts::queue_alarm(
             alarm.entry,
             alarm.waited,

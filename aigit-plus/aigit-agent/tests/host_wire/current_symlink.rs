@@ -62,7 +62,7 @@ fn same_id_reopen_keeps_the_new_receipt_on_upgrade_and_rollback() {
         switch(&scene, version);
         reopen(&host);
         let new = outstanding(&host);
-        let pending = || host.note_state("work").unwrap()["pending"].clone();
+        let pending = || host.note_state("work").unwrap()["receipts"][0].clone();
         let active = pending();
         assert!(!active["id"].is_null());
         assert_eq!(old.confirm(true)["confirmed"], false);

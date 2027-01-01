@@ -364,19 +364,17 @@ fn same_as_main(state: &mut DirState, place: &Place, snap: &Snapshot, version: &
 }
 
 /// Hang a once-only plain note on the files of `version` when auto-landing is
-/// skipped due to a prior failed check. Never repeats once already spoken.
+/// skipped due to a prior failed check. Whoever heard it is not told again
+/// until the check passes; a later version by someone else tells them too.
 fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
-    if let Some(existing) = state.note(CORE, CHECK_FAILED_NOTE)
-        && existing.finished()
-    {
-        return;
-    }
     let files = outcome::version_files_at(&call.place, version);
-    if files.is_empty() {
-        return;
-    }
+    let to = state.responsible(&files);
     if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
         let note = &mut state.inbox.notes[i];
+        note.also_to(&to);
+        if note.finished() {
+            return;
+        }
         for f in files {
             if !note.paths.contains(&f) {
                 note.paths.push(f);
@@ -385,7 +383,7 @@ fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
         return;
     }
     let mut note = Note::new(
-        state.responsible(&files),
+        to,
         CORE,
         CHECK_FAILED_NOTE,
         false,

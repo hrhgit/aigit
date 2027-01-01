@@ -19,6 +19,7 @@ impl DirState {
             .session
             .writers
             .iter()
+            .chain(&self.session.during)
             .filter(|(_, writer)| Session::actor_slot(writer) == slot)
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
@@ -30,8 +31,8 @@ impl DirState {
                 if crate::core::reverted::is_note(note) && !note.finished() {
                     crate::core::reverted::leave_file_note(note);
                 }
-            } else if note.pending.as_ref().is_some_and(|p| p.slot == slot) {
-                note.pending = None;
+            } else {
+                note.pending.retain(|p| p.slot != slot);
             }
         }
         for key in keys {

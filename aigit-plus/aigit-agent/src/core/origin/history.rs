@@ -121,6 +121,7 @@ fn source(id: &str, message: &str, paths: BTreeMap<String, Kind>) -> Origin {
             .map(str::to_string),
         paths,
         read_by: BTreeSet::new(),
+        told: BTreeMap::new(),
     }
 }
 
@@ -214,6 +215,7 @@ pub(in crate::core) fn handoff(state: &mut DirState, place: &Place, snap: &Snaps
                 subject: None,
                 paths: BTreeMap::new(),
                 read_by: BTreeSet::new(),
+                told: BTreeMap::new(),
             });
         group.paths.insert(
             path,
