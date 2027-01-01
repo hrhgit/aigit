@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-plus/aigit-agent-next
 seen: 2027-01-01 ruihuas-MacBook-Air.local 88454269
 ---
@@ -13,3 +13,5 @@ seen: 2027-01-01 ruihuas-MacBook-Air.local 88454269
 **影响：** 发送者已经得到替换成功的结果，收件会话仍可能同时看到已经过时的指令和最新指令。
 
 **已知原因：** message/book.go 的 Accept 先 Save 新消息，再 announce，最后 withdraw 旧消息。重启时没有补完替换。serve/say.go 和 Accept 看到相同请求号会直接返回已保存的结果。现有 say.before 和 say.saved 两个中断点在整个 Accept 调用的外面。
+
+**处理：** 收下新话和替换旧话同一行落盘，多收件人也一次生效。Lean 枚举保存、退出、重试，Go 在首次报告时退出子进程再重开，核对只剩新版可发，旧话若发送中也不会在拒收后重新排队。

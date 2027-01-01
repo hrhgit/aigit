@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -87,10 +86,9 @@ func (b *Book) announce(m *Message) {
 	_ = b.table.Put(m.ID, m)
 }
 
-// change 改几句话：先落盘，再换掉内存里的，再说出去。没存成就当没改。
-func (b *Book) change(ids []string, edit func(*Message)) error {
-	var fresh []*Message
-	var rows []store.Row
+// 在副本上准备改动，这样可以和新收下的话一起存。
+func (b *Book) edited(ids []string, edit func(*Message)) []*Message {
+	fresh := make([]*Message, 0, len(ids))
 	for _, id := range ids {
 		m := *b.all[id]
 		before := m.State
@@ -98,16 +96,28 @@ func (b *Book) change(ids []string, edit func(*Message)) error {
 		if m.State != before {
 			m.Steps, m.Since = m.Steps+1, millis(time.Now())
 		}
-		fresh, rows = append(fresh, &m), append(rows, store.Row{Key: id, Value: &m})
+		fresh = append(fresh, &m)
 	}
-	if len(rows) == 0 {
-		return nil
+	return fresh
+}
+
+func (b *Book) change(ids []string, edit func(*Message)) error {
+	return b.save(b.edited(ids, edit))
+}
+
+// 先整批落盘，换掉内存里的，再说出去。事件中断后 Start 会补发。
+func (b *Book) save(fresh []*Message) error {
+	rows := make([]store.Row, len(fresh))
+	for i, m := range fresh {
+		rows[i] = store.Row{Key: m.ID, Value: m}
 	}
 	if err := b.table.Save(rows...); err != nil {
 		return err
 	}
 	for _, m := range fresh {
 		b.all[m.ID] = m
+	}
+	for _, m := range fresh {
 		if m.Told < m.Steps {
 			b.announce(m)
 		}
@@ -128,7 +138,6 @@ func (b *Book) Accept(fresh []*Message) ([]Message, error) {
 		return old, nil
 	}
 	var old []string
-	rows := []store.Row{}
 	for _, m := range fresh {
 		if m.Key != nil {
 			for id, o := range b.all {
@@ -138,26 +147,18 @@ func (b *Book) Accept(fresh []*Message) ([]Message, error) {
 			}
 		}
 		m.Since, m.Steps = m.At, 1
-		rows = append(rows, store.Row{Key: m.ID, Value: m})
 	}
-	// 新的先落盘再丢旧的。中间断了顶多两句都在，不会两句都没有。
-	if err := b.table.Save(rows...); err != nil {
-		return nil, err
-	}
-	for _, m := range fresh {
-		b.all[m.ID] = m
-		b.announce(m)
-	}
-	if err := b.withdraw(old, Replaced); err != nil {
+	// 重试只查请求号，因此只要能读到新话，旧话就必须已经被替换。
+	if err := b.save(slices.Concat(fresh, b.withdrawn(old, Replaced))); err != nil {
 		return nil, err
 	}
 	return list(b.all, same), nil
 }
 
-// withdraw 不送了。正在送的收不回来，记下来，没送成时就丢掉。
-func (b *Book) withdraw(ids []string, reason string) error {
-	return b.change(ids, func(m *Message) {
-		if m.State == Waiting && !b.held[m.ID] {
+// 选中但还在核对的话可以直接撤回。已开始送的要等回音，没送成就丢掉。
+func (b *Book) withdrawn(ids []string, reason string) []*Message {
+	return b.edited(ids, func(m *Message) {
+		if m.State == Waiting {
 			m.Drop(reason)
 		} else if !m.State.Over() {
 			m.Gone = &reason
@@ -170,7 +171,8 @@ func (b *Book) Recall(pick func(Message) bool) ([]Message, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ids := b.ids(func(m *Message) bool { return pick(*m) })
-	err := b.withdraw(slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return b.all[id].State.Over() }), Recalled)
+	active := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return b.all[id].State.Over() })
+	err := b.save(b.withdrawn(active, Recalled))
 	return list(b.all, func(m *Message) bool { return slices.Contains(ids, m.ID) }), err
 }
 
@@ -214,9 +216,10 @@ func (b *Book) Ripen(session string, at Moment) error {
 
 func (b *Book) expire(pick func(*Message) bool) error {
 	at := millis(time.Now())
-	return b.withdraw(b.ids(func(m *Message) bool {
+	ids := b.ids(func(m *Message) bool {
 		return m.Until != nil && *m.Until <= at && m.Gone == nil && !m.State.Over() && pick(m)
-	}), Expired)
+	})
+	return b.save(b.withdrawn(ids, Expired))
 }
 
 // Take 挑出能走这条路的。挑中的别处拿不到，之后要么 Send，要么 Release。
@@ -237,14 +240,9 @@ func (b *Book) Take(s Slot) []Message {
 func (b *Book) Release(all []*Message) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var gone []string
 	for _, m := range all {
 		delete(b.held, m.ID)
-		if now := b.all[m.ID]; now.State == Waiting && now.Gone != nil {
-			gone = append(gone, m.ID)
-		}
 	}
-	_ = b.change(gone, func(m *Message) { m.Drop(*m.Gone) })
 }
 
 // Decline 是送之前发送者说不用了。
@@ -252,6 +250,9 @@ func (b *Book) Decline(m *Message, why string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.held, m.ID)
+	if b.all[m.ID].State != Waiting {
+		return
+	}
 	_ = b.change([]string{m.ID}, func(m *Message) {
 		m.Drop(Declined)
 		m.Detail = why
@@ -262,21 +263,28 @@ func (b *Book) Decline(m *Message, why string) {
 func (b *Book) Send(all []*Message, way Way, try string) ([]*Message, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	kept := slices.DeleteFunc(slices.Clone(all), func(m *Message) bool { return b.all[m.ID].Gone != nil })
-	text := map[string]string{}
-	for _, m := range kept {
-		text[m.ID] = m.Text
-	}
-	at := millis(time.Now())
-	err := b.change(slices.Sorted(maps.Keys(text)), func(m *Message) {
-		m.Text, m.State, m.Via, m.Try, m.Reason, m.Detail = text[m.ID], Sending, &way, &Try{try, at}, nil, ""
-	})
+	var ids []string
+	checked := make(map[string]*Message, len(all))
 	for _, m := range all {
 		delete(b.held, m.ID)
-		if now := b.all[m.ID]; now.Gone != nil && now.State == Waiting {
-			_ = b.change([]string{m.ID}, func(m *Message) { m.Drop(*m.Gone) })
+		if b.all[m.ID].State == Waiting {
+			ids = append(ids, m.ID)
+			checked[m.ID] = m
 		}
 	}
+	var kept []*Message
+	at := millis(time.Now())
+	err := b.change(ids, func(m *Message) {
+		// 询问发送者期间可能已经到了截止时间。
+		if m.Gone != nil {
+			m.Drop(*m.Gone)
+		} else if m.Until != nil && *m.Until <= at {
+			m.Drop(Expired)
+		} else {
+			kept = append(kept, checked[m.ID])
+			m.Text, m.State, m.Via, m.Try, m.Reason, m.Detail = checked[m.ID].Text, Sending, &way, &Try{try, at}, nil, ""
+		}
+	})
 	return kept, err
 }
 
@@ -321,10 +329,10 @@ func back(m *Message, reason, detail string) {
 }
 
 // Refuse 是宿主明确没收下，或记录证明没送到。
-func (b *Book) Refuse(ids []string, detail string) error {
+func (b *Book) Refuse(try string, ids []string, detail string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.change(b.open(ids), func(m *Message) {
+	return b.change(b.open(try, ids), func(m *Message) {
 		if *m.Via != Interrupt {
 			back(m, Refused, detail)
 			return
@@ -340,18 +348,26 @@ func (b *Book) Refuse(ids []string, detail string) error {
 	})
 }
 
-// open 只留还没定下来的，等回音的时候可能已经确认了。
-func (b *Book) open(ids []string) []string {
+// 查记录时不占锁，等查完可能已经另送了一次。只能退回或标疑原来那次。
+func (b *Book) open(try string, ids []string) []string {
 	return b.ids(func(m *Message) bool {
-		return slices.Contains(ids, m.ID) && (m.State == Sending || m.State == Unsure)
+		return (m.State == Sending || m.State == Unsure) && m.Try.ID == try && slices.Contains(ids, m.ID)
 	})
 }
 
 // Doubt 是送出去没有回音。
-func (b *Book) Doubt(ids []string, detail string) error {
+func (b *Book) Doubt(try string, ids []string, detail string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.change(b.open(ids), func(m *Message) { m.State, m.Detail = Unsure, detail })
+	return b.change(b.open(try, ids), func(m *Message) { m.State, m.Detail = Unsure, detail })
+}
+
+// Interrupted 在重启时一次处理上次从外面送到一半的消息。
+func (b *Book) Interrupted() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	lost := b.ids(func(m *Message) bool { return m.State == Sending && m.Via.Outside() })
+	return b.change(lost, func(m *Message) { m.State, m.Detail = Unsure, "送的时候底座停了" })
 }
 
 // Calm 是会话闲着、又不许叫醒它时，把要停下来说的改成下一轮开始时说。
@@ -379,9 +395,10 @@ func (b *Book) Note(ids []string, reason, detail string) {
 func (b *Book) End(session string, gone func(Message) bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.withdraw(b.ids(func(m *Message) bool {
+	ids := b.ids(func(m *Message) bool {
 		return m.To == session && !m.State.Over() && m.Gone == nil && !m.Revive && gone(*m)
-	}), Ended)
+	})
+	return b.save(b.withdrawn(ids, Ended))
 }
 
 // Tidy 丢掉过期的，忘掉早就送完的和一直查不清的。

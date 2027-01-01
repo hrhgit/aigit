@@ -92,12 +92,7 @@ func (s *Service) openMail() error {
 		}
 		_ = os.Remove(filepath.Join(s.home.Acks(), file.Name()))
 	}
-	// 从外面送到一半就断了的，不知道宿主收没收下。
-	var lost []string
-	for _, m := range mail.List(func(m message.Message) bool { return m.State == message.Sending && m.Via.Outside() }) {
-		lost = append(lost, m.ID)
-	}
-	return mail.Doubt(lost, "送的时候底座停了")
+	return mail.Interrupted()
 }
 
 // tell 把一句话的变化记成事件，收件的仓库和发送的仓库各一份。
@@ -276,7 +271,11 @@ func (t *turn) heard() []string {
 		}
 		e.Data, t.r.Big.Prompt = event.Asked{By: event.BySay}, nil
 	}
-	return ids
+	confirmed := make([]string, 0, len(ours))
+	for _, m := range ours {
+		confirmed = append(confirmed, m.ID)
+	}
+	return confirmed
 }
 
 // ripen 看刚发生的事让哪些话到了时候。
@@ -305,7 +304,7 @@ func (t *turn) offer(way message.Way, used string) (string, error) {
 			back = append(back, m.ID)
 		}
 		t.ack = true
-		return text, t.s.mail.Refuse(back, "这次放不下")
+		return text, t.s.mail.Refuse(t.id, back, "这次放不下")
 	}
 	if t.again && way == message.Continue {
 		return "", nil // 上次已经让它停下了
