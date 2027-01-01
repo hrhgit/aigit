@@ -44,12 +44,16 @@
 1. 手动 `clean` 先在锁外找缓存、量一遍并保留样本。拿 `disk/lock` 后若已有别的清理轮落盘，丢掉旧计划并返回 `busy: true`。自动 `sweep` 拿锁、清掉 `pending` 后开始找和量。
 2. 持锁先清空 `disk/trash/` 里的上次清理残留。按块的最后写入时间从旧到新处理。Git 锁定的工作目录直接留作 `locked`，其它判定要留的照常保留。
 3. 动手前只复核目标块的目录身份、缓存资格、树指纹和占位。该块有变化只保留该块（`changed`），继续下一块。配置变了或仓库无法核实则结束本圈。每清掉一块后重问磁盘余量，从缓存合计减去该块。
-4. 第一次遇到某块仅因 `maxSize` 超额才要清时，重算一次其余缓存的大小，再用更新后的合计判断。后续沿用这份合计并扣去已删块。
+4. 第一次因预算超额才要清时，在锁内复核相应总量，再用更新后的合计判断。后续沿用这份合计并扣去已删块。
 5. 原子写 `disk/state.json`，追加 `disk/sweep.log`，放锁。
 
 `clean -n` 走同一循环，但不拿锁、不清空 `trash/`、不动手、不写状态，按“假如清掉了”模拟剩余空间和合计往下算线。`clean <工作目录>…` 只动指定目录里的缓存，别的照量、照报。
 
-空间紧指过了下面任何一条线：缓存所在文件系统剩余空间低于 `aigit-disk.minFree`（默认 20 GB，小盘最多取总量的四分之一）；全仓缓存合计超过固定上限 `aigit-disk.maxSize`（默认不设）。剩余空间每清一块重新问一次系统，副本之间共用磁盘块时，删掉一份可能几乎不还空间，不按文件大小估算。WSL 里的 `df` 看不到宿主机 C 盘的实际余量，`maxSize` 用于限制虚拟机里缓存总量；启用 sparse VHD 后，trim 过的空闲块可回收到宿主机。
+整仓预算用 `git config --local aigit-disk.maxProjectSize 80G` 这样的本机配置设置。合计所有已登记工作目录和 Git 公共目录下的文件，包括历史、中心数据、共享构建目录、未跟踪文件和被忽略的文件。嵌套目录只算一次，软链接只计自身，目录下另外挂载的文件系统只从独立登记的根计入。Unix 按文件分配的磁盘块计量，硬链接跨目录去重。APFS 克隆共享块可能重复计量。Windows 按文件长度计量。仓库外另放的构建目录和系统工具共用缓存不在统计范围内。
+
+预算触发清理，外部写入仍可能临时超出上限。仅现有可清缓存参与回收，工作目录本身仍由手动 `prune` 回收。上限低于受保护内容的用量时，`status` 报告超额。
+
+以下任一条件会触发清理：整仓合计超过 `aigit-disk.maxProjectSize`（默认不设）；缓存所在文件系统剩余空间低于 `aigit-disk.minFree`（默认 20 GB，小盘最多取总量的四分之一）；全仓缓存合计超过固定上限 `aigit-disk.maxSize`（默认不设）。剩余空间每清一块重新问一次系统，副本之间共用磁盘块时，删掉一份可能几乎不还空间，不按文件大小估算。WSL 里的 `df` 看不到宿主机 C 盘的实际余量，`maxSize` 用于限制虚拟机里缓存总量；启用 sparse VHD 后，trim 过的空闲块可回收到宿主机。
 
 Ubuntu WSL2 上要同时确认 VHDX 已启用 sparse，并且 `fstrim.timer` 真正在运行。Ubuntu 自带的 `fstrim.service` 与 `fstrim.timer` 有 `ConditionVirtualization=!container`，systemd 把 WSL 识别成 container 时会跳过它们。此时可在 `/etc/systemd/system/fstrim.service.d/wsl.conf` 和 `/etc/systemd/system/fstrim.timer.d/wsl.conf` 中写入 `[Unit]` 与空值 `ConditionVirtualization=`，再运行 `systemctl daemon-reload` 和 `systemctl enable --now fstrim.timer`。
 
@@ -60,7 +64,7 @@ Ubuntu WSL2 上要同时确认 VHDX 已启用 sparse，并且 `fstrim.timer` 真
 - `aigit-disk.auto` 为 `false` → 退出 0；
 - 没有状态文件或状态文件已损坏 → 该跑（跑成后重写）；
 - 上一圈失败 → 离它满 `interval` 才该跑；
-- 空间够（对状态文件里记着的各文件系统现问剩余空间；缓存合计用记着的数和 `maxSize` 比）→ 退出 0。设了 `maxSize` 或收到 `dir_connected` 时，光看剩余空间不够，每隔 `interval` 仍跑一圈重新量；
+- 空间够（对状态文件里记着的各文件系统现问剩余空间；项目和缓存合计用上次统计值与各自上限比较）→ 退出 0。设了 `maxProjectSize`、`maxSize` 或收到 `dir_connected` 时，光看剩余空间不够，每隔 `interval` 仍跑一圈重新量；
 - 空间紧 → 收到 `closed` 或 `landed`、上一圈清出过东西（`cleaned > 0`）、或离上一圈开始满 `interval` 时该跑，否则退出 0。
 
 该跑时，`on-event` 不直接扫盘。先探 `disk/lock`，忙时创建单个 `disk/pending` 标记再探一次，锁空闲时拉起脱开的 `aigit-disk sweep`。直接运行的 `sweep` 遇忙也留标记再试。持锁的 `sweep` 在开始采样前删除标记，放锁后再次查看，有标记就继续跑一圈。手动 `clean` 或 `prune` 放锁后遇到标记，会交给一次完整自动清理。通过门槛的多个事件可以合并，跑完退出，无定时补扫。脱开启动清除 Git 定位及 hook 上下文变量，细节见 [插件环境](../../plugins/environment.md)。

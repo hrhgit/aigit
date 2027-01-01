@@ -51,7 +51,7 @@ impl Verdict {
 
 /// 统一判断一块缓存是“清”还是“留”以及原因。
 ///
-/// 平时都留着。`tight`（剩余空间低于 `minFree` 或缓存合计超过 `maxSize`）时才清，
+/// 平时都留着。`tight`（整仓或缓存超出预算，或剩余空间低于 `minFree`）时才清，
 /// `idle` 之内写过的仍然留着。`now_mode`（`--now`）不看空间和写入时间。
 /// 谁在用由使用的一方用 `aigit hold` 登记，这里不猜。
 pub fn decide(

@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// 纯门槛判断：决定此刻要不要拉起脱开的 `sweep`。
 ///
-/// 空间够就不跑。`measure` 表示光看剩余空间不够（设了缓存合计上限，或接入了新目录），
+/// 空间够就不跑。`measure` 表示光看剩余空间不够（设了项目或缓存上限，或接入了新目录），
 /// 每隔 `interval` 仍要量一遍。
 pub fn should_trigger(
     cfg: &Config,
@@ -55,7 +55,12 @@ fn has_event(input: &[u8], kinds: &[&str]) -> bool {
 }
 
 fn is_state_tight_now(cfg: &Config, st: &State) -> bool {
-    if cfg.max_size.is_some_and(|limit| st.caches.bytes > limit) {
+    if cfg.max_size.is_some_and(|limit| st.caches.bytes > limit)
+        || st
+            .project_bytes
+            .zip(cfg.max_project_size)
+            .is_some_and(|(used, limit)| used > limit)
+    {
         return true;
     }
     for fs_rec in &st.filesystems {
@@ -86,7 +91,9 @@ pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
             state.as_ref(),
             now(),
             tight_now,
-            cfg.max_size.is_some() || has_event(input, &["dir_connected"]),
+            cfg.max_size.is_some()
+                || cfg.max_project_size.is_some()
+                || has_event(input, &["dir_connected"]),
             has_event(input, &["closed", "landed"]),
         )
     {
@@ -118,11 +125,26 @@ mod tests {
                 exhausted,
                 top_kept: vec![],
             }),
+            project_bytes: None,
             caches: CacheSummary::default(),
             filesystems: vec![],
             failures: Default::default(),
             round_failure: None,
         }
+    }
+
+    #[test]
+    fn project_pressure_uses_last_observation_and_current_limit() {
+        let mut cfg = Config {
+            max_project_size: Some(1024),
+            ..Default::default()
+        };
+        let mut state = state_with(100, 0, true);
+        assert!(!is_state_tight_now(&cfg, &state));
+        state.project_bytes = Some(1025);
+        assert!(is_state_tight_now(&cfg, &state));
+        cfg.max_project_size = Some(1025);
+        assert!(!is_state_tight_now(&cfg, &state));
     }
 
     #[test]

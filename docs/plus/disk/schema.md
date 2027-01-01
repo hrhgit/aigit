@@ -38,6 +38,10 @@
   - `"declaration_error"`：该工作目录的文件分类声明无法核对。
 - `pids`：不再查进程，固定为空数组。
 
+## 项目占用
+
+`du`、`clean` 和 `status` 的 `project` 给出整仓占用 `bytes`、上限 `limit`、超额 `over` 和可用额度 `remaining`，单位为字节。`du` 现量。设了 `maxProjectSize` 时，`clean` 报清理后的估算，`-n` 报模拟值，`status` 用上次清理记录与当前配置计算。未统计或未设置上限的字段为 `null`，两者都没有时整个 `project` 为 `null`。
+
 ## `aigit disk du --json`
 
 ```json
@@ -147,7 +151,7 @@
 
 - 还没跑过一圈时 `last` 与 `caches` 为 `null`；`free` 退回查询仓库公共目录所在文件系统。
 - `alarms[].text` 不带插件名（`aigit status` 转述时自动冠上 `aigit-disk：`）。`clean_failed` 对应缓存位于工作目录时带 `dir`，位于中心数据目录或整圈失败的那条不带 `dir`。
-- `low_space.triggers` 列出仍触发警报的条件，`min_free` 表示磁盘可用空间低于线，`max_size` 表示缓存合计超额。正文按条件给出当前磁盘余量、缓存超额与上一圈占用观察的相对时间。
+- `low_space.triggers` 列出仍触发警报的条件，`min_free` 表示磁盘可用空间低于线，`max_size` 表示缓存合计超额，`max_project_size` 表示项目总占用超额。正文按条件给出当前磁盘余量、缓存超额与上一圈占用观察的相对时间。
 - `held` 固定为空数组 `[]`。
 
 ## 状态文件 `<数据目录>/disk/state.json`
@@ -156,6 +160,7 @@
 
 - `version`：格式号（当前 `1`）；
 - `last`：上一圈开始时间 `time`、清掉块数 `cleaned`、释放字节 `freed`、结束时是否无可清仍紧 `exhausted`、剩余最大最多 5 块 `top_kept`（`path`、`bytes`、`reason`，给 `low_space` 警报正文用）；
+- `project_bytes`（可选）记录上次清理后估算的整仓占用；
 - `caches`：剩余缓存合计（`count`、`bytes`）；
 - `filesystems`：缓存及仓库涉及的各文件系统代表路径列表（`[{"path": "…"}]`），供 `on-event` 与 `status` 现问剩余空间；
 - `failures`：按路径记录的连续删除失败计数（`count`、`error`、`since`、可选 `dir`），连着 3 圈失败出 `clean_failed`，删成或不再算缓存时清除；

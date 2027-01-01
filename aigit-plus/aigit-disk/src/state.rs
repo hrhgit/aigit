@@ -18,6 +18,8 @@ pub struct State {
     pub version: u32,
     pub last: Option<LastRun>,
     pub caches: CacheSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_bytes: Option<u64>,
     #[serde(default)]
     pub filesystems: Vec<FsRecord>,
     #[serde(default)]
@@ -237,6 +239,7 @@ mod tests {
                 exhausted: false,
                 top_kept: vec![],
             }),
+            project_bytes: None,
             caches: CacheSummary {
                 count: 1,
                 bytes: 1024,

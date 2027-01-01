@@ -257,6 +257,28 @@ fn shared_cache_survives_when_another_cache_shrinks_before_removal() {
 }
 
 #[test]
+fn project_shrinking_before_removal_preserves_cache() {
+    let lab = Lab::new("project-shrink");
+    lab.config_set("aigit-disk.minFree", "0%");
+    let old = make_tagged_cache(&lab.repo(), "target", 20_000, 8192);
+    let baseline = lab.disk(&["du", "--json"]).json["project"]["bytes"]
+        .as_u64()
+        .unwrap();
+    lab.config_set(
+        "aigit-disk.maxProjectSize",
+        &(baseline + 512 * 1024).to_string(),
+    );
+    let file = lab.repo().join("large");
+    fs::write(&file, vec![1; 1024 * 1024]).unwrap();
+    let out = paused_with(&lab, &["clean", "--json"], "before_size_verify", || {
+        fs::remove_file(file).unwrap();
+    })
+    .0;
+    assert_kept(&out, "space_ok");
+    assert!(old.exists());
+}
+
+#[test]
 fn shrink_at_locked_size_barrier_keeps_the_rest() {
     let lab = Lab::new("sweep-size-barrier");
     lab.config_set("aigit-disk.minFree", "0%");

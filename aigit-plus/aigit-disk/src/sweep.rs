@@ -303,6 +303,13 @@ fn execute(
     } = plan;
     let cfg = &cfg;
     let mut tracker = register_all_filesystems(repo, &discover, &samples, opts.dry_run);
+    if cfg.max_project_size.is_some() {
+        tracker.project = Some(crate::project::measure(
+            repo,
+            discover.worktrees.iter().map(|wt| &wt.path),
+            samples.iter().map(|s| &s.measured.candidate.path),
+        )?);
+    }
     let discovered_paths: HashSet<String> = samples
         .iter()
         .map(|s| s.measured.candidate.path.to_string_lossy().into_owned())
@@ -399,6 +406,10 @@ fn finish_execute(
             )?;
         }
         return Ok(SweepOutcome::PartialBusy(SweepReport {
+            project: crate::project::report(
+                tracker.project.as_ref().map(|u| u.bytes),
+                cfg.max_project_size,
+            ),
             dry_run: opts.dry_run,
             cleaned: acc.cleaned,
             kept: acc.kept,
@@ -425,6 +436,10 @@ fn finish_execute(
     }
 
     Ok(SweepOutcome::Done(SweepReport {
+        project: crate::project::report(
+            tracker.project.as_ref().map(|u| u.bytes),
+            cfg.max_project_size,
+        ),
         dry_run: opts.dry_run,
         cleaned: acc.cleaned,
         kept: acc.kept,

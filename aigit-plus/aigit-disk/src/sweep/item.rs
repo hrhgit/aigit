@@ -71,12 +71,18 @@ pub(super) fn process_one(
     let disk = disk.expect("non-dry-run sweep holds disk workspace");
     if acc.refreshed_sizes.is_none()
         && !opts.now_mode
-        && cfg
-            .max_size
-            .is_some_and(|limit| acc.total_cache_bytes > limit)
+        && tracker.over_budget(acc.total_cache_bytes, cfg)
         && !tracker.is_filesystem_tight(&m.candidate.path, cfg)
     {
         crate::testhook::pause("before_size_verify");
+        if cfg.max_project_size.is_some() {
+            let worktrees = repo.worktrees()?;
+            tracker.project = Some(crate::project::measure(
+                repo,
+                worktrees.iter().map(|wt| &wt.path),
+                all_samples.iter().map(|s| &s.measured.candidate.path),
+            )?);
+        }
         refresh_total(repo, &sample, all_samples, acc);
     }
     if let Err(error) = checks.review.verify(repo, cfg, &mut sample) {

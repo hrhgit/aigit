@@ -1,4 +1,4 @@
-//! 文件系统剩余空间与空间紧判定（`minFree` 与 `maxSize` 两条线）。
+//! 文件系统剩余空间、整仓预算与缓存预算。
 
 use crate::config::Config;
 use aigit_plugin_kit::platform::{self, FsSpace};
@@ -42,6 +42,7 @@ pub fn collect_filesystems(paths: &[PathBuf], cfg: &Config) -> Vec<FsSnapshot> {
 /// 在一圈清理（含 `-n` 预演）中动态跟踪各文件系统剩余空间与缓存合计。
 #[derive(Debug, Default)]
 pub struct SpaceTracker {
+    pub(crate) project: Option<crate::project::Usage>,
     dry_run: bool,
     by_id: HashMap<u64, FsSpace>,
     path_to_id: HashMap<PathBuf, u64>,
@@ -81,14 +82,22 @@ impl SpaceTracker {
         self.by_id.get(&sp.fs_id).copied()
     }
 
-    /// 这块缓存此刻是否处于空间紧状态（所在文件系统低于 `minFree` 或缓存合计超过 `maxSize`）。
+    pub(crate) fn over_budget(&self, cache_bytes: u64, cfg: &Config) -> bool {
+        cfg.max_size.is_some_and(|limit| cache_bytes > limit)
+            || self
+                .project
+                .as_ref()
+                .zip(cfg.max_project_size)
+                .is_some_and(|(usage, limit)| usage.bytes > limit)
+    }
+
     pub fn is_cache_tight(
         &mut self,
         cache_path: &Path,
         total_cache_bytes: u64,
         cfg: &Config,
     ) -> bool {
-        if cfg.max_size.is_some_and(|limit| total_cache_bytes > limit) {
+        if self.over_budget(total_cache_bytes, cfg) {
             return true;
         }
         self.is_filesystem_tight(cache_path, cfg)
@@ -101,6 +110,9 @@ impl SpaceTracker {
 
     /// 刚清掉一块后更新状态：真实清理时清空缓存以重新问操作系统；预演时模拟增加剩余空间。
     pub fn record_freed(&mut self, cache_path: &Path, freed_bytes: u64) {
+        if let Some(usage) = &mut self.project {
+            usage.removed(cache_path);
+        }
         if self.dry_run {
             if let Some(sp) = self.query_space(cache_path)
                 && let Some(slot) = self.by_id.get_mut(&sp.fs_id)
@@ -115,7 +127,7 @@ impl SpaceTracker {
 
     /// 结束时检查是否仍紧（任一已登记文件系统低于 `minFree` 或剩余缓存合计超过 `maxSize`）。
     pub fn is_any_tight(&mut self, total_cache_bytes: u64, cfg: &Config) -> bool {
-        if cfg.max_size.is_some_and(|limit| total_cache_bytes > limit) {
+        if self.over_budget(total_cache_bytes, cfg) {
             return true;
         }
         let reps: Vec<PathBuf> = self.rep_paths.values().cloned().collect();

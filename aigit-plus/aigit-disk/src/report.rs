@@ -73,6 +73,7 @@ pub enum SweepOutcome {
 
 #[derive(Debug, Clone)]
 pub struct SweepReport {
+    pub project: Value,
     pub dry_run: bool,
     pub cleaned: Vec<CleanedItem>,
     pub kept: Vec<CacheReport>,
@@ -88,11 +89,13 @@ impl SweepOutcome {
             Self::Busy => json!({"ok": true, "busy": true}),
             Self::PartialBusy(r) => json!({
                 "ok": true, "busy": true, "dry_run": r.dry_run,
+                "project": r.project,
                 "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
                 "freed": r.freed, "tight": r.tight, "exhausted": r.exhausted,
             }),
             Self::Done(r) => json!({
                 "ok": true, "dry_run": r.dry_run,
+                "project": r.project,
                 "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
                 "freed": r.freed, "tight": r.tight, "exhausted": r.exhausted,
             }),
@@ -113,6 +116,13 @@ impl SweepOutcome {
 
 pub fn render_report(r: &SweepReport) -> String {
     let mut lines = Vec::new();
+    if let Some(line) = crate::project::render(&r.project) {
+        lines.push(if r.dry_run {
+            format!("预演后{line}")
+        } else {
+            line
+        });
+    }
     let now_secs = now();
     let prefix = if r.dry_run { "将清理" } else { "已清理" };
     if r.cleaned.is_empty() && r.kept.is_empty() && r.failed.is_empty() {

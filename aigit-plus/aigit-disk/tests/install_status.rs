@@ -161,6 +161,7 @@ fn invalid_config_fails_with_config_error_code() {
         ("aigit-disk.interval", "-5"),
         ("aigit-disk.minFree", "150%"),
         ("aigit-disk.maxSize", "10tb"),
+        ("aigit-disk.maxProjectSize", "-1"),
         ("aigit-disk.auto", "sometimes"),
         ("aigit-disk.pruneExpire", "not-a-duration"),
     ] {

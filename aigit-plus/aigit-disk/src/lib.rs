@@ -12,6 +12,7 @@ pub mod inuse;
 pub mod measure;
 pub mod owned;
 mod pending;
+mod project;
 pub mod prune;
 mod prune_exec;
 pub(crate) mod prune_guard;

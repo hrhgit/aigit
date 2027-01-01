@@ -68,6 +68,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "on": auto_on,
             "why": auto_why,
         },
+        "project": crate::project::report(st.as_ref().and_then(|s| s.project_bytes), cfg.max_project_size),
         "last": last_json,
         "caches": caches_json,
         "free": free_json,
@@ -87,7 +88,11 @@ fn compute_alarms(cfg: &Config, st: Option<&State>, free: &[FsSnapshot]) -> Vec<
     {
         let tight_fs = free.iter().find(|f| f.tight);
         let over_max = cfg.max_size.filter(|&limit| st.caches.bytes > limit);
-        if tight_fs.is_some() || over_max.is_some() {
+        let over_project = st
+            .project_bytes
+            .zip(cfg.max_project_size)
+            .filter(|(used, limit)| used > limit);
+        if tight_fs.is_some() || over_max.is_some() || over_project.is_some() {
             let mut triggers = Vec::new();
             if tight_fs.is_some() {
                 triggers.push("min_free");
@@ -95,12 +100,16 @@ fn compute_alarms(cfg: &Config, st: Option<&State>, free: &[FsSnapshot]) -> Vec<
             if over_max.is_some() {
                 triggers.push("max_size");
             }
+            if over_project.is_some() {
+                triggers.push("max_project_size");
+            }
             let text = format_low_space_text(
                 cfg,
                 st.caches.bytes,
                 last,
                 tight_fs.or_else(|| free.first()),
                 over_max,
+                over_project,
             );
             alarms.push(json!({
                 "kind": "low_space",
@@ -144,8 +153,17 @@ fn format_low_space_text(
     last: &LastRun,
     disk: Option<&FsSnapshot>,
     over_max: Option<u64>,
+    over_project: Option<(u64, u64)>,
 ) -> String {
     let mut parts = Vec::new();
+    if let Some((used, limit)) = over_project {
+        parts.push(format!(
+            "项目合计 {}，超过项目上限 {}（上限 {}）",
+            format_bytes(used),
+            format_bytes(used - limit),
+            format_bytes(limit)
+        ));
+    }
     if let Some(limit) = over_max {
         parts.push(format!(
             "缓存合计 {}，超过上限 {}（上限 {}）",
@@ -218,6 +236,7 @@ pub fn render(report: &Value) -> String {
         lines.push("上一圈：还没跑过".into());
     }
 
+    lines.extend(crate::project::render(&report["project"]));
     if let Some(caches) = report["caches"].as_object() {
         let count = caches["count"].as_u64().unwrap_or(0);
         let bytes = caches["bytes"].as_u64().unwrap_or(0);

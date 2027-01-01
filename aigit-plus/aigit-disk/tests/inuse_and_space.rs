@@ -87,6 +87,50 @@ fn tight_max_size_cleans_oldest_first_and_stops_within_limit() {
 }
 
 #[test]
+fn project_limit_counts_git_and_all_worktrees_but_only_cleans_old_caches() {
+    let lab = Lab::new("project-limit");
+    lab.config_set("aigit-disk.minFree", "0%");
+    let wt = lab.connect("worker");
+    let old = make_tagged_cache(&wt, "target", 20_000, 1024 * 1024);
+    let recent = make_tagged_cache(&lab.repo(), "target", 0, 1024 * 1024);
+    let source = wt.join("user-data");
+    let shared = lab.repo().join(".git/aigit-build-cache");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(&source, vec![1; 2 * 1024 * 1024]).unwrap();
+    fs::write(shared.join("result"), vec![2; 2 * 1024 * 1024]).unwrap();
+    let du = lab.disk(&["du", "--json"]).json;
+    let used = du["project"]["bytes"].as_u64().unwrap();
+    let limit = used - 512 * 1024;
+    assert!(limit > du["totals"]["caches"].as_u64().unwrap() + 3 * 1024 * 1024);
+    lab.config_set("aigit-disk.maxProjectSize", &limit.to_string());
+    let preview = lab.disk(&["clean", "-n", "--json"]).json;
+    assert_eq!(preview["cleaned"].as_array().unwrap().len(), 1, "{preview}");
+    assert!(old.exists());
+    assert_eq!(preview["cleaned"][0]["path"], serde_json::json!(old));
+    assert_eq!(preview["tight"], false);
+    let clean = lab.sweep();
+    assert_eq!(clean.code, 0, "{}", clean.err);
+    assert!(!old.exists() && recent.exists() && source.exists() && shared.join("result").exists());
+    let status = lab.disk(&["status", "--json"]).json;
+    assert_eq!(status["project"]["limit"], limit);
+    assert_eq!(status["project"]["over"], 0);
+    assert_eq!(status["last"]["cleaned"], 1);
+    assert_eq!(status["last"]["freed"], preview["freed"]);
+    assert!(status["project"]["bytes"].as_u64().unwrap() <= limit);
+    lab.config_set("aigit-disk.maxProjectSize", "1k");
+    let blocked = lab.disk(&["clean", "--json"]).json;
+    assert_eq!(blocked["exhausted"], true, "{blocked}");
+    assert!(blocked["project"]["over"].as_u64().unwrap() > 0);
+    let status = lab.disk(&["status", "--json"]).json;
+    assert_eq!(
+        status["alarms"][0]["triggers"],
+        serde_json::json!(["max_project_size"])
+    );
+    assert!(status["project"]["over"].as_u64().unwrap() > 0);
+    assert!(recent.exists() && source.exists());
+}
+
+#[test]
 fn low_space_alarm_triggers_when_exhausted_and_clears_when_condition_gone() {
     let lab = Lab::new("low-space");
     lab.install();

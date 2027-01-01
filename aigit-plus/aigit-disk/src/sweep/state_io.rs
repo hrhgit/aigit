@@ -139,6 +139,7 @@ fn build_next_state(
             exhausted,
             top_kept,
         }),
+        project_bytes: tracker.project.as_ref().map(|usage| usage.bytes),
         caches: CacheSummary {
             count: remaining_count,
             bytes: acc.total_cache_bytes,

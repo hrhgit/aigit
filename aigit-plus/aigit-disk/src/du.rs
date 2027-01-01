@@ -157,6 +157,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     }
     tracker.register_path(&repo.common_dir);
     let fs_before = tracker.snapshots(&cfg);
+    let usage = crate::project::measure(
+        repo,
+        discover.worktrees.iter().map(|wt| &wt.path),
+        all_measured.iter().map(|m| &m.candidate.path),
+    )?;
+    let project = crate::project::report(Some(usage.bytes), cfg.max_project_size);
+    tracker.project = Some(usage);
 
     let evaluated = sweep::evaluate_plan(all_measured, &cfg, &held_map, &mut tracker, now());
     let mut grouped = group_evaluated(evaluated);
@@ -201,7 +208,10 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             })
         })
         .collect();
-    let mut notes = build_notes(platform::is_wsl(), cfg.max_size.is_some());
+    let mut notes = build_notes(
+        platform::is_wsl(),
+        cfg.max_size.is_some() || cfg.max_project_size.is_some(),
+    );
     notes.extend(discover.worktrees.iter().filter_map(|wt| {
         wt.declaration_error
             .as_ref()
@@ -210,6 +220,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
 
     Ok(json!({
         "ok": true,
+        "project": project,
         "dirs": dir_rows,
         "center": {
             "dir": repo.data_dir.to_string_lossy(),
@@ -307,6 +318,7 @@ pub fn render(json: &Value) -> String {
     let now_secs = now();
     let mut lines = Vec::new();
 
+    lines.extend(crate::project::render(&json["project"]));
     if let Some(dirs) = json["dirs"].as_array() {
         for d in dirs {
             render_dir_row(d, now_secs, &mut lines);

@@ -86,6 +86,7 @@ pub struct Config {
     pub interval: u64,
     pub min_free: MinFree,
     pub max_size: Option<u64>,
+    pub max_project_size: Option<u64>,
     pub prune_expire: PruneExpire,
 }
 
@@ -99,6 +100,7 @@ impl Default for Config {
             interval: DEFAULT_INTERVAL,
             min_free: MinFree::Default,
             max_size: None,
+            max_project_size: None,
             prune_expire: PruneExpire::default(),
         }
     }
@@ -132,6 +134,7 @@ impl Config {
         let mut interval_val: Option<Option<&str>> = None;
         let mut min_free_val: Option<Option<&str>> = None;
         let mut max_size_val: Option<Option<&str>> = None;
+        let mut project_limit = None;
         let mut prune_expire_val: Option<Option<&str>> = None;
         let mut cache = Vec::new();
         let mut generated = Vec::new();
@@ -144,6 +147,7 @@ impl Config {
                 "aigit-disk.interval" => interval_val = Some(val.as_deref()),
                 "aigit-disk.minfree" => min_free_val = Some(val.as_deref()),
                 "aigit-disk.maxsize" => max_size_val = Some(val.as_deref()),
+                "aigit-disk.maxprojectsize" => project_limit = Some(val.as_deref()),
                 "aigit-disk.pruneexpire" => prune_expire_val = Some(val.as_deref()),
                 "aigit-disk.cache" => match val.as_deref() {
                     Some(raw) => {
@@ -204,6 +208,9 @@ impl Config {
             interval,
             min_free,
             max_size,
+            max_project_size: project_limit
+                .map(|v| parse_size("aigit-disk.maxProjectSize", v))
+                .transpose()?,
             prune_expire,
         })
     }
