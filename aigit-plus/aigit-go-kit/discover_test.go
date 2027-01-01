@@ -1,10 +1,19 @@
 package kit
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+// 测试建库只用临时目录，不能继承调用方的仓库位置和配置。
+func testGit(args ...string) *exec.Cmd {
+	cmd := exec.Command("git", args...)
+	IsolateEnv(cmd)
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	return cmd
+}
 
 func TestDiscoverLocalMatchesGit(t *testing.T) {
 	root := t.TempDir()
@@ -17,7 +26,7 @@ func TestDiscoverLocalMatchesGit(t *testing.T) {
 		{"-C", repo, "worktree", "add", "--detach", "-q", linked},
 		{"init", "-q", "--bare", bare},
 	} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		if out, err := testGit(args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %s %v", args, out, err)
 		}
 	}

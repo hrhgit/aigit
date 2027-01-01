@@ -15,7 +15,7 @@ func TestSharedReadsAndMovingMain(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(t.TempDir(), "global"))
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := testGit(args...)
 		cmd.Dir = root
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -122,7 +122,7 @@ func TestSharedReadsAndMovingMain(t *testing.T) {
 
 func TestRepeatedObjectReadsHaveBoundedStorage(t *testing.T) {
 	root := t.TempDir()
-	cmd := exec.Command("git", "init", "-q", root)
+	cmd := testGit("init", "-q", root)
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestReadCommitsReusesReaderAndChecksActualType(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "no-global-config"))
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := testGit(args...)
 		cmd.Dir = root
 		out, err := cmd.CombinedOutput()
 		if err != nil {

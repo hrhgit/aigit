@@ -2,7 +2,6 @@ package kit
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -22,7 +21,7 @@ func TestBackgroundSamples(t *testing.T) {
 	readSample(t, "background.json", &cases)
 	equal(t, hookVars, cases.Clear)
 	dir := t.TempDir()
-	if err := exec.Command("git", "init", "-q", dir).Run(); err != nil {
+	if err := testGit("init", "-q", dir).Run(); err != nil {
 		t.Fatal(err)
 	}
 	git, err := Discover(dir)
