@@ -1,0 +1,69 @@
+#!/bin/sh
+# cc-rs invokes HOST_CC for native builds. Let Clang identify every header,
+# target flag and compiler input. All cache files stay under this Git common dir.
+if [ -z "$AIGIT_WARM_COMMON" ] || [ "$HOST" != "$TARGET" ] ||
+   [ "${AIGIT_WARM_BUILD-1}" = 0 ] || [ ! -x /usr/bin/openssl ]; then
+    exec cc "$@"
+fi
+rules="${0%/*}/warm-native"
+[ -r "$rules" ] && . "$rules" || exec cc "$@"
+# Avoid going through xcrun on every compiler probe. Use the pair resolved
+# together for this batch only when the process still has Apple's defaults.
+compiler=$(command -v cc)
+if [ "$compiler" = /usr/bin/cc ] && [ -n "$AIGIT_WARM_SOCKET" ] &&
+   [ -z "$DEVELOPER_DIR$TOOLCHAINS$SDKROOT" ] &&
+   [ -x "$AIGIT_WARM_CC" ] && [ -d "$AIGIT_WARM_SDK" ]; then
+    compiler=$AIGIT_WARM_CC
+    export SDKROOT="$AIGIT_WARM_SDK"
+fi
+case " $*" in
+    *' -o '*.o' -c /'*.c)
+        # With exclusively absolute paths Clang's scanner can drop the
+        # compilation directory from DWARF. Name an existing include root
+        # again, relatively and last, preserving the original search order.
+        prior=''
+        include=''
+        for arg do
+            if [ "$prior" = -I ]; then
+                case "$arg" in "$PWD"/*) include=${arg#"$PWD"/}; break ;; esac
+            fi
+            prior=$arg
+        done
+        [ -n "$include" ] && [ -d "$include" ] || exec "$compiler" "$@" ;;
+    *' -o '*.o' -c '*.c) include='' ;;
+    *) exec "$compiler" "$@" ;;  # compiler probes or a different language
+esac
+
+# Check support once per installed toolchain. A failing source compilation
+# must propagate its original exit status, without a second invocation.
+# Share a version probe only within this Cargo process, using the batch's
+# temporary directory. Clang itself still checks every compilation input.
+slot=$AIGIT_WARM_SOCKET.cc
+read_identity() {
+    [ -n "$AIGIT_WARM_SOCKET" ] && [ -f "$slot" ] || return 1
+    {
+        IFS= read -r old_cc && IFS= read -r old_dev && IFS= read -r old_tools &&
+        IFS= read -r old_sdk && IFS= read -r identity
+    } < "$slot" || return 1
+    [ "$old_cc" = "$compiler" ] && [ "$old_dev" = "$DEVELOPER_DIR" ] &&
+        [ "$old_tools" = "$TOOLCHAINS" ] && [ "$old_sdk" = "$SDKROOT" ]
+}
+if ! read_identity; then
+    version=$("$compiler" --version 2>/dev/null) || exec "$compiler" "$@"
+    hash=$(printf '%s' "$version" | /usr/bin/openssl dgst -sha256 -r) || exec cc "$@"
+    identity=${hash%% *}
+    if [ -n "$AIGIT_WARM_SOCKET" ] && [ -S "$AIGIT_WARM_SOCKET" ]; then
+        printf '%s\n' "$compiler" "$DEVELOPER_DIR" "$TOOLCHAINS" "$SDKROOT" "$identity" > "$slot.$$" &&
+            mv "$slot.$$" "$slot"
+    fi
+fi
+store="$AIGIT_WARM_COMMON/aigit-build-cache/v1/clang/$identity"
+cache_cc() {
+    "$compiler" -fdepscan=inline -Xclang -fcas-path -Xclang "$store" -Xclang -fcache-compile-job "$@"
+}
+if [ ! -f "$store/ready" ]; then
+    mkdir -p "$store" && cache_cc -xc -c /dev/null -o /dev/null >/dev/null 2>&1 || exec cc "$@"
+    touch "$store/ready"
+fi
+if [ -n "$include" ]; then set -- "$@" -I "$include"; fi
+cache_cc "$@"

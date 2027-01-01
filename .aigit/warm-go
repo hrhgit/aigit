@@ -1,0 +1,47 @@
+#!/bin/sh
+# Only look at an already-published private link result. An absent, damaged
+# or racing entry goes to the regular worker, which locks and rechecks it.
+restore_link() {
+    [ -n "$AIGIT_WARM_COMMON" ] && [ ! -e "$3" ] && [ ! -L "$3" ] || return 1
+    id=''
+    for arg do
+        case "$arg" in
+            -buildid=*)
+                [ -z "$id" ] || return 1
+                id=$arg ;;
+        esac
+    done
+    case "$id" in ''|*[!A-Za-z0-9/=_-]*) return 1 ;; esac
+    [ -x /usr/bin/openssl ] || return 1
+    # Same SHA-256 of a JSON string as warm.key. None of the allowed
+    # characters above need escaping. Only Go-validated IDs get published.
+    hash=$(printf '"%s"' "$id" | /usr/bin/openssl dgst -sha256 -r) || return 1
+    directory="$AIGIT_WARM_COMMON/aigit-build-cache/v1/go-link/${hash%% *}"
+    [ -x "$directory/program" ] || return 1
+    read -r expected < "$directory/checksum" || return 1
+    stage=$(mktemp -d "$3.warm.XXXXXXXX") || return 1
+    result=1
+    if /bin/cp -c "$directory/program" "$stage/program" &&
+       [ -x "$stage/program" ] && check=$(/usr/bin/openssl dgst -sha256 -r < "$stage/program") &&
+       [ "${check%% *}" = "$expected" ] && /bin/mv "$stage/program" "$3"; then
+        result=0
+    else
+        rm -f "$stage/program"
+    fi
+    rmdir "$stage"
+    return "$result"
+}
+
+# Go also asks the tool for its version. Always pass those queries through.
+case "$1:$2:$TOOLEXEC_IMPORTPATH" in
+    */link:-o:*)
+        if restore_link "$@" 2>/dev/null; then
+            if [ "$AIGIT_WARM_TRACE" = 1 ]; then echo 'aigit warm: Go hit program' >&2; fi
+            exit 0
+        fi
+        exec python3 -SB "${0%/*}/warm_go.py" "$@" ;;
+    */compile:-o:github.com/hrhgit/aigit/*)
+        if [ "$AIGIT_WARM_GO_TEST" = 1 ]; then exec "$@"; fi
+        exec python3 -SB "${0%/*}/warm_go.py" "$@" ;;
+    *) exec "$@" ;;
+esac

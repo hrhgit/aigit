@@ -63,17 +63,11 @@ func Program(t *testing.T, name, goDir string) string {
 		// 几个测试进程可能同时编，各写各的再换上去。跑的都是 Install 复制出来的那份。
 		path := filepath.Join(root, "target", "go", exe(name))
 		mine := fmt.Sprintf("%s.%d", path, os.Getpid())
-		program := "go"
-		args := []string{"build", "-o", mine, "./" + goDir}
-		if _, err := os.Stat(filepath.Join(root, ".aigit/warm")); runtime.GOOS == "darwin" && err == nil {
-			program = "sh"
-			args = append([]string{".aigit/warm", "go"}, args...)
+		cmd := buildCommand(root, "go", "build", "-o", mine, "./"+goDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", errors.Join(err, errors.New(string(out)))
 		}
-		err := command(root, program, args...)
-		if err == nil {
-			err = os.Rename(mine, path)
-		}
-		return path, err
+		return path, os.Rename(mine, path)
 	}))
 	path, err := build.(func() (string, error))()
 	if err != nil {
@@ -89,13 +83,16 @@ func exe(name string) string {
 	return name
 }
 
-func command(dir, program string, args ...string) error {
+func buildCommand(dir, program string, args ...string) *exec.Cmd {
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Stat(filepath.Join(dir, ".aigit/warm")); err == nil {
+			args = append([]string{".aigit/warm", program}, args...)
+			program = "sh"
+		}
+	}
 	cmd := exec.Command(program, args...)
 	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return errors.Join(err, errors.New(string(out)))
-	}
-	return nil
+	return cmd
 }
 
 func cargoBuild(root, name string) (string, error) {
@@ -104,8 +101,8 @@ func cargoBuild(root, name string) (string, error) {
 	if host, found := strings.CutPrefix(name, "aigit-agent-"); found {
 		pack = "aigit-host-" + host
 	}
-	cmd := exec.Command("cargo", "build", "-q", "-p", pack, "--bin", name, "--message-format=json")
-	cmd.Dir, cmd.Stderr = root, os.Stderr
+	cmd := buildCommand(root, "cargo", "build", "-q", "-p", pack, "--bin", name, "--message-format=json")
+	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

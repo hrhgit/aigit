@@ -102,7 +102,7 @@ fn warm(notice: &Notice, command: &[String]) -> Option<Vec<String>> {
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
     let tests = matches!(
         words[..],
-        ["cargo", "test" | "nextest", ..] | ["cargo-nextest", ..]
+        ["cargo", "test" | "nextest", ..] | ["cargo-nextest", ..] | ["go", "test", ..]
     );
     (cfg!(target_os = "macos")
         && !notice.nested

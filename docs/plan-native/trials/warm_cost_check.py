@@ -9,6 +9,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -28,14 +29,15 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def run(root, label, commands, expected=0):
+def run(root, label, commands, expected=0, *, driver=True):
     free = shutil.disk_usage(root).free
     before = cpu()
     start = time.monotonic()
     children = []
+    prefix = ['sh', '.aigit/warm'] if driver else []
     for i, (cwd, argv) in enumerate(commands):
         with (root / f'worker-{i}.log').open('wb') as log:
-            children.append(subprocess.Popen(['sh', '.aigit/warm', *argv], cwd=cwd,
+            children.append(subprocess.Popen([*prefix, *argv], cwd=cwd,
                                              stdout=log, stderr=log))
     status = [p.wait() for p in children]
     result = dict(case=label, wall=time.monotonic() - start, cpu=cpu() - before,
@@ -43,10 +45,16 @@ def run(root, label, commands, expected=0):
     for i in range(len(children)):
         for line in (root / f'worker-{i}.log').read_text().splitlines():
             name, _, value = line.removeprefix('aigit warm: ').partition('=')
-            if name in ('wait_ns', 'verify_ns', 'copy_ns'):
+            if name in ('wait_ns', 'verify_ns', 'copy_ns', 'shared_bytes'):
                 result.setdefault(name, []).append(int(value))
+            if name == 'changed_bytes':
+                changed, total = value.split(' total_bytes=')
+                result.setdefault('blocks', []).append([int(changed), int(total)])
     print(json.dumps(result), flush=True)
     if status != [expected] * len(children):
+        for i, code in enumerate(status):
+            if code != expected:
+                print((root / f'worker-{i}.log').read_text(errors='replace')[-1600:], file=sys.stderr)
         raise RuntimeError(result)
     return result
 
@@ -63,9 +71,7 @@ def scripts(root, side):
     previous = root / 'previous'
     if previous.exists():
         raise ValueError('unfinished trial in this image')
-    for workspace in ('src', 'other'):
-        for script in ('warm', 'warm-rustc', 'warm.py'):
-            shutil.copy2(root / side / script, root / workspace / '.aigit' / script)
+    install_scripts(root, side)
     if cache.exists():
         cache.rename(previous)
     try:
@@ -79,6 +85,12 @@ def scripts(root, side):
             previous.rename(cache)
 
 
+def install_scripts(root, side):
+    for workspace in ('src', 'other'):
+        for script in (root / side).glob('warm*'):
+            shutil.copy2(script, root / workspace / '.aigit' / script.name)
+
+
 def direct(root, version):
     reference = root / 'reference'
     reference.unlink(missing_ok=True)
@@ -87,13 +99,16 @@ def direct(root, version):
     return digest(reference)
 
 
-def four(root, side, version, changed=False):
+def four(root, side, version, changed=False, reference=None):
     outputs = [root / f'logs-{i}' for i in range(4)]
     commands = [(root / ws, go(output, version))
                 for ws, output in zip(('src', 'other') * 2, outputs, strict=True)]
     for output in outputs:
         output.unlink(missing_ok=True)
-    if changed:
+    packages = reference is not None
+    if packages:
+        run(root, side, commands)
+    elif changed:
         # Finish all package compilation first to isolate the link decision.
         reference = direct(root, version)
         run(root, side + '-changed', commands)
@@ -102,7 +117,7 @@ def four(root, side, version, changed=False):
         reference = direct(root, version)
     if {digest(path) for path in outputs} != {reference}:
         raise AssertionError('concurrent builds differ from Go')
-    if not changed:
+    if not changed and not packages:
         outputs[0].unlink()
         run(root, side + '-go-hit', commands[:1])
         if digest(outputs[0]) != reference:
@@ -113,30 +128,44 @@ def compare(root, rounds):
     src = root / 'src'
     source = src / 'aigit-plus/aigit-disk/tests/version.rs'
     original = source.read_bytes()
+    assertion = b'assert_eq!(name, "aigit-disk");'
+    if original.count(assertion) != 1:
+        raise ValueError('missing assertion to change')
     os.environ['AIGIT_WARM_TRACE'] = '1'
+    # Each version owns a separate Cargo target, including its own compiler
+    # probes and incremental state. Prepare both from empty targets.
+    with tempfile.TemporaryDirectory(dir=root) as name:
+        target = Path(name)
+        try:
+            compare_rounds(root, rounds, source, original, assertion, target)
+        finally:
+            if source.read_bytes() != original:
+                source.write_bytes(original)
+            os.environ.pop('CARGO_TARGET_DIR', None)
+
+
+def compare_rounds(root, rounds, source, original, assertion, target):
+    src = root / 'src'
+    direct(root, 'prepare')
     for side in ('old', 'new'):
+        os.environ['CARGO_TARGET_DIR'] = str(target / side)
         with scripts(root, side):
-            source.touch()
             run(root, side + '-prepare', [(src, RUST)])
-    try:
-        for index in range(rounds):
-            for side in (('old', 'new') if index % 2 == 0 else ('new', 'old')):
-                with scripts(root, side):
-                    four(root, side, f'trial{index}')
-                    source.write_bytes(original + f'\n// revision {index}\n'.encode())
-                    run(root, side + '-rust-edit', [(src, RUST)])
-                    source.write_bytes(original)
-                    run(root, side + '-rust-return', [(src, RUST)])
-        with scripts(root, 'new'):
-            changed = original.replace(b'assert_eq!(name, "aigit-disk");',
-                                       b'assert_eq!(name, "aigit-risk");')
-            source.write_bytes(changed)
-            run(root, 'broken', [(src, RUST)], 101)
-            source.write_bytes(original)
-            run(root, 'recovered', [(src, RUST)])
-    finally:
-        if source.read_bytes() != original:
-            source.write_bytes(original)
+    for index in range(rounds):
+        for side in (('old', 'new') if index % 2 == 0 else ('new', 'old')):
+            os.environ['CARGO_TARGET_DIR'] = str(target / side)
+            with scripts(root, side):
+                four(root, side, f'trial{index}')
+                source.write_bytes(original + f'\n// revision {index}\n'.encode())
+                run(root, side + '-rust-edit', [(src, RUST)])
+                # Give each round a unique failing assertion. Check it actually ran.
+                wrong = f'aigit-risk-{index}'
+                source.write_bytes(original.replace(assertion, f'assert_eq!(name, "{wrong}");'.encode()))
+                run(root, side + '-rust-assert', [(src, RUST)], 101)
+                if wrong not in (root / 'worker-0.log').read_text():
+                    raise AssertionError('wrong failed assertion')
+                source.write_bytes(original)
+                run(root, side + '-rust-return', [(src, RUST)])
 
 
 def changed_library(root, rounds):
@@ -159,13 +188,44 @@ def changed_library(root, rounds):
             file.write_bytes(original)
 
 
+def package_builds(root, rounds):
+    # Both package caches start empty, then keep their own previous revision.
+    # A third cache supplies the reference without warming either subject.
+    files = [root / ws / 'aigit-plus/aigit-go-kit/app.go' for ws in ('src', 'other')]
+    original = files[0].read_bytes()
+    if files[1].read_bytes() != original:
+        raise ValueError('use matching exports')
+    prior = os.environ['GOCACHE']
+    os.environ['AIGIT_WARM_TRACE'] = '1'
+    with tempfile.TemporaryDirectory(dir=root) as name:
+        try:
+            for n in range(rounds + 1):
+                data = original.replace(b'Version = "unknown"', f'Version = "change{n}"'.encode())
+                if data == original:
+                    raise ValueError('missing edit site')
+                for file in files:
+                    file.write_bytes(data)
+                os.environ['GOCACHE'] = prior
+                reference = direct(root, 'package')
+                label = '-packages' if n else '-cold'
+                for side in (('new', 'old') if n % 2 else ('old', 'new')):
+                    os.environ['GOCACHE'] = str(Path(name) / side)
+                    with scripts(root, side):
+                        four(root, side + label, 'package', reference=reference)
+        finally:
+            os.environ['GOCACHE'] = prior
+            for file in files:
+                file.write_bytes(original)
+
+
 if __name__ == '__main__':
     image = Path(sys.argv[1]).resolve()
     if not image.is_mount() or not (image / 'new/warm.py').is_file():
         raise ValueError('expected a dedicated trial volume with old and new scripts')
     count = int(sys.argv[2])
-    compare(image, count)
-    changed_library(image, count)
-    for ws in ('src', 'other'):
-        for script in ('warm', 'warm-rustc', 'warm.py'):
-            shutil.copy2(image / 'new' / script, image / ws / '.aigit' / script)
+    if sys.argv[3:] == ['--packages']:
+        package_builds(image, count)
+    else:
+        compare(image, count)
+        changed_library(image, count)
+    install_scripts(image, 'new')

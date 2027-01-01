@@ -1,5 +1,14 @@
 #!/bin/sh
+try_cache() {
+    exec python3 -SB "${0%/*}/warm_rust.py" "$@"
+}
+
 case " $* " in
-    *' --test '*) exec python3 -SB "${0%/*}/warm.py" rust "$@" ;;
-    *) exec "$@" ;;
+    *' --test '*|*' --crate-type bin --emit=dep-info,link '*|*' --crate-type lib --emit=dep-info,metadata,link '*)
+        try_cache "$@" ;;
+    *' --crate-type proc-macro --emit=dep-info,link '*)
+        case "$CARGO_MANIFEST_DIR" in
+            "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*) try_cache "$@" ;;
+        esac ;;
 esac
+exec "$@"

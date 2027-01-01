@@ -1,14 +1,157 @@
 #!/bin/sh
 # The repository opts in here. Keep custom compilers and other platforms intact.
-if [ -f .aigit/warm.py ] && [ -x .aigit/warm-rustc ] &&
-   [ "$(uname -s)" = Darwin ] && [ "${AIGIT_WARM_BUILD-1}" != 0 ] &&
-   [ -z "${RUSTC_WRAPPER+x}${RUSTC_WORKSPACE_WRAPPER+x}" ]; then
-    if [ "$1" = go ]; then
-        if [ "${AIGIT_TEST_REBUILD-0}" = 0 ] && command -v python3 >/dev/null; then
-            exec python3 -SB .aigit/warm.py "$@"
+if [ "${AIGIT_WARM_BUILD-1}" = 0 ] || [ ! -f .aigit/warm.py ] ||
+   [ -n "${RUSTC_WORKSPACE_WRAPPER+x}${CARGO_BUILD_RUSTC_WRAPPER+x}${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x}" ] ||
+   [ "$(uname -s)" != Darwin ] || ! command -v python3 >/dev/null; then
+    exec "$@"
+fi
+
+common_dir() {
+    # The compiler can run inside a registry checkout. Resolve Git's location
+    # once in the workspace, for all the tools called by this driver.
+    AIGIT_WARM_COMMON=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+    AIGIT_WARM_WORKSPACE=$(pwd -P) || return 1
+    export AIGIT_WARM_COMMON AIGIT_WARM_WORKSPACE
+}
+
+find_client() {
+    # Reuse the same wrapper path as the initial build. Cargo includes it
+    # in the fingerprint of its compiler queries, even when nothing changed.
+    [ -x /usr/bin/openssl ] && [ -f .aigit/warm_client.rs ] || return
+    source_hash=$(/usr/bin/openssl dgst -sha256 -r < .aigit/warm_client.rs) || return
+    client_dir="$AIGIT_WARM_COMMON/aigit-build-cache/v1/rust-client/$(uname -m)/${source_hash%% *}"
+    [ -x "$client_dir/program" ] && [ -f "$client_dir/checksum" ] || return
+    read -r expected < "$client_dir/checksum" || return
+    actual=$(/usr/bin/openssl dgst -sha256 -r < "$client_dir/program") || return
+    [ "${actual%% *}" = "$expected" ] || return
+    export AIGIT_WARM_CLIENT="$client_dir/program"
+}
+
+needs_batch() {
+    # Adding a new package to a partially populated target can also bring
+    # dozens of dependencies. This is only a startup cost decision.
+    target=${CARGO_TARGET_DIR:-target}
+    prior=''
+    for arg do
+        [ "$arg" != -- ] || break
+        if [ "$prior" = --target-dir ]; then target=$arg; fi
+        case "$arg" in --target-dir=*) target=${arg#*=} ;; esac
+        prior=$arg
+    done
+    [ -d "$target/debug/build" ] || return 0
+    prior=''
+    for arg do
+        [ "$arg" != -- ] || break
+        case "$prior" in
+            -p|--package) [ -d "$target/debug/build/$arg" ] || return 0 ;;
+        esac
+        prior=$arg
+    done
+    return 1
+}
+
+version_flags() {
+    # The Rust fixture only sets the three version fields. Extra linker
+    # options can select other tools or require additional output files.
+    kit=github.com/hrhgit/aigit/aigit-plus/aigit-go-kit
+    set -f
+    set -- $1
+    set +f
+    while [ "$#" -ge 2 ] && [ "$1" = -X ]; do
+        case "$2" in
+            "$kit.Version="*|"$kit.Commit="*|"$kit.Dirty="*) ;;
+            *) return 1 ;;
+        esac
+        shift 2
+    done
+    [ "$#" -eq 0 ]
+}
+
+if [ "$1" = go ] && [ "${AIGIT_TEST_REBUILD-0}" = 0 ]; then
+    if [ -n "${RUSTC_WRAPPER+x}" ] && [ "$RUSTC_WRAPPER" != "$PWD/.aigit/warm-rustc" ] &&
+       { [ -z "$AIGIT_WARM_CLIENT" ] || [ "$RUSTC_WRAPPER" != "$AIGIT_WARM_CLIENT" ]; }; then
+        exec "$@"
+    fi
+    case "$2" in
+        build)
+            shift 2
+            # Only the two single-package requests used by the fixture builders.
+            case "$#:$1:$3" in
+                3:-o:./*) ;;
+                5:-ldflags:-o)
+                    case "$5" in ./*) ;; *) exec go build "$@" ;; esac
+                    version_flags "$2" || exec go build "$@" ;;
+                *) exec go build "$@" ;;
+            esac
+            set -- go build "$@" ;;
+        test)
+            # Keep the caller's source names, flags and test-result policy.
+            case " $* " in
+                *' -count=1 '*|*' -count 1 '*) ;;
+                *) exec "$@" ;;
+            esac
+            case " $* " in
+                *' -ldflags'*|*' -race'*|*' -cover'*|*' -buildmode'*|*' -exec'*|*' -work'*|*' -n '*|*' -x '*|*' -linkshared'*|*' -asan'*|*' -msan'*)
+                    exec "$@" ;;
+            esac ;;
+        *) exec "$@" ;;
+    esac
+    # Respect custom tool and linker flags, including go env -w.
+    config=${GOENV:-"$HOME/Library/Application Support/go/env"}
+    case "$PWD $* " in
+        *\"*|*-toolexec*|*-buildid*|*' -a '*|*' -a='*|*' -gcflags'*) exec "$@" ;;
+    esac
+    if [ -n "$GOFLAGS$GOCACHEPROG$GO_EXTLINK_ENABLED$CGO_LDFLAGS$GOOS$GOARCH" ] ||
+       { [ "$config" != off ] && [ -f "$config" ]; } ||
+       [ ! -f .aigit/warm-go ] || [ ! -f .aigit/warm_go.py ]; then
+        exec "$@"
+    fi
+    common_dir || exec "$@"
+    unset AIGIT_WARM_CLIENT
+    find_client
+    cache=${GOCACHE:-$HOME/Library/Caches/go-build}
+    case "$AIGIT_WARM_CLIENT" in *\"*) exec "$@" ;; esac
+    hook="sh \"$PWD/.aigit/warm-go\""
+    if [ "$2" = test ]; then
+        [ -f "$cache/trim.txt" ] || exec "$@"
+        if [ -n "$AIGIT_WARM_CLIENT" ]; then
+            hook="\"$AIGIT_WARM_CLIENT\" go-tool"
+        else
+            export AIGIT_WARM_GO_TEST=1
         fi
-    elif python3 -S -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-        export RUSTC_WORKSPACE_WRAPPER="$PWD/.aigit/warm-rustc"
+        shift 2
+        exec go test -toolexec "$hook" "$@"
+    fi
+    if [ -n "$AIGIT_WARM_CLIENT" ]; then hook="\"$AIGIT_WARM_CLIENT\" go-build"; fi
+    shift 2
+    set -- go build -toolexec "$hook" -trimpath -buildvcs=false "$@"
+    # Go writes trim.txt when closing its disk cache. It is only a scheduling hint.
+    if [ ! -f "$cache/trim.txt" ]; then
+        exec python3 -SB .aigit/warm_go.py "$@"
+    fi
+elif { [ "$1" = cargo ] || [ "$1" = cargo-nextest ]; } &&
+     [ -x .aigit/warm-rustc ] && [ -f .aigit/warm_rust.py ] && [ -f .aigit/warm_tools.py ] &&
+     [ -f .aigit/warm_symbols.py ] && [ -f .aigit/warm_link.py ] && [ -f .aigit/warm_channel.py ] &&
+     [ -z "${RUSTC_WRAPPER+x}${RUSTC+x}${CARGO_BUILD_RUSTC+x}" ] &&
+     [ -z "$RUSTFLAGS$CARGO_ENCODED_RUSTFLAGS$CARGO_BUILD_RUSTFLAGS" ]; then
+    case " $* " in *' --help '*|*' -h '*|*' --version '*) exec "$@" ;; esac
+    common_dir || exec "$@"
+    if [ -x .aigit/warm-cc ] && [ -z "${CC+x}${HOST_CC+x}${CFLAGS+x}${HOST_CFLAGS+x}" ]; then
+        export HOST_CC="$PWD/.aigit/warm-cc"
+        if [ -x .aigit/warm-ar ] && [ -z "${AR+x}${HOST_AR+x}${ARFLAGS+x}${HOST_ARFLAGS+x}" ]; then
+            export HOST_AR="$PWD/.aigit/warm-ar"
+        fi
+    fi
+    # Scope lazy compiler identification to this one Cargo invocation.
+    AIGIT_WARM_CARGO_RUN=$(uuidgen) && export AIGIT_WARM_CARGO_RUN
+    export RUSTC_WRAPPER="$PWD/.aigit/warm-rustc"
+    # Unchanged builds and single edits pay no coordinator startup.
+    if [ "$1" = cargo ] && { [ "$2" = test ] || [ "$2" = build ]; } && [ -n "$AIGIT_WARM_CARGO_RUN" ] &&
+       [ -f .aigit/warm_batch.py ] && [ -f .aigit/warm_client.rs ] && needs_batch "$@"; then
+        exec python3 -SB .aigit/warm_batch.py "$@"
+    fi
+    if find_client; then
+        export AIGIT_WARM_WORKER="$RUSTC_WRAPPER" RUSTC_WRAPPER="$AIGIT_WARM_CLIENT"
     fi
 fi
 exec "$@"

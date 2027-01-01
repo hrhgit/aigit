@@ -1,0 +1,18 @@
+#!/bin/sh
+# cc-rs finishes the archive with a separate symbol table step. Keep the
+# original archiver in charge of its inputs, diagnostics and exit status.
+tool=ar
+if [ -n "$AIGIT_WARM_SOCKET" ] && [ -n "$AIGIT_WARM_CC" ] &&
+   [ -z "$DEVELOPER_DIR$TOOLCHAINS$SDKROOT" ] && [ "$(command -v ar)" = /usr/bin/ar ] &&
+   [ -x "${AIGIT_WARM_CC%/*}/ar" ]; then
+    tool="${AIGIT_WARM_CC%/*}/ar"
+fi
+if [ "$#" != 2 ] || [ "$1" != s ] || [ "$ZERO_AR_DATE" != 1 ] ||
+   [ -z "$AIGIT_WARM_CLIENT" ] || [ ! -S "$AIGIT_WARM_SOCKET" ]; then
+    exec "$tool" "$@"
+fi
+rules="${0%/*}/warm-native"
+[ -r "$rules" ] && . "$rules" || exec "$tool" "$@"
+"$tool" "$@" || exit $?
+"$AIGIT_WARM_CLIENT" share "$2"
+exit 0

@@ -1,10 +1,4 @@
-"""Mac test builds: cache completed link outputs. The build tool still runs."""
-
-import sys
-
-if __name__ == '__main__' and sys.version_info < (3, 11):
-    import os
-    os.execvp(sys.argv[1], sys.argv[1:])
+"""Store and retrieve verified sets of build outputs on macOS."""
 
 from contextlib import contextmanager
 import ctypes
@@ -13,9 +7,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -25,265 +20,298 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def check_times(paths, started):
+    for path in paths:
+        if path.stat().st_ctime_ns > started:
+            raise ValueError(f'input changed during compilation: {path}')
+
+
+# Darwin getattrlist(2): returned attributes, device, creation time, data
+# generation, file ID. Attributes are packed on four-byte boundaries.
+_ATTRS = 0x80000000 | 0x02 | 0x200 | 0x80000 | 0x02000000
+_REQUEST = struct.pack('=HHIIIII', 5, 0, _ATTRS, 0, 0, 0, 0)
+_REPLY = struct.Struct('=II16xIqqIQ')
+_SYSTEM = ctypes.CDLL(None)
+
+
+def generation(path):
+    # GEN_COUNT is meaningful only on the same file. Zero (e.g. writable
+    # mappings) and unavailable fields both require reading the contents.
+    data = ctypes.create_string_buffer(_REPLY.size)
+    if _SYSTEM.getattrlist(os.fsencode(path), _REQUEST, data, len(data), 0x20):
+        return None
+    size, mask, device, born, born_ns, count, file = _REPLY.unpack_from(data)
+    if size != _REPLY.size or mask != _ATTRS or count == 0:
+        return None
+    return [device, file, born, born_ns, count]
+
+
+def same_contents(before, after):
+    # Creating a hard link changes ctime without modifying the data. Require
+    # the same device, file number, birth time and nonzero content generation.
+    return bool(after and before == after)
+
+
+def input_sums(saved, paths, started, *, parallel=False):
+    stamps = {path: generation(path) for path in paths}
+    sums = {}
+    for path, stamp in stamps.items():
+        prior = saved.get(str(path))
+        if prior and same_contents(prior[0], stamp):
+            sums[path] = prior[1]
+    pending = paths.difference(sums)
+    trace(f'inputs read={len(pending)} unchanged={len(sums)}')
+    if parallel and len(pending) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        ordered = sorted(pending, key=lambda path: -path.stat().st_size)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sums.update(zip(ordered, pool.map(digest, ordered)))
+    else:
+        for path in pending:
+            sums[path] = digest(path)
+    check_times(paths, started)
+    updates = {str(p): [stamps[p], sums[p]] for p in pending if stamps[p]}
+    return sums, stamps, updates
+
+
 def key(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def cache_root(language):
-    common = subprocess.check_output(
-        ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-        stderr=subprocess.DEVNULL, text=True).rstrip('\n')
+    workspace = Path(__file__).resolve().parents[1]
+    common = os.getenv('AIGIT_WARM_COMMON') if str(workspace) == os.getenv('AIGIT_WARM_WORKSPACE') else None
+    if not common:
+        common = subprocess.check_output(
+            ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            cwd=workspace, stderr=subprocess.DEVNULL, text=True).rstrip('\n')
     return Path(common) / 'aigit-build-cache' / 'v1' / language
 
 
 @contextmanager
-def turn(identity):
+def turn(identity, *, wait=True, inherited=None):
     # Keep the inode after release. Replacing it can split a waiting queue.
     identity.parent.mkdir(parents=True, exist_ok=True)
-    with identity.with_suffix('.lock').open('ab') as lock:
+    file = identity.with_suffix('.lock')
+    with file.open('ab') if inherited is None else os.fdopen(inherited, 'ab') as lock:
+        if inherited is not None and not os.path.samestat(os.fstat(inherited), file.stat()):
+            raise ValueError('inherited lock belongs to another key')
         start = time.monotonic_ns()
         waited = False
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if not wait:
+                raise
             waited = True
             fcntl.flock(lock, fcntl.LOCK_EX)
             trace(f'wait_ns={time.monotonic_ns() - start}')
         yield waited
 
 
-def copy_program(source, destination):
+def copy_output(source, destination):
     # clonefile preserves permissions and gives each caller independent writes.
     start = time.monotonic_ns()
-    if ctypes.CDLL(None).clonefile(os.fsencode(source), os.fsencode(destination), 0):
+    cloned = _SYSTEM.clonefile(os.fsencode(source), os.fsencode(destination), 0) == 0
+    if not cloned:
         shutil.copy2(source, destination)
     trace(f'copy_ns={time.monotonic_ns() - start}')
+    return cloned
 
 
-def publish(directory, binary, record):
+def remember(file, data):
+    # Readers must see either the old index or the complete new one.
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=file.parent) as name:
+        pending = Path(name) / 'index'
+        pending.write_text(json.dumps(data))
+        pending.replace(file)
+
+
+def update_blocks(output, compact, info):
+    # Read at the filesystem's preferred transfer size. Only issue writes
+    # for differing blocks. Verify every changed range against the compiler.
+    block_size = info.st_blksize
+    chunk = max(block_size, os.statvfs(output).f_bsize)
+    checksum = hashlib.sha256()
+    changed = 0
+    with output.open('rb') as source, compact.open('r+b') as target:
+        fd = target.fileno()
+        # Size changes only affect this private clone. The last partial block
+        # and any zero-filled extension participate in the same comparison.
+        if os.fstat(fd).st_size != info.st_size:
+            os.ftruncate(fd, info.st_size)
+        offset = 0
+        while data := source.read(chunk):
+            checksum.update(data)
+            before = os.pread(fd, len(data), offset)
+            if before != data:
+                for start in range(0, len(data), block_size):
+                    block = data[start:start + block_size]
+                    if before[start:start + block_size] != block:
+                        if os.pwrite(fd, block, offset + start) != len(block):
+                            raise OSError('short write while sharing unchanged blocks')
+                        changed += len(block)
+                if os.pread(fd, len(data), offset) != data:
+                    raise ValueError('compiled output differs after sharing unchanged blocks')
+            offset += len(data)
+        if offset != info.st_size or os.fstat(fd).st_size != offset:
+            raise ValueError('output changed size while sharing unchanged blocks')
+    return changed, checksum.hexdigest()
+
+
+def share_blocks(previous, output):
+    # Only completed, private linker outputs qualify. Cargo may already be
+    # using an rmeta when its archive finishes, so never replace a library.
+    info = output.stat()
+    if not previous.is_file() or not info.st_size:
+        return
+    with tempfile.TemporaryDirectory(dir=output.parent) as name:
+        compact = Path(name) / 'compact'
+        if _SYSTEM.clonefile(os.fsencode(previous), os.fsencode(compact), 0):
+            return
+        changed, checksum = update_blocks(output, compact, info)
+        # copyfile.h: COPYFILE_METADATA = ACL | STAT | XATTR. Preserve the
+        # new output's permissions and timestamps, never the previous ones.
+        if _SYSTEM.copyfile(os.fsencode(output), os.fsencode(compact), None, 7):
+            return
+        stamp = generation(compact)
+        compact.replace(output)
+        trace(f'changed_bytes={changed} total_bytes={info.st_size}')
+        return stamp, checksum
+
+
+def share_output(root, output):
+    # Some tools always emit a new file even on a hit. The caller still owns
+    # this private output. Only its exact content can supply the disk blocks.
+    if output.is_symlink() or output.stat().st_nlink != 1:
+        return
+    stamp = generation(output)
+    checksum = digest(output)
+    directory = root / checksum
+    with turn(directory, wait=False):
+        if directory.is_dir():
+            with tempfile.TemporaryDirectory(dir=output.parent) as name:
+                compact = Path(name) / 'compact'
+                try:
+                    record = json.loads((directory / 'record.json').read_bytes())
+                    saved = record['generation']['data'] if record['digest']['data'] == checksum else None
+                    verified_copy(directory / 'data', compact, checksum, saved)
+                except CACHE_ERRORS as error:
+                    trace(f'native output: {error}')
+                else:
+                    if _SYSTEM.copyfile(os.fsencode(output), os.fsencode(compact), None, 7):
+                        return
+                    stamp = generation(compact)
+                    compact.replace(output)
+                    trace(f'shared_bytes={output.stat().st_size}')
+                    return [stamp, checksum]
+        publish(directory, {'data': output}, {}, verified={'data': [stamp, checksum]})
+        return [stamp, checksum]
+
+
+def previous_entry(hint, parent):
+    if hint.is_file():
+        name = json.loads(hint.read_bytes())
+        if len(name) == 64 and all(c in '0123456789abcdef' for c in name):
+            return parent / name
+    return None
+
+
+def compact_outputs(hint, directory, files):
+    # The hint chooses only a space-saving starting point. It need not be
+    # current. It never decides whether a compiler is run or what bytes to use.
+    verified = {}
+    try:
+        previous = previous_entry(hint, directory.parent)
+        if previous:
+            for label, file in files.items():
+                verified[label] = share_blocks(previous / label, file)
+    except CACHE_ERRORS as error:
+        trace(f'block sharing: {error}')
+    return verified
+
+
+def publish(directory, files, record, hint=None, *, verified=None):
+    # The per-key lock covers the whole read, build and publish sequence.
+    # A failed verification can leave a damaged entry to replace.
     directory.parent.mkdir(parents=True, exist_ok=True)
+    if hint:
+        verified = compact_outputs(hint, directory, files)
     with tempfile.TemporaryDirectory(dir=directory.parent) as name:
         pending = Path(name)
-        copy_program(binary, pending / 'program')
-        record['digest'] = digest(pending / 'program')
-        (pending / 'record.json').write_text(json.dumps(record))
-        # Other worktrees may finish the same build concurrently.
-        try:
+        hashes = {}
+        for label, path in files.items():
+            cloned = copy_output(path, pending / label)
+            prior = verified.get(label) if verified else None
+            if cloned and prior and same_contents(prior[0], generation(path)):
+                hashes[label] = prior[1]
+            else:
+                hashes[label] = digest(pending / label)
+        if record is None:
+            # A single program with no other data can be checked by the
+            # small native client as well as by the Python worker.
+            (pending / 'checksum').write_text(hashes['program'] + '\n')
+        else:
+            record['digest'] = hashes['program'] if files.keys() == {'program'} else hashes
+            record['generation'] = {label: generation(pending / label) for label in files}
+            (pending / 'record.json').write_text(json.dumps(record))
+        if directory.is_dir():
+            # renamex_np(RENAME_SWAP) leaves the old entry in the scratch
+            # directory so the usual cleanup removes only this cache entry.
+            if _SYSTEM.renamex_np(os.fsencode(pending), os.fsencode(directory), 2):
+                raise OSError(f'cannot replace cache entry {directory}')
+        else:
             pending.rename(directory)
-        except OSError:
-            if not directory.is_dir():
-                raise
+    if hint:
+        remember(hint, directory.name)
 
 
-def restore(directory, record, binary):
-    source = directory / 'program'
-    binary.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=binary.parent) as name:
-        copy = Path(name) / 'program'
-        copy_program(source, copy)
-        if not os.access(copy, os.X_OK) or digest(copy) != record['digest']:
-            raise ValueError(f'缓存中的程序已变化 {source}')
-        copy.replace(binary)
+def verified_copy(source, destination, expected, saved):
+    # clonefile takes the exact bytes of its source. An unchanged nonzero
+    # generation after the clone proves it still had the published bytes then.
+    # Ordinary copies and files without this guarantee need a full read.
+    if copy_output(source, destination) and same_contents(saved, generation(source)):
+        return
+    if digest(destination) != expected:
+        raise ValueError(f'缓存中的编译文件已变化 {source}')
 
 
-CACHE_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError)
-RUST_ERRORS = CACHE_ERRORS + (IndexError,)
+def restore(directory, record, files, prepare=None):
+    # Prepare and check the whole set before changing any compiler output.
+    parent = Path(os.path.commonpath([path.parent for path in files.values()]))
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as name:
+        pending = Path(name)
+        hashes = record['digest']
+        if files.keys() == {'program'}:
+            hashes = {'program': hashes}
+        saved = record.get('generation', {})
+        for label in files:
+            verified_copy(directory / label, pending / label, hashes[label], saved.get(label))
+        if 'program' in files and not os.access(pending / 'program', os.X_OK):
+            raise ValueError(f'缓存中的程序不可执行 {directory}')
+        # clonefile preserves the donor's mtime. Cargo compares each new
+        # output with its local build script and dependencies on the next run.
+        for label in files:
+            os.utime(pending / label, None)
+        # Only unmodified, privately verified copies can supply an input
+        # digest to another compiler. Rename preserves the file identity.
+        verified = {str(path): [generation(pending / label), hashes[label]]
+                    for label, path in files.items()} if not prepare else {}
+        if prepare:
+            prepare(pending, record)
+        for label, path in files.items():
+            if path.parent != parent:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            (pending / label).replace(path)
+        return verified
+
+
+CACHE_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+                subprocess.CalledProcessError)
 
 
 def trace(message):
     if os.getenv('AIGIT_WARM_TRACE') == '1':
         print(f'aigit warm: {message}', file=sys.stderr)
-
-
-def link_id(graph):
-    link, = [a for a in json.loads(graph.read_bytes()) if a['Mode'] == 'link']
-    if not link['ActionID']:
-        raise ValueError('missing Go link ID')
-    return key([link['Package'], link['ActionID']])
-
-
-def go_link(build, graph, root, output, expected=None):
-    status = subprocess.call([*build[:2], '-debug-actiongraph', graph, *build[2:]])
-    if not status:
-        try:
-            directory = root / link_id(graph)
-            if expected is None or directory == expected:
-                publish(directory, output, {})
-                trace(f'Go saved {build[-1]}')
-        except CACHE_ERRORS as error:
-            trace(f'Go save: {error}')
-    return status
-
-
-def go_build(args):
-    # One main package and a private output name from the fixture builder.
-    pos = args.index('-o')
-    output = Path(args[pos + 1])
-    flags = ['-trimpath', '-buildvcs=false']
-    build = ['go', 'build', *flags, *args[1:]]
-    request = [*args[1:pos], *args[pos + 2:]]
-    with tempfile.TemporaryDirectory() as scratch:
-        graph = Path(scratch) / 'graph.json'
-        listing = ['go', 'list', '-export', '-debug-actiongraph', graph, *flags, *request]
-        try:
-            root = cache_root('go')
-            # A new package/flag combination has no known result. Let the first
-            # build report its own ID. The marker never authorizes a cache hit.
-            known = root / 'requests' / key(request)
-            if not known.exists():
-                with turn(known):
-                    if not known.exists():
-                        status = go_link(build, graph, root, output)
-                        if not status:
-                            try:
-                                known.touch()
-                            except OSError as error:
-                                trace(f'Go index: {error}')
-                        return status
-            while True:
-                start = time.monotonic_ns()
-                subprocess.run(listing, stdout=subprocess.DEVNULL, check=True)
-                directory = root / link_id(graph)
-                trace(f'verify_ns={time.monotonic_ns() - start}')
-                if directory.is_dir():
-                    return go_hit(directory, output, args[-1])
-                with turn(directory) as waited:
-                    # Recompute after waiting, outside the lock. The sources in
-                    # this worktree may have changed during another build.
-                    if waited or directory.is_dir():
-                        continue
-                    graph.unlink()
-                    return go_link(build, graph, root, output, directory)
-        except CACHE_ERRORS as error:
-            trace(f'Go bypass: {error}')
-            return subprocess.call(build)
-
-
-def go_hit(directory, output, package):
-    record = json.loads((directory / 'record.json').read_bytes())
-    restore(directory, record, output)
-    trace(f'Go hit {package}')
-    return 0
-
-
-def rust_libraries(args):
-    paths = set()
-    for index, arg in enumerate(args):
-        if arg == '--extern':
-            paths.add(Path(args[index + 1].split('=', 1)[1]))
-        if arg == '-L':
-            folder = Path(args[index + 1].split('=', 1)[-1])
-            for item in folder.iterdir():
-                if item.suffix in ('.a', '.rlib', '.rmeta', '.dylib', '.so'):
-                    paths.add(item)
-    return paths
-
-
-def rust_inputs(libraries, depfile, started, digests):
-    # Include sources outside the package and environment tracked by rustc.
-    dependencies = depfile.splitlines()[0].split(': ', 1)[1]
-    paths = libraries.union(Path(name) for name in shlex.split(dependencies))
-    variables = {}
-    for line in depfile.splitlines():
-        if line.startswith('# env-dep:'):
-            name = line.removeprefix('# env-dep:').split('=', 1)[0]
-            variables[name] = os.getenv(name)
-    # Hash the large link inputs in two streams. More workers increased total
-    # CPU in the Mac trial. Source-only tests don't need a thread pool.
-    pending = libraries.difference(digests)
-    if len(pending) > 1:
-        from concurrent.futures import ThreadPoolExecutor
-        ordered = sorted(pending, key=lambda path: -path.stat().st_size)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            digests.update(zip(ordered, pool.map(digest, ordered)))
-    files = {}
-    for path in paths:
-        if path not in digests:
-            digests[path] = digest(path)
-        files[str(path)] = digests[path]
-        if path.stat().st_ctime_ns > started:
-            raise ValueError(f'input changed during compilation: {path}')
-    return key([variables, files])
-
-
-def rust_lookup(group, libraries, started, digests):
-    # A single dependency list often covers many source revisions.
-    seen = set()
-    for entry in group.glob('*/record.json'):
-        record = json.loads(entry.read_bytes())
-        deps = record['depfile']
-        if deps in seen:
-            continue
-        seen.add(deps)
-        try:
-            checksum = rust_inputs(libraries, deps, started, digests)
-        except FileNotFoundError:
-            # Removed sources can still occur in an older revision.
-            continue
-        directory = group / checksum
-        if directory == entry.parent:
-            return directory, record
-        candidate = directory / 'record.json'
-        if candidate.is_file():
-            match = json.loads(candidate.read_bytes())
-            if match['depfile'] == deps:
-                return directory, match
-    return None
-
-
-def rust_link(group, args, binary):
-    started = time.time_ns()
-    depfile = binary.with_suffix('.d')
-    digests = {}
-    if group.is_dir():
-        before = time.monotonic_ns()
-        match = rust_lookup(group, rust_libraries(args), started, digests)
-        trace(f'verify_ns={time.monotonic_ns() - before}')
-        if match:
-            directory, record = match
-            restore(directory, record, binary)
-            depfile.write_text(record['depfile'])
-            sys.stderr.write(record['stderr'])
-            trace(f'Rust hit {binary.name}')
-            return 0
-
-    result = subprocess.run(args, stderr=subprocess.PIPE, close_fds=False)
-    sys.stderr.buffer.write(result.stderr)
-    if result.returncode == 0:
-        try:
-            deps = depfile.read_text()
-            checksum = rust_inputs(rust_libraries(args), deps, started, digests)
-            if binary.stat().st_mtime_ns >= started:
-                publish(group / checksum, binary, dict(depfile=deps, stderr=result.stderr.decode()))
-                trace(f'Rust saved {binary.name}')
-        except RUST_ERRORS as error:
-            trace(f'Rust save: {error}')
-    return result.returncode
-
-
-def rust_build(args):
-    if ('--emit=dep-info,link' not in args or '--out-dir' not in args
-            or '--test' not in args or '-o' in args or '--target' in args):
-        os.execvp(args[0], args)
-    try:
-        folder = Path(args[args.index('--out-dir') + 1])
-        crate = args[args.index('--crate-name') + 1]
-        suffix, = [a.split('=', 1)[1] for a in args if a.startswith('extra-filename=')]
-        binary = folder / (crate + suffix)
-        compiler = subprocess.check_output([args[0], '-Vv'], text=True, close_fds=False)
-        environment = {k: os.getenv(k) for k in ('SDKROOT', 'MACOSX_DEPLOYMENT_TARGET',
-                                                'DEVELOPER_DIR', 'LIBRARY_PATH', 'PATH')}
-        # Keep the absolute build path in the key. Debug objects can embed it.
-        group = cache_root('rust') / key([str(Path.cwd()), compiler, args, environment])
-        # The exact source list becomes known only after compiling. Coordinate
-        # writers to this output, then verify inputs inside the critical section.
-        with turn(group):
-            return rust_link(group, args, binary)
-    except RUST_ERRORS as error:
-        trace(f'Rust bypass: {error}')
-        os.execvp(args[0], args)
-
-
-if __name__ == '__main__':
-    adapters = {'go': go_build, 'rust': rust_build}
-    sys.exit(adapters[sys.argv[1]](sys.argv[2:]))

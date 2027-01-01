@@ -1,0 +1,11 @@
+# Sourced by warm-cc and warm-ar for the same set of cc-rs outputs.
+case "$CARGO_MANIFEST_DIR" in
+    "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*/"$CARGO_PKG_NAME-$CARGO_PKG_VERSION") ;;
+    *) return 1 ;;
+esac
+# Only releases whose objects and archives have been compared with plain cc.
+case "$CARGO_PKG_NAME-$CARGO_PKG_VERSION" in
+    blake3-1.8.9|libsqlite3-sys-0.36.0|tree-sitter-0.25.10|tree-sitter-python-0.25.0|\
+    tree-sitter-rust-0.24.2|tree-sitter-typescript-0.23.2) ;;
+    *) return 1 ;;
+esac
