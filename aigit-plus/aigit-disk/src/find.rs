@@ -1,9 +1,10 @@
 //! 找缓存：从 `git worktree list` 的每个工作目录和中心数据目录里找出全部缓存块。
 
 use crate::config::Config;
+use crate::fileclass::DirectoryMatcher;
 use crate::generated::{self, GeneratedEntry};
 use crate::{Repo, Result};
-use aigit_plugin_kit::fileclass::{CACHE, Declarations, Matcher, Rules};
+use aigit_plugin_kit::fileclass::{CACHE, Declarations, Rules};
 use aigit_plugin_kit::fsutil::normalize_path;
 use aigit_plugin_kit::git::{self, WorktreeInfo};
 use std::collections::HashSet;
@@ -150,13 +151,23 @@ pub fn cache_contains_worktree(cache_path: &Path, normalized_worktrees: &[PathBu
         .any(|wt| wt.starts_with(&cache_norm))
 }
 
-/// 扫描全部非裸、存在的工作目录以及中心数据目录里的缓存。
+/// 统计占用时还要区分生成物和其它忽略项。
 pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
+    discover(repo, cfg, true)
+}
+
+/// 清理只处理缓存，省去为其它忽略项再跑一轮 Git 和读取生成物清单。
+pub(crate) fn discover_caches(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
+    discover(repo, cfg, false)
+}
+
+fn discover(repo: &Repo, cfg: &Config, include_generated: bool) -> Result<DiscoverResult> {
     let wts = repo.worktrees()?;
     let wt_norms: Vec<PathBuf> = wts.iter().map(|wt| normalize_path(&wt.path)).collect();
     let mut worktrees = Vec::with_capacity(wts.len());
+    let mut matcher = DirectoryMatcher::for_worktrees(wts.len());
     for wt in &wts {
-        if let Some(scan) = scan_worktree(wt, cfg)? {
+        if let Some(scan) = scan(wt, cfg, include_generated, None, &mut matcher)? {
             worktrees.push(scan);
         }
     }
@@ -176,7 +187,7 @@ pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
     })
 }
 
-/// 扫描单个工作目录里的被忽略项、缓存与生成物（`discover_all` 和 `prune` 共用）。
+/// 回收工作目录前，单独检查其中的忽略项、缓存和生成物。
 pub fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>> {
     scan_worktree_for(wt, cfg, None)
 }
@@ -186,6 +197,22 @@ pub(crate) fn scan_worktree_for(
     wt: &WorktreeInfo,
     cfg: &Config,
     only_cache_at: Option<&Path>,
+) -> Result<Option<WorktreeScan>> {
+    scan(
+        wt,
+        cfg,
+        only_cache_at.is_none(),
+        only_cache_at,
+        &mut DirectoryMatcher::default(),
+    )
+}
+
+fn scan(
+    wt: &WorktreeInfo,
+    cfg: &Config,
+    include_generated: bool,
+    only_cache_at: Option<&Path>,
+    matcher: &mut DirectoryMatcher,
 ) -> Result<Option<WorktreeScan>> {
     if !wt.path.is_dir() {
         return Ok(None);
@@ -212,7 +239,11 @@ pub(crate) fn scan_worktree_for(
     })?;
     let std_leaves = filter_leaf_entries(std_out.records());
 
-    let mut ignored_entries = Vec::with_capacity(std_leaves.len());
+    let mut ignored_entries = Vec::with_capacity(if include_generated {
+        std_leaves.len()
+    } else {
+        0
+    });
     let mut candidate_dirs: Vec<String> = Vec::new();
     let mut found: Vec<(String, CacheCandidate)> = Vec::new();
     let mut found_rels: HashSet<String> = HashSet::new();
@@ -230,12 +261,14 @@ pub(crate) fn scan_worktree_for(
         let is_symlink = meta.file_type().is_symlink();
         let is_dir_entry = is_slash || (is_symlink && abs.is_dir());
 
-        ignored_entries.push(IgnoredEntry {
-            rel: rel.clone(),
-            abs: abs.clone(),
-            is_dir: is_dir_entry,
-            is_symlink,
-        });
+        if include_generated {
+            ignored_entries.push(IgnoredEntry {
+                rel: rel.clone(),
+                abs: abs.clone(),
+                is_dir: is_dir_entry,
+                is_symlink,
+            });
+        }
 
         if is_dir_entry {
             candidate_dirs.push(rel.clone());
@@ -261,7 +294,6 @@ pub(crate) fn scan_worktree_for(
         find_config_caches(&wt.path, cfg, &candidate_dirs, &mut found, &mut found_rels)?;
     }
 
-    let mut matcher = Matcher::default();
     let (declarations, mut declaration_error) = match Declarations::read(&wt.path) {
         Ok(declarations) => (declarations, None),
         Err(e) => (
@@ -276,7 +308,7 @@ pub(crate) fn scan_worktree_for(
         &wt.path,
         &candidate_dirs,
         &declarations.cache,
-        &mut matcher,
+        matcher,
         only_cache_at,
     ) {
         Ok(mut declared) => {
@@ -296,7 +328,7 @@ pub(crate) fn scan_worktree_for(
                 &wt.path,
                 cache,
                 &declarations.private,
-                &mut matcher,
+                &mut matcher.git,
             ) {
                 Ok(protection) => cache.protection = protection,
                 Err(e) => declaration_error = Some(e.message),
@@ -308,10 +340,10 @@ pub(crate) fn scan_worktree_for(
             cache.protection = Some(CacheProtection::DeclarationError);
         }
     }
-    let generated = if only_cache_at.is_some() {
-        Vec::new()
-    } else {
+    let generated = if include_generated {
         generated::find_generated(&wt.path, &cfg.generated, &ignored_entries, &caches)?
+    } else {
+        Vec::new()
     };
     Ok(Some(WorktreeScan {
         path: wt.path.clone(),
