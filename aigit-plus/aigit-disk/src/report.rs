@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheReport {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hits: Option<u64>,
     pub bytes: u64,
     pub files: u64,
     pub why: &'static str,
@@ -29,8 +33,14 @@ pub struct CacheReport {
 
 impl CacheReport {
     pub fn from_measured(m: &MeasuredCache, v: &Verdict) -> Self {
+        let (cost_ns, hits) = match &m.candidate.scope {
+            crate::find::CacheScope::Build { evidence, .. } => (evidence.cost_ns, Some(evidence.hits)),
+            _ => (None, None),
+        };
         Self {
             path: m.candidate.path.to_string_lossy().into_owned(),
+            cost_ns,
+            hits,
             bytes: m.bytes,
             files: m.files,
             why: m.candidate.why.kind_str(),

@@ -52,7 +52,7 @@ def locked(path, mode):
         yield
 
 
-def debit(state, limit, amount):
+def debit(state, limit, amount, entry):
     # Only the small read/modify/replace is serial. A failed or interrupted
     # publication stays charged until the next measured sweep.
     path = state / 'build-budget.json'
@@ -62,13 +62,24 @@ def debit(state, limit, amount):
         budget = json.loads(path.read_bytes())
         remaining = budget['remaining']
         if (budget['version'] != 1 or budget['limit'] != limit or
-                type(remaining) is not int or not amount <= remaining <= limit):
+                type(remaining) is not int or not 0 <= remaining <= limit):
             raise OSError(errno.ENOSPC, 'project build budget unavailable')
-        budget['remaining'] -= amount
+        previous = budget.get('request') or {}
+        if amount > remaining:
+            # Only a second miss for the same key can request eviction. A single
+            # oversized build must not cause unrelated caches to be discarded.
+            budget['request'] = dict(entry=entry, bytes=amount,
+                                     repeated=previous.get('entry') == entry)
+        else:
+            budget['remaining'] -= amount
+            if previous.get('entry') == entry:
+                budget.pop('request', None)
         with tempfile.TemporaryDirectory(dir=state) as name:
             pending = Path(name) / 'budget'
             pending.write_text(json.dumps(budget))
             pending.replace(path)
+        if amount > remaining:
+            raise OSError(errno.ENOSPC, 'insufficient space for shared build output')
 
 
 @contextmanager
@@ -87,5 +98,6 @@ def reserve(directory, files, metadata_bytes):
     # Sweeps take this exclusively just at the two accounting boundaries.
     # Waiting compilers hold no per-sweep lock while actually compiling.
     with locked(state / 'build-budget.lock', fcntl.LOCK_SH):
-        debit(state, limit, amount)
+        entry = directory.relative_to(common / 'aigit-build-cache' / 'v1').as_posix()
+        debit(state, limit, amount, entry)
         yield True

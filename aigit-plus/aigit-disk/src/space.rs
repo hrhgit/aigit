@@ -44,6 +44,7 @@ pub fn collect_filesystems(paths: &[PathBuf], cfg: &Config) -> Vec<FsSnapshot> {
 #[derive(Debug, Default)]
 pub struct SpaceTracker {
     pub(crate) project: Option<crate::project::Usage>,
+    pub(crate) build_goal: Option<u64>,
     dry_run: bool,
     by_id: HashMap<u64, FsSpace>,
     path_to_id: HashMap<PathBuf, u64>,
@@ -107,6 +108,11 @@ impl SpaceTracker {
                 .as_ref()
                 .zip(cfg.max_project_size)
                 .is_some_and(|(usage, limit)| usage.bytes > limit)
+    }
+
+    pub(crate) fn make_room(&self, candidate: &crate::find::CacheCandidate) -> bool {
+        matches!(candidate.scope, crate::find::CacheScope::Build { .. })
+            && self.project.as_ref().zip(self.build_goal).is_some_and(|(usage, goal)| usage.bytes > goal)
     }
 
     pub fn is_cache_tight(

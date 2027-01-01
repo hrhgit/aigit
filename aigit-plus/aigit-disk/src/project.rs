@@ -17,6 +17,10 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
+    pub(crate) fn exclusive(&self, cache: &Path) -> u64 {
+        self.caches.get(cache).map_or(0, |c| c.unique)
+    }
+
     fn from_parts(fixed: Contents, caches: HashMap<PathBuf, Contents>) -> Self {
         let mut bytes = fixed.unique + fixed.links.values().sum::<u64>();
         let mut references = HashMap::new();

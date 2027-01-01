@@ -22,7 +22,8 @@ fn evaluate_single(
     checks: &mut LiveChecks,
     force_fresh: bool,
 ) -> Result<Verdict> {
-    let tight = tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
+    let tight = tracker.make_room(&m.candidate)
+        || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
     let verdict = |held| inuse::decide(m, held, tight, opts.now_mode, cfg.idle, now());
     let first = verdict(false);
     match m.candidate.scope.worktree() {
@@ -74,7 +75,7 @@ pub(super) fn process_one(
     let disk = disk.expect("non-dry-run sweep holds disk workspace");
     if acc.refreshed_sizes.is_none()
         && !opts.now_mode
-        && tracker.over_budget(acc.total_cache_bytes, cfg)
+        && (tracker.over_budget(acc.total_cache_bytes, cfg) || tracker.make_room(&m.candidate))
         && !tracker.is_filesystem_tight(&m.candidate.path, cfg)
     {
         crate::testhook::pause("before_size_verify");
@@ -90,9 +91,14 @@ pub(super) fn process_one(
                 worktrees.iter().map(|wt| &wt.path),
                 all_samples.iter().map(|s| &s.measured.candidate.path),
             )?);
+            if tracker.build_goal.is_some() {
+                tracker.build_goal = crate::budget::goal(repo, cfg,
+                    crate::budget::read(&repo.state_dir)?.as_ref(), tracker.project.as_ref(),
+                    all_samples.iter().map(|s| &s.measured));
+            }
         }
     }
-    let _build_lock = match crate::build::acquire(&sample.measured.candidate) {
+    let build_lock = match crate::build::acquire(&sample.measured.candidate) {
         Ok(guard) => guard,
         Err(reason) => return keep(acc, &sample.measured, reason),
     };
@@ -155,6 +161,7 @@ pub(super) fn process_one(
         m.candidate.why.requires_tag(),
         |slot| {
             drop(work_lock);
+            drop(build_lock);
             crate::testhook::pause("after_cache_rename");
             remove::remove_tree_nofollow(slot)
         },

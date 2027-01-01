@@ -245,19 +245,22 @@ pub(crate) fn order<T>(items: &mut [T], measured: impl Fn(&T) -> &MeasuredCache,
         .map_or(0, |(u, max)| u.bytes.saturating_sub(max));
     let cache_debt = total.saturating_sub(cfg.max_size.unwrap_or(u64::MAX));
     let room = measured_bytes.saturating_sub(project_debt.max(cache_debt));
-    let mut priced = slots.clone();
-    priced.sort_by_cached_key(|&i| {
+    let mut priced: Vec<_> = slots.iter().map(|&i| {
         let path = &measured(&items[i]).candidate.path;
-        aliases.get(path).unwrap_or(path).clone()
-    });
-    let by_price = |i: usize| {
-        let path = &measured(&items[i]).candidate.path;
-        let link = aliases.get(path).unwrap_or(path);
-        prices.get(link).copied().unwrap_or(prices[path])
-    };
-    priced.sort_by(|&a, &b| by_price(a).compare(by_price(b), room));
+        let mut price = prices[path];
+        if let Some(link) = aliases.get(path) {
+            if let Some(whole) = prices.get(link) {
+                price = *whole;
+            } else if !link.is_dir() {
+                price.work = 0;
+            }
+        }
+        (i, price)
+    }).collect();
+    // The input is already in age and path order, including ties.
+    priced.sort_by(|a, b| a.1.compare(b.1, room));
     let mut positions: Vec<_> = (0..items.len()).collect();
-    for (index, slot) in priced.into_iter().zip(slots) {
+    for ((index, _), slot) in priced.into_iter().zip(slots) {
         positions[index] = slot;
     }
     for i in 0..items.len() {

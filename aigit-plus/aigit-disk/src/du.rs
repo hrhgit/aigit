@@ -170,6 +170,8 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     )?;
     let project = crate::project::report(Some(usage.bytes), cfg.max_project_size);
     tracker.project = Some(usage);
+    tracker.build_goal = crate::budget::goal(repo, &cfg,
+        crate::budget::read(&repo.state_dir)?.as_ref(), tracker.project.as_ref(), all_measured.iter());
 
     let evaluated = sweep::evaluate_plan(all_measured, &cfg, &held_map, &mut tracker, now());
     let mut grouped = group_evaluated(evaluated);
