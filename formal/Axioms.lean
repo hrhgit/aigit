@@ -88,6 +88,14 @@ import AigitFormal
 #print axioms Delivery.Inbox.lost_retry
 #print axioms Delivery.Inbox.indistinguishable
 #print axioms Delivery.Inbox.no_exactly_once
+-- Agent-next message replacement and late observations
+#print axioms Mail.retired_step
+#print axioms Mail.replaced_forever
+#print axioms Mail.withdrawal_result
+#print axioms Mail.late_observation
+#print axioms Mail.unsure_waits
+#print axioms Mail.shortest_replacement
+#print axioms Mail.Lookup.shortest_late_write
 -- Multi-machine exchange
 #print axioms Exchange.newest
 #print axioms Exchange.late

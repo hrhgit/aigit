@@ -78,6 +78,28 @@ func TestDropped(t *testing.T) {
 	r.becomes(fresh.ID, "delivered", "")
 }
 
+// 用户问起一条话，引用它的编号，不能替还没有送出的那条话签收。
+func TestQuotedMarkIsNotAReceipt(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, "claude")
+	r.begin()
+	say := func(text string) said {
+		return r.say(text, "--from", "ci", "--when", `{"type":"tool.*","path":"api.rs"}`, "--need", "read")
+	}
+	waiting := say("核对返回值")
+	recalled := say("已经撤回")
+	r.ask(&struct{}{}, "recall", recalled.ID)
+	r.fire(onPrompt, "查一下 [ci · "+waiting.ID+"] 和 [ci · "+recalled.ID+"] 的状态")
+	if got := r.message(waiting.ID); got.State != "waiting" {
+		t.Errorf("还没到发送的时候：%+v", got)
+	}
+	if got := r.message(recalled.ID); got.State != "dropped" {
+		t.Errorf("已经撤回：%+v", got)
+	}
+	has(t, r.fire(onWrite, "api.rs")+r.fire(onStep, ""), waiting.ID)
+	r.becomes(waiting.ID, "delivered", "")
+}
+
 // 每次变化都有事件，里面没有正文。
 func TestMessageEvents(t *testing.T) {
 	t.Parallel()
