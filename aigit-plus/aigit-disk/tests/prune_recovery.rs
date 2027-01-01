@@ -1,10 +1,8 @@
 //! `aigit disk prune` 确定性并发替换、移动后中断与重新执行、持久保留位置找回的端到端测试。
 //! 全部使用确定性暂停点（`AIGIT_DISK_TEST_PAUSE`）与故障注入（`AIGIT_DISK_FAILPOINT`），不依赖 `sleep`。
 
-use crate::common::set_worktree_age;
 use crate::common::setup_lab::{find_dir, run_setup, setup_lab};
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::platform;
 use aigit_test_kit::{RunOut, TestRepo, wait_for_ok};
 use std::fs;
 use std::path::{Path, PathBuf};

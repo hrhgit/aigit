@@ -2,6 +2,15 @@
 
 use std::process::Command;
 
+/// 当前是否运行在 WSL 里。别的系统没有 `/proc/version`，读不到就不是。
+pub fn is_wsl() -> bool {
+    std::fs::read_to_string("/proc/version").is_ok_and(|text| is_wsl_version(&text))
+}
+
+fn is_wsl_version(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("microsoft")
+}
+
 /// WSL 共享目录里的一个位置：发行版名和其中的 Linux 绝对路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WslShare {
@@ -52,6 +61,15 @@ pub fn wsl_command(share: &WslShare) -> Option<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_is_recognized_by_kernel_version() {
+        assert!(is_wsl_version(
+            "Linux version 6.18.58.1-microsoft-standard-WSL2"
+        ));
+        assert!(is_wsl_version("Linux version 5.15.0-Microsoft"));
+        assert!(!is_wsl_version("Linux version 6.8.0-generic"));
+    }
 
     #[test]
     fn share_spellings_name_the_same_place() {

@@ -28,20 +28,18 @@ fn pid(started: &Value) -> u32 {
     started["pid"].as_u64().unwrap().try_into().unwrap()
 }
 
-// The process table isn't implemented on Windows. On Linux also verify that the
+// Listing processes isn't implemented on Windows. On Linux also verify that the
 // direct child is the persistent request stream by inspecting its arguments.
 fn stream_pid(daemon: u32) -> Option<u32> {
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if cfg!(windows) {
         return None;
     }
     Some(wait_until_ok("daemon's request stream", WAIT_LIMIT, || {
-        let table = platform::read_process_table().map_err(|e| e.description())?;
-        table
-            .procs
+        common::os_processes()
             .iter()
             .filter(|p| p.ppid == daemon)
             .find(|p| {
-                p.exe.as_deref().and_then(|path| path.file_name()) == Some("aigit".as_ref())
+                p.places.iter().any(|path| path.ends_with("aigit"))
                     && (!cfg!(target_os = "linux")
                         || fs::read(format!("/proc/{}/cmdline", p.pid))
                             .is_ok_and(|cmd| cmd.split(|b| *b == 0).any(|arg| arg == b"--stream")))

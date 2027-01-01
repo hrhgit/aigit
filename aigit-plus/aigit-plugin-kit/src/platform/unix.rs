@@ -151,7 +151,9 @@ fn stop_group(pgid: libc::pid_t, mut child: Option<&mut Child>, grace: Duration)
             return Ok(false);
         }
         #[cfg(target_os = "macos")]
-        if error.raw_os_error() == Some(libc::EPERM) && super::procs::group_finished(pgid as u32)? {
+        if error.raw_os_error() == Some(libc::EPERM)
+            && super::group_macos::group_finished(pgid as u32)?
+        {
             return Ok(false);
         }
         Err(error)

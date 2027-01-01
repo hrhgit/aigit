@@ -5,7 +5,7 @@ use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -263,46 +263,75 @@ pub fn residual_cluster_processes(roots: &[PathBuf], multi_locks: &[PathBuf]) ->
     found
 }
 
-fn matching_os_processes(roots: &[PathBuf]) -> Vec<(u32, String)> {
-    let Ok(table) = platform::read_process_table() else {
-        return Vec::new();
-    };
-    let mut prefixes: Vec<PathBuf> = Vec::with_capacity(roots.len() * 2);
-    for r in roots {
-        prefixes.push(r.clone());
-        if let Ok(canon) = fs::canonicalize(r)
-            && canon != *r
-        {
-            prefixes.push(canon);
-        }
-    }
-    let self_pid = std::process::id();
-    let mut out = Vec::new();
-    for proc in table.procs {
-        if proc.pid == self_pid {
-            continue;
-        }
-        if let Some(hit) = match_proc_root(&proc, &prefixes) {
-            out.push((proc.pid, hit));
-        }
-    }
-    out
+/// 本机的一个进程，以及它的程序文件和当前目录。只给测试收尾和核对用。
+pub struct OsProcess {
+    pub pid: u32,
+    pub ppid: u32,
+    pub places: Vec<PathBuf>,
 }
 
-fn match_proc_root(proc: &platform::ProcessInfo, prefixes: &[PathBuf]) -> Option<String> {
-    let under = |p: &Path| prefixes.iter().any(|root| p.starts_with(root));
-    if let Some(exe) = &proc.exe
-        && under(exe)
-    {
-        return Some(format!("exe={}", exe.display()));
+#[cfg(target_os = "linux")]
+pub fn os_processes() -> Vec<OsProcess> {
+    let entries = fs::read_dir("/proc").unwrap();
+    entries
+        .filter_map(|entry| {
+            let dir = entry.ok()?.path();
+            let pid = dir.file_name()?.to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(dir.join("stat")).ok()?;
+            // 进程名可以含空格和右括号，最后一个右括号之后才是状态和父进程号。
+            let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            let places = ["exe", "cwd"].map(|name| fs::read_link(dir.join(name)).ok());
+            Some(OsProcess {
+                pid,
+                ppid: ppid.parse().ok()?,
+                places: places.into_iter().flatten().collect(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn os_processes() -> Vec<OsProcess> {
+    // 每行首字母说明内容：p 进程号，R 父进程号，n 路径。没有权限看的进程自动略过。
+    let out = Command::new("/usr/sbin/lsof")
+        .args(["-nPw", "-d", "cwd,txt", "-F", "pRn"])
+        .output()
+        .unwrap();
+    let mut found: Vec<OsProcess> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (kind, value) = line.split_at(1);
+        match (kind, found.last_mut()) {
+            ("p", _) => found.push(OsProcess {
+                pid: value.parse().unwrap(),
+                ppid: 0,
+                places: Vec::new(),
+            }),
+            ("R", Some(process)) => process.ppid = value.parse().unwrap(),
+            ("n", Some(process)) => process.places.push(value.into()),
+            _ => {}
+        }
     }
-    if let Some(cwd) = &proc.cwd
-        && under(cwd)
-    {
-        return Some(format!("cwd={}", cwd.display()));
-    }
-    if let Some(file) = proc.open_files.iter().find(|p| under(p)) {
-        return Some(format!("open={}", file.display()));
-    }
-    None
+    found
+}
+
+/// Windows 上没有轻便的办法列出当前目录，只靠进程树和锁收尾。
+#[cfg(windows)]
+pub fn os_processes() -> Vec<OsProcess> {
+    Vec::new()
+}
+
+fn matching_os_processes(roots: &[PathBuf]) -> Vec<(u32, String)> {
+    let mut prefixes = roots.to_vec();
+    prefixes.extend(roots.iter().filter_map(|root| fs::canonicalize(root).ok()));
+    os_processes()
+        .into_iter()
+        .filter(|process| process.pid != std::process::id())
+        .filter_map(|process| {
+            let hit = process
+                .places
+                .iter()
+                .find(|place| prefixes.iter().any(|root| place.starts_with(root)))?;
+            Some((process.pid, hit.display().to_string()))
+        })
+        .collect()
 }

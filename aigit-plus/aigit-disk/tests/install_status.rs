@@ -1,7 +1,6 @@
 //! `install` / `uninstall`、事件订阅、`--help` 一致性、只读 `status`（第 10 条）与非法配置报错。
 
-use crate::common::{self, Lab, TestRepo, disk_bin};
-use aigit_plugin_kit::platform;
+use crate::common::{Lab, TestRepo, disk_bin};
 use serde_json::json;
 
 #[test]

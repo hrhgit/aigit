@@ -123,7 +123,7 @@ fn seed_finished_protected_worktrees(lab: &LifecycleLab) -> (PathBuf, PathBuf, P
     (wt_mixed, wt_staged, wt_unlanded)
 }
 
-fn assert_pre_uninstall_du_and_prune(lab: &LifecycleLab, all_wts: &[&Path]) {
+fn assert_pre_uninstall_du_and_prune(lab: &LifecycleLab) {
     let du_full = find_dir(&lab.du(), "wt-done-full-rm").clone();
     assert!(
         du_full["generated"]["files"].as_u64().unwrap() >= 2,
@@ -229,7 +229,7 @@ fn finished_worktrees_via_demo_hooks_protect_user_edits_and_prune_after_uninstal
         .git(&wt_full, &["rev-parse", "--abbrev-ref", "HEAD"]);
     lab.finish_worktree_with_commit(&wt_full, "src/feat_full.txt", "full ok\n", "feat full");
 
-    let (wt_mixed, wt_staged, wt_unlanded) = seed_finished_protected_worktrees(&lab);
+    let (wt_mixed, wt_staged, _wt_unlanded) = seed_finished_protected_worktrees(&lab);
     assert_eq!(lab.repo.aigit_raw(&wt_full, &["sync"], &[], None).code, 0);
     lab.wait_queue_and_plugins();
     make_tagged_cache(&wt_full, "target", 7200);
@@ -244,8 +244,7 @@ fn finished_worktrees_via_demo_hooks_protect_user_edits_and_prune_after_uninstal
     .unwrap();
 
     // 3. 卸载 demo 前：du 分块正确，已完成工作树按规则保守保留。
-    let all_wts: [&Path; 5] = [&wt_hook, &wt_full, &wt_mixed, &wt_staged, &wt_unlanded];
-    assert_pre_uninstall_du_and_prune(&lab, &all_wts);
+    assert_pre_uninstall_du_and_prune(&lab);
     // 无进程表平台的预演会把候选工作目录拨旧。恢复 wt_full 的新时间，供后续 recent 检查使用。
     set_worktree_age(&wt_full, 0);
 

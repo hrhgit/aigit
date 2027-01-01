@@ -2,7 +2,6 @@
 //! 假的 `claude`、`agy` 和可发现但项目操作不得调用的 `codex`，宿主插件包放在 `<root>/hosts/`。
 
 use super::disk_bin;
-use super::set_worktree_age;
 use aigit_plugin_kit::platform;
 use aigit_test_kit::{RunOut, TestRepo, build_bin, link_python3, write_exec};
 use serde_json::Value;
@@ -116,7 +115,6 @@ fn isolated_path(own: &Path) -> OsString {
 /// `aigit`/`aigit-disk`/`aigit-setup`/`aigit-agent` 与假 `claude`/`codex`/`agy` 的临时仓库。
 pub fn setup_lab(name: &str) -> TestRepo {
     let mut repo = TestRepo::new("aigit-disk-setup-it", name, disk_bin());
-    super::configure_processes(&mut repo);
     repo.link_bin(&repo.aigit, "aigit");
     repo.link_bin(disk_bin(), "aigit-disk");
     for (name, path) in cached_bins() {

@@ -459,34 +459,3 @@ fn fs_space_and_file_disk_info_report_usage_and_hardlinks() {
 
     let _ = fs::remove_dir_all(&root);
 }
-
-#[test]
-fn process_table_includes_self_and_open_file() {
-    let root = temp_root("procs");
-    let marker = root.join("held-open.txt");
-    let _file = fs::File::create(&marker).unwrap();
-    let marker_canon = fs::canonicalize(&marker).unwrap();
-    let self_pid = std::process::id();
-
-    if platform::supports_process_table() {
-        let table = platform::read_process_table().expect("process table includes visible entries");
-        let me = table
-            .procs
-            .iter()
-            .find(|p| p.pid == self_pid)
-            .expect("current process must appear in process table");
-        assert!(me.start_time > 0, "start_time={}", me.start_time);
-        assert!(me.cwd.is_some(), "cwd should be readable");
-        assert!(me.exe.is_some(), "exe should be readable");
-        assert!(
-            me.open_files.iter().any(|p| p == &marker_canon),
-            "open marker file {} not in {:?}",
-            marker_canon.display(),
-            me.open_files
-        );
-    } else {
-        assert!(platform::list_processes().is_none());
-    }
-
-    let _ = fs::remove_dir_all(&root);
-}

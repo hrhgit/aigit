@@ -2,7 +2,6 @@
 //! 隔离宿主机 `aigit*` 与真实宿主 CLI，使用本次构建目录里的真实 `aigit`、`aigit-setup`、
 //! `aigit-agent`、`aigit-disk` 与 `examples/demo-host/aigit-agent-demo`，并预置隔离家目录设置以核对零丢失。
 
-use aigit_plugin_kit::platform;
 use aigit_test_kit::{
     RunOut, TestRepo, build_bin, link_bin, link_python3, wait_for_ok, write_exec,
 };

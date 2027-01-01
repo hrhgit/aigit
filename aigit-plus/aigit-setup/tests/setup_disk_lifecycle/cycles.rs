@@ -27,7 +27,6 @@ fn verify_second_cycle_install_and_remove(
     wt_mixed: &Path,
     clean_branch: &str,
 ) {
-    let wts: [&Path; 2] = [wt_clean, wt_mixed];
     // 第 2 轮重装：确认幂等、--check 通过、exclude 块不重复、wt-cycle-clean 再次受 demo 保护。
     let re = lab.setup(&["--only", "agent"]);
     assert_eq!(re.code, 0, "{} {}", re.out, re.err);
@@ -101,7 +100,6 @@ fn repeated_install_uninstall_cycles_preserve_user_settings_and_prune_rules() {
     let clean_branch = lab
         .repo
         .git(&wt_clean, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let wts: [&Path; 2] = [&wt_clean, &wt_mixed];
 
     // 第 1 轮安装与混写用户配置。
     assert_eq!(lab.setup(&["--only", "agent"]).code, 0);
@@ -165,7 +163,6 @@ fn preexisting_visible_claude_settings_stay_visible_and_intact_across_cycles_and
         CLAUDE_CFG,
         "{\"permissions\":{\"allow\":[\"Read\"]}}\n",
     );
-    let wts: [&Path; 2] = [&wt_pre, &wt_clean];
     let want_perm = json!({"allow": ["Read"]});
 
     for round in 1..=2 {
@@ -254,7 +251,6 @@ fn narrowing_managed_directory_rules_protects_private_files_across_cycles_and_pr
     );
     lab.repo
         .write(&wt_priv, ".agents/notes/secret[1].txt", "s2\n");
-    let wts: [&Path; 2] = [&wt_priv, &wt_clean];
 
     // 1. 安装时收窄目录规则、精确保护私密文件、并存 demo 块，且新技能对 git 与 publish 可见。
     let r1 = lab.setup(&["--only", "agent"]);

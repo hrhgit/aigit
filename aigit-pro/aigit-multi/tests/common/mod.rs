@@ -11,8 +11,8 @@ pub use aigit_test_kit::{
 };
 pub use machine::Machine;
 pub use procs::{
-    ManagedChild, PausedRun, residual_cluster_processes, spawn_daemon, spawn_daemon_with_log,
-    spawn_paused, stop_cluster_daemons,
+    ManagedChild, PausedRun, os_processes, residual_cluster_processes, spawn_daemon,
+    spawn_daemon_with_log, spawn_paused, stop_cluster_daemons,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;

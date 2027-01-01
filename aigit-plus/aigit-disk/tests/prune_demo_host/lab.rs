@@ -1,9 +1,7 @@
 //! `demo-host` + `aigit-disk` 交叉联测共用测试夹具：复用 `common::setup_lab` 的预编译二进制与隔离 `PATH`，
 //! 剥离假 `claude` 使内置对照只保留 `agy`，并将家目录环境变量隔离到独立空目录。
 
-use crate::common::set_worktree_age;
 use crate::common::setup_lab::{find_dir, setup_lab, setup_project};
-use aigit_plugin_kit::platform;
 use aigit_test_kit::{RunOut, TestRepo};
 use serde_json::Value;
 use std::fs;

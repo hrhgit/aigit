@@ -35,7 +35,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 装，和后台底座一起 | [park.md](park.md) |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
-| `aigit-platform` | 查看本机能力、Git 文件设置与进程占用检查状态 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
+| `aigit-platform` | 查看本机系统与 Git 文件设置 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
 | `aigit-graph` | 共用代码依赖图 | 不用装：包里带着，没有要登记的东西，库编进用它的插件，命令 `aigit graph` 直接能用 | `graph.md` |
 | `aigit-review` | 从本次改动找全仓相似的 Rust、Python、TypeScript 和 JavaScript 判断、语句及字段更新 | 无需登记，直接运行 `aigit review` | [review.md](review.md) |
 | `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |

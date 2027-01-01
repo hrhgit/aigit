@@ -14,7 +14,8 @@ pub use imp::finish_orphan_group;
 
 mod dirfs;
 mod exe;
-mod procs;
+#[cfg(target_os = "macos")]
+mod group_macos;
 mod run;
 mod space;
 mod wsl;
@@ -25,13 +26,9 @@ pub use dirfs::{
 pub use exe::{
     ExeFingerprint, ExeStatus, ExeWatch, PLUGIN_LAUNCHER_ENV, invoked_exe, plugin_launcher,
 };
-pub use procs::{
-    ProcessInfo, ProcessIssue, ProcessTable, complete_process_table, is_wsl, list_processes,
-    probe_process_table, read_process_table, read_process_table_for_uid, supports_process_table,
-};
 pub use run::{TimedOutput, run_with_timeout};
 pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
-pub use wsl::{WslShare, path_in_wsl, wsl_command, wsl_share};
+pub use wsl::{WslShare, is_wsl, path_in_wsl, wsl_command, wsl_share};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};

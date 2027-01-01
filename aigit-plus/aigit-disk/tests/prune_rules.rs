@@ -2,13 +2,11 @@
 //! 跟过主干的“并入主干”合并提交、内容在主干但未合并/主干后改、保留分支、已关改动与其它目录不受影响、
 //! `git worktree remove` 不加 `--force` 拒绝报错、参数校验与锁忙。
 
-use crate::common::{self, Lab, make_plain_dir, make_tagged_cache, set_worktree_age};
+use crate::common::{Lab, make_plain_dir, make_tagged_cache, set_worktree_age};
 use aigit_plugin_kit::fsutil;
-use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 fn find_dir<'a>(json: &'a Value, suffix: &str) -> &'a Value {
@@ -199,9 +197,6 @@ fn prune_keeps_for_every_condition_and_dry_run_touches_nothing() {
     let cfg_ok = lab.disk(&["prune", "-n", wt_recent.to_str().unwrap(), "--json"]);
     assert_eq!(cfg_ok.json["expire"], "1h");
     assert_eq!(find_dir(&cfg_ok.json, "wt-recent")["verdict"], "prune");
-
-    drop(open_guard);
-    drop(cwd_guard);
 }
 
 #[test]
