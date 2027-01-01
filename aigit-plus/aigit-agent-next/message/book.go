@@ -288,10 +288,11 @@ func (b *Book) Send(all []*Message, way Way, try string) ([]*Message, error) {
 	return kept, err
 }
 
-// Tried 是这次 hook 已经开始送的。它断开重问时要照原样再给一遍。
+// Tried 是这次 hook 已经开始送的。断开后拿同一编号重问，即使期间
+// 已经记成查不清，也只能重取原话，否则新话的回执会连旧话一起签收。
 func (b *Book) Tried(try string, way Way) []Message {
 	return b.List(func(m Message) bool {
-		return m.State == Sending && m.Try.ID == try && *m.Via == way
+		return (m.State == Sending || m.State == Unsure) && m.Try.ID == try && *m.Via == way
 	})
 }
 

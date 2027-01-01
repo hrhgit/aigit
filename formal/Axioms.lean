@@ -28,6 +28,13 @@ import AigitFormal
 #print axioms Workdir.received_exact_join
 #print axioms Workdir.revert_distinguishes_origin
 #print axioms Workdir.Replay.partial_then_complete_counterexample
+#print axioms Workdir.resume_requires_evidence
+#print axioms Workdir.resume_exact
+#print axioms Workdir.Replay.soft_reset_counterexample
+#print axioms Workdir.Partial.retry_restores
+#print axioms Workdir.Partial.edit_or_backup
+#print axioms Workdir.Partial.rollback_counterexample
+#print axioms Workdir.Partial.no_prefix_leak
 -- Parking, restoring and remote author holds
 #print axioms Park.landing_sound
 #print axioms Park.at_most_once
@@ -81,6 +88,10 @@ import AigitFormal
 #print axioms Delivery.Dispatch.refused_offer
 #print axioms Delivery.Dispatch.round_trip_isolated
 #print axioms Delivery.Dispatch.same_order_restart
+#print axioms Delivery.Relay.shortest_overwrite
+#print axioms Delivery.Relay.no_overwrite
+#print axioms Delivery.Relay.changed_target
+#print axioms Delivery.Relay.manual_control
 #print axioms Delivery.Inbox.retired
 #print axioms Delivery.Inbox.stale_receipt
 #print axioms Delivery.Inbox.old_session
@@ -94,8 +105,16 @@ import AigitFormal
 #print axioms Mail.withdrawal_result
 #print axioms Mail.late_observation
 #print axioms Mail.unsure_waits
+#print axioms Mail.unsure_omitted
+#print axioms Mail.receipt_matches_replay
 #print axioms Mail.shortest_replacement
 #print axioms Mail.Lookup.shortest_late_write
+-- Closing remote drafts after the owner expires the landed versions
+#print axioms Multi.Reopen.gitLive_eq
+#print axioms Multi.Reopen.expiry_preserves_reopening
+#print axioms Multi.Reopen.waiting_iff
+#print axioms Multi.Reopen.expired_draft_witness
+#print axioms Multi.Reopen.checked_schedules
 -- Multi-machine exchange
 #print axioms Exchange.newest
 #print axioms Exchange.late

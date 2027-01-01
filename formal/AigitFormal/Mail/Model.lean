@@ -54,6 +54,23 @@ theorem late_observation (t now : Nat) (u gone ok : Bool) (late : t ≠ now) :
 theorem unsure_waits (t new : Nat) (gone : Bool) :
     advance (.sending t true gone) (.send new) = .sending t true gone := by rfl
 
+/-- A retry of the very same hook reads back its previous output. It does
+    not open a new send. Consider one hook route, with room for the batch. -/
+def replayed (includeUnsure : Bool) (t : Nat) : State → Bool
+  | .sending ticket unsure _ => t == ticket && (!unsure || includeUnsure)
+  | _ => false
+
+theorem unsure_omitted (t : Nat) :
+    let s := State.sending t true false
+    replayed false t s = false ∧ advance s (.ack t true) = .delivered := by
+  simp [replayed, advance]
+
+theorem receipt_matches_replay (s : State) (t : Nat) :
+    advance s (.ack t true) ≠ s ↔ replayed true t s = true := by
+  cases s with
+  | sending ticket u gone => by_cases h : t = ticket <;> simp [advance, replayed, h]
+  | _ => simp [advance, replayed]
+
 theorem withdrawal_result (t : Nat) (u ok : Bool) :
     advance (retire (.sending t u false)) (.ack t ok) =
       if ok then .delivered else .dropped := by simp [advance, retire]

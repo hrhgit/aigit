@@ -4,6 +4,7 @@ import AigitFormal.Parallel
 import AigitFormal.Upstream
 import AigitFormal.QueueV3
 import AigitFormal.Multi
+import AigitFormal.Multi.Reopen
 import AigitFormal.Landing
 import AigitFormal.Workdir
 import AigitFormal.Park
