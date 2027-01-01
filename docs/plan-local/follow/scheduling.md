@@ -2,7 +2,13 @@
 
 [总览](README.md) · [单目录规则](consistency.md) · [实施与验收](implementation.md) · [锁设计](../locks/README.md)
 
-**主干决定历史顺序，工作目录各自消费。** [命令收尾](../../../crates/aigit/src/session.rs)检查是否需要启动 `queue run`，执行者读取真实主干，公布目标并按目录取任务。没有常驻消费者，也无需为每个目录可靠投递每一次主干变化。
+**主干决定历史顺序，工作目录各自消费。** [命令收尾](../../../crates/aigit/src/session.rs)检查是否需要启动 `queue run`，执行者读取真实主干，公布目标并按目录取任务。每个目录可以从当前基线直接追到新目标。
+
+## 启动前合并
+
+[跟进请求](../../../crates/aigit/src/queue/wake.rs)按主干、分支名、最新目录唤醒号、工作种类和本轮最新到期的检查合并。新接入落后目录和锁释放产生定向请求时，在同一事务里更新 `follow_wake`。新到期检查从已有的 `record_due` 索引取到期范围内最大的 `checked`。核对过的老目录逐个退出待办时，同一批请求仍可合并。
+
+启动前只在交接期间拿 `cli/wake-v1/dispatch.lock`。由[后台底座](../../plugins/daemon.md)接手或本地启动，执行者结束时只清自己的登记。主检出对齐时要等外部命令、四个跟进线程都在回调中或即将做落地检查时先让出登记，其他请求可以再次启动。分支锁忙时在最后探测前让出，确保探测后立刻释放的锁也能由下一条命令接手。独立检查仍用原有检查锁，未直接启动跟进的命令自己交付事件。
 
 ## 目标和目录状态
 
@@ -22,7 +28,7 @@
 1. [observe](../../../crates/aigit/src/follow/scheduler.rs) 先读已有目标，再读 `refs/aigit/main`。更新时在事务内核对旧目标，有竞争就重新取样。读到同一目标可复用它，后续仍须按轮次复核。
 2. 新接入的工作目录写好登记后复查主干。若 HEAD 等于主干，直接登记为当前目标轮次（不唤醒后台）；若已落后主干则只写 `poke`，无需全量扫描即可追平。
 3. [run_pass](../../../crates/aigit/src/follow/spread.rs) 仅在新目标轮次（`inventory_round != round`）、上轮登记记有 `inventory_issues`，或显式校准发现暂缓目录尚未追平时才全量枚举工作树。枚举时只选可达且身份唯一的目录，遇重复号排除所有副本并标记 `inventory_issues`；同时按 `is_gitdir_gone` 清理已确认被 Git 删除或换号、且无未处理 `poke` 的失效目录行（临时不可达/移走但 gitdir 仍在的不删）。
-4. 空闲 `queue run` 在本轮已登记、无 `inventory_issues` 且无未追平的暂缓目录时，跳过全量工作树枚举直接返回；定向 `poke` 路径也直接按 `gitdir` 定位单目录，不扫描其余工作树。
+4. 当前轮已枚举、无 `inventory_issues` 且无跟进待办时，后台直接跳过暂缓目录的重新扫描。即使漏记检查到期也保留原有等待号，轮末照常复查解锁。手动 `queue run` 会校准暂缓目录。无需重新枚举时，按 `gitdir` 定位收到 `poke` 的目录。
 5. 已分页取到一个新接入请求，但本次枚举未见该目录时，重新查登记。仍无法定位则记 `unavailable`，不对旧路径写文件。目标或任务在处理中变了，由条件复核和轮末查询接手。
 
 **目录验证去重**：[open_if_free_matching](../../../crates/aigit/src/workdir/mod.rs) 锁前只做轻量的 `aigit-dir-id` 单读（确保不在未跟踪普通目录创建锁文件），取到 `aigit-work.lock` 后由 [verify_dir_identity](../../../crates/aigit/src/workdir/worktree.rs) 单趟核对中心、工作树配对和目录号，复核开销从约 14 次 `canonicalize` + 10 次读文件降至约 3 次 `canonicalize` + 5 次读文件。
