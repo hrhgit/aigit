@@ -9,13 +9,18 @@ import (
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-func declare(g *kit.Git, dirs []string, dir string) error {
+func declare(g *kit.Git, dirs []string, dir, remote string) error {
 	if g.WorkTree == "" {
 		return kit.Errorf("not_a_worktree", "请在工作目录声明留底")
 	}
 	for _, old := range dirs {
 		if old != dir && (strings.HasPrefix(old, dir) || strings.HasPrefix(dir, old)) {
 			return kit.Errorf("overlap", "留底目录不能互相包含")
+		}
+	}
+	if remote != "" {
+		if err := checkRemote(g, remote); err != nil {
+			return err
 		}
 	}
 	// 与清理和快照共用现有锁。先检查各树，再安装忽略，最后公布配置。
@@ -77,11 +82,27 @@ func declare(g *kit.Git, dirs []string, dir string) error {
 	}
 	for _, old := range dirs {
 		if old == dir {
-			return nil
+			if remote == "" {
+				return nil
+			}
+			repo, err := openHistory(g, dir)
+			if err != nil {
+				return err
+			}
+			return repo.configureRemote(remote)
 		}
 	}
 	if err := initHistory(g, dir); err != nil {
 		return err
+	}
+	if remote != "" {
+		repo, err := openHistory(g, dir)
+		if err != nil {
+			return err
+		}
+		if err := repo.configureRemote(remote); err != nil {
+			return err
+		}
 	}
 	_, err = g.Run(nil, "config", "--local", "--add", kit.KeepKey, dir)
 	return err

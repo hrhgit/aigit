@@ -23,10 +23,12 @@ func main() {
 	}
 	app := kit.Start("aigit-keep", "aigit keep <命令> [目录] [版本]", "给本机目录单独保存历史")
 	defer app.Recover()
+	remote := app.Flags.String("sync", "", "声明时打开同步，指定专用私有裸库")
 	cmd, args := app.Command(map[string]string{
 		"add":            "声明目录并安装忽略与推送检查",
 		"save":           "保存本机变化，可指定目录",
 		"log":            "列出目录版本",
+		"resolve":        "用当前目录解决冲突，指定对方版本",
 		"restore":        "把旧版恢复为新的一版",
 		"status":         "查看声明和登记",
 		"install":        "登记轮末保存",
@@ -46,7 +48,10 @@ func main() {
 	if err != nil {
 		app.Fail(err)
 	}
-	result, text, err := execute(g, cmd, args)
+	if app.Flags.Changed("sync") && (cmd != "add" || *remote == "") {
+		app.Fail(kit.Errorf("usage", "--sync 只用于声明，须指定私有裸库"))
+	}
+	result, text, err := execute(g, cmd, args, *remote)
 	if err != nil {
 		app.Fail(err)
 	}
@@ -61,7 +66,7 @@ type turn struct {
 	At       int64  `json:"at"`
 }
 
-func execute(g *kit.Git, cmd string, args []string) (map[string]any, string, error) {
+func execute(g *kit.Git, cmd string, args []string, remote string) (map[string]any, string, error) {
 	result := map[string]any{"ok": true}
 	if cmd == "agent-turn-end" {
 		data, err := io.ReadAll(os.Stdin)
@@ -97,7 +102,7 @@ func execute(g *kit.Git, cmd string, args []string) (map[string]any, string, err
 	if cmd == "status" || cmd == "install" || cmd == "uninstall" {
 		return registration(g, dirs, cmd)
 	}
-	if cmd == "restore" && len(args) != 2 || cmd == "save" && len(args) > 1 ||
+	if (cmd == "restore" || cmd == "resolve") && len(args) != 2 || cmd == "save" && len(args) > 1 ||
 		(cmd == "add" || cmd == "log") && len(args) != 1 || cmd == "" {
 		return nil, "", kit.Errorf("usage", "请运行 aigit keep --help 查看参数")
 	}
@@ -107,7 +112,7 @@ func execute(g *kit.Git, cmd string, args []string) (map[string]any, string, err
 			return nil, "", err
 		}
 		if cmd == "add" {
-			if err := declare(g, dirs, dir); err != nil {
+			if err := declare(g, dirs, dir, remote); err != nil {
 				return nil, "", err
 			}
 			result["dir"] = dir
@@ -118,7 +123,7 @@ func execute(g *kit.Git, cmd string, args []string) (map[string]any, string, err
 		}
 		dirs = []string{dir}
 	}
-	if cmd == "log" || cmd == "restore" {
+	if cmd == "log" || cmd == "restore" || cmd == "resolve" {
 		repo, err := openHistory(g, dirs[0])
 		if err != nil {
 			return nil, "", err
@@ -128,12 +133,19 @@ func execute(g *kit.Git, cmd string, args []string) (map[string]any, string, err
 			result["versions"] = versions
 			return result, strings.Join(versions, "\n"), err
 		}
+		if cmd == "resolve" {
+			if err := repo.resolve(args[1]); err != nil {
+				return nil, "", err
+			}
+			return result, "已保存选择并同步", nil
+		}
 		if err := repo.restore(args[1]); err != nil {
 			return nil, "", err
 		}
 		return result, "已恢复并保存", nil
 	}
 	saved := 0
+	conflicts := []conflict{}
 	for _, dir := range dirs {
 		repo, err := openHistory(g, dir)
 		if err != nil {
@@ -149,12 +161,24 @@ func execute(g *kit.Git, cmd string, args []string) (map[string]any, string, err
 		if changed {
 			saved++
 		}
+		pending, err := repo.sync()
+		if err != nil {
+			return nil, "", err
+		}
+		if pending != nil {
+			conflicts = append(conflicts, *pending)
+		}
 	}
 	result["saved"] = saved
+	result["conflicts"] = conflicts
+	message := conflictMessage(conflicts)
 	if cmd == "agent-turn-end" {
-		return result, "", nil
+		if message != "" {
+			result["text"] = message
+		}
+		return result, message, nil
 	}
-	return result, fmt.Sprintf("保存了 %d 个目录", saved), nil
+	return result, fmt.Sprintf("保存了 %d 个目录", saved) + message, nil
 }
 
 func registration(g *kit.Git, dirs []string, cmd string) (map[string]any, string, error) {
@@ -179,5 +203,25 @@ func registration(g *kit.Git, dirs []string, cmd string) (map[string]any, string
 	}
 	installed := cmd != "uninstall" && (registered || len(dirs) == 0)
 	result := map[string]any{"ok": true, "installed": installed, "changed": changed, "dirs": dirs, "automatic": registered}
+	if cmd == "status" {
+		histories := []map[string]any{}
+		conflicts := []conflict{}
+		for _, dir := range dirs {
+			repo, err := openHistory(g, dir)
+			if err != nil {
+				return nil, "", err
+			}
+			state, err := repo.state()
+			if err != nil {
+				return nil, "", err
+			}
+			histories = append(histories, map[string]any{"dir": dir, "store": repo.store, "root": repo.root, "sync": state.enabled})
+			if state.diverged() {
+				conflicts = append(conflicts, state.conflict)
+			}
+		}
+		result["histories"], result["conflicts"] = histories, conflicts
+		return result, strings.Join(dirs, "\n") + conflictMessage(conflicts), nil
+	}
 	return result, strings.Join(dirs, "\n"), nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -54,7 +55,7 @@ func (r history) work() string {
 }
 
 // 只用独立库的对象和索引，宿主的 Git 环境不能改变保存位置。
-func (r history) run(args ...string) (string, error) {
+func (r history) command(args ...string) *exec.Cmd {
 	cmd := kit.Command(r.store, "git", args...)
 	kit.IsolateEnv(cmd)
 	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
@@ -65,7 +66,11 @@ func (r history) run(args ...string) (string, error) {
 		cmd.Dir = r.work()
 		cmd.Args = append([]string{"git", "--git-dir=" + r.store, "--work-tree=" + r.work()}, args...)
 	}
-	out, err := cmd.Output()
+	return cmd
+}
+
+func (r history) run(args ...string) (string, error) {
+	out, err := r.command(args...).Output()
 	if err != nil {
 		return "", kit.Errorf("git", "留底库 %s 失败：%v", args[0], err)
 	}
@@ -98,6 +103,10 @@ func (r history) checkFiles() error {
 	if err != nil {
 		return err
 	}
+	return checkPrivatePaths(private, paths)
+}
+
+func checkPrivatePaths(private string, paths []string) error {
 	var matcher kit.FileMatcher
 	defer matcher.Close()
 	hits, err := matcher.Matches(private, paths)
@@ -113,7 +122,11 @@ func (r history) checkFiles() error {
 }
 
 func (r history) versions() ([]string, error) {
-	out, err := r.run("rev-list", "--all", "--first-parent")
+	head, err := r.ref("refs/heads/main")
+	if err != nil || head == "" {
+		return []string{}, err
+	}
+	out, err := r.run("rev-list", head)
 	if err != nil || out == "" {
 		return []string{}, err
 	}
@@ -148,16 +161,45 @@ func (r history) save() (bool, error) {
 			return false, err
 		}
 	}
+	return true, r.commit(tree, parent, "")
+}
+
+func (r history) commit(tree, parent, other string) error {
 	args := []string{"commit-tree", tree, "-m", "保存留底"}
 	if parent != "" {
 		args = append(args, "-p", parent)
 	}
+	if other != "" {
+		args = append(args, "-p", other)
+	}
 	commit, err := r.run(args...)
 	if err != nil {
-		return false, err
+		return err
 	}
 	_, err = r.run("update-ref", "refs/heads/main", commit, parent)
-	return err == nil, err
+	return err
+}
+
+func (r history) apply(id string) error {
+	files, err := r.run("ls-tree", "-r", "--name-only", "-z", id)
+	if err != nil {
+		return err
+	}
+	rules, err := kit.ReadFileRules(r.root, ".aigit/files/private")
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for name := range strings.SplitSeq(files, "\x00") {
+		if name != "" {
+			paths = append(paths, relative(r.dir)+"/"+name)
+		}
+	}
+	if err := checkPrivatePaths(rules, paths); err != nil {
+		return err
+	}
+	_, err = r.run("read-tree", "-m", "-u", id)
+	return err
 }
 
 func (r history) restore(version string) error {
@@ -170,7 +212,7 @@ func (r history) restore(version string) error {
 	}
 	for _, id := range versions {
 		if version == id {
-			if _, err := r.run("read-tree", "--reset", "-u", id); err != nil {
+			if err := r.apply(id); err != nil {
 				return err
 			}
 			_, err = r.save()
