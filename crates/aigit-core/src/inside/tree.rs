@@ -21,6 +21,9 @@ use gix::objs::tree::{Entry, EntryKind};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod plain;
+pub use plain::PlainIndex;
+
 impl Inside {
     /// The id of the tree that the index file `index` describes; the trees
     /// that are not yet stored are stored. `None`: git is asked.
@@ -53,7 +56,7 @@ impl Inside {
         if !usual {
             return None;
         }
-        let id = self.subtree(&state, state.entries(), 0, state.tree())?;
+        let id = Self::subtree(Some(self), &state, state.entries(), 0, state.tree())?;
         Some(id.to_string())
     }
 
@@ -64,9 +67,10 @@ impl Inside {
     /// `known` is what the index remembers of the tree of this directory
     /// (git's cache tree). Git takes it as it is when it says it is
     /// still good and the tree is stored; so is it here, when it also
-    /// counts the entries that are there. What is not, is worked out.
+    /// counts the entries that are there. For a read-only comparison we
+    /// rebuild from the actual entries, without storing anything.
     fn subtree(
-        &self,
+        store: Option<&Inside>,
         state: &State,
         entries: &[gix::index::Entry],
         skip: usize,
@@ -76,7 +80,7 @@ impl Inside {
             && known
                 .num_entries
                 .is_some_and(|n| n as usize == entries.len())
-            && self.repo.has_object(known.id)
+            && store.is_some_and(|lib| lib.repo.has_object(known.id))
         {
             return Some(known.id);
         }
@@ -105,7 +109,7 @@ impl Inside {
                             .unwrap_or(entries.len() - at);
                     let name = &rest[..slash];
                     let known = below.get(name.as_bytes()).copied();
-                    let id = self.subtree(state, &entries[at..end], dir.len(), known)?;
+                    let id = Self::subtree(store, state, &entries[at..end], dir.len(), known)?;
                     at = end;
                     (name, EntryKind::Tree, id)
                 }
@@ -123,7 +127,10 @@ impl Inside {
         if !tree.entries.is_sorted() {
             return None;
         }
-        self.store_tree_checked(&tree, true)
+        match store {
+            Some(lib) => lib.store_tree_checked(&tree, true),
+            None => tree_hash(&tree, state.object_hash()),
+        }
     }
 
     /// Store `tree` unless it is stored already. Git checks first that
@@ -135,10 +142,7 @@ impl Inside {
         tree: &gix::objs::Tree,
         check_blobs: bool,
     ) -> Option<gix::ObjectId> {
-        use gix::objs::WriteTo;
-        let mut bytes = Vec::with_capacity(tree.size() as usize);
-        tree.write_to(&mut bytes).ok()?;
-        let id = gix::objs::compute_hash(self.repo.object_hash(), Kind::Tree, &bytes).ok()?;
+        let id = tree_hash(tree, self.repo.object_hash())?;
         if self.repo.has_object(id) {
             return Some(id);
         }
@@ -161,4 +165,11 @@ impl Inside {
         let written = self.repo.write_object(tree).ok()?;
         (written.detach() == id).then_some(id)
     }
+}
+
+fn tree_hash(tree: &gix::objs::Tree, hash: gix::hash::Kind) -> Option<gix::ObjectId> {
+    use gix::objs::WriteTo;
+    let mut bytes = Vec::with_capacity(tree.size() as usize);
+    tree.write_to(&mut bytes).ok()?;
+    gix::objs::compute_hash(hash, Kind::Tree, &bytes).ok()
 }

@@ -6,8 +6,7 @@
 //! whatever the library is not sure of (a repository it does not open, an
 //! error, a name that is not there, anything unusual) is `None` here, and the
 //! caller starts a git for it as before. Files in the work tree and merges
-//! are never touched from here; an index is only read, to store its tree
-//! (`tree.rs`).
+//! are never touched from here. Indexes are only read (`tree.rs`).
 mod config;
 mod edit_tree;
 mod history;
@@ -15,6 +14,8 @@ mod query;
 mod read;
 mod tree;
 mod write;
+
+pub use tree::PlainIndex;
 
 use crate::git::{Located, is_id};
 use crate::platform::printed_path;

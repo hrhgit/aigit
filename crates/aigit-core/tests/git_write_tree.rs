@@ -212,3 +212,58 @@ fn count_objects(dir: &Path) -> usize {
     }
     n
 }
+
+#[test]
+fn plain_index_compares_actual_entries_without_writing() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("read-index");
+    put(&repo, "a/b", "nested");
+    put(&repo, "a.txt", "sibling");
+    repo.commit("base");
+    let head = repo.git(&["rev-parse", "HEAD^{tree}"]);
+    let git = repo.open(How::Library);
+    let bytes = || fs::read(repo.dir().join(".git/index")).unwrap();
+    let clean = git.plain_index(&bytes()).unwrap();
+    assert!(clean.matches_tree(&head));
+    assert_eq!(
+        clean.paths().collect::<Vec<_>>(),
+        [b"a.txt".as_slice(), b"a/b", b"f.txt"]
+    );
+    assert!(repo.open(How::Program).plain_index(&bytes()).is_none());
+
+    repo.git(&["update-index", "--chmod=+x", "a/b"]);
+    let staged = git.plain_index(&bytes()).unwrap();
+    let objects = || count_objects(&repo.dir().join(".git/objects"));
+    let before = objects();
+    assert!(!staged.matches_tree(&head));
+    assert_eq!(objects(), before);
+    assert!(staged.matches_tree(&repo.git(&["write-tree"])));
+    assert_eq!(git.started(), 0);
+}
+
+#[test]
+fn index_flags_unknown_extensions_and_corruption_stay_with_git() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("index-extensions");
+    repo.commit("base");
+    let git = repo.open(How::Library);
+    let bytes = || fs::read(repo.dir().join(".git/index")).unwrap();
+    let mut data = bytes();
+    data[12] ^= 1;
+    assert!(git.plain_index(&data).is_none());
+    data.truncate(data.len() - 20);
+    data.extend_from_slice(b"XTRA\0\0\0\0");
+    let mut digest = gix::hash::hasher(gix::hash::Kind::Sha1);
+    digest.update(&data);
+    data.extend_from_slice(digest.try_finalize().unwrap().as_bytes());
+    assert!(git.plain_index(&data).is_none());
+    repo.git(&["update-index", "--assume-unchanged", "f.txt"]);
+    assert!(git.plain_index(&bytes()).is_none());
+    repo.git(&["update-index", "--no-assume-unchanged", "f.txt"]);
+    repo.git(&["update-index", "--split-index"]);
+    assert!(git.plain_index(&bytes()).is_none());
+}

@@ -13,6 +13,7 @@ mod tips;
 pub(crate) mod tree_edit;
 mod write;
 
+pub use crate::inside::PlainIndex;
 pub use aigit_git_env::local_config_unchanged;
 pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::LOCATION_VARS;
@@ -320,6 +321,11 @@ impl Git {
     /// Whether the library answers in this repository.
     pub fn has_library(&self) -> bool {
         self.inside(|_| Some(())).is_some()
+    }
+
+    /// Decode an ordinary index snapshot. Leave all other formats to Git.
+    pub fn plain_index(&self, bytes: &[u8]) -> Option<PlainIndex> {
+        self.inside(|lib| lib.plain_index(bytes))
     }
 
     /// Where the HEAD of the work tree with the git directory `gitdir` is:
