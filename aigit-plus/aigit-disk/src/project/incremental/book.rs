@@ -1,7 +1,7 @@
 //! A cursor and the rows it describes are read and published as one generation.
 use super::{Roots, Rows, Walk};
 use crate::{Result, err, remove};
-use aigit_fs::history;
+use aigit_fs_history as history;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;

@@ -8,7 +8,7 @@ pub(super) use production::Round;
 
 use super::Directory;
 use aigit_fs::DiskReader;
-use aigit_fs::history::{Observations, Roots, stamp};
+use aigit_fs_history::{Observations, Roots, stamp};
 use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,5 +1,5 @@
 use super::*;
-use aigit_fs::history::Changes;
+use aigit_fs_history::Changes;
 use aigit_test_kit::TestRepo;
 
 fn run(dir: &Path, before: Rows, changes: Changes) -> Walk {

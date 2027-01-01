@@ -4,7 +4,7 @@ use super::super::{Scan, Usage};
 use super::book::{self, Book, FORMAT};
 use super::{Counted, Directory, DiskReader, Roots, Walk, stamp};
 use crate::{Repo, Result, err, remove};
-use aigit_fs::history::CheckedDirectories;
+use aigit_fs_history::CheckedDirectories;
 use aigit_plugin_kit::{fsutil, platform};
 use serde_json::{Value, json};
 use std::fs;

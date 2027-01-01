@@ -1,0 +1,9 @@
+[package]
+name = "aigit-fs-history"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+aigit-fs.workspace = true
+libc = "0.2"
+serde.workspace = true

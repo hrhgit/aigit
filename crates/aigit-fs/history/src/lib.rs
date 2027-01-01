@@ -1,5 +1,9 @@
 //! Volume change hints can guide prefetching. Even a complete history is
 //! insufficient to prove that a previous measurement is still current.
+//! Kept separate so building multiple binaries together never links the
+//! FSEvents frameworks into readers which only need directory metadata.
+#![cfg(target_os = "macos")]
+
 mod macos;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -65,7 +69,7 @@ pub fn stamp(dir: &Path) -> io::Result<((u64, u64), SystemTime)> {
     if !meta.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let (dev, id, _) = crate::file_disk_info(&meta)
+    let (dev, id, _) = aigit_fs::file_disk_info(&meta)
         .hardlink
         .ok_or(io::ErrorKind::Unsupported)?;
     Ok(((dev, id), meta.modified()?))

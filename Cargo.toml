@@ -30,6 +30,7 @@ members = [
     "aigit-pro/aigit-multi-kit",
     "aigit-pro/aigit-multi",
     "crates/aigit-fs",
+    "crates/aigit-fs/history",
 ]
 # 旧的多机插件，已停用，见 docs/plus/upstream/
 exclude = [

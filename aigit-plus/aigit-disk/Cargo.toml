@@ -12,13 +12,14 @@ name = "aigit-disk"
 path = "src/main.rs"
 
 [dependencies]
-aigit-fs = { workspace = true, features = ["history"] }
+aigit-fs.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+aigit-fs-history = { path = "../../crates/aigit-fs/history" }
 libc = "0.2"
 
 [[test]]

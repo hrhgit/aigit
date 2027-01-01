@@ -1,8 +1,6 @@
 //! Shared filesystem observations. Callers decide which paths matter and
 //! when to recheck them before acting on an observation.
 mod disk_entries;
-#[cfg(all(target_os = "macos", feature = "history"))]
-pub mod history;
 mod space;
 mod walk;
 pub mod watch;
