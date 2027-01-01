@@ -18,6 +18,10 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 [三条路线](../docs/plan-native/routes.md)按一次失败能揭示的依赖比较。[Routes](AigitFormal/Park/Routes.lean)证明最小暂停范围、验证次数和可复用的工作量。[RouteCost](AigitFormal/Park/RouteCost.lean)比较预付不同层数的成本和共享分析的影响。[Frontier](AigitFormal/Park/Frontier.lean)允许每层重新选择，给出已知频率下的最优选择和频率未知时的最坏额外成本。
 
+## 少说多余的话，又不漏该说的
+
+[Notice/Complete](AigitFormal/Notice/Complete.lean) 给出一种通知不漏的充分必要条件，[Notice/Kinds](AigitFormal/Notice/Kinds.lean) 按代码逐种判断现有通知。[Notice/Source](AigitFormal/Notice/Source.lean) 证明按文件记录来源说明时，任意操作顺序下碰到的文件都不漏说，也不说没列出的文件，并给出现行规则漏说的反例。[Notice/Finish](AigitFormal/Notice/Finish.lean) 证明续做派工卡时何时可以只催落地，以及为何不能凭查看命令自动签收结果。规则已证明，程序尚未照它改，没有重放。见[规则、前提和反例](../docs/plan-local/notice-rules.md)。
+
 ## 从现成目录复制编译结果（`AigitFormal/WarmCopy.lean`）
 
 [WarmCopy](AigitFormal/WarmCopy.lean) 给出和从头编译结果一致的条件、路径漏记的反例与按项选择的编译成本下界。见[复制现成目录](../docs/plan-native/warm-copy.md)。[WarmCost](AigitFormal/WarmCost.lean) 进一步证明多语言请求共用结果时的最低编译工作量、总 CPU 收支条件、用时下界和预估偏差的影响。[WarmReuse](AigitFormal/WarmReuse.lean) 进一步给出核对次数、按块写入、并发取回和多语言混合请求的成本下界。[WarmSchedule](AigitFormal/WarmSchedule.lean) 给出依赖关系已知时的最早完成时间、等待与重新编译的取舍，以及缩短并行分支能省的时间上限。模型前提与实际工具的对照见[多语言并发与总成本](../docs/plan-native/warm-cost.md)和[跨目录复用与剩余开销](../docs/plan-native/warm-edge.md)。

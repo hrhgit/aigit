@@ -27,6 +27,7 @@ import AigitFormal.Park
 import AigitFormal.Store
 import AigitFormal.Delivery
 import AigitFormal.Mail
+import AigitFormal.Notice
 import AigitFormal.WarmCopy
 import AigitFormal.WarmCost
 import AigitFormal.Background
