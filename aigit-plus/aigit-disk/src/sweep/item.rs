@@ -126,6 +126,15 @@ pub(super) fn process_one(
     if !sample.same_root(repo) {
         return keep(acc, m, inuse::REASON_CHANGED);
     }
+    // same_root 已核实工作目录和管理目录。最后一次占位检查必须和改名在同一把锁里。
+    let work_lock = if let Some(gitdir) = sample.worktree_git_dir() {
+        let Some(lock) = inuse::try_worktree_lock(gitdir)? else {
+            return keep(acc, m, inuse::REASON_WORKTREE_BUSY);
+        };
+        Some(lock)
+    } else {
+        None
+    };
     checks.invalidate();
     let fresh_verdict =
         evaluate_single(cfg, opts, m, acc.total_cache_bytes, tracker, checks, true)?;
@@ -144,6 +153,11 @@ pub(super) fn process_one(
         &m.candidate.path,
         Some(scope_root),
         m.candidate.why.requires_tag(),
+        |slot| {
+            drop(work_lock);
+            crate::testhook::pause("after_cache_rename");
+            remove::remove_tree_nofollow(slot)
+        },
     );
     apply_remove_result(rm_res, m, path_str, tracker, checks, acc)
 }

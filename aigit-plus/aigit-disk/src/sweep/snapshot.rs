@@ -306,6 +306,13 @@ impl Sample {
         }
     }
 
+    pub fn worktree_git_dir(&self) -> Option<&Path> {
+        match self.wt_guard.as_ref()? {
+            WorktreeGuard::MainDir { dot_git, .. } => Some(dot_git),
+            WorktreeGuard::GitFile(g) => Some(&g.admin_path),
+        }
+    }
+
     pub fn locked_now(&self) -> bool {
         self.wt_guard.as_ref().is_some_and(WorktreeGuard::locked)
     }

@@ -184,6 +184,102 @@ fn hold_acquired_after_measurement_protects_worktree() {
 }
 
 #[test]
+fn occupied_worktree_lock_skips_clean_and_prune_even_without_a_hold() {
+    let lab = Lab::new("sweep-worktree-busy");
+    let wt = lab.connect("worker");
+    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+    let gitdir = aigit_plugin_kit::git::discover_dirs(&wt, false)
+        .unwrap()
+        .git_dir;
+    let lock = fsutil::lock_exclusive(&gitdir.join("aigit-work.lock")).unwrap();
+    let clean = lab.disk(&["clean", "--now", "--json"]);
+    assert_kept(&clean, "worktree_busy");
+    let prune = lab.disk(&["prune", "--expire", "now", wt.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        prune.json["dirs"][0]["reason"], "worktree_busy",
+        "{}",
+        prune.out
+    );
+    assert!(cache.join("debug/artifact.bin").is_file());
+    drop(lock);
+    let clean = lab.disk(&["clean", "--now", "--json"]);
+    assert_eq!(clean.json["cleaned"].as_array().unwrap().len(), 1);
+    assert!(!cache.exists());
+}
+
+#[test]
+fn only_the_old_cache_is_removed_when_a_build_starts_after_rename() {
+    let lab = Lab::new("sweep-handoff");
+    let wt = lab.connect("worker");
+    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+    let gitdir = aigit_plugin_kit::git::discover_dirs(&wt, false)
+        .unwrap()
+        .git_dir;
+    let (out, ()) = paused_with(&lab, &["clean", "--json"], "after_cache_rename", || {
+        assert!(!fsutil::probe_lock_busy(&gitdir.join("aigit-work.lock")).unwrap());
+        assert!(!cache.exists());
+        assert_eq!(
+            fs::read_dir(lab.data_dir().join("disk/trash"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(lab.aigit(&wt, &["hold", "building"])["held"], true);
+        make_tagged_cache(&wt, "target", 20_000, 8192);
+    });
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    assert_eq!(out.json["cleaned"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::metadata(cache.join("debug/artifact.bin"))
+            .unwrap()
+            .len(),
+        8192
+    );
+    assert_eq!(
+        fs::read_dir(lab.data_dir().join("disk/trash"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_kept(&lab.disk(&["clean", "--now", "--json"]), "held");
+}
+
+#[test]
+fn worktree_lock_covers_the_last_check_through_rename_in_clean_and_prune() {
+    for prune in [false, true] {
+        let lab = Lab::new("sweep-last-check");
+        let wt = if prune {
+            lab.connect("worker")
+        } else {
+            lab.repo()
+        };
+        let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+        let gitdir = aigit_plugin_kit::git::discover_dirs(&wt, false)
+            .unwrap()
+            .git_dir;
+        let args: &[&str] = if prune {
+            &["prune", "--expire", "now", wt.to_str().unwrap(), "--json"]
+        } else {
+            &["clean", "--json"]
+        };
+        let (out, ()) = paused_with(&lab, args, "before_cache_rename", || {
+            assert!(cache.is_dir());
+            assert!(fsutil::probe_lock_busy(&gitdir.join("aigit-work.lock")).unwrap());
+            assert_eq!(lab.aigit(&wt, &["hold", "--list"])["held"], false);
+        });
+        assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+        assert!(!cache.exists());
+        assert_eq!(wt.exists(), !prune);
+        assert_eq!(
+            fs::read_dir(lab.data_dir().join("disk/trash"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
 fn interrupted_rename_leaves_no_state_and_next_round_empties_trash() {
     let lab = Lab::new("sweep-retry");
     let cache = make_tagged_cache(&lab.repo(), "target", 20_000, 4096);

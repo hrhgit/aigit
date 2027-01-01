@@ -99,6 +99,71 @@ fn hold_without_args_lists_without_writing_and_positional_forms_work() {
 }
 
 #[test]
+fn a_late_hold_cannot_write_to_a_replacement_git_dir() {
+    let lab = Lab::new("hold-replaced");
+    let wt = lab.connect("worker");
+    let gitdir = lab.data().parent().unwrap().join("worktrees/worker");
+    let original = lab.root.join("original-gitdir");
+    let gate = lab.root.join("before-lock");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("hold_before_lock={}", gate.display());
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            lab.run(
+                &wt,
+                &["hold", "late"],
+                &[("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        lab.wait_until("hold located the worktree", || {
+            gate.join("reached").exists()
+        });
+        std::fs::rename(&gitdir, &original).unwrap();
+        std::fs::create_dir(&gitdir).unwrap();
+        std::fs::write(gate.join("go"), "").unwrap();
+        let res = child.join().unwrap();
+        assert_eq!(res.json["error"], "not_a_workdir", "{}", res.out);
+        assert!(!gitdir.join("aigit-hold").exists());
+        std::fs::remove_dir_all(&gitdir).unwrap();
+        std::fs::rename(original, gitdir).unwrap();
+    });
+}
+
+#[test]
+fn expired_hold_cleanup_cannot_erase_a_renewed_key() {
+    let lab = Lab::new("hold-renewal");
+    let wt = lab.connect("worker");
+    let holds = lab
+        .data()
+        .parent()
+        .unwrap()
+        .join("worktrees/worker/aigit-hold");
+    std::fs::create_dir_all(&holds).unwrap();
+    std::fs::write(holds.join("building"), "1").unwrap();
+    let gate = lab.root.join("before-cleanup");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("hold_before_cleanup={}", gate.display());
+    std::thread::scope(|scope| {
+        let listing = scope.spawn(|| {
+            lab.run(
+                &wt,
+                &["hold", "--list"],
+                &[("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        lab.wait_until("listing found an expired hold", || {
+            gate.join("reached").exists()
+        });
+        assert_eq!(lab.ok(&wt, &["hold", "building"])["held"], true);
+        std::fs::write(gate.join("go"), "").unwrap();
+        assert_eq!(listing.join().unwrap().code, 0);
+    });
+    assert_eq!(lab.ok(&wt, &["hold", "--list"])["held"], true);
+}
+
+#[test]
 fn hold_works_without_center_or_database() {
     let lab = Lab::empty("hold-no-center");
     let repo = lab.repo();

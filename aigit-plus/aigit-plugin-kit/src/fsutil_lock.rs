@@ -60,8 +60,8 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
 }
 
 /// 拒绝符号链接地打开或新建锁文件，返回 `(句柄, 是否本次新建)`。
-fn open_nofollow(path: &Path, create: bool) -> io::Result<(File, bool)> {
-    if create {
+fn open_nofollow(path: &Path, create_parent: bool) -> io::Result<(File, bool)> {
+    if create_parent {
         ensure_parent(path)?;
     }
     let mut retries = 0u32;
@@ -76,7 +76,7 @@ fn open_nofollow(path: &Path, create: bool) -> io::Result<(File, bool)> {
                 }
                 match OpenOptions::new().read(true).write(true).open(path) {
                     Ok(file) => return Ok((file, false)),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound && create && retries < 32 => {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && retries < 32 => {
                         retries += 1;
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
@@ -85,9 +85,6 @@ fn open_nofollow(path: &Path, create: bool) -> io::Result<(File, bool)> {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !create {
-                    return Err(e);
-                }
                 match OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -207,9 +204,18 @@ pub fn lock_exclusive_checked(path: &Path) -> io::Result<FileLock> {
 
 /// 非阻塞拿排他锁并核对 inode；别人正持共享锁或排他锁时返回 `Ok(None)`。
 pub fn try_lock_exclusive_checked(path: &Path) -> io::Result<Option<FileLock>> {
+    try_lock_checked(path, true)
+}
+
+/// 同 `try_lock_exclusive_checked`，但只在现有目录里创建锁文件，不复活已删除的目录。
+pub fn try_lock_in_existing_dir(path: &Path) -> io::Result<Option<FileLock>> {
+    try_lock_checked(path, false)
+}
+
+fn try_lock_checked(path: &Path, create_parent: bool) -> io::Result<Option<FileLock>> {
     let mut backoff = Duration::from_millis(1);
     loop {
-        let (file, created) = open_nofollow(path, true)?;
+        let (file, created) = open_nofollow(path, create_parent)?;
         match file.try_lock() {
             Ok(()) => {
                 if platform::same_inode(&file, path)? {
@@ -332,6 +338,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn locking_an_existing_directory_cannot_recreate_it() {
+        let dir = temp_dir("existing");
+        let path = dir.join("worker.lock");
+        let guard = try_lock_in_existing_dir(&path).unwrap().unwrap();
+        assert!(guard.was_created());
+        assert!(try_lock_exclusive_checked(&path).unwrap().is_none());
+        drop(guard);
+        fs::remove_dir_all(&dir).unwrap();
+        let error = try_lock_in_existing_dir(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!dir.exists());
     }
 
     #[test]

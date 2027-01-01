@@ -117,6 +117,9 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &PruneOptions) -> Result<PruneOutcom
         entries.push(entry);
     }
 
+    if disk.is_some() {
+        remove::empty_trash_dir(&repo.trash_dir()).map_err(remove::map_error)?;
+    }
     Ok(PruneOutcome::Done(PruneReport {
         dry_run: opts.dry_run,
         expire: opts.expire.raw.clone(),

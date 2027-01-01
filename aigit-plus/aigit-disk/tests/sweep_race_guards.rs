@@ -3,7 +3,7 @@
 //! 2) `disk/`、`disk/trash`、`disk/lock`、`disk/state.json` 为软链接时失败关闭且不触碰外部目标；
 //! 3) 缓存内部软链接仅解除链接本身，不触碰外部目标；
 //! 4) 部分清理后遇并发变化保留变化块 并准确落盘，跨文件系统与同文件系统缓存一同清理；
-//! 5) 复核后出现打开缓存文件的进程时保留缓存。常规手动清理可用，即时清理须能读取进程表。
+//! 5) 跨卷原地删除时占位不能进入，普通清理和即时回收都只按登记判断。
 
 #[cfg(unix)]
 use crate::common::set_worktree_age;
@@ -12,7 +12,7 @@ use aigit_plugin_kit::fsutil;
 use aigit_plugin_kit::platform::{self};
 use aigit_test_kit::wait_for_ok;
 use std::fs::{self};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn paused_at<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> T) -> (Out, T) {
@@ -339,19 +339,21 @@ fn partial_cleanup_with_changed_cache_records_cleaned_item_and_state_json() {
 #[test]
 fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
     let lab = Lab::new("guard-xfs-clean");
-    let shm = Path::new("/dev/shm");
-    if !shm.is_dir() {
-        return;
-    }
+    let explicit_mount = std::env::var_os("AIGIT_DISK_TEST_CROSS_FS");
+    let shm = explicit_mount
+        .as_deref()
+        .map_or_else(|| PathBuf::from("/dev/shm"), PathBuf::from);
     let repo_fs = platform::fs_space(&lab.repo()).unwrap().fs_id;
-    let Ok(shm_sp) = platform::fs_space(shm) else {
-        return;
-    };
-    if repo_fs == shm_sp.fs_id {
+    if !shm.is_dir() || !platform::fs_space(&shm).is_ok_and(|space| repo_fs != space.fs_id) {
+        assert!(
+            explicit_mount.is_none(),
+            "expected an independent mount at {}",
+            shm.display()
+        );
         return;
     }
     let shm_wt = shm.join(format!("aigit-disk-guard-xfs-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&shm_wt);
+    fs::create_dir(&shm_wt).unwrap();
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -374,7 +376,13 @@ fn cross_fs_and_same_fs_caches_both_clean_and_state_accounts_both() {
     let local_wt = lab.connect("local-wt");
     let local_cache = make_tagged_cache(&local_wt, "target", 20_000, 4096);
 
-    let out = lab.disk(&["clean", "--json"]);
+    let admin = aigit_plugin_kit::git::discover_dirs(&shm_wt, false)
+        .unwrap()
+        .git_dir;
+    let (out, ()) = paused_at(&lab, &["clean", "--json"], "before_in_place_delete", || {
+        assert!(xfs_cache.is_dir());
+        assert!(fsutil::probe_lock_busy(&admin.join("aigit-work.lock")).unwrap());
+    });
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     assert_eq!(
         out.json["cleaned"].as_array().unwrap().len(),

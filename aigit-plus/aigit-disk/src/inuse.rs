@@ -4,6 +4,7 @@ use crate::find::{CacheCandidate, CacheProtection};
 use crate::measure::MeasuredCache;
 use crate::{Error, Result};
 use aigit_plugin_kit::aigit;
+use aigit_plugin_kit::fsutil::{self, FileLock};
 use std::path::Path;
 
 pub const REASON_LOCKED: &str = "locked";
@@ -13,6 +14,7 @@ pub const REASON_DECLARATION: &str = "declaration_error";
 pub const REASON_RECENT: &str = "recent";
 pub const REASON_SPACE: &str = "space_ok";
 pub const REASON_HELD: &str = "held";
+pub const REASON_WORKTREE_BUSY: &str = "worktree_busy";
 pub const REASON_CWD: &str = "cwd";
 pub const REASON_LINK: &str = "link";
 pub const REASON_MOUNT: &str = "mount";
@@ -99,6 +101,14 @@ pub(crate) fn protection_reason(cache: &CacheCandidate) -> Option<&'static str> 
     }
 }
 
+/// 占位写入者和移走缓存的一方共用命令行的工作目录锁。只试一次，
+/// 避免持有清理锁等另一个正在操作工作目录的命令。拿到后还要重新查占位。
+pub(crate) fn try_worktree_lock(gitdir: &Path) -> Result<Option<FileLock>> {
+    Ok(fsutil::try_lock_in_existing_dir(
+        &gitdir.join("aigit-work.lock"),
+    )?)
+}
+
 /// 询问一个工作目录是否正被 `aigit hold` 占着。
 pub fn is_worktree_held(worktree: &Path) -> Result<bool> {
     let mut cmd = aigit::command(worktree);
@@ -106,7 +116,15 @@ pub fn is_worktree_held(worktree: &Path) -> Result<bool> {
     let out = aigit::output_result(&mut cmd, None)?;
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     if out.code == 0 && val["ok"] == true {
-        return Ok(val["held"].as_bool().unwrap_or(false));
+        return val["held"].as_bool().ok_or_else(|| {
+            Error::new(
+                "aigit",
+                format!(
+                    "工作目录 {} 的占位结果缺少布尔字段 held",
+                    worktree.display()
+                ),
+            )
+        });
     }
     let msg = val["message"]
         .as_str()
@@ -139,6 +157,7 @@ pub fn describe_reason(reason: Option<&str>) -> String {
         Some(REASON_SPACE) => "空间够用，先留着".into(),
         Some(REASON_HELD) => "目录被 aigit hold 占着".into(),
         Some(crate::build::BUSY) => "共享编译结果正在使用".into(),
+        Some(REASON_WORKTREE_BUSY) => "工作目录正在执行其他操作".into(),
         Some(REASON_CWD) => "当前命令就在这个工作目录里运行".into(),
         Some(REASON_LINK) => "缓存根是软链接，不动".into(),
         Some(REASON_MOUNT) => "里面挂着别的文件系统，不动".into(),
