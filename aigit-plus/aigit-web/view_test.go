@@ -5,7 +5,29 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
+
+// 唤醒可以合并，已经排好的每条消息仍按原顺序送出。
+func TestCoalescedViewerWakeKeepsEveryFrame(t *testing.T) {
+	h := newHub(source{ctx: t.Context()}, 0)
+	client := &viewer{wake: kit.NewWake()}
+	h.clients[client] = true
+	want := []string{"first", "second", "second", "third"}
+	for _, frame := range want {
+		h.broadcast(frame)
+	}
+	if len(client.wake) != 1 || !slices.Equal(client.pending, want) {
+		t.Fatalf("唤醒 %d 次，消息 %v", len(client.wake), client.pending)
+	}
+	<-client.wake
+	client.pending = nil
+	h.broadcast("next")
+	if len(client.wake) != 1 || !slices.Equal(client.pending, []string{"next"}) {
+		t.Fatalf("交接时的新消息没有唤醒 %v", client.pending)
+	}
+}
 
 func TestPokeAroundSubscription(t *testing.T) {
 	for _, before := range []bool{true, false} {

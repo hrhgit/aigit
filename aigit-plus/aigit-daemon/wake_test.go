@@ -71,12 +71,12 @@ func wakeLab(t *testing.T) (string, string) {
 func awaitOwner(t *testing.T, common string) {
 	t.Helper()
 	path := filepath.Join(wakeDir(common), "ready.json")
-	var got wakeOwner
+	var got kit.WakeOwner
 	waitForWake(func() bool {
 		data, err := os.ReadFile(path)
 		return err == nil && kit.Decode(data, &got) == nil && got.PID == os.Getpid()
 	})
-	want := wakeOwner{
+	want := kit.WakeOwner{
 		PID: os.Getpid(), Exe: kit.DirKey(os.Getenv("AIGIT_EXE")),
 		Home: os.Getenv("HOME"), XDG: os.Getenv("XDG_CONFIG_HOME"),
 		Global: os.Getenv("GIT_CONFIG_GLOBAL"), NoSystem: "1",
@@ -96,7 +96,7 @@ func wakeRequest(t *testing.T, common, key string) {
 
 func awaitChild(t *testing.T, common, key string) int {
 	t.Helper()
-	var job wakeJob
+	var job kit.WakeJob
 	waitForWake(func() bool {
 		data, err := os.ReadFile(filepath.Join(wakeDir(common), "job.json"))
 		if err != nil || kit.Decode(data, &job) != nil || job.Key != key || job.PID <= 0 {
@@ -215,7 +215,7 @@ func TestWakeRetiresOnlyItsOwnRegistrationAndChecksStaleRoster(t *testing.T) {
 
 func TestWakeFailedStartKeepsPendingForNextCheck(t *testing.T) {
 	a, _ := wakeLab(t)
-	ready, err := ownerJSON(a)
+	ready, err := wakeOwner(a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestWakeFailedStartKeepsPendingForNextCheck(t *testing.T) {
 		t.Fatal("启动失败却报告已接手")
 	}
 	data, err := os.ReadFile(path)
-	var job wakeJob
+	var job kit.WakeJob
 	if err != nil || kit.Decode(data, &job) != nil || job.Key != "retry" || job.PID != 0 {
 		t.Fatalf("启动失败改变了待办 %s %v", data, err)
 	}
@@ -248,7 +248,8 @@ func TestWakeFailedStartKeepsPendingForNextCheck(t *testing.T) {
 
 func TestWakeFailedStartPreservesSuccessor(t *testing.T) {
 	a, _ := wakeLab(t)
-	ready, err := json.Marshal(wakeOwner{PID: os.Getpid() + 1})
+	ready := &kit.WakeOwner{PID: os.Getpid() + 1}
+	want, err := json.Marshal(ready)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +262,7 @@ func TestWakeFailedStartPreservesSuccessor(t *testing.T) {
 		t.Fatal("启动失败却报告已接手")
 	}
 	got, err := os.ReadFile(filepath.Join(wakeDir(a), "ready.json"))
-	if err != nil || !slices.Equal(got, ready) {
+	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("旧进程撤掉了接班者的登记 %v", err)
 	}
 }

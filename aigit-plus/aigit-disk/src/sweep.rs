@@ -298,7 +298,7 @@ fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
         if direct || pending::due(repo) {
             aigit_plugin_kit::git::clear_queries();
             // 先取走待办再开始采样，保证本轮覆盖已接手的所有事件。
-            let pending = pending::begin(repo)?;
+            let pending = pending::begin(repo, &lock)?;
             let started_at = now();
             let clock = Instant::now();
             let trigger = if previous.is_none() && source.as_deref() == Some("event") {

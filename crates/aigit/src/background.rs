@@ -52,6 +52,8 @@ macro_rules! complain {
     ($($arg:tt)+) => { $crate::background::complain(&format!($($arg)+)) };
 }
 
+pub(crate) mod wake;
+
 /// The row for what a finished run did. `None` when there was nothing to do.
 pub(crate) fn summary(value: &Value, text: &str) -> Option<String> {
     let told = value["told"].as_object().into_iter().flatten();

@@ -23,7 +23,7 @@ type wakeService struct {
 type wakeRepo struct {
 	common  string
 	dir     string
-	pending chan struct{}
+	pending kit.Wake
 	wanted  bool
 	refresh bool
 	watched os.FileInfo // 只有本仓库处理通知的 goroutine 读写。
@@ -76,7 +76,7 @@ func (s *wakeService) update(dirs []string) {
 		dir := wakeDir(common)
 		r := s.workers[dir]
 		if r == nil {
-			r = &wakeRepo{common: common, dir: dir, pending: make(chan struct{}, 1)}
+			r = &wakeRepo{common: common, dir: dir, pending: kit.NewWake()}
 			s.workers[dir] = r
 			s.active.Go(func() { s.run(r) })
 		}
@@ -89,10 +89,7 @@ func (s *wakeService) update(dirs []string) {
 
 func (r *wakeRepo) signal(refresh bool) {
 	r.refresh = r.refresh || refresh
-	select {
-	case r.pending <- struct{}{}:
-	default:
-	}
+	r.pending.Signal()
 }
 
 func (s *wakeService) listen() {
@@ -190,7 +187,7 @@ func (r *wakeRepo) process(w *fsnotify.Watcher, wanted, refresh bool) error {
 		}
 		r.watched = info
 	}
-	ready, err := ownerJSON(r.common)
+	ready, err := wakeOwner(r.common)
 	if err != nil {
 		return err
 	}

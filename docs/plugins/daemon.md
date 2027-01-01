@@ -31,6 +31,12 @@ aigit daemon run --once  # 不装底座，手动核对本仓库一次
 
 命令和内核仍做完即退。服务离线、程序或配置环境不匹配时命令直接启动。仅有临时远端认证与 HTTP 设置时仍可交接。可能影响本地 Git 语义的临时配置随命令本地执行。设置 `AIGIT_NO_RUNNER` 的命令跳过自动启动。执行者从真实引用和目录进度取工作，退出时只撤自己的登记。中断后下一次请求检查进程是否还在。服务启动失败时保留待办并撤下自己的就绪登记，下一条命令可直接接手。服务换版或定时刷新也会查看未派发的请求。
 
+## 复用唤醒和交接
+
+- [命令行](../../crates/aigit/src/background/wake.rs)和[后台服务](../../aigit-plus/aigit-go-kit/wake_job.go)按上面的约定交接启动请求，用[同一份样例](../../aigit-plus/aigit-plugin-kit/samples/wake.json)核对文件格式。调用方决定哪些请求属于同一批，以及启动什么程序。
+- 清理和停放共用 [Pending](../../aigit-plus/aigit-plugin-kit/src/daemon/pending.rs)。请求方先记下待办，再看有没有人在做。执行者持锁取走待办后再查现状，放锁后再看有没有新请求。清理中断后要补做什么，仍由清理插件记录。
+- 同一进程内用 [Wake](../../aigit-plus/aigit-go-kit/wake.go) 合并“再看一次”的通知。后台服务按仓库各自通知。网页先逐条排好消息再通知，哪怕内容重复也照原顺序发送。
+
 ## 插件接口
 
 插件用 `aigit-plugin-kit::daemon::register` 在仓库里登记 `aigit.daemon.<名字>=v1`，底座就按插件查找规则运行 `aigit-<名字> _tick`。只有这一种登记：要常驻的在 `_tick` 里看自己的锁，没在跑就起。登记的增减在下一次核对生效。

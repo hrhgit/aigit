@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
 
@@ -19,19 +20,12 @@ type hub struct {
 	clients                   map[*viewer]bool
 	dirty, demand, refreshing bool
 	refreshed                 time.Time
-	wake, viewing             chan struct{}
+	wake, viewing             kit.Wake
 }
 
 type viewer struct {
 	pending []string
-	wake    chan struct{}
-}
-
-func notify(ch chan struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
+	wake    kit.Wake
 }
 
 func newHub(src source, seq int64) *hub {
@@ -39,7 +33,7 @@ func newHub(src source, seq int64) *hub {
 	return &hub{
 		src: src, seq: seq, state: loading, work: loading,
 		clients: make(map[*viewer]bool), demand: true, refreshed: time.Now(),
-		wake: make(chan struct{}, 1), viewing: make(chan struct{}, 1),
+		wake: kit.NewWake(), viewing: kit.NewWake(),
 	}
 }
 
@@ -54,14 +48,14 @@ func (h *hub) poke() {
 	defer h.mu.Unlock()
 	h.dirty = true
 	if len(h.clients) > 0 {
-		notify(h.wake)
+		h.wake.Signal()
 	}
 }
 
 func (h *hub) requestRefresh() {
 	if h.dirty || !h.refreshing && len(h.clients) == 0 && time.Since(h.refreshed) >= time.Second {
 		h.demand = true
-		notify(h.wake)
+		h.wake.Signal()
 	}
 }
 
@@ -90,7 +84,7 @@ func (h *hub) turn(agent, session string, start int64) object {
 func (h *hub) broadcast(frame string) {
 	for v := range h.clients {
 		v.pending = append(v.pending, frame)
-		notify(v.wake)
+		v.wake.Signal()
 	}
 }
 
@@ -245,14 +239,14 @@ func (h *hub) publish(value object, previous *string, turns []object, work bool)
 
 func (h *hub) stream(conn net.Conn, req *http.Request) {
 	// 取序号和登记放在同一把锁里，补历史期间来的事件已经排进 pending。
-	client := &viewer{wake: make(chan struct{}, 1)}
+	client := &viewer{wake: kit.NewWake()}
 	h.mu.Lock()
 	h.requestRefresh()
 	seq, state, rev := h.seq, h.state, h.rev
 	h.clients[client] = true
 	if len(h.clients) == 1 {
-		notify(h.viewing)
-		notify(h.wake)
+		h.viewing.Signal()
+		h.wake.Signal()
 	}
 	h.mu.Unlock()
 	defer func() { h.mu.Lock(); delete(h.clients, client); h.mu.Unlock() }()

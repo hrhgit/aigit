@@ -1,5 +1,8 @@
 //! 插件登记后，由底座 `aigit-daemon` 隔一阵叫一次 `aigit-<名字> _tick`。
 //! 各插件用自己的锁和持久状态决定有没有事要做、要不要把常驻程序起起来。
+mod pending;
+pub use pending::Pending;
+
 use crate::{Error, Result, git::Git, platform};
 use std::process::Command;
 

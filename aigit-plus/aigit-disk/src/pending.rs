@@ -1,33 +1,26 @@
 //! A single pending marker hands an event across the disk lock boundary.
 
 use crate::{Repo, Result};
+use aigit_plugin_kit::daemon::Pending;
 use aigit_plugin_kit::{fsutil, platform};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::ErrorKind;
 
 pub(crate) fn mark(repo: &Repo) -> Result<()> {
     crate::remove::DiskWorkspace::open_or_create(&repo.state_dir)
         .map_err(crate::remove::map_error)?;
-    match File::create_new(repo.state_dir.join("pending")) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    Pending::new(&repo.state_dir).mark()?;
+    Ok(())
 }
 
 /// 持锁先记下正在做，再取走待办。新事件仍能在本轮结束前留下下一轮的标记。
-pub(crate) fn begin(repo: &Repo) -> Result<bool> {
+pub(crate) fn begin(repo: &Repo, lock: &fsutil::FileLock) -> Result<bool> {
     let path = repo.state_dir.join("sweeping");
     let interrupted = path.exists();
     if !interrupted {
         File::create_new(&path)?;
     }
-    match fs::remove_file(repo.state_dir.join("pending")) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(interrupted),
-        Err(e) => Err(e.into()),
-    }
+    Ok(Pending::new(&repo.state_dir).take(lock)? || interrupted)
 }
 
 pub(crate) fn finish(repo: &Repo) -> Result<()> {
@@ -40,7 +33,7 @@ pub(crate) fn due(repo: &Repo) -> bool {
 }
 
 pub(crate) fn exists(repo: &Repo) -> bool {
-    repo.state_dir.join("pending").exists()
+    Pending::new(&repo.state_dir).exists()
 }
 
 pub(crate) fn spawn(repo: &Repo, trigger: &str) -> Result<()> {
@@ -74,8 +67,8 @@ impl<'a> Handoff<'a> {
 
 impl Drop for Handoff<'_> {
     fn drop(&mut self) {
-        drop(self.lock.take());
-        if exists(self.repo)
+        if let Some(lock) = self.lock.take()
+            && Pending::new(&self.repo.state_dir).release(lock)
             && matches!(fsutil::probe_lock_busy(&self.repo.lock_path()), Ok(false))
             && let Err(error) = spawn(self.repo, "pending")
         {

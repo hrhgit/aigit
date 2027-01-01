@@ -1,0 +1,5 @@
+{
+  "owner": {"pid": 41, "exe": "aigit", "global": "config", "nosystem": "1", "home": "user", "xdg": "settings"},
+  "waiting": {"key": "[\"main\",42]", "pid": 0},
+  "started": {"key": "[\"main\",42]", "pid": 72}
+}

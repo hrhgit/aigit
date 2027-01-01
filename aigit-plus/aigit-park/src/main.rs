@@ -16,6 +16,7 @@ mod work;
 
 use aigit_plugin_kit::aigit::{self, Point};
 use aigit_plugin_kit::center::Client;
+use aigit_plugin_kit::daemon::Pending;
 use aigit_plugin_kit::fsutil::{lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::registration::{RegistrationItem, RegistrationSpec, check_registration};
@@ -281,7 +282,7 @@ fn wake(git: &Git, store: &Store) -> Result<()> {
         return Ok(());
     }
     fs::create_dir_all(&store.root)?;
-    fs::write(store.root.join("pending"), [])?;
+    Pending::new(&store.root).mark()?;
     if try_lock_exclusive(&store.root.join("worker.lock"))?.is_some() {
         let exe = aigit::exe();
         platform::spawn_detached(
@@ -296,6 +297,7 @@ fn wake(git: &Git, store: &Store) -> Result<()> {
 }
 
 fn worker(git: &Git, store: &Store, client: &Client) -> Result<Value> {
+    let pending = Pending::new(&store.root);
     loop {
         let Some(lock) = try_lock_exclusive(&store.root.join("worker.lock"))? else {
             return Ok(json!({"ok":true,"running":true}));
@@ -303,11 +305,10 @@ fn worker(git: &Git, store: &Store, client: &Client) -> Result<Value> {
         if !daemon::is_registered(git, NAME)? {
             return Ok(json!({"ok":true,"installed":false}));
         }
-        store.forget("pending")?;
-        let result = reconcile(git, store, client);
-        drop(lock);
-        if result.is_err() || !store.root.join("pending").exists() {
-            return result;
+        pending.take(&lock)?;
+        let result = reconcile(git, store, client)?;
+        if !pending.release(lock) {
+            return Ok(result);
         }
     }
 }
