@@ -61,6 +61,8 @@ while True:
         time.sleep(.01)
     out.write(data)
     out.flush()
+    if (root / 'record').exists() and 'refs/heads/main' in header['changes']:
+        (root / header['changes']['refs/heads/main']['new']).touch()
 "#;
 
 fn connected(tag: &str) -> Cluster {
@@ -175,6 +177,73 @@ fn push_to_applied_with_200ms_round_trip_needs_no_remote_reads() {
             .iter()
             .any(|s| matches!(s.as_str(), "ls-remote" | "fetch")),
         "{trace:?}"
+    );
+    stop(c);
+}
+
+#[test]
+fn queued_updates_each_reach_the_trunk_after_the_round_lock_is_released() {
+    let c = connected("queued");
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    let repo = aigit_multi::Repo::discover(b.repo()).unwrap();
+    fs::write(c.root.join("record"), "").unwrap();
+    let lock = aigit_multi::acquire_round_lock(&repo).unwrap();
+    let base = b.main_commit();
+    let tracking = "refs/remotes/origin/main";
+    let mut sent = Vec::new();
+    for text in ["first", "second"] {
+        let oid = a.manual_commit_on_main("batch", text, text);
+        a.inner.git(a.repo(), &["push", "origin", "main"]);
+        crate::common::wait_for("distinct batch on the wire", || c.root.join(&oid).exists());
+        sent.push(oid);
+    }
+    assert_eq!(b.local_refs(tracking)[tracking], base);
+    assert_eq!(b.main_commit(), base);
+    drop(lock);
+    wait_main(b, &sent[1]);
+    assert_eq!(b.local_refs(tracking)[tracking], sent[1]);
+    let applied: Vec<_> = b
+        .events("main_advanced")
+        .into_iter()
+        .filter_map(|e| e["data"]["to"].as_str().map(str::to_owned))
+        .filter(|oid| sent.contains(oid))
+        .collect();
+    assert_eq!(applied, sent);
+    for (oid, text) in sent.iter().zip(["first", "second"]) {
+        assert_eq!(
+            b.inner.git(b.repo(), &["show", &format!("{oid}:batch")]),
+            text
+        );
+    }
+    stop(c);
+}
+
+#[test]
+fn manual_sync_past_a_held_batch_keeps_the_newer_tracking_ref() {
+    let c = connected("manual");
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    let hold = c.root.join("hold");
+    fs::write(&hold, "").unwrap();
+    let older = push_main(&c);
+    crate::common::wait_for("first update held", || c.root.join("held").exists());
+    let latest = a.manual_commit_on_main("change", "two", "second");
+    a.inner.git(a.repo(), &["push", "origin", "main"]);
+    b.run_once_ok();
+    assert_eq!(b.main_commit(), latest);
+    fs::remove_file(hold).unwrap();
+    wait_mode(b, "unavailable");
+    assert_eq!(
+        b.status_json()["subscriptions"]["origin"]["invalid_batch"],
+        true
+    );
+    let tracking = "refs/remotes/origin/main";
+    assert_eq!(b.local_refs(tracking)[tracking], latest);
+    assert_eq!(b.main_commit(), latest);
+    let events = b.events("main_advanced");
+    assert!(!events.iter().any(|e| e["data"]["to"] == older));
+    assert_eq!(
+        events.iter().filter(|e| e["data"]["to"] == latest).count(),
+        1
     );
     stop(c);
 }

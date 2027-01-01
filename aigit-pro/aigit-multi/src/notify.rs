@@ -1,11 +1,13 @@
 //! 每个来源一条订阅。读线程交出验过的快照，常驻程序只在同步轮边界切换快照。
+#[cfg(all(test, unix))]
+mod backlog;
 mod receive;
 mod transport;
 
 use crate::daemon_support::log_daemon;
 use crate::{CenterConn, Repo, Result, config::Config, refs, remote::RemoteRefs};
 pub use aigit_multi_kit::notify::serve;
-use aigit_multi_kit::notify::{Batch, PROTOCOL, RefWatch, Selection, Subscribe, Tips};
+use aigit_multi_kit::notify::{PROTOCOL, RefWatch, Selection, Subscribe, Tips};
 use aigit_plugin_kit::log::Level;
 use aigit_plugin_kit::platform::ProcessGroupChild;
 use receive::Message;
@@ -198,6 +200,9 @@ impl Notifications {
         let mut round = repo.clone();
         for (index, stream) in self.streams.iter_mut().enumerate() {
             stream.changed(repo);
+            if let Some(connection) = &mut stream.connection {
+                connection.staged = false;
+            }
             if index == 0
                 && stream.status.mode == Mode::Listening
                 && !stream
@@ -281,6 +286,8 @@ struct Connection {
     child: ProcessGroupChild,
     transport: Transport,
     events: Receiver<Message>,
+    // 等待循环和拿到轮锁后都会检查。每轮每个来源只交一批，含空的首批。
+    staged: bool,
     receiving: Arc<AtomicI64>,
 }
 
@@ -302,8 +309,8 @@ impl Connection {
         let mut child = ProcessGroupChild::spawn(cmd)?;
         let input = child.take_stdin().expect("subscription input");
         let output = child.take_stdout().expect("subscription output");
-        // 对方收到回执才发下一批，这里最多积下同步一轮里收到的几批，内容只有引用名。
-        let (sender, events) = mpsc::channel();
+        // 每个来源独占一个位置。满时读线程停在发送下一批、写回执之前。
+        let (sender, events) = mpsc::sync_channel(1);
         let receiving = Arc::new(AtomicI64::new(0));
         let since = receiving.clone();
         let repo = repo.clone();
@@ -314,6 +321,7 @@ impl Connection {
             child,
             transport,
             events,
+            staged: false,
             receiving,
         })
     }
@@ -379,53 +387,46 @@ impl Stream {
     }
 
     fn changed(&mut self, repo: &Repo) -> bool {
-        let previous = self.status.clone();
-        let mut wake = false;
-        while let Some(connection) = &self.connection {
-            match connection.events.try_recv() {
-                Ok(Message::Update(batch)) if self.matches(&batch) => {
-                    for (name, change) in batch.changes {
-                        self.observe(&name, change.old, change.new.as_ref());
-                        if let Some(oid) = change.new {
-                            self.tips.insert(name, oid);
-                        } else {
-                            self.tips.remove(&name);
-                        }
+        let Some(connection) = &mut self.connection else {
+            return false;
+        };
+        if connection.staged {
+            return false;
+        }
+        match connection.events.try_recv() {
+            Ok(Message::Update(batch)) => {
+                connection.staged = true;
+                for (name, change) in batch.changes {
+                    self.observe(&name, change.old, change.new.as_ref());
+                    if let Some(oid) = change.new {
+                        self.tips.insert(name, oid);
+                    } else {
+                        self.tips.remove(&name);
                     }
-                    self.status = ConnectionStatus {
-                        mode: Mode::Listening,
-                        ..Default::default()
-                    };
-                    (self.tries, self.retry_at) = (0, None);
-                    wake = true;
                 }
-                Err(TryRecvError::Empty) => return wake,
-                result => {
-                    self.status.mode = Mode::Unavailable;
-                    self.status.receiving_since = None;
-                    match result {
-                        Ok(Message::Incompatible(version)) => {
-                            self.status.incompatible_protocol = Some(version)
-                        }
-                        Ok(Message::Invalid(reason)) => self.reject(repo, reason),
-                        Ok(Message::Update(_)) => {
-                            self.reject(repo, "收到的旧提交号和上一批接不上".into())
-                        }
-                        _ => {}
+                self.status = ConnectionStatus {
+                    mode: Mode::Listening,
+                    ..Default::default()
+                };
+                (self.tries, self.retry_at) = (0, None);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            result => {
+                let previous = self.status.clone();
+                self.status.mode = Mode::Unavailable;
+                self.status.receiving_since = None;
+                match result {
+                    Ok(Message::Incompatible(version)) => {
+                        self.status.incompatible_protocol = Some(version)
                     }
-                    self.connection = None;
-                    return previous != self.status || wake;
+                    Ok(Message::Invalid(reason)) => self.reject(repo, reason),
+                    _ => {}
                 }
+                self.connection = None;
+                previous != self.status
             }
         }
-        wake
-    }
-
-    fn matches(&self, batch: &Batch) -> bool {
-        batch
-            .changes
-            .iter()
-            .all(|(name, change)| self.tips.get(name) == change.old.as_ref())
     }
 
     fn observe(&mut self, name: &str, old: Option<String>, new: Option<&String>) {

@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 /// 一批收了这么久就记下来，状态里也说明正在接收。
@@ -63,7 +63,7 @@ pub(super) fn read(
     mut input: ChildStdin,
     output: ChildStdout,
     request: Subscribe,
-    sender: Sender<Message>,
+    sender: SyncSender<Message>,
     // 正在收的这一批从什么时候开始，0 表示没有在收。
     receiving: Arc<AtomicI64>,
 ) -> Result<()> {
@@ -87,6 +87,8 @@ pub(super) fn read(
     let mut bytes = serde_json::to_vec(&request)?;
     bytes.push(b'\n');
     input.write_all(&bytes)?;
+    // 仅表示这条连接已核实的前缀。同步轮有自己的位置，本机推送也不改这里。
+    let mut verified = request.have;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -99,7 +101,7 @@ pub(super) fn read(
         }
         receiving.store(crate::now(), Ordering::Relaxed);
         let started = Instant::now();
-        let accepted = accept(&repo, &request.want, &batch, &mut reader);
+        let accepted = accept(&repo, &request.want, &verified, &batch, &mut reader);
         receiving.store(0, Ordering::Relaxed);
         if let Err(error) = accepted {
             let _ = sender.send(Message::Invalid(error.message));
@@ -118,6 +120,13 @@ pub(super) fn read(
                 ),
             );
         }
+        for (name, change) in &batch.changes {
+            if let Some(oid) = &change.new {
+                verified.insert(name.clone(), oid.clone());
+            } else {
+                verified.remove(name);
+            }
+        }
         if sender.send(Message::Update(batch)).is_err() {
             return Ok(());
         }
@@ -125,13 +134,22 @@ pub(super) fn read(
     }
 }
 
-fn accept(repo: &Repo, want: &Selection, batch: &Batch, reader: &mut impl Read) -> Result<()> {
+fn accept(
+    repo: &Repo,
+    want: &Selection,
+    verified: &Tips,
+    batch: &Batch,
+    reader: &mut impl Read,
+) -> Result<()> {
     let mut commits = Vec::new();
     let mut sheets = Vec::new();
     let mut machines = Vec::new();
     for (name, change) in &batch.changes {
         if !want.includes(name) || change.old == change.new {
             return err("notify", "订阅引用或旧值不符");
+        }
+        if verified.get(name) != change.old.as_ref() {
+            return err("notify", "收到的旧提交号和上一批接不上");
         }
         if let Some(oid) = &change.new {
             if !matches!(oid.len(), 40 | 64)
@@ -272,7 +290,8 @@ mod tests {
             },
             have: Tips::from([(name.into(), commits[0].clone())]),
         };
-        let (sender, updates) = std::sync::mpsc::channel();
+        // 给足四个位置，保留原来的四份回执先于取件的对照。正式连接另测。
+        let (sender, updates) = std::sync::mpsc::sync_channel(4);
         read(
             Repo::discover(&lab.repo).unwrap(),
             peer.stdin.take().unwrap(),
