@@ -1,6 +1,7 @@
 //! 锁外量缓存并在持锁删除前复核目录链身份、工作目录身份、配置与树指纹。
 
 use crate::config::Config;
+use crate::fileclass::PrivateFiles;
 use crate::find::{self, CacheCandidate, CacheScope};
 use crate::measure::{self, MeasuredCache};
 use crate::project::Scan;
@@ -219,16 +220,31 @@ pub(super) struct Sample {
 
 impl Sample {
     /// 预演只报告测量结果，无需采集删除前用来比对的身份和树指纹。
-    pub fn preview(candidate: CacheCandidate, scan: Option<&mut Scan>) -> Option<Self> {
+    pub fn preview(
+        candidate: CacheCandidate,
+        scan: Option<&mut Scan>,
+        private: Option<&mut PrivateFiles<'_>>,
+    ) -> Option<Self> {
+        let measured = match private {
+            Some(files) => measure::measure_accounted(candidate, scan, |path, meta| {
+                files.observe(path, meta);
+            }),
+            None => measure::measure_totals(candidate, scan),
+        }?;
         Some(Self {
-            measured: measure::measure_totals(candidate, scan)?,
+            measured,
             dir_chain: None,
             wt_guard: None,
             tree: None,
         })
     }
 
-    pub fn take(candidate: CacheCandidate, repo: &Repo, scan: Option<&mut Scan>) -> Option<Self> {
+    pub fn take(
+        candidate: CacheCandidate,
+        repo: &Repo,
+        scan: Option<&mut Scan>,
+        mut private: Option<&mut PrivateFiles<'_>>,
+    ) -> Option<Self> {
         let scope_root = candidate_scope_root(&candidate, repo).map(Path::to_path_buf);
         let chain_before = if !candidate.is_symlink {
             scope_root
@@ -249,9 +265,14 @@ impl Sample {
         let cache_root = candidate.path.clone();
         let mut hasher = DefaultHasher::new();
         let mut complete = true;
-        let measured = measure::measure_accounted(candidate, scan, |path, meta| match meta {
-            Some(m) => observe_tree_entry(&mut hasher, &cache_root, path, m),
-            None => complete = false,
+        let measured = measure::measure_accounted(candidate, scan, |path, meta| {
+            if let Some(files) = &mut private {
+                files.observe(path, meta);
+            }
+            match meta {
+                Some(m) => observe_tree_entry(&mut hasher, &cache_root, path, m),
+                None => complete = false,
+            }
         })?;
 
         let dir_chain = chain_before.filter(|before| {
@@ -365,7 +386,7 @@ impl Review {
         if matches!(c.scope, CacheScope::Build { .. }) {
             // This locked generation has just been checked against its complete
             // flat manifest. A nested worktree would add a .git file or directory.
-            if Sample::take(c.clone(), repo, None).as_ref() != Some(sample) {
+            if Sample::take(c.clone(), repo, None, None).as_ref() != Some(sample) {
                 return changed(&c.path);
             }
             return Ok(());
@@ -421,7 +442,7 @@ impl Review {
             }
         }
         if c.has_worktree != find::cache_contains_worktree(&c.path, &roots)
-            || Sample::take(c.clone(), repo, None).as_ref() != Some(sample)
+            || Sample::take(c.clone(), repo, None, None).as_ref() != Some(sample)
         {
             return changed(&c.path);
         }

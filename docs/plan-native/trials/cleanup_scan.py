@@ -127,6 +127,10 @@ def run(args, root):
     assert len(set(hashes)) == len(binaries), 'expected distinct executables'
     print('sha256', dict(zip(map(str, binaries), hashes)), flush=True)
     center = create(root, env, args.shape, args.groups, args.files)
+    if args.private:
+        rules = root / '.aigit/files/private'
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        rules.write_text('target/**/item-000000\n' if args.private == 'hit' else '*.key\n')
     for command in ('preview', 'du', 'auto'):
         for binary in binaries:
             _, _, reference = timed(binary, command, root, env)
@@ -139,6 +143,12 @@ def run(args, root):
             assert reference['project']['bytes'] == total, reference['project']
             if command == 'du':
                 assert reference['center']['bytes'] == center_size, reference['center']['bytes']
+            if args.private:
+                caches = reference['dirs'][0]['caches'] if command == 'du' else reference['kept']
+                cache = next(c for c in caches if c['path'] == str(root / 'target'))
+                expected = 'target/folder-0000/item-000000' if args.private == 'hit' else None
+                assert cache.get('private_example') == expected, cache
+                assert cache['reason'] == ('private' if expected else 'space_ok'), cache
         results = [[] for binary in binaries]
         for start in range(args.pairs):
             order = [(start + i) % len(binaries) for i in range(len(binaries))]
@@ -166,10 +176,13 @@ if __name__ == '__main__':
     parser.add_argument('--files', type=int, default=512)
     parser.add_argument('--pairs', type=int, default=3)
     parser.add_argument('--shape', choices=['center', 'cache', 'mixed', 'worktree'], default='mixed')
+    parser.add_argument('--private', choices=['hit', 'miss'])
     args = parser.parse_args()
     if not args.volume.is_mount():
         parser.error('volume must be the mount point of the test image')
     if min(args.groups, args.files, args.pairs) < 1 or len(args.binaries) < 2:
         parser.error('provide two or more binaries and positive sample sizes')
+    if args.private and args.shape != 'worktree':
+        parser.error('use --shape worktree for private rules')
     with tempfile.TemporaryDirectory(dir=args.volume.resolve()) as tmp:
         run(args, Path(tmp))

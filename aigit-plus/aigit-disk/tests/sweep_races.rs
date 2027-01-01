@@ -168,6 +168,23 @@ fn tracked_file_in_old_cache_blocks_deletion() {
 }
 
 #[test]
+fn private_rule_added_after_measurement_is_checked_before_removal() {
+    let lab = Lab::new("sweep-private-rule");
+    let wt = lab.repo();
+    let cache = make_tagged_cache(&wt, "target", 20_000, 4096);
+    lab.write(&wt, ".aigit/files/private", "*.key\n");
+    let old = paused(&lab, &["clean", "--now", "--json"], || {
+        lab.write(&wt, ".aigit/files/private", "target/debug/artifact.bin\n");
+    });
+    assert_kept(&old, "private");
+    assert_eq!(
+        old.json["kept"][0]["private_example"],
+        "target/debug/artifact.bin"
+    );
+    assert!(cache.join("debug/artifact.bin").is_file());
+}
+
+#[test]
 fn hold_acquired_after_measurement_protects_worktree() {
     let lab = Lab::new("sweep-held");
     let wt = lab.connect("worker");

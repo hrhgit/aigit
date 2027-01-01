@@ -98,6 +98,38 @@ fn declared_nested_cache_is_cleaned_but_private_file_keeps_entire_block() {
 }
 
 #[test]
+fn first_private_path_and_full_size_agree_in_preview_report_and_cleanup() {
+    let lab = Lab::new("private-order");
+    let wt = lab.repo();
+    lab.config_set("aigit-disk.maxProjectSize", "4G");
+    lab.write(&wt, ".aigit/files/private", "*.key\n!example.key\n");
+    let cache = make_tagged_cache(&wt, "target", 0, 8193);
+    lab.write(&wt, "target/example.key", "example");
+    lab.write(&wt, "target/z.key", "last in root");
+    lab.write(&wt, "target/debug/a.key", "first by full path");
+    lab.write(&wt, "target/y.key", "first in traversal");
+    fs::hard_link(cache.join("debug/artifact.bin"), cache.join("copy")).unwrap();
+    common::set_tree_age(&cache, 20_000);
+
+    let du = lab.disk(&["du", "--json"]);
+    let row = &du.json["dirs"][0]["caches"][0];
+    assert_eq!(row["private_example"], "target/y.key", "{}", du.out);
+    assert_eq!(row["files"], 7, "{}", du.out);
+    assert!(row["bytes"].as_u64().unwrap() >= 8193);
+    for args in [["clean", "-n", "--json"], ["clean", "--now", "--json"]] {
+        let out = lab.disk(&args);
+        assert_eq!(&out.json["kept"][0], row, "{}", out.out);
+    }
+    let sweep = lab.sweep();
+    assert_eq!(sweep.code, 0, "{}", sweep.err);
+    assert!(cache.join("debug/a.key").is_file());
+    assert_eq!(
+        fs::read(cache.join("y.key")).unwrap(),
+        b"first in traversal"
+    );
+}
+
+#[test]
 fn unreadable_declaration_keeps_its_worktree_but_other_caches_are_cleaned() {
     let lab = Lab::new("bad-declaration");
     lab.config_set("aigit-disk.idle", "1");

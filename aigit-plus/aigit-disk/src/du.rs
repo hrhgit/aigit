@@ -118,38 +118,24 @@ fn build_dir_row(
     ))
 }
 
-fn measure_all_caches(
-    discover: &find::DiscoverResult,
-    scan: &mut crate::project::Scan,
-) -> Result<(DirMap<bool>, Vec<MeasuredCache>)> {
+fn held_worktrees(discover: &find::DiscoverResult) -> Result<DirMap<bool>> {
     let mut held_map: DirMap<bool> = DirMap::new();
-    let mut all_measured: Vec<MeasuredCache> = Vec::new();
     for wt in &discover.worktrees {
         if !wt.locked && wt.declaration_error.is_none() {
             held_map.insert(wt.path.clone(), inuse::is_worktree_held(&wt.path)?);
         }
-        for c in &wt.caches {
-            if let Some(m) = measure::measure_totals(c.clone(), Some(scan)) {
-                all_measured.push(m);
-            }
-        }
     }
-    for c in &discover.center_caches {
-        if let Some(m) = measure::measure_totals(c.clone(), Some(scan)) {
-            all_measured.push(m);
-        }
-    }
-    Ok((held_map, all_measured))
+    Ok(held_map)
 }
 
 /// 收集 `aigit disk du --json` 的完整报告。
 pub fn collect(repo: &Repo) -> Result<Value> {
     let cfg = Config::load(repo)?;
     let mut scan = crate::project::Scan::for_du();
-    let discover = find::discover(repo, &cfg, true, Some(&mut scan))?;
+    let (discover, all_measured) = sweep::measure_for_du(repo, &cfg, &mut scan)?;
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
-    let (held_map, all_measured) = measure_all_caches(&discover, &mut scan)?;
+    let held_map = held_worktrees(&discover)?;
 
     let mut tracker = SpaceTracker::new(true);
     for wt in &discover.worktrees {

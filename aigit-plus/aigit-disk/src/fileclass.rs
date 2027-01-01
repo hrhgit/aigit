@@ -1,8 +1,9 @@
 //! 文件分类声明的目录发现和块内私密文件检查。
 
 use crate::Result;
-use crate::find::{CacheCandidate, CacheProtection, CacheScope, CacheWhy};
+use crate::find::{CacheCandidate, CacheProtection, CacheScope, CacheWhy, WorktreeScan};
 use aigit_plugin_kit::fileclass::{Matcher, Rules};
+use aigit_plugin_kit::platform::DiskMetadata;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -123,26 +124,65 @@ pub(crate) fn declared_caches(
     Ok(found)
 }
 
-pub(crate) fn private_protection(
-    root: &Path,
-    cache: &CacheCandidate,
+/// 只在这一块需要检查时收集路径，沿用树核对的遍历顺序。
+pub(crate) struct PrivateFiles<'a> {
+    root: &'a Path,
+    paths: Vec<Vec<u8>>,
+    complete: bool,
+}
+
+impl PrivateFiles<'_> {
+    pub fn observe(&mut self, path: &Path, meta: Option<&DiskMetadata>) {
+        match meta {
+            Some(meta) if !meta.is_dir() => self.paths.push(relative_bytes(self.root, path)),
+            None => self.complete = false,
+            _ => {}
+        }
+    }
+
+    fn protection(self, rules: &Rules, matcher: &mut Matcher) -> Result<Option<CacheProtection>> {
+        let hits = matcher.matches(rules, &self.paths)?;
+        let private = self.paths.iter().zip(hits).find_map(|(file, hit)| {
+            hit.then(|| CacheProtection::Private(String::from_utf8_lossy(file).into_owned()))
+        });
+        Ok(private.or_else(|| (!self.complete).then_some(CacheProtection::Changed)))
+    }
+}
+
+/// 计量时顺便核对私密文件。声明匹配失败要保护同一工作目录内先前读过的块。
+pub(crate) fn inspect<T>(
+    wt: &mut WorktreeScan,
     rules: &Rules,
     matcher: &mut Matcher,
-) -> Result<Option<CacheProtection>> {
-    if rules.is_empty() || cache.is_symlink {
-        return Ok(None);
-    }
-    let mut files = Vec::new();
-    let mut complete = true;
-    let measured =
-        crate::measure::measure_accounted(cache.clone(), None, |path, meta| match meta {
-            Some(meta) if !meta.is_dir() => files.push(relative_bytes(root, path)),
-            None => complete = false,
-            _ => {}
+    only_cache_at: Option<&Path>,
+    mut read: impl FnMut(&CacheCandidate, Option<&mut PrivateFiles<'_>>) -> Option<T>,
+) -> Vec<Option<T>> {
+    let mut results = Vec::with_capacity(wt.caches.len());
+    let private = !rules.is_empty();
+    for cache in &mut wt.caches {
+        let check = private
+            && wt.declaration_error.is_none()
+            && !cache.is_symlink
+            && only_cache_at.is_none_or(|path| path == cache.path);
+        let mut files = check.then(|| PrivateFiles {
+            root: &wt.path,
+            paths: Vec::new(),
+            complete: true,
         });
-    let hits = matcher.matches(rules, &files)?;
-    let private = files.iter().zip(hits).find_map(|(file, hit)| {
-        hit.then(|| CacheProtection::Private(String::from_utf8_lossy(file).into_owned()))
-    });
-    Ok(private.or_else(|| (!complete || measured.is_none()).then_some(CacheProtection::Changed)))
+        let result = read(cache, files.as_mut());
+        if let Some(mut files) = files {
+            files.complete &= result.is_some();
+            match files.protection(rules, matcher) {
+                Ok(protection) => cache.protection = protection,
+                Err(error) => wt.declaration_error = Some(error.message),
+            }
+        }
+        results.push(result);
+    }
+    if wt.declaration_error.is_some() {
+        for cache in &mut wt.caches {
+            cache.protection = Some(CacheProtection::DeclarationError);
+        }
+    }
+    results
 }

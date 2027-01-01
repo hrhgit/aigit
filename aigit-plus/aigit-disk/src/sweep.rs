@@ -120,6 +120,55 @@ struct Plan {
     scan: Option<crate::project::Scan>,
 }
 
+/// 一块工作目录缓存在一次取样中同时提供计量、私密路径和实删所需的树指纹。
+fn discover_worktrees(
+    repo: &Repo,
+    cfg: &Config,
+    scan: Option<&mut crate::project::Scan>,
+    include_generated: bool,
+    preview: bool,
+) -> Result<(DiscoverResult, Vec<Sample>)> {
+    let mut samples = Vec::new();
+    let discover = find::discover(
+        repo,
+        cfg,
+        include_generated,
+        scan,
+        |wt, rules, matcher, mut scan| {
+            let rows = crate::fileclass::inspect(wt, rules, matcher, None, |cache, private| {
+                if preview {
+                    Sample::preview(cache.clone(), scan.as_deref_mut(), private)
+                } else {
+                    Sample::take(cache.clone(), repo, scan.as_deref_mut(), private)
+                }
+            });
+            for (cache, row) in wt.caches.iter().zip(rows) {
+                if let Some(mut sample) = row {
+                    sample.measured.candidate.protection = cache.protection.clone();
+                    samples.push(sample);
+                }
+            }
+        },
+    )?;
+    Ok((discover, samples))
+}
+
+pub(crate) fn measure_for_du(
+    repo: &Repo,
+    cfg: &Config,
+    scan: &mut crate::project::Scan,
+) -> Result<(DiscoverResult, Vec<MeasuredCache>)> {
+    let (discover, samples) = discover_worktrees(repo, cfg, Some(scan), true, true)?;
+    let mut measured: Vec<_> = samples.into_iter().map(|s| s.measured).collect();
+    measured.extend(
+        discover
+            .center_caches
+            .iter()
+            .filter_map(|c| crate::measure::measure_totals(c.clone(), Some(scan))),
+    );
+    Ok((discover, measured))
+}
+
 fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     let common_id = platform::file_identity(&repo.common_dir);
     let cfg = Config::load(repo)?;
@@ -131,21 +180,16 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
     let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
         .then(crate::project::Scan::default);
-    let discover = find::discover(repo, &cfg, false, scan.as_mut())?;
+    let (discover, mut samples) =
+        discover_worktrees(repo, &cfg, scan.as_mut(), false, opts.dry_run)?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
-    let samples: Vec<_> = discover
-        .worktrees
-        .iter()
-        .flat_map(|wt| &wt.caches)
-        .chain(&discover.center_caches)
-        .filter_map(|c| {
-            if opts.dry_run {
-                Sample::preview(c.clone(), scan.as_mut())
-            } else {
-                Sample::take(c.clone(), repo, scan.as_mut())
-            }
-        })
-        .collect();
+    samples.extend(discover.center_caches.iter().filter_map(|c| {
+        if opts.dry_run {
+            Sample::preview(c.clone(), scan.as_mut(), None)
+        } else {
+            Sample::take(c.clone(), repo, scan.as_mut(), None)
+        }
+    }));
     Ok(Plan {
         credit,
         common_id,
