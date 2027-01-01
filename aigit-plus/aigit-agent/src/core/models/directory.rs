@@ -19,6 +19,7 @@ pub(crate) fn unregister(git: &Git) -> Result<bool> {
 pub(crate) fn refresh(cwd: &Path) -> Result<()> {
     let git = Git::discover(cwd, false)?;
     if git.config("aigit-multi.remote")?.is_some()
+        && !git.config_bool("aigit-multi.paused", false)?
         && git.config_bool("aigit-multi.versions", true)?
         && git.config(FACT)?.as_deref() != Some("off")
         && git.on_event("agent")?

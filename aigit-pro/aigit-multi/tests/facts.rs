@@ -215,15 +215,17 @@ fn remote_models_follow_the_publishing_machine_and_keep_efforts_per_model() {
             .to_string(),
         )
         .unwrap();
-        machine.install_origin();
     }
     let (reader, worker) = (&cluster.machines[0], &cluster.machines[1]);
+    reader.install_origin();
+    worker.install_origin_live();
     worker.config("aigit-card.ready.dispatch", "v1");
     worker.inner.aigit(worker.repo(), &["agent", "install"]);
     let tick = worker
         .inner
         .aigit_plain(worker.repo(), &["agent", "_tick"], &[], None);
     assert_eq!(tick.code, 0, "{tick:?}");
+    worker.stop_sync();
     worker.run_once_ok();
     reader.run_once_ok();
     let models = reader.inner.aigit(

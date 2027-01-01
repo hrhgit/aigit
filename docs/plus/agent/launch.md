@@ -63,7 +63,9 @@ aigit agent models --publish [--json]
 | `agy` | `agy models`，强度是命令行接受的那几个 | `true` |
 | `dsh` | `dsh --profile headless --dump-config` 里配置的提供方，运行时才取模型的提供方不在内 | `false` |
 
-在参与多机同步的仓库，后台每轮调用 agent 时采集本机清单，内容有变化就随多机同步发布。运行 `aigit agent models --publish` 可立即更新待发布的本机清单。它保留每个模型各自的强度、是否列全和每家失败的原因。启用派工的情况、正在工作的会话数、系统、agent 插件版本、同步程序版本和本机记版本的情况也一起上报。
+在参与多机同步的仓库，后台每轮调用 agent 时采集本机清单，内容有变化就随多机同步发布。`aigit multi stop` 暂停期间跳过自动采集，保留上一次的清单。`aigit multi start` 后从下一轮恢复采集。随时可以用 `aigit agent models --publish` 手动更新待发布的本机清单，包括暂停期间。
+
+清单保留每个模型各自的强度、是否列全和每家失败的原因。启用派工的情况、正在工作的会话数、系统、agent 插件版本、同步程序版本和本机记版本的情况也一起上报。
 
 `aigit agent models codex --on windows-wsl` 从本机已收到的那台机器的记录读取，支持机器名、完整机器号或至少四位的唯一前缀。`--all-machines --json` 返回 `machines[]`，各机的 `hosts[]` 沿用本机结构。`written` 是该机器最后一次更新现状单的时间，机器当前可能已离线。未上报的机器标为 `not_reported`。注销记录不参加选择。
 

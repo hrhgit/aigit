@@ -172,6 +172,55 @@ fn models_come_from_the_adapter_and_one_failure_does_not_hide_the_rest() {
 }
 
 #[test]
+fn paused_sync_skips_automatic_model_collection_but_allows_manual_publication() {
+    let repo = initialized();
+    let demo = adapter(&repo, "demo");
+    repo.config("aigit.onEvent", "agent");
+    repo.config("aigit-multi.remote", "origin");
+    repo.config("aigit-multi.paused", "true");
+    let reference = "refs/aigit/facts/agent";
+    let metadata = json!({"version":1,"id":"demo","model_list":true});
+    for (index, model) in ["manual", "resumed"].iter().enumerate() {
+        let list = json!({"complete":true,"models":[{"model":model,"efforts":[]}]});
+        let reply = json!({"version":1,"id":"demo","ok":true,"list":list});
+        script(&demo, index * 2, "", &metadata);
+        script(&demo, index * 2 + 1, "", &reply);
+    }
+    let tick = |envs: &[(&str, &str)]| {
+        let out = repo.aigit_plain(&repo.repo, &["agent", "_tick"], envs, None);
+        assert_eq!(out.code, 0, "{out:?}");
+    };
+    let published_model = || {
+        let blob = repo.git(&repo.repo, &["cat-file", "blob", reference]);
+        let report: serde_json::Value = serde_json::from_str(&blob).unwrap();
+        let hosts = report["hosts"].as_array().unwrap();
+        let demo = hosts.iter().find(|host| host["agent"] == "demo").unwrap();
+        demo["models"][0]["model"].clone()
+    };
+
+    tick(&[]);
+    assert!(!demo.with_extension("0.in").exists());
+    assert_ne!(
+        repo.git_try(&repo.repo, &["rev-parse", "--verify", reference])
+            .code,
+        0
+    );
+    repo.aigit(&repo.repo, &["agent", "models", "--publish"]);
+    assert_eq!(published_model(), "manual");
+
+    repo.config("aigit-multi.paused", "false");
+    tick(&[
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "aigit-multi.paused"),
+        ("GIT_CONFIG_VALUE_0", "yes"),
+    ]);
+    assert!(!demo.with_extension("2.in").exists());
+    assert_eq!(published_model(), "manual");
+    tick(&[]);
+    assert_eq!(published_model(), "resumed");
+}
+
+#[test]
 fn recent_asks_the_adapter_for_one_session() {
     let repo = initialized();
     let demo = adapter(&repo, "demo");
