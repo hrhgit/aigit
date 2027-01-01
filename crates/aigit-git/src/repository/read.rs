@@ -1,6 +1,6 @@
 //! In-process object, ref, ancestry, HEAD, and tree-diff reads (`gix`).
-use super::Inside;
-use crate::git::{ExistingEntry, TreeChange, is_id};
+use super::Repository;
+use crate::{ExistingEntry, TreeChange, is_id};
 use gix::objs::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,36 +14,36 @@ struct Sides {
 
 fn file_entry((mode, oid): Leaf) -> Option<ExistingEntry> {
     Some(ExistingEntry::File {
-        mode: super::edit_tree::entry_kind_to_mode(mode.kind())?,
+        mode: super::entries::entry_kind_to_mode(mode.kind())?,
         oid: oid.to_string(),
     })
 }
 
-impl Inside {
+impl Repository {
     /// `name^{commit}`: the id of the commit that `name` leads to.
-    pub(crate) fn commit_id(&self, name: &str) -> Option<String> {
+    pub fn commit_id(&self, name: &str) -> Option<String> {
         Some(self.find(name, Kind::Commit)?.id.to_string())
     }
 
     /// `name^{tree}`: the id of the tree that `name` leads to.
-    pub(crate) fn tree_id(&self, name: &str) -> Option<String> {
+    pub fn tree_id(&self, name: &str) -> Option<String> {
         Some(self.find(name, Kind::Tree)?.id.to_string())
     }
 
     /// A positive answer only: confirm uncertain or absent objects with Git.
-    pub(crate) fn has_tree(&self, id: &str) -> Option<()> {
+    pub fn has_tree(&self, id: &str) -> Option<()> {
         self.object(id, Kind::Tree).map(|_| ())
     }
 
     /// The resolved commit id and raw commit bytes `name` leads to, as git stores it.
-    pub(crate) fn commit_raw(&self, name: &str) -> Option<(String, Vec<u8>)> {
+    pub fn commit_raw(&self, name: &str) -> Option<(String, Vec<u8>)> {
         let found = self.find(name, Kind::Commit)?;
         Some((found.id.to_string(), found.data.to_vec()))
     }
 
     /// The commit that the ref of exactly this name points at, itself.
     /// `None` also for a symbolic ref and for what is no commit: git says.
-    pub(crate) fn ref_commit(&self, name: &str) -> Option<String> {
+    pub fn ref_commit(&self, name: &str) -> Option<String> {
         let id = if let Some(id) = self.loose_ref_id(name) {
             id
         } else {
@@ -60,7 +60,7 @@ impl Inside {
 
     /// Whether there is a ref of exactly this name. `None`: not known from
     /// here (and so when what is there goes by another name).
-    pub(crate) fn has_ref(&self, name: &str) -> Option<bool> {
+    pub fn has_ref(&self, name: &str) -> Option<bool> {
         if let Some(id) = self.loose_ref_id(name) {
             return self.repo.try_find_header(id).ok()?.map(|_| true);
         }
@@ -73,7 +73,7 @@ impl Inside {
 
     /// The commit HEAD is at and the full name of the branch it is on
     /// (`None` when it is on no branch). For a work tree's own git directory.
-    pub(crate) fn head(&self) -> Option<(String, Option<String>)> {
+    pub fn head(&self) -> Option<(String, Option<String>)> {
         if let Some(found) = self.head_at(self.repo.git_dir()) {
             return Some(found);
         }
@@ -86,7 +86,7 @@ impl Inside {
 
     /// Read `gitdir/HEAD` directly, resolving loose or packed `refs/heads/*`
     /// refs and detached commit ids through this repository handle.
-    pub(crate) fn head_at(&self, gitdir: &std::path::Path) -> Option<(String, Option<String>)> {
+    pub fn head_at(&self, gitdir: &std::path::Path) -> Option<(String, Option<String>)> {
         let file = gitdir.join("HEAD");
         // A HEAD kept as a link (`core.preferSymlinkRefs`) falls back to git/head().
         if !std::fs::symlink_metadata(&file).ok()?.is_file() {
@@ -105,13 +105,13 @@ impl Inside {
         }
     }
 
-    pub(crate) fn is_ancestor(&self, ancestor: &str, of: &str) -> Option<bool> {
+    pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Option<bool> {
         let (ancestor, of) = (self.commit(ancestor)?, self.commit(of)?);
         self.repo.is_ancestor(ancestor, of).ok()
     }
 
     /// `Some(None)`: the two have no history in common.
-    pub(crate) fn merge_base(&self, a: &str, b: &str) -> Option<Option<String>> {
+    pub fn merge_base(&self, a: &str, b: &str) -> Option<Option<String>> {
         let (a, b) = (self.commit(a)?, self.commit(b)?);
         let base = self.repo.merge_base(a, b).ok()?;
         Some(base.map(|id| id.to_string()))
@@ -174,12 +174,8 @@ impl Inside {
 
     /// The files that differ between two trees, in path order, each with
     /// whether it is a submodule pointer on either side and its change kind.
-    pub(crate) fn changed(
-        &self,
-        a: &str,
-        b: &str,
-    ) -> Option<Vec<(Vec<u8>, bool, crate::git::DiffKind)>> {
-        use crate::git::DiffKind;
+    pub fn changed(&self, a: &str, b: &str) -> Option<Vec<(Vec<u8>, bool, crate::DiffKind)>> {
+        use crate::DiffKind;
         let files = self.changed_leaves(a, b)?;
         let classify = |(path, Sides { before, after })| {
             let link = before.is_some_and(|(m, _)| m.is_commit())
@@ -194,7 +190,7 @@ impl Inside {
         Some(files.into_iter().map(classify).collect())
     }
 
-    pub(crate) fn tree_changes(&self, a: &str, b: &str) -> Option<Vec<TreeChange>> {
+    pub fn tree_changes(&self, a: &str, b: &str) -> Option<Vec<TreeChange>> {
         let mut changes = Vec::new();
         for (path, sides) in self.changed_leaves(a, b)? {
             let before = sides.before.and_then(file_entry);
@@ -211,7 +207,7 @@ impl Inside {
     }
 
     /// Which of `paths` exist as non-tree entries in the tree of `rev`.
-    pub(crate) fn tree_contains(&self, rev: &str, paths: &[&str]) -> Option<BTreeSet<String>> {
+    pub fn tree_contains(&self, rev: &str, paths: &[&str]) -> Option<BTreeSet<String>> {
         let tree_obj = self.find(rev, Kind::Tree)?;
         let tree = tree_obj.into_tree();
         let mut found = BTreeSet::new();

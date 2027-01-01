@@ -77,7 +77,7 @@ Apple M2，8 核，安装版 `26142507`，Git 2.56.1。以下都在临时仓库�
 
 各列取中位数。用 Git Trace2 的 start 到 atexit 统计次数和重合，CPU 取父程序等到这条命令退出前后的 `RUSAGE_CHILDREN` 用户和系统时间差，含跟进程序和已回收子进程。建仓、落地和验收在计时区间外。跟踪本身有开销，这些数只适用于这个样本。
 
-旧版[内置读取入口](../../crates/aigit-core/src/inside/mod.rs)发现 `GIT_CONFIG_COUNT` 就走外部 Git。现在[共用判断](../../crates/aigit-git-env/src/lib.rs)逐项核对。仅有格式完整的 `credential.*` 和 `http.*` 时，内核和支持内置读取的插件继续在进程内读配置和引用。混有其他键、缺项或显式关闭内置库时交给 Git。外部 Git 保留调用者传入的设置。[此前的插件实测](../core/performance/plugins.md) · [临时配置问题](../issues/2027-01-01-host-config-disables-git-lib.md)
+旧版[内置读取入口](../../crates/aigit-core/src/inside/mod.rs)发现 `GIT_CONFIG_COUNT` 就走外部 Git。现在[共用判断](../../crates/aigit-git/src/env.rs)逐项核对。仅有格式完整的 `credential.*` 和 `http.*` 时，内核和支持内置读取的插件继续在进程内读配置和引用。混有其他键、缺项或显式关闭内置库时交给 Git。外部 Git 保留调用者传入的设置。[此前的插件实测](../core/performance/plugins.md) · [临时配置问题](../issues/2027-01-01-host-config-disables-git-lib.md)
 
 ## 同机复测
 

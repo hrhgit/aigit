@@ -11,7 +11,7 @@
 //! not checked: the index is the one a git has just written (and checked
 //! when it read it). What was worked out is not written back into the
 //! index; git's next `write-tree` works it out again, as it does here.
-use super::Inside;
+use super::Repository;
 use gix::bstr::{BStr, ByteSlice};
 use gix::index::State;
 use gix::index::entry::{Flags, Mode};
@@ -21,13 +21,14 @@ use gix::objs::tree::{Entry, EntryKind};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod files;
 mod plain;
 pub use plain::PlainIndex;
 
-impl Inside {
+impl Repository {
     /// The id of the tree that the index file `index` describes; the trees
     /// that are not yet stored are stored. `None`: git is asked.
-    pub(crate) fn write_tree(&self, index: &Path) -> Option<String> {
+    pub fn write_tree(&self, index: &Path) -> Option<String> {
         let data = std::fs::read(index).ok()?;
         let hash = self.repo.object_hash();
         let options = gix::index::decode::Options::default();
@@ -70,7 +71,7 @@ impl Inside {
     /// counts the entries that are there. For a read-only comparison we
     /// rebuild from the actual entries, without storing anything.
     fn subtree(
-        store: Option<&Inside>,
+        store: Option<&Repository>,
         state: &State,
         entries: &[gix::index::Entry],
         skip: usize,
@@ -137,7 +138,7 @@ impl Inside {
     /// every file it names is there; the trees in it were stored just before.
     /// A tree that is stored already is taken as it is, as git takes one
     /// its index remembers: the files in it were there when it was stored.
-    pub(super) fn store_tree_checked(
+    pub fn store_tree_checked(
         &self,
         tree: &gix::objs::Tree,
         check_blobs: bool,

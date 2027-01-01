@@ -1,0 +1,12 @@
+[package]
+name = "aigit-git"
+version.workspace = true
+edition.workspace = true
+
+[features]
+read = ["dep:gix"]
+index = ["read", "gix/index", "dep:filetime"]
+
+[dependencies]
+gix = { workspace = true, optional = true }
+filetime = { version = "0.2", optional = true }

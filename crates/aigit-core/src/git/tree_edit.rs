@@ -9,49 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
 
-/// Non-tree git entry mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TreeMode {
-    Blob,
-    BlobExecutable,
-    Link,
-    Commit,
-}
-
-impl TreeMode {
-    fn octal(self) -> &'static str {
-        match self {
-            TreeMode::Blob => "100644",
-            TreeMode::BlobExecutable => "100755",
-            TreeMode::Link => "120000",
-            TreeMode::Commit => "160000",
-        }
-    }
-
-    fn git_type(self) -> &'static str {
-        match self {
-            TreeMode::Commit => "commit",
-            TreeMode::Blob | TreeMode::BlobExecutable | TreeMode::Link => "blob",
-        }
-    }
-
-    fn from_octal(s: &[u8]) -> Option<Self> {
-        match s {
-            b"100644" => Some(TreeMode::Blob),
-            b"100755" => Some(TreeMode::BlobExecutable),
-            b"120000" => Some(TreeMode::Link),
-            b"160000" => Some(TreeMode::Commit),
-            _ => None,
-        }
-    }
-}
-
-/// Entry currently present at a path in an existing git tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExistingEntry {
-    File { mode: TreeMode, oid: String },
-    Dir { oid: String },
-}
+pub use aigit_git::{ExistingEntry, TreeMode};
 
 /// One path-scoped edit applied on top of a previous root tree.
 #[derive(Clone, Debug)]

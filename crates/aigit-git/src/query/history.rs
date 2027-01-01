@@ -1,10 +1,10 @@
 //! Git 库只回答几个可逐条核对的历史查询。
 use super::{open, read::resolve};
-use crate::git::split_log_records;
+use crate::split_log_records;
 use gix::{ObjectId, bstr::ByteSlice};
 use std::path::Path;
 
-pub(in crate::git) fn records(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
+pub fn records(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
     let ["log", "--first-parent", rest @ ..] = args else {
         return None;
     };

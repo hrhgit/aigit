@@ -79,9 +79,8 @@ dependencies = [
 name = "aigit-core"
 version = "0.4.0"
 dependencies = [
- "aigit-git-env",
+ "aigit-git",
  "aigit-store",
- "filetime",
  "getrandom",
  "gix",
  "proptest",
@@ -136,8 +135,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-git-env"
+name = "aigit-git"
 version = "0.4.0"
+dependencies = [
+ "filetime",
+ "gix",
+]
 
 [[package]]
 name = "aigit-graph"
@@ -307,10 +310,9 @@ name = "aigit-plugin-kit"
 version = "0.4.0"
 dependencies = [
  "aigit-fs",
- "aigit-git-env",
+ "aigit-git",
  "aigit-test-kit",
  "clap",
- "gix",
  "libc",
  "regex-lite",
  "rusqlite",

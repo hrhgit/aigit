@@ -4,18 +4,16 @@ mod config;
 mod diff;
 mod discover;
 mod ignored;
-#[cfg(feature = "git-lib")]
-mod inside;
 mod objects;
 mod ops;
 mod read;
 mod watch;
 
-pub use aigit_git_env::local_config_unchanged;
+pub use aigit_git::{ConfigOriginEntry, LOCATION_VARS, local_config_unchanged, split_log_records};
 pub(crate) use config::config_regexp_in_dirs;
 pub use config::{clear_queries, config_regexp_in, drop_cleared, parse_bool};
 pub use diff::{
-    ConfigOriginEntry, DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at, cat_file_batch_cmd,
+    DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at, cat_file_batch_cmd,
     config_list_with_origin_at, diff_names, diff_names_at, diff_raw_hunks, diff_raw_hunks_at,
 };
 pub use discover::{
@@ -23,7 +21,6 @@ pub use discover::{
     lookup_packed_ref, normalize_repo_path, resolve_ref_fast,
 };
 pub use ignored::filter_leaf_entries;
-pub use ops::split_log_records;
 pub use watch::ConfigWatch;
 
 use crate::{Error, Result, err, platform};
@@ -36,24 +33,20 @@ pub fn enable_git_lib() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
         return;
     }
-    let _ = config::IN_PROCESS.set(inside::config);
-    inside::enable_reads();
+    use aigit_git::query;
+    use read::{IN_PROCESS, ReadBackend};
+    let _ = config::IN_PROCESS.set(|dirs| query::config(&dirs.git_dir));
+    let _ = IN_PROCESS.set(ReadBackend {
+        verify: query::verify,
+        refs: query::refs,
+        objects: query::objects,
+        missing_commits: query::commit_types,
+        log_records: query::records,
+    });
 }
 
 /// 主干：中心自己的引用。
 pub const MAIN_REF: &str = "refs/aigit/main";
-
-/// 会让 git 去别处找仓库的环境变量（与内核及 `docs/plugins/environment.md` 同一份 7 项清单）。
-/// 插件跑 git 时一律去掉，只看给它的目录。
-pub const LOCATION_VARS: [&str; 7] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX",
-];
 
 /// 一个仓库：git 的公共目录（配置在这里，各个工作目录共用）和 aigit 的数据目录。
 #[derive(Debug, Clone)]
@@ -107,14 +100,9 @@ impl Out {
 /// 在 `cwd` 里跑 git，去掉指向别处仓库的环境变量和 `AIGIT_DIR`。
 /// 路径照原样给出不转义；忽略 `git replace` 对象（与内核口径一致，防缓存污染）且禁用交互提示。
 pub fn command(cwd: &Path) -> Command {
-    let mut cmd = Command::new(platform::git_program());
+    let mut cmd = aigit_git::command(platform::git_program());
     cmd.args(["-c", "core.quotePath=false"]).current_dir(cwd);
-    for var in LOCATION_VARS {
-        cmd.env_remove(var);
-    }
-    cmd.env_remove("AIGIT_DIR")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env_remove("AIGIT_DIR");
     cmd
 }
 

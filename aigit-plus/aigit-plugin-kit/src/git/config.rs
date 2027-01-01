@@ -296,17 +296,6 @@ fn read_git(dirs: &RepoDirs, what: Option<&str>) -> Result<Entries> {
     Ok(super::diff::parse_config_entries(&out.stdout))
 }
 
-fn normalize_key(key: &str) -> String {
-    let Some((section, rest)) = key.split_once('.') else {
-        return key.to_ascii_lowercase();
-    };
-    let section = section.to_ascii_lowercase();
-    match rest.rsplit_once('.') {
-        Some((sub, name)) => format!("{section}.{sub}.{}", name.to_ascii_lowercase()),
-        None => format!("{section}.{}", rest.to_ascii_lowercase()),
-    }
-}
-
 type Pairs = Vec<(String, Option<String>)>;
 
 fn matching(config: &Config, regex: &str, local: bool) -> Option<Pairs> {
@@ -452,7 +441,7 @@ impl Git {
         if force_external() {
             return self.direct_all(key, local);
         }
-        let name = normalize_key(key);
+        let name = aigit_git::normalize_config_key(key);
         let mut all: Vec<String> = if let Some(config) = self.config_table(key, local)? {
             config
                 .pairs(local)
@@ -521,7 +510,7 @@ impl Git {
         let Some(config) = self.config_table(key, false)? else {
             return Ok(default);
         };
-        let name = normalize_key(key);
+        let name = aigit_git::normalize_config_key(key);
         if name == "core.quotepath" && std::env::var_os("GIT_CONFIG").is_none() {
             return Ok(false);
         }

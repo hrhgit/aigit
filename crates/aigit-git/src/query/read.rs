@@ -3,7 +3,7 @@ use super::open;
 use gix::{Object, ObjectId, bstr::ByteSlice, objs::Kind};
 use std::{collections::BTreeMap, path::Path};
 
-pub(in crate::git) fn verify(dir: &Path, spec: &str) -> Option<String> {
+pub fn verify(dir: &Path, spec: &str) -> Option<String> {
     let repo = open(dir)?;
     resolve(&repo, spec).map(|id| id.to_string())
 }
@@ -51,7 +51,7 @@ fn peel(repo: &gix::Repository, id: ObjectId, kind: Kind) -> Option<Object<'_>> 
     (object.kind == kind).then_some(object)
 }
 
-pub(in crate::git) fn refs(dir: &Path, prefixes: &[&str]) -> Option<BTreeMap<String, String>> {
+pub fn refs(dir: &Path, prefixes: &[&str]) -> Option<BTreeMap<String, String>> {
     if prefixes
         .iter()
         .any(|p| !p.starts_with("refs/") || p.contains(['*', '?', '[', '\\']))
@@ -81,11 +81,7 @@ pub(in crate::git) fn refs(dir: &Path, prefixes: &[&str]) -> Option<BTreeMap<Str
     Some(refs)
 }
 
-pub(in crate::git) fn objects(
-    dir: &Path,
-    specs: &[&str],
-    commit_only: bool,
-) -> Option<Vec<Option<Vec<u8>>>> {
+pub fn objects(dir: &Path, specs: &[&str], commit_only: bool) -> Option<Vec<Option<Vec<u8>>>> {
     if specs.is_empty() {
         return Some(Vec::new());
     }
@@ -114,7 +110,7 @@ pub(in crate::git) fn objects(
         .collect()
 }
 
-pub(in crate::git) fn commit_types(dir: &Path, oids: &[String]) -> Option<Vec<String>> {
+pub fn commit_types(dir: &Path, oids: &[String]) -> Option<Vec<String>> {
     let repo = open(dir)?;
     let mut wrong_type = Vec::new();
     for oid in oids {

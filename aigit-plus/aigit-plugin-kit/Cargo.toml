@@ -7,14 +7,13 @@ edition.workspace = true
 [features]
 default = ["clap"]
 clap = ["dep:clap"]
-git-lib = ["dep:gix"]
+git-lib = ["aigit-git/read"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
-aigit-git-env.workspace = true
+aigit-git.workspace = true
 clap = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
-gix = { workspace = true, optional = true }
 regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true

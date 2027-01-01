@@ -16,7 +16,7 @@ impl Inside {
         id: gix::ObjectId,
         buf: &mut Vec<u8>,
     ) -> Option<StepCommit> {
-        let obj = self.repo.objects.try_find(&id, buf).ok()??;
+        let obj = self.raw().objects.try_find(&id, buf).ok()??;
         if obj.kind != Kind::Commit {
             return None;
         }
@@ -41,7 +41,7 @@ impl Inside {
         if hidden_oid == Some(tip_oid) {
             return Some(Vec::new());
         }
-        let mut walk = self.repo.rev_walk([tip_oid]);
+        let mut walk = self.raw().rev_walk([tip_oid]);
         if let Some(h) = hidden_oid {
             walk = walk.with_hidden([h]);
         }
@@ -66,7 +66,7 @@ impl Inside {
         if stop_oid == Some(tip_oid) {
             return Some(Vec::new());
         }
-        let mut walk = self.repo.rev_walk([tip_oid]);
+        let mut walk = self.raw().rev_walk([tip_oid]);
         if let Some(s) = stop_oid {
             walk = walk.with_hidden([s]);
         }

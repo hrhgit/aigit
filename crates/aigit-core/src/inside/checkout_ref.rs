@@ -84,7 +84,7 @@ impl Inside {
         message: &str,
     ) -> Option<io::Result<RefUpdate>> {
         let gitdir = git.gitdir.as_deref()?;
-        let common = self.repo.common_dir();
+        let common = self.raw().common_dir();
         if !name.starts_with("refs/heads/")
             || old == new
             || !gitdir.starts_with(common.join("worktrees"))

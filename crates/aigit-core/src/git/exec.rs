@@ -8,18 +8,6 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-/// Environment variables that redirect git to another repository or object store.
-/// Canonical list is documented in `docs/plugins/environment.md` (shared with `aigit-plugin-kit`).
-pub const LOCATION_VARS: [&str; 7] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX",
-];
-
 pub struct RawOut {
     pub code: i32,
     pub stdout: Vec<u8>,
@@ -72,11 +60,7 @@ fn path_with_companions() -> Option<&'static OsStr> {
 
 impl Git {
     pub(crate) fn command(&self) -> Command {
-        let mut c = Command::new(platform::git_program());
-        // Do not let a surrounding git process (a hook, an alias) redirect us.
-        for k in LOCATION_VARS {
-            c.env_remove(k);
-        }
+        let mut c = aigit_git::command(platform::git_program());
         match (&self.work, &self.gitdir) {
             (Some(w), Some(gd)) => {
                 // Pin gitdir + worktree via environment so `git` never escapes
@@ -100,10 +84,6 @@ impl Git {
         if let Some(path) = path_with_companions() {
             c.env("PATH", path);
         }
-        c.env("GIT_TERMINAL_PROMPT", "0");
-        // What is recorded is what the objects say. A replacement set up in
-        // this repository (git replace) would make one object read as another.
-        c.env("GIT_NO_REPLACE_OBJECTS", "1");
         c.env("GIT_NO_LAZY_FETCH", "1");
         c.env(NESTED, "1");
         c

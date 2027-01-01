@@ -1,15 +1,8 @@
 //! File-level tree differences with both sides for worktree write journals.
-use super::{ExistingEntry, Git, Ident, is_id, parse_actor};
+use super::{Git, Ident, TreeChange, is_id, parse_actor};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct TreeChange {
-    pub path: Vec<u8>,
-    pub before: Option<ExistingEntry>,
-    pub after: Option<ExistingEntry>,
-}
 
 type Pair = (PathBuf, String, String);
 type Comparison = Arc<OnceLock<Option<Arc<[TreeChange]>>>>;

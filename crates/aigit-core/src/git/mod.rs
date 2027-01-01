@@ -15,16 +15,17 @@ pub(crate) mod tree_edit;
 mod worktree;
 mod write;
 
-pub use crate::inside::PlainIndex;
-pub use aigit_git_env::local_config_unchanged;
-pub(crate) use config::{normalize_config_key, parse_bool};
-pub use exec::LOCATION_VARS;
+pub(crate) use aigit_git::DiffKind;
+pub use aigit_git::{
+    LOCATION_VARS, Located, PlainIndex, TreeChange, is_id, local_config_unchanged,
+};
+pub(crate) use config::parse_bool;
 pub use exec::{Out, RawOut};
 pub use history::{StepBatch, StepCommit};
 pub use merge::{Merge, MergeAsk};
 pub(crate) use policy::{MergePolicy, POLICY_CORE_KEYS, POLICY_SECTIONS};
 pub use read::parse_actor;
-pub use tree_changes::{CheckoutBatch, TreeChange};
+pub use tree_changes::CheckoutBatch;
 pub use tree_edit::{ExistingEntry, TreeEdit, TreeEditor, TreeMode};
 pub use worktree::{PreparedCheckout, VerifiedWorktree};
 pub use write::RefUpdate;
@@ -56,14 +57,6 @@ pub const MAIN_HOOK_CHAINED: &str = "aigit.mainHookChained";
 /// chaining a pre-existing hook.
 pub fn hook_is_chained(value: &str, hook_name: &str) -> bool {
     value.split(',').any(|part| part.trim() == hook_name)
-}
-
-/// How a path differs between two trees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DiffKind {
-    Added,
-    Deleted,
-    Modified,
 }
 
 /// One differing non-tree entry between two trees.
@@ -145,18 +138,6 @@ struct Lib {
     policy: HashMap<Option<PathBuf>, Arc<policy::MergePolicy>>,
 }
 
-/// Where a repository is: the three places as git prints them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Located {
-    /// The top of the work tree. `None` inside a git directory, and in a
-    /// repository without a work tree.
-    pub top: Option<String>,
-    /// The git directory of this work tree.
-    pub gitdir: String,
-    /// The git directory that all work trees share.
-    pub common: String,
-}
-
 impl Lib {
     /// Let go of what is open; the next question opens it again.
     fn close(&mut self) {
@@ -171,11 +152,6 @@ impl Lib {
 /// So many remembered answers, and they are dropped: a queue runner under
 /// steady load would otherwise collect them without end.
 const FACTS_MAX: usize = 50_000;
-
-/// A full object id, as opposed to a name that may point somewhere else later.
-pub fn is_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 /// A name that means the same wherever it is asked: an id, a branch, notes,
 /// or a ref of our own. `HEAD` and the like depend on the work tree and are
@@ -355,7 +331,7 @@ impl Git {
         {
             return Some(found);
         }
-        self.tree(gitdir, Inside::head)
+        self.tree(gitdir, |lib| lib.head())
     }
 
     /// Put a question to the library about the work tree with the git

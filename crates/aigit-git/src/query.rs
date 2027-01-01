@@ -1,46 +1,23 @@
-//! 只读 Git 仓库。守住和内核相同的打开条件，拿不准的查询交还原来的 Git 命令。
+//! One-shot reads with strict configuration and Git command semantics.
 mod history;
 mod read;
-
-use super::{ConfigOriginEntry, RepoDirs};
+use crate::{
+    ConfigOriginEntry,
+    repository::{self, Config},
+};
 use gix::bstr::ByteSlice;
+pub use history::records;
+pub use read::{commit_types, objects, refs, verify};
 use std::path::Path;
 
-pub(super) fn open(dir: &Path) -> Option<gix::Repository> {
-    aigit_git_env::for_library()?;
-    open_checked(dir)
+fn open(dir: &Path) -> Option<gix::Repository> {
+    crate::env::for_library()?;
+    repository::open(dir, Config::Strict)
 }
 
-fn open_checked(dir: &Path) -> Option<gix::Repository> {
-    // 临时设置由下方按原顺序补上，避免 gix 合并同名小节。
-    let mut permissions = gix::open::Permissions::default();
-    permissions.config.env = false;
-    let options = gix::open::Options::default()
-        .clone_without_trust()
-        .permissions(permissions)
-        .open_path_as_is(true)
-        .bail_if_untrusted(true)
-        .strict_config(true)
-        .config_overrides(["core.useReplaceRefs=false"]);
-    let repo = gix::open_opts(dir, options).ok()?;
-    let config = repo.config_snapshot();
-    let set = |key: &str| config.string(key);
-    if repo.object_hash() != gix::hash::Kind::Sha1
-        || set("extensions.refStorage").is_some_and(|kind| !kind.eq_ignore_ascii_case(b"files"))
-        || set("core.worktree").is_some()
-        || config.boolean("extensions.worktreeConfig") == Some(true)
-        || config.plumbing().sections_by_name("includeIf").is_some()
-        || repo.common_dir().join("info/grafts").exists()
-        || repo.common_dir().join("shallow").exists()
-    {
-        return None;
-    }
-    Some(repo)
-}
-
-pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> {
-    let transport = aigit_git_env::for_library()?;
-    let repo = open_checked(&dirs.git_dir)?;
+pub fn config(dir: &Path) -> Option<Vec<(ConfigOriginEntry, bool)>> {
+    let transport = crate::env::for_library()?;
+    let repo = repository::open(dir, Config::Strict)?;
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
     let mut entries = Vec::new();
@@ -107,15 +84,4 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
         ));
     }
     Some(entries)
-}
-
-pub(super) fn enable_reads() {
-    use super::read::{IN_PROCESS, ReadBackend};
-    let _ = IN_PROCESS.set(ReadBackend {
-        verify: read::verify,
-        refs: read::refs,
-        objects: read::objects,
-        missing_commits: read::commit_types,
-        log_records: history::records,
-    });
 }

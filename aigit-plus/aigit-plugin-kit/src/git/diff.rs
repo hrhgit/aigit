@@ -1,9 +1,11 @@
 //! 统一的 `git diff`（固定带 `--no-ext-diff --no-relative -c core.quotePath=false -z`，
 //! 按 `-z` 解析、零八进制转义解码）、批量读对象（`cat-file --batch`）以及带来源的配置读取。
 
-use super::{Git, Out, RepoDirs, command, command_for, output};
+use super::{ConfigOriginEntry, Git, Out, RepoDirs, command, command_for, output};
 use crate::{Result, err};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// 单个文件的改动块（新旧两侧 1-based 行号与行数）。
@@ -394,33 +396,6 @@ fn parse_cat_file_batch(
         results.push(None);
     }
     Ok(results)
-}
-
-/// 一条带作用域与来源的 git 配置项（来自 `git config --includes --show-scope --show-origin --null --list`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigOriginEntry {
-    /// 作用域标签：`system` / `global` / `local` / `worktree` / `command` / `submodule` 等。
-    pub scope: String,
-    /// 来源标签：通常为 `file:<path>`、`command line:`、`blob:<oid>` 等。
-    pub origin: String,
-    /// 完整键名（节名与变量名小写，子节名保持原大小写，如 `aigit-agent.host.demo.path`）。
-    pub key: String,
-    /// 配置值（UTF-8 有损视图，无值布尔键为空字符串，保留多行值）。
-    pub value: String,
-    /// 配置值的原始字节（供需要严格校验 UTF-8 路径的调用方使用）。
-    pub raw_value: Vec<u8>,
-}
-
-impl ConfigOriginEntry {
-    /// 若来源是磁盘文件（`file:<path>`），返回该文件路径。
-    pub fn file_path(&self) -> Option<PathBuf> {
-        self.origin.strip_prefix("file:").map(PathBuf::from)
-    }
-
-    /// 若配置值原始字节本身是有效 UTF-8，返回其切片；非 UTF-8 返回 `None`。
-    pub fn value_utf8(&self) -> Option<&str> {
-        std::str::from_utf8(&self.raw_value).ok()
-    }
 }
 
 /// 一次 `git config --includes --show-scope --show-origin --null --list` 读取全部生效配置、

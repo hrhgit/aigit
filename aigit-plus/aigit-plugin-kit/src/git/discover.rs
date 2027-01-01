@@ -7,6 +7,7 @@
 
 use super::{command, output};
 use crate::{Result, err, platform};
+pub(super) use aigit_git::is_id as is_oid;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -102,14 +103,8 @@ pub fn command_for(dirs: &RepoDirs) -> Command {
 /// 避免在 `git config --show-origin --list` 中混入 `command line:` 条目。
 pub(super) fn command_for_config(dirs: &RepoDirs) -> Command {
     let cwd = dirs.worktree.as_deref().unwrap_or(&dirs.git_dir);
-    let mut cmd = Command::new(platform::git_program());
-    cmd.current_dir(cwd);
-    for var in super::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
-    cmd.env_remove("AIGIT_DIR")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    let mut cmd = aigit_git::command(platform::git_program());
+    cmd.current_dir(cwd).env_remove("AIGIT_DIR");
     cmd.arg(flag_path("--git-dir=", &dirs.git_dir));
     if let Some(wt) = &dirs.worktree {
         cmd.arg(flag_path("--work-tree=", wt));
@@ -334,10 +329,6 @@ fn discover_via_git(start: &Path, keep_env: bool) -> Result<RepoDirs> {
 /// 仓库是否使用 `reftable` 引用存储后端（`extensions.refStorage = reftable`）。
 pub fn is_reftable(git_dir: &Path, common_dir: &Path) -> bool {
     git_dir.join("reftable").is_dir() || common_dir.join("reftable").is_dir()
-}
-
-pub(super) fn is_oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 在 `<common_dir>/packed-refs` 中按全名查找引用目标（全仓库唯一一份 `packed-refs` 解析）。

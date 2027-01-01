@@ -1,6 +1,6 @@
 //! Read a complete, ordinary index from the bytes the caller already owns.
 //! The snapshot has no state that a comparison of its tree would conceal.
-use super::Inside;
+use super::Repository;
 use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 use gix::index::{State, Version};
@@ -10,6 +10,11 @@ use gix::index::{State, Version};
 pub struct PlainIndex(pub(crate) State);
 
 impl PlainIndex {
+    /// Hand the verified entries to the caller for a checkout update.
+    pub fn into_state(self) -> State {
+        self.0
+    }
+
     pub fn paths(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.0.entries().iter().map(|e| e.path(&self.0).as_bytes())
     }
@@ -17,13 +22,17 @@ impl PlainIndex {
     /// Compare every path, mode and object id. Never trust a cached tree to
     /// tell us that the user's staged changes can safely be overwritten.
     pub fn matches_tree(&self, tree: &str) -> bool {
-        Inside::subtree(None, &self.0, self.0.entries(), 0, None)
+        Self::state_matches_tree(&self.0, tree)
+    }
+
+    pub fn state_matches_tree(state: &State, tree: &str) -> bool {
+        Repository::subtree(None, state, state.entries(), 0, None)
             .is_some_and(|id| id.to_string() == tree)
     }
 }
 
-impl Inside {
-    pub(crate) fn plain_index(&self, bytes: &[u8]) -> Option<PlainIndex> {
+impl Repository {
+    pub fn plain_index(&self, bytes: &[u8]) -> Option<PlainIndex> {
         let hash = self.repo.object_hash();
         let (state, checksum) = State::from_bytes(
             bytes,

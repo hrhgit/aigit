@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/aigit-core",
-    "crates/aigit-git-env",
+    "crates/aigit-git",
     "crates/aigit",
     "crates/aigit-store",
     "aigit-plus/aigit-agent",
@@ -42,7 +42,7 @@ version = "0.4.0"
 edition = "2024"
 
 [workspace.dependencies]
-aigit-git-env = { path = "crates/aigit-git-env" }
+aigit-git = { path = "crates/aigit-git" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }

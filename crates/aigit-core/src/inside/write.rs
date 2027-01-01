@@ -35,7 +35,7 @@ impl Inside {
         {
             return false;
         }
-        let hooks = self.repo.common_dir().join("hooks");
+        let hooks = self.raw().common_dir().join("hooks");
         crate::platform::git_hook_names(name).iter().all(|name| {
             matches!(
                 std::fs::symlink_metadata(hooks.join(name)),
@@ -102,7 +102,7 @@ impl Inside {
         for parent in parents {
             commit.parents.push(self.commit(parent)?);
         }
-        Some(self.repo.write_object(&commit).ok()?.to_string())
+        Some(self.raw().write_object(&commit).ok()?.to_string())
     }
 
     /// Make the ref `name` of ours, pointing at the commit `new` (or point
@@ -132,7 +132,7 @@ impl Inside {
         // No committer: under `usual_histories` git keeps no log for a ref
         // of ours, so none is asked for (working one out reads the time zone
         // files). A ref that has a log all the same fails here, and git moves it.
-        self.repo.edit_references_as(Some(edit), None).ok()?;
+        self.raw().edit_references_as(Some(edit), None).ok()?;
         Some(())
     }
 }

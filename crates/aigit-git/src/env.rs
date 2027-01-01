@@ -10,7 +10,8 @@ pub fn local_config_unchanged() -> bool {
 
 /// Check the environment before opening a local repository in process. Return
 /// command-scope transport entries in Git's order, or ask Git on any ambiguity.
-pub fn for_library() -> Option<Vec<(String, String)>> {
+#[cfg(feature = "read")]
+pub(crate) fn for_library() -> Option<Vec<(String, String)>> {
     if [
         "AIGIT_NO_LIB",
         "GIT_NAMESPACE",

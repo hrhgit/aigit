@@ -1,9 +1,7 @@
 //! Check the no-change case of `git add -A`. A single unknown file,
 //! directory or entry leaves the entire operation to Git.
-mod excludes;
 
 use super::{Git, PlainIndex, parse_bool, policy};
-use excludes::Excludes;
 use gix::bstr::ByteSlice;
 use gix::index::entry::{Mode, Stat};
 use gix::index::fs::Metadata;
@@ -13,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Every entry matched before checkout. Consume this sample at most once.
 pub struct VerifiedWorktree {
-    plain: PlainIndex,
+    state: gix::index::State,
     start: SystemTime,
 }
 
@@ -55,82 +53,10 @@ impl Git {
         }
         let start = SystemTime::now();
         plain.verify_files(self.work.as_deref()?, &self.common, second)?;
-        Some(VerifiedWorktree { plain, start })
-    }
-}
-
-impl PlainIndex {
-    fn verify_files(&self, root: &Path, common: &Path, second: u64) -> Option<()> {
-        let mut excludes = Excludes::default();
-        let mut seen = vec![false; self.0.entries().len()];
-        let mut dirs = vec![(root.to_owned(), String::new())];
-        while let Some((dir, mut path)) = dirs.pop() {
-            let prefix = path.len();
-            for item in fs::read_dir(dir).ok()? {
-                let item = item.ok()?;
-                let name = item.file_name();
-                let name = name.to_str()?;
-                if prefix == 0 && name == ".git" {
-                    continue;
-                }
-                // Git can normalize directory entries on macOS. An additional
-                // spelling could be a new path, and nested repos are special.
-                if !name.is_ascii()
-                    || name.eq_ignore_ascii_case(".git")
-                    || name.eq_ignore_ascii_case(".gitattributes")
-                {
-                    return None;
-                }
-                path.truncate(prefix);
-                path.push_str(name);
-                let file = item.path();
-                let meta = Metadata::from_path_no_follow(&file).ok()?;
-                if meta.is_dir() {
-                    path.push('/');
-                    if self.0.prefixed_entries(path.as_bytes().as_bstr()).is_none()
-                        && excludes.ignored(root, common, &path[..path.len() - 1], true)?
-                    {
-                        continue;
-                    }
-                    // An otherwise empty directory can contain only ignored
-                    // leaves (e.g. a repository-local plugin installation).
-                    dirs.push((file, path.clone()));
-                    continue;
-                }
-                let Ok(pos) = self.0.entry_index_by_path(path.as_bytes().as_bstr()) else {
-                    if !excludes.ignored(root, common, &path, false)? {
-                        return None;
-                    }
-                    continue;
-                };
-                let entry = &self.0.entries()[pos];
-                if seen[pos]
-                    || !meta.is_file()
-                    || meta.is_executable() != (entry.mode == Mode::FILE_EXECUTABLE)
-                    || meta.len() != u64::from(entry.stat.size)
-                    || Stat::from_fs(&meta).ok()? != entry.stat
-                {
-                    return None;
-                }
-                // Even a matching stat is inconclusive in the index's tick.
-                if entry.stat.size == 0 || u64::from(entry.stat.mtime.secs) >= second {
-                    let data = fs::read(file).ok()?;
-                    if data.contains(&b'\r')
-                        || gix::objs::compute_hash(
-                            self.0.object_hash(),
-                            gix::objs::Kind::Blob,
-                            &data,
-                        )
-                        .ok()?
-                            != entry.id
-                    {
-                        return None;
-                    }
-                }
-                seen[pos] = true;
-            }
-        }
-        seen.into_iter().all(|s| s).then_some(())
+        Some(VerifiedWorktree {
+            state: plain.into_state(),
+            start,
+        })
     }
 }
 
@@ -160,7 +86,7 @@ impl VerifiedWorktree {
         changes: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>,
         tree: &str,
     ) -> Option<PreparedCheckout> {
-        let state = &mut self.plain.0;
+        let state = &mut self.state;
         if state.version() != gix::index::Version::V2 {
             return None;
         }
@@ -196,7 +122,7 @@ impl VerifiedWorktree {
                     // size of the on-disk file in the stat cache, but an
                     // LF blob. Let Git handle that entire batch before the
                     // first write, instead of treating it as a late edit.
-                    let header = git.inside(|lib| lib.repo.try_find_header(entry.id).ok()?)?;
+                    let header = git.inside(|lib| lib.raw().try_find_header(entry.id).ok()?)?;
                     if header.kind() != gix::objs::Kind::Blob
                         || header.size() != u64::from(entry.stat.size)
                     {
@@ -222,18 +148,16 @@ impl VerifiedWorktree {
             state.sort_entries();
             state.verify_entries().ok()?;
         }
-        self.plain
-            .matches_tree(tree)
-            .then_some(PreparedCheckout(self))
+        PlainIndex::state_matches_tree(state, tree).then_some(PreparedCheckout(self))
     }
 }
 
 impl PreparedCheckout {
     pub fn contents(&self, git: &Git, path: &str) -> Option<Vec<u8>> {
-        let entry = self.0.plain.0.entry_by_path(path.as_bytes().as_bstr())?;
+        let entry = self.0.state.entry_by_path(path.as_bytes().as_bstr())?;
         let new = entry.id;
         git.inside(|lib| {
-            let obj = lib.repo.find_object(new).ok()?;
+            let obj = lib.raw().find_object(new).ok()?;
             if obj.kind != gix::objs::Kind::Blob
                 || obj.data.contains(&b'\r')
                 || gix::objs::compute_hash(new.kind(), obj.kind, &obj.data).ok()? != new
@@ -253,7 +177,7 @@ impl PreparedCheckout {
     fn check_original(&self, git: &Git, path: &str, before: Option<&str>) -> Option<()> {
         git.plain_files()?;
         let root = git.work.as_deref()?;
-        let entry = self.0.plain.0.entry_by_path(path.as_bytes().as_bstr())?;
+        let entry = self.0.state.entry_by_path(path.as_bytes().as_bstr())?;
         ordinary_parent(root, path)?;
         let path = root.join(path);
         let Some(before) = before else {
@@ -276,7 +200,7 @@ impl PreparedCheckout {
     /// Never reopen the destination by name. A later save may have put
     /// another file there. Take both the stat and cutoff from the same read.
     pub fn record(&mut self, path: &str, written: &fs::File) -> Option<()> {
-        let state = &mut self.0.plain.0;
+        let state = &mut self.0.state;
         let pos = state.entry_index_by_path(path.as_bytes().as_bstr()).ok()?;
         let meta = Metadata::from_file(written).ok()?;
         state.entries_mut()[pos].stat = Stat::from_fs(&meta).ok()?;
@@ -285,7 +209,7 @@ impl PreparedCheckout {
     }
 
     pub fn updated_index(self) -> Option<(Vec<u8>, SystemTime)> {
-        let state = &self.0.plain.0;
+        let state = &self.0.state;
         let mut bytes = Vec::new();
         state
             .write_to(

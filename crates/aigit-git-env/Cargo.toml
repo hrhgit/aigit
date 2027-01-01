@@ -1,4 +1,0 @@
-[package]
-name = "aigit-git-env"
-version.workspace = true
-edition.workspace = true

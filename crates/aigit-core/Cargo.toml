@@ -5,12 +5,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-aigit-git-env.workspace = true
+aigit-git = { workspace = true, features = ["index"] }
 serde_json.workspace = true
 serde.workspace = true
-# `index`: the index is read here to write its tree (`inside/tree.rs`).
 gix = { workspace = true, features = ["index"] }
-filetime = "0.2"
 getrandom = "0.4"
 aigit-store = { path = "../aigit-store" }
 

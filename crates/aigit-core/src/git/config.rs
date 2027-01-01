@@ -230,28 +230,8 @@ pub(super) fn parse_null_config(stdout: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// Normalize a git config key: lowercase section and variable name, keeping
-/// any subsection case-sensitive (matching `git config --get-regexp`).
-pub(crate) fn normalize_config_key(key: &str) -> String {
-    let Some((section, rest)) = key.split_once('.') else {
-        return key.to_ascii_lowercase();
-    };
-    match rest.rsplit_once('.') {
-        Some((sub, var)) => format!(
-            "{}.{sub}.{}",
-            section.to_ascii_lowercase(),
-            var.to_ascii_lowercase()
-        ),
-        None => format!(
-            "{}.{}",
-            section.to_ascii_lowercase(),
-            rest.to_ascii_lowercase()
-        ),
-    }
-}
-
 fn exact_key_pattern(key: &str) -> String {
-    let norm = normalize_config_key(key);
+    let norm = aigit_git::normalize_config_key(key);
     let mut pat = String::with_capacity(norm.len() + 8);
     pat.push('^');
     for c in norm.chars() {

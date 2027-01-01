@@ -72,7 +72,7 @@ impl Git {
 
     /// The tree that the index file `index` describes, stored, as
     /// `git write-tree` with that index stores it. The library does it when
-    /// it can (`inside/tree.rs`); it does not write the index back. For an
+    /// it can (`aigit-git/src/repository/tree.rs`); it does not write the index back. For an
     /// index a git has just written.
     pub fn write_tree(&self, index: &str) -> Result<String> {
         if let Some(id) = self.inside(|lib| lib.write_tree(Path::new(index))) {

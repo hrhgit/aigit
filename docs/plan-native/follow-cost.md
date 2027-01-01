@@ -17,7 +17,7 @@
 ## 读一次能交给谁
 
 1. **同一轮共享版本差异。** [比较两棵树](../../crates/aigit-core/src/git/tree_changes.rs)时，用仓库与有顺序的两个完整树号区分输入。相同输入的线程共用第一次计算，保留每条路径两边的内容和模式。两种读取方式都关掉 Git 对象替换。配置要求特殊排列或内置读取失败时，每个目录仍可各自调用 Git。随[本轮跟进](../../crates/aigit/src/follow/spread.rs)结束释放结果。
-2. **每个目录核对自己的暂存。** [检查原始字节](../../crates/aigit-core/src/inside/tree/plain.rs)，校验格式、校验和、扩展和标志，用所有条目重算树号。普通暂存区与 HEAD 一致、HEAD 也是基线且目标树有变化时，省下查询共享索引、暂存差异、条目标志的三次启动。暂存内容有差异时仍[逐项决定](../../crates/aigit/src/workdir/write/index_guard.rs)。分离索引、特殊标志、未知扩展交给 Git。安装前仍在锁内核对原件。
+2. **每个目录核对自己的暂存。** [检查原始字节](../../crates/aigit-git/src/repository/tree/plain.rs)，校验格式、校验和、扩展和标志，用所有条目重算树号。普通暂存区与 HEAD 一致、HEAD 也是基线且目标树有变化时，省下查询共享索引、暂存差异、条目标志的三次启动。暂存内容有差异时仍[逐项决定](../../crates/aigit/src/workdir/write/index_guard.rs)。分离索引、特殊标志、未知扩展交给 Git。安装前仍在锁内核对原件。
 3. **按两份名单的差异查忽略规则。** [真实暂存区](../../crates/aigit/src/workdir/real_index.rs)与[扫描用的临时暂存区](../../crates/aigit/src/workdir/snapshot/ignore.rs)都是普通格式时，按路径顺序比较名单。名单相同就跳过两次查询。只有一边有的路径仍交给 Git 判断忽略规则。只在真实一边且被忽略时，强制加入临时一边，文件暂缺时保留下次复查。只在临时一边且被忽略时，核实 HEAD 也没有才移除。特殊格式或发现真实暂存区在读取中变化时，改查完整名单。
 
 本轮保留的五步依次为临时区收集文件 `add -A`、写工作目录 `read-tree -m -u`、改暂存条目 `update-index --index-info`、刷新文件信息 `update-index --refresh`、带原值更新分支 `update-ref`。同日后续把单个普通文件的暂存替换与刷新合并，26 个目录实测 104 次。见[写入条件、恢复与 CPU 对照](follow-write.md)。

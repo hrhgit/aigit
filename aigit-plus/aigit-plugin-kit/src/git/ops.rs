@@ -1,6 +1,6 @@
 //! 通用 git 引用、祖先关系、提交对象、本地配置写入与 `%x1e` 日志记录原语。
 
-use super::{Git, discover::is_oid, objects, read::IN_PROCESS};
+use super::{Git, discover::is_oid, objects, read::IN_PROCESS, split_log_records};
 use crate::{Error, Result, err};
 use std::collections::BTreeMap;
 
@@ -286,11 +286,4 @@ fn commit_parents_from_bytes(raw: &[u8]) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("parent "))
         .map(|id| id.trim().to_string())
         .collect()
-}
-
-/// 按 `\x1e` 切分 `git log --format=...%x1e` 输出并去掉每条前导换行与空记录。
-pub fn split_log_records(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split('\x1e')
-        .map(|rec| rec.trim_start_matches(['\n', '\r']))
-        .filter(|rec| !rec.is_empty())
 }

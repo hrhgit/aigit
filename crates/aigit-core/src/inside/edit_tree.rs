@@ -4,21 +4,11 @@
 //! (`O(depth + |edits|)`), leaving untouched subtrees and the private index
 //! completely unread.
 use super::Inside;
-use crate::git::tree_edit::{EditNode, ExistingEntry, NodeOp, TreeMode, git_tree_cmp};
+use crate::git::tree_edit::{EditNode, NodeOp, TreeMode, git_tree_cmp};
 use gix::bstr::BString;
 use gix::objs::Kind;
 use gix::objs::tree::{Entry, EntryKind};
 use std::collections::HashMap;
-
-pub(super) fn entry_kind_to_mode(kind: EntryKind) -> Option<TreeMode> {
-    match kind {
-        EntryKind::Blob => Some(TreeMode::Blob),
-        EntryKind::BlobExecutable => Some(TreeMode::BlobExecutable),
-        EntryKind::Link => Some(TreeMode::Link),
-        EntryKind::Commit => Some(TreeMode::Commit),
-        EntryKind::Tree => None,
-    }
-}
 
 fn mode_to_entry_kind(mode: TreeMode) -> EntryKind {
     match mode {
@@ -30,53 +20,6 @@ fn mode_to_entry_kind(mode: TreeMode) -> EntryKind {
 }
 
 impl Inside {
-    /// Store raw blob bytes in-process, skipping disk write if already present.
-    pub(crate) fn write_blob(&self, bytes: &[u8]) -> Option<String> {
-        let id = gix::objs::compute_hash(self.repo.object_hash(), Kind::Blob, bytes).ok()?;
-        if self.repo.has_object(id) {
-            return Some(id.to_string());
-        }
-        let written = self.repo.write_blob(bytes).ok()?;
-        (written.detach() == id).then(|| id.to_string())
-    }
-
-    /// Look up raw byte path `path` inside `root_tree`, walking only ancestor trees.
-    /// Outer `None`: `root_tree` or an intermediate tree could not be opened here.
-    pub(crate) fn tree_lookup_raw(
-        &self,
-        root_tree: &str,
-        path: &[u8],
-    ) -> Option<Option<ExistingEntry>> {
-        let mut cur = self.find(root_tree, Kind::Tree)?.into_tree();
-        let mut parts = path.split(|&b| b == b'/').peekable();
-        while let Some(part) = parts.next() {
-            if part.is_empty() {
-                return None;
-            }
-            let Some(entry) = cur.find_entry(part) else {
-                return Some(None);
-            };
-            let kind = entry.mode().kind();
-            if parts.peek().is_some() {
-                if kind != EntryKind::Tree {
-                    return Some(None);
-                }
-                cur = entry.object().ok()?.into_tree();
-            } else if kind == EntryKind::Tree {
-                return Some(Some(ExistingEntry::Dir {
-                    oid: entry.oid().to_string(),
-                }));
-            } else {
-                let mode = entry_kind_to_mode(kind)?;
-                return Some(Some(ExistingEntry::File {
-                    mode,
-                    oid: entry.oid().to_string(),
-                }));
-            }
-        }
-        Some(None)
-    }
-
     /// Apply a compiled `EditNode` trie onto `base_tree`, reading and storing
     /// only the ancestor trees along the edited paths.
     pub(crate) fn edit_tree(&self, base_tree: &str, root_edits: &EditNode) -> Option<String> {
@@ -89,7 +32,7 @@ impl Inside {
     }
 
     fn read_tree_entries(&self, tree_oid: gix::ObjectId) -> Option<Vec<Entry>> {
-        let tree = self.repo.find_tree(tree_oid).ok()?;
+        let tree = self.raw().find_tree(tree_oid).ok()?;
         let mut out = Vec::new();
         for item in tree.iter() {
             let item = item.ok()?;
@@ -129,7 +72,7 @@ impl Inside {
                 }
                 Some(NodeOp::Set(mode, oid_hex)) => {
                     let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
-                    if *mode != TreeMode::Commit && !self.repo.has_object(oid) {
+                    if *mode != TreeMode::Commit && !self.raw().has_object(oid) {
                         return None;
                     }
                     map.insert(
