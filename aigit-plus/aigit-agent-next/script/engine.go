@@ -42,6 +42,8 @@ type engine struct {
 	load *pipe.Load
 	vm   *goja.Runtime
 
+	flowOp  func(string, string) goja.Value
+	flowAPI goja.Value
 	rules   []goja.Callable
 	loaded  pipe.Loaded
 	modules map[string]*goja.Object
@@ -164,12 +166,21 @@ func (e *engine) prepare() error {
 			return err
 		}
 	}
+	if e.flowOp != nil {
+		if err := given.Set("step", e.flowOp); err != nil {
+			return err
+		}
+	}
 	tools, err := setup(goja.Undefined(), e.vm.GlobalObject(), given)
 	if err != nil {
 		return err
 	}
 	e.errorOf, _ = goja.AssertFunction(tools.ToObject(e.vm).Get("error"))
 	e.answer, _ = goja.AssertFunction(tools.ToObject(e.vm).Get("answer"))
+	e.flowAPI = tools.ToObject(e.vm).Get("flowAPI")
+	if err := e.vm.Set("flow", e.flow); err != nil {
+		return err
+	}
 	return e.vm.Set("on", e.on)
 }
 
@@ -309,7 +320,14 @@ func (e *engine) fire(n uint64, at int, event jsontext.Value) {
 		if err != nil {
 			return err
 		}
-		got, err = e.rules[at](goja.Undefined(), arg)
+		if e.loaded.Rules[at].Flow != "" {
+			if !e.load.Dry {
+				return errors.New("流程只能按步骤运行")
+			}
+			got, err = e.rules[at](goja.Undefined(), e.flowAPI, arg)
+		} else {
+			got, err = e.rules[at](goja.Undefined(), arg)
+		}
 		if err != nil {
 			return err
 		}

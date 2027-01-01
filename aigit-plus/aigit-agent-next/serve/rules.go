@@ -274,6 +274,10 @@ func (r *rules) settle(src *source) {
 		where := fmt.Sprintf("%s:%d", src.row.Where, l.Line)
 		kept[name] = true
 		p, err := ask.Listening(name, src.name, where, pipe.Rule{File: src.id, At: i}, l)
+		if l.Flow != "" {
+			p.Mode = l.Flow
+			p.Flow = &pipe.Replay{Hash: src.row.Hash, Source: *r.request(src.id, src.name, src.row.Main, src.row.Files), Name: l.Name}
+		}
 		row := r.rows[name]
 		if row == nil || row.Hash != src.row.Hash {
 			row = &ruleRow{Hash: src.row.Hash}

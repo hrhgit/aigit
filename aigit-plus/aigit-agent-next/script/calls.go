@@ -1,25 +1,17 @@
 package script
 
 import (
-	"bytes"
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"strings"
-	"time"
 
 	"github.com/dop251/goja"
 
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/command"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/pipe"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
 // 脚本里能调的函数。要等外面结果的都给 Promise。
-
-const (
-	maxOutput = 1 << 20
-	runWait   = time.Minute
-)
 
 // promise 给一个 Promise，work 在别的协程里做，做完回到引擎里给结果。
 func (e *engine) promise(work func(dir string) (jsontext.Value, *kit.Error)) goja.Value {
@@ -62,63 +54,17 @@ func (e *engine) op(name, args string) goja.Value {
 	})
 }
 
-// command 运行一条命令。
 func (e *engine) command(given string) goja.Value {
-	var c struct {
-		Command []string `json:"command"`
-		Dir     string   `json:"dir"`
-		Input   string   `json:"input"`
-		Timeout string   `json:"timeout"`
-	}
-	if err := json.Unmarshal([]byte(given), &c, json.RejectUnknownMembers(true)); err != nil {
-		panic(e.vm.NewTypeError("run 的选项写错了，能写 dir、input、timeout"))
-	}
-	limit := runWait
-	if c.Timeout != "" {
-		var err error
-		if limit, err = time.ParseDuration(c.Timeout); err != nil {
-			panic(e.vm.NewTypeError("timeout 写多长时间，例如 30s"))
-		}
-	}
 	if e.load.Dry {
 		return e.op("run", given)
 	}
 	return e.promise(func(dir string) (jsontext.Value, *kit.Error) {
-		if c.Dir != "" {
-			dir = c.Dir
-		}
-		cmd := kit.Command(dir, c.Command[0], c.Command[1:]...)
-		var out, errs bytes.Buffer
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(c.Input), &out, &errs
-		cmd.WaitDelay = 200 * time.Millisecond
-		group, err := kit.StartGroup(cmd)
-		if err != nil {
-			return nil, kit.AsError(err)
-		}
-		defer group.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), limit)
-		defer cancel()
-		select {
-		case <-group.Done():
-		case <-ctx.Done():
-			_ = group.Finish(0)
-			return nil, kit.AsError(kit.Errorf("timeout", "%s 超过 %s 没做完", c.Command[0], limit))
-		}
-		state, _ := group.Wait()
-		code := kit.ExitCode(state)
-		data, err := json.Marshal(map[string]any{
-			"ok": code == 0, "code": code, "out": tail(out.Bytes()), "err": tail(errs.Bytes()),
-		})
+		data, err := command.Run(dir, given)
 		if err != nil {
 			return nil, kit.AsError(err)
 		}
 		return data, nil
 	})
-}
-
-// tail 太长时留末尾，报错多半在那里。
-func tail(out []byte) string {
-	return strings.ToValidUTF8(string(out[max(0, len(out)-maxOutput):]), "�")
 }
 
 func (e *engine) log(text string) {

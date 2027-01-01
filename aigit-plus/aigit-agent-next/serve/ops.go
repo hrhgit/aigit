@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"maps"
@@ -47,11 +48,14 @@ type Op struct {
 
 // Call 是一次操作。
 type Call struct {
-	Args map[string]any
-	s    *Service
-	who  string // 脚本或长开的插件要做的，写着它的名字
-	conn *wire.Conn
-	req  *wire.Request
+	flowCtx   context.Context
+	startRepo string
+	slot      chan struct{}
+	Args      map[string]any
+	s         *Service
+	who       string // 脚本或长开的插件要做的，写着它的名字
+	conn      *wire.Conn
+	req       *wire.Request
 }
 
 func number(args map[string]any, name string) (int64, bool) {
@@ -89,7 +93,7 @@ var matchParam = Param{"match", "json", "条件，只要对得上的"}
 // Ops 是操作表。
 var Ops []Op
 
-func init() { Ops = append(table(), controls()...) }
+func init() { Ops = append(append(table(), controls()...), scheduling()...) }
 
 func table() []Op {
 	return []Op{

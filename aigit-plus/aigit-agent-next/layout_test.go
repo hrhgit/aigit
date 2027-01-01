@@ -21,7 +21,7 @@ func TestWhoDependsOnWhom(t *testing.T) {
 		"event": {}, "match": {"event"}, "host": {"event"}, "store": {"event"}, "wire": {},
 		"session": {"event", "host"}, "crash": {"wire"}, "message": {"event", "match", "store"}, "hook": {"wire"},
 		// 脚本进程碰不到底座的任何状态，要什么都经 pipe 说。
-		"pipe": {}, "script": {"match", "pipe"}, "ask": {"event", "match", "message", "pipe", "store"},
+		"pipe": {}, "command": {}, "script": {"match", "pipe", "command"}, "ask": {"event", "match", "message", "pipe", "store"},
 	}
 	for name := range serve.Hosts {
 		packages[name] = []string{"event", "host"}

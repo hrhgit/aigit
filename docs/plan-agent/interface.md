@@ -157,7 +157,13 @@ aigit-agent-next stop codex/会话号 --end
 | `emit` | 发一个自己的事件，名字必须以插件名开头 |
 | `timer` | 到点或每隔一阵发 `timer.fired`，底座重启后仍有效 |
 
-`wait` 可以给 `since`，从某个编号之后找起。先启动会话、再等它结束时，不会因为它结束得太快而漏掉。
+`wait --match '{"type":"turn.end","session":"codex/…"}' --since 42 --timeout 30m --want '["reply"]'` 从编号 42 之后查起，命中第一条就返回，回复在 `with.reply`。省略 `since` 从现在开始，省略 `timeout` 一直等。脚本写 `await f.wait(条件, 选项)`，见[流程](scripts.md#流程)。
+
+`emit demo.ready --from demo --data '{"ok":true}' --id init` 发一条自己的事件。脚本和长开的插件由服务填发送者。事件名以发送者名字和点开头。
+
+`timer 提醒 --at 2027-01-05T09:00:00+08:00 --every 1h --missed latest` 从指定时间起每小时发一条。`at` 也接受 Unix 毫秒，省略时从现在过一个间隔开始，只写 `at` 就只发一次。用 `timer 提醒 --cancel` 取消。仓库、发送者和定时编号一起认同一个登记，重复登记不会重置进度，改时间要用新编号。
+
+重启时默认 `latest` 只补最近一次，`skip` 跳过所有错过的时刻。两种写法都沿用原节拍。已经开始发出的那一次，重启先核对事件再接着做。`timer.fired` 的 `data.id` 是定时编号，`data.due` 是原定时间的 Unix 毫秒，`at` 是实际发出的时间。同一文件要听自己设的定时，写 `nested: true`。
 
 ### 回答的样子
 

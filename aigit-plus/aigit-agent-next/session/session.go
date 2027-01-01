@@ -47,6 +47,8 @@ type Open struct {
 
 // State 是一个会话。
 type State struct {
+	StartRepo string            `json:"start_repo,omitzero"` // 限制并发的是发起启动的仓库
+	StartedBy string            `json:"started_by,omitzero"` // 由哪个脚本启动
 	Tags      map[string]string `json:"tags,omitzero"`
 	Launching bool              `json:"launching,omitzero"` // 首帧先于宿主的第一条请求通知到达
 	Managed   bool              `json:"managed,omitzero"`
@@ -123,6 +125,9 @@ type step struct {
 
 func (s *step) emit(e *event.Event) *event.Event {
 	e.Tags = maps.Clone(s.Tags)
+	if e.Cause == nil && s.StartedBy != "" {
+		e.Cause = event.Ptr(s.StartedBy)
+	}
 	e.V, e.At, e.Session = event.Version, s.at, s.Session
 	e.ID = fmt.Sprintf("%s.%d", s.id, len(s.out))
 	if e.Repo == "" {

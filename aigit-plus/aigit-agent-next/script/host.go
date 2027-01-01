@@ -81,6 +81,8 @@ func (h *Host) take(d *pipe.Down) {
 		if answer != nil {
 			answer <- d
 		}
+	case d.Flow != nil:
+		go h.replay(*d)
 	case d.Load != nil:
 		h.load(d.N, d.Load)
 	case d.Drop != "":
@@ -93,6 +95,17 @@ func (h *Host) take(d *pipe.Down) {
 		if e == nil {
 			h.send(pipe.Up{N: d.N, Error: "没有装载 " + d.Rule.File})
 			return
+		}
+		if e.load.Dry && d.Rule.At >= 0 && d.Rule.At < len(e.loaded.Rules) && e.loaded.Rules[d.Rule.At].Flow != "" {
+			// 试跑也单独装载，f 的动作交给试跑记录，脚本拿不到普通规则的函数。
+			e = newEngine(h, e.load)
+			e.flowOp = e.op
+			if err := e.start(d.N); err != nil {
+				h.send(pipe.Up{N: d.N, Error: err.Error()})
+				return
+			}
+			e.retired = true
+			go e.loop()
 		}
 		e.mu.Lock()
 		e.running++

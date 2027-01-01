@@ -124,10 +124,13 @@ func actorHits(want Any, actor *string) bool {
 	return slices.Contains(want, "sub") || slices.Contains(want, *actor)
 }
 
+// PathHits 用同一套条件筛出一次工具调用里匹配的单个文件。
+func (m *Match) PathHits(path string) bool {
+	return m.Path == nil || slices.ContainsFunc(m.paths, func(r pathRule) bool { return r.hits(path) })
+}
+
 func (m *Match) pathHits(t *event.Tool) bool {
-	hit := func(path string) bool {
-		return slices.ContainsFunc(m.paths, func(r pathRule) bool { return r.hits(path) })
-	}
+	hit := m.PathHits
 	return slices.ContainsFunc(t.Reads, func(r event.Read) bool { return hit(r.Path) }) ||
 		t.Writes != nil && slices.ContainsFunc(*t.Writes, hit)
 }

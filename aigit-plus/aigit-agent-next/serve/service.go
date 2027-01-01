@@ -51,6 +51,9 @@ type Service struct {
 	mail  *message.Book
 
 	scripts *scripts
+	jobs    flowBook
+	slots   map[string]chan struct{}
+	alarms  alarms
 
 	mu       sync.Mutex
 	active   time.Time
@@ -66,6 +69,7 @@ type Service struct {
 type entry struct {
 	opening sync.Mutex
 	child   *running
+	slot    chan struct{}
 	mu      sync.Mutex
 	st      *session.State
 }
@@ -116,6 +120,11 @@ func Run(home wire.Home, idle time.Duration) error {
 	if err := s.openMail(); err != nil {
 		return err
 	}
+	if err := s.openSchedules(); err != nil {
+		return err
+	}
+	defer s.jobs.table.Close()
+	defer s.alarms.table.Close()
 	_ = os.Remove(home.Socket())
 	listener, err := net.Listen("unix", home.Socket())
 	if err != nil {
@@ -125,6 +134,7 @@ func Run(home wire.Home, idle time.Duration) error {
 	for _, dir := range s.liveRepos() {
 		s.wake(dir)
 	}
+	s.resumeSchedules()
 	s.recoverMissed()
 	s.sweepMail()
 	go s.watch(listener)
@@ -203,6 +213,9 @@ func Check(home wire.Home) error {
 	if _, err := checkMail(home); err != nil {
 		return err
 	}
+	if err := checkSchedules(home); err != nil {
+		return err
+	}
 	s := &Service{}
 	if s.sessions, err = decodeSessions(rows); err != nil {
 		return err
@@ -221,7 +234,7 @@ func (s *Service) quiet() bool {
 	busy := len(s.flights) > 0 || time.Since(s.active) < s.idle
 	s.mu.Unlock()
 	// 先拿会话的锁再拿服务的锁，别处都是这个顺序，所以这里不能反着来。
-	return !busy && len(s.mail.List(sending)) == 0 && !slices.ContainsFunc(s.entries(), (*entry).live)
+	return !busy && !s.scheduled() && len(s.mail.List(sending)) == 0 && !slices.ContainsFunc(s.entries(), (*entry).live)
 }
 
 func (s *Service) dirs() []string {
@@ -336,6 +349,17 @@ func (s *Service) loadSessions() error {
 	s.sessions, err = decodeSessions(table.Rows())
 	for name, e := range s.sessions {
 		s.places[name] = e.st.Place
+		if e.st.StartedBy != "" && e.st.Phase != session.Ended && e.st.PID != 0 && kit.ProcessAlive(e.st.PID) {
+			e.slot = s.startSlots(e.st.StartRepo)
+			select {
+			case e.slot <- struct{}{}:
+			default:
+				return kit.Errorf("data", "仓库 %s 已启动的会话超过限制", e.st.StartRepo)
+			}
+		} else {
+			e.st.StartedBy = ""
+			e.st.StartRepo = ""
+		}
 	}
 	return err
 }
@@ -406,6 +430,9 @@ func (s *Service) sweepOne(e *entry) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := e.st
+	if e.child == nil && e.slot != nil && (st.Phase == session.Ended || !kit.ProcessAlive(st.PID)) {
+		e.releaseSlot()
+	}
 	switch {
 	case e.child != nil:
 		return

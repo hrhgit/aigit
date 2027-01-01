@@ -272,6 +272,9 @@ func (t *tryout) note(up pipe.Up) {
 
 // op 只读的照做，会改变什么的只记下来。
 func (t *tryout) op(up pipe.Up, cwd, who string) (any, error) {
+	if up.Op == "wait" {
+		return nil, nil
+	}
 	if up.Op == "state" {
 		return struct{}{}, nil // 从空的开始
 	}

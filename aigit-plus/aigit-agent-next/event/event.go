@@ -35,6 +35,7 @@ const (
 	ActorEnd     Type = "actor.end"
 	UserWait     Type = "user.wait"
 
+	TimerFired       Type = "timer.fired"
 	MessageSent      Type = "message.sent"
 	MessageWaiting   Type = "message.waiting"
 	MessageDelivered Type = "message.delivered"
@@ -224,6 +225,12 @@ type Checked struct {
 	Text    string  `json:"text" doc:"原来要送的内容"`
 }
 
+// Fired 对应一次到点。Due 是原定的时刻，事件的 At 是实际发出时刻。
+type Fired struct {
+	ID  string `json:"id"`
+	Due int64  `json:"due"`
+}
+
 // Info 说明一类事件。
 type Info struct {
 	Type  Type
@@ -249,6 +256,7 @@ var All = []Info{
 	{ActorStart, "子 agent 开始", Acted{}},
 	{ActorEnd, "子 agent 要停下", Acted{}},
 	{UserWait, "会话停在那里等人", Waiting{}},
+	{TimerFired, "定的时间到了", Fired{}},
 	{MessageSent, "收下了一句话", Said{}},
 	{MessageWaiting, "没送成，接着等", Said{}},
 	{MessageDelivered, "宿主收下了", Said{}},

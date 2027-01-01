@@ -1,13 +1,15 @@
 package serve
 
 import (
-	"bytes"
+	"bufio"
 	"cmp"
 	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,7 +78,8 @@ func controls() []Op {
 		{
 			Name: "files", About: "会话读写过的文件", Run: files, Inside: true, Args: []string{"session"},
 			Params: []Param{target, {"all", "bool", "包括已结束会话"},
-				{"since", "int", "从这个事件编号之后查"}, matchParam},
+				{"since", "int", "从这个事件编号之后查"}, matchParam,
+				{"turn", "string", "只看这一轮"}, {"path", "string", "只看这些路径"}, {"wrote", "bool", "只看写过的文件"}},
 		},
 		{
 			Name: "tasks", About: "还在跑的工具和后台任务", Run: tasks, Inside: true, Args: []string{"session"},
@@ -88,7 +91,7 @@ func controls() []Op {
 // 先留下意图。服务在宿主启动后、收到会话号前消失，也不能再开一个。
 func once(do func(*Call) (any, error)) func(*Call) (any, error) {
 	return func(c *Call) (any, error) {
-		if c.Args["dry-run"] == true {
+		if c.req.Op == "start" && c.Args["dry-run"] == true {
 			return do(c)
 		}
 		id, _ := c.Args["id"].(string)
@@ -98,6 +101,19 @@ func once(do func(*Call) (any, error)) func(*Call) (any, error) {
 			return nil, err
 		}
 		path := filepath.Join(folder, fmt.Sprintf("%x", sha256.Sum256([]byte(c.who+"\x00"+c.req.Op+"\x00"+id))))
+		// 排队时没有启动意图。重启后已启动的直接读回执，不占第二个位置。
+		if c.req.Op == "start" && c.who != "" {
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				if err := c.reserveStart(); err != nil {
+					return nil, err
+				}
+				defer func() {
+					if c.slot != nil {
+						<-c.slot
+					}
+				}()
+			}
+		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if os.IsExist(err) {
 			raw, err := os.ReadFile(path)
@@ -106,6 +122,16 @@ func once(do func(*Call) (any, error)) func(*Call) (any, error) {
 			}
 			if len(raw) == 0 {
 				return nil, kit.Errorf("pending", "这次操作已受理，结果还未知")
+			}
+			if c.flowCtx != nil {
+				var saved wire.Reply
+				if err := json.Unmarshal(raw, &saved); err != nil {
+					return nil, err
+				}
+				if !saved.OK {
+					return nil, kit.Errorf(saved.Error, "%s", saved.Message)
+				}
+				raw = saved.Data
 			}
 			var data any
 			err = json.Unmarshal(raw, &data)
@@ -116,6 +142,17 @@ func once(do func(*Call) (any, error)) func(*Call) (any, error) {
 		}
 		_ = f.Close()
 		result, err := do(c)
+		if c.flowCtx != nil {
+			die("flow." + c.req.Op + ".issued")
+			raw, encodeErr := json.Marshal(answer(result, err))
+			if encodeErr == nil {
+				encodeErr = kit.WriteFileAtomic(path, raw, true)
+			}
+			if encodeErr != nil {
+				return nil, kit.Errorf("unsure", "操作结果保存失败：%v", encodeErr)
+			}
+			return result, err
+		}
 		if err != nil {
 			_ = os.Remove(path)
 			return nil, err
@@ -124,8 +161,54 @@ func once(do func(*Call) (any, error)) func(*Call) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return result, kit.WriteAtomic(path, raw)
+		return result, kit.WriteFileAtomic(path, raw, true)
 	}
+}
+
+// 每个仓库只限制从脚本发起的启动。名额跟着宿主进程，服务重启时由会话表恢复。
+func (s *Service) startSlots(repo string) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.slots == nil {
+		s.slots = map[string]chan struct{}{}
+	}
+	if s.slots[repo] == nil {
+		s.slots[repo] = make(chan struct{}, 4)
+	}
+	return s.slots[repo]
+}
+
+func (c *Call) reserveStart() error {
+	r, err := c.repo()
+	if err != nil {
+		return err
+	}
+	c.startRepo = r.common
+	slots := c.s.startSlots(r.common)
+	ctx := c.flowCtx
+	if ctx == nil {
+		ctx = c.s.ctx
+	}
+	select {
+	case slots <- struct{}{}:
+		c.slot = slots
+		if ctx.Err() != nil {
+			<-slots
+			c.slot = nil
+			return ctx.Err()
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *entry) releaseSlot() {
+	if e.slot != nil {
+		<-e.slot
+		e.slot = nil
+	}
+	e.st.StartedBy, e.st.StartRepo = "", ""
 }
 
 func validID(id string) bool {
@@ -186,10 +269,11 @@ func start(c *Call) (any, error) {
 	if strings.TrimSpace(a.Prompt) == "" && (!a.DryRun || a.Unattended) {
 		return nil, kit.Errorf("usage", "后台启动需要 --prompt")
 	}
-	return c.s.launch(adapter, a, place)
+	return c.launch(adapter, a, place)
 }
 
-func (s *Service) launch(adapter host.Controller, a host.Launch, place session.Place) (any, error) {
+func (c *Call) launch(adapter host.Controller, a host.Launch, place session.Place) (any, error) {
+	s := c.s
 	cmd, cleanup, err := adapter.Plan(a)
 	if err != nil {
 		return nil, err
@@ -205,8 +289,7 @@ func (s *Service) launch(adapter host.Controller, a host.Launch, place session.P
 		return map[string]any{"agent": a.Host, "dir": a.Dir, "plan": map[string]any{"program": cmd.Path, "args": cmd.Args[1:]}}, nil
 	}
 	kit.RemoveEnv(cmd, "AIGIT_AGENT")
-	frames := &firstFrame{adapter: adapter, id: make(chan string, 1)}
-	cmd.Stdout = frames
+
 	log, err := os.CreateTemp(string(s.home), "start-*.log")
 	if err != nil {
 		return nil, err
@@ -214,19 +297,10 @@ func (s *Service) launch(adapter host.Controller, a host.Launch, place session.P
 	defer func() { _ = log.Close() }()
 	cmd.Stderr = log
 	began := time.Now().UnixMilli()
-	group, err := kit.StartGroup(cmd)
+	group, id, err := startHost(cmd, a.Host)
 	if err != nil {
 		_ = os.Remove(log.Name())
 		return nil, err
-	}
-	var id string
-	select {
-	case id = <-frames.id:
-	case <-group.Done():
-		select {
-		case id = <-frames.id:
-		default:
-		}
 	}
 	if !validID(id) || a.Session != "" && a.Session != id {
 		_ = group.Finish(0)
@@ -244,6 +318,7 @@ func (s *Service) launch(adapter host.Controller, a host.Launch, place session.P
 	}
 	st := e.st
 	st.Managed = true
+	st.StartedBy, st.StartRepo = c.who, c.startRepo
 	st.PID = group.PID()
 	if st.Tags == nil {
 		st.Tags = map[string]string{}
@@ -259,41 +334,75 @@ func (s *Service) launch(adapter host.Controller, a host.Launch, place session.P
 		st.Launching = true
 	}
 	if err = s.save(st, events); err != nil {
+		st.StartedBy, st.StartRepo = "", ""
 		_ = group.Finish(0)
 		group.Close()
 		return nil, err
 	}
 	child := &running{adapter: adapter, started: began, target: host.Target{Session: id, Dir: a.Dir, Address: maps.Clone(st.Address)}, group: group, done: make(chan struct{})}
+	e.slot, c.slot = c.slot, nil
 	e.child = child
 	go s.waitChild(e, child, cleanup, log.Name())
 	cleanup = nil
 	return map[string]any{"session": name, "pid": group.PID(), "dir": a.Dir, "log": log.Name()}, nil
 }
 
-// 只保留会话号出现前尚未写完的一行。
-type firstFrame struct {
-	adapter host.Controller
-	buf     []byte
-	id      chan string
-	found   bool
+// ReadSession 在独立进程里读到会话号就关掉回信的一端。宿主仍能继续写，
+// 服务中途退出也不会因为管道断开而带着宿主一起退出。
+func ReadSession(name string) {
+	adapter, ok := Hosts[name].(host.Controller)
+	if !ok {
+		return
+	}
+	lines := bufio.NewReader(os.Stdin)
+	for {
+		line, err := lines.ReadBytes('\n')
+		if id := adapter.SessionID(line); id != "" {
+			_, _ = io.WriteString(os.Stdout, id)
+			_ = os.Stdout.Close()
+			_, _ = io.Copy(io.Discard, lines)
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
-func (f *firstFrame) Write(data []byte) (int, error) {
-	n := len(data)
-	for !f.found && len(data) > 0 {
-		line, tail, ok := bytes.Cut(data, []byte{'\n'})
-		f.buf = append(f.buf, line...)
-		if !ok {
-			break
-		}
-		if id := f.adapter.SessionID(f.buf); id != "" {
-			f.found = true
-			f.id <- id
-		}
-		f.buf = nil
-		data = tail
+func startHost(cmd *exec.Cmd, name string) (*kit.ProcessGroup, string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, "", err
 	}
-	return n, nil
+	read, write, err := os.Pipe()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = read.Close() }()
+	relay := exec.Command(self, "_read-session", name)
+	relay.Stdin = read
+	result, err := relay.StdoutPipe()
+	if err == nil {
+		err = relay.Start()
+	}
+	if err != nil {
+		_ = write.Close()
+		return nil, "", err
+	}
+	cmd.Stdout = write
+	group, err := kit.StartGroup(cmd)
+	_ = write.Close()
+	id, readErr := io.ReadAll(result)
+	go func() { _ = relay.Wait() }()
+	if err != nil {
+		return nil, "", err
+	}
+	if readErr != nil {
+		_ = group.Finish(0)
+		group.Close()
+		return nil, "", readErr
+	}
+	return group, string(id), nil
 }
 
 type running struct {
@@ -349,6 +458,7 @@ func (s *Service) waitChild(e *entry, child *running, cleanup func(), log string
 	if (!child.stop || child.end) && st.Phase != session.Ended {
 		events = append(events, st.Gone(wire.NewID(), now)...)
 	}
+	e.releaseSlot()
 	child.err = s.save(st, events)
 }
 

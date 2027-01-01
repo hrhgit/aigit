@@ -18,6 +18,10 @@ import (
 const name = "aigit-agent-next"
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "_read-session" {
+		serve.ReadSession(os.Args[2])
+		return
+	}
 	app := kit.Start(name, name+" <操作> [选项]", about())
 	defer app.Recover()
 	// 小的 hook 程序没办成的，由这里接着办。

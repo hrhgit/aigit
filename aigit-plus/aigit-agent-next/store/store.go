@@ -173,7 +173,8 @@ func scan(path string, each func(*event.Event, record) bool) error {
 		}
 		var e *event.Event
 		var r record
-		if bytes.HasPrefix(line, []byte(`{"v":`)) {
+		// 会话有标签时，tags 排在 v 前面。只有回答与合并结果用各自的外层字段包起来。
+		if !bytes.HasPrefix(line, []byte(`{"answer":`)) && !bytes.HasPrefix(line, []byte(`{"result":`)) {
 			e, err = event.Decode(line)
 		} else if err = json.Unmarshal(line, &r); err != nil {
 			err = kit.Errorf("data", "%v", err)
@@ -228,7 +229,12 @@ func wholeLines(f *os.File) (int64, error) {
 }
 
 // Append 存下几条事件并给它们编号。同一个 id 已经存过的不再存，沿用原来的编号。
-func (l *Log) Append(events ...*event.Event) error {
+func (l *Log) Append(events ...*event.Event) error { return l.appendEvents(false, events...) }
+
+// AppendDurable 定时记录推进前，事件也要落盘。
+func (l *Log) AppendDurable(e *event.Event) error { return l.appendEvents(true, e) }
+
+func (l *Log) appendEvents(sync bool, events ...*event.Event) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var lines []byte
@@ -264,6 +270,13 @@ func (l *Log) Append(events ...*event.Event) error {
 	}
 	if err := l.write(lines); err != nil {
 		return err
+	}
+	if sync {
+		if err := l.file.Sync(); err != nil {
+			l.size -= int64(len(lines))
+			_ = l.file.Truncate(l.size)
+			return err
+		}
 	}
 	l.next = next
 	for _, e := range fresh {

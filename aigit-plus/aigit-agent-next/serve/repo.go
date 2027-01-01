@@ -247,7 +247,14 @@ func (s *Service) follow(r *repo, group string) {
 				r.mu.Unlock()
 			}
 			for _, p := range heard {
-				s.guard("follow", func() { r.asker.Tell(s.ctx, registry, p, e) })
+				if p.Flow != nil {
+					if err := s.trigger(r, p, e); err != nil {
+						s.book.Add(crash.Crash{Kind: crash.Data, Error: err.Error(), Dirs: []string{e.Dir}})
+						return
+					}
+				} else {
+					s.guard("follow", func() { r.asker.Tell(s.ctx, registry, p, e) })
+				}
 				if s.ctx.Err() != nil {
 					return
 				}

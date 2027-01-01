@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,28 @@ import (
 )
 
 func controlHost(name string) {
+	if path := os.Getenv("REVIEW_CALLS"); path != "" {
+		prompt, _ := io.ReadAll(os.Stdin)
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			panic(err)
+		}
+		_, _ = file.Write(append(prompt, '\n'))
+		_ = file.Close()
+		fmt.Println(`{"type":"thread.started","thread_id":"reviewer"}`)
+		for exists(path) && !exists(path+".end") {
+			if exists(path+".write") && !exists(path+".ok") {
+				if _, err := fmt.Println(`{"type":"item.completed"}`); err != nil {
+					panic(err)
+				}
+				if err := os.WriteFile(path+".ok", nil, 0600); err != nil {
+					panic(err)
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return
+	}
 	arg := strings.Join(os.Args[1:], " ")
 	switch {
 	case strings.Contains(arg, "--dump-config"):

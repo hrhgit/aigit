@@ -1,6 +1,6 @@
 # `aigit-agent` 底座方案
 
-2027-01-02 · `aigit-plus/aigit-agent-next/` 已完成[前五步](move.md#先后)。Claude Code、Codex、`agy` 和 `dsh` 共用[送话](messages.md)、[脚本规则](scripts.md#规则)、[长开的插件](interface.md#长开的程序怎样说话)、[会话操作和查询](interface.md#会话)。三家已实测启动、停下与续开，Claude Code 等有登录时补测，见[实测记录](hosts.md#启动和查询实测)。下一步做流程和定时。
+2027-01-02 · `aigit-plus/aigit-agent-next/` 已完成[前六步](move.md#先后)。Claude Code、Codex、`agy` 和 `dsh` 共用[送话](messages.md)、[脚本规则](scripts.md#规则)、[长开的插件](interface.md#长开的程序怎样说话)、[会话操作和查询](interface.md#会话)。三家已实测启动、停下与续开，Claude Code 等有登录时补测，见[实测记录](hosts.md#启动和查询实测)。[审查流程](scripts.md#流程)已用两个真实 Codex 会话跑完，审查期间重启服务，审查者只启动一次。[定时](interface.md#事件和定时)支持补发或跳过。下一步按[切换条件](move.md#换过去的条件)验收，再换底座。
 
 **负责人已定：**
 

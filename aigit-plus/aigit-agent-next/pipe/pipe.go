@@ -21,7 +21,8 @@ type Hello struct {
 
 // Down 是底座写出去的一行。
 type Down struct {
-	Hello *Hello `json:"hello,omitzero"`
+	Flow  *Replay `json:"flow,omitzero"`
+	Hello *Hello  `json:"hello,omitzero"`
 
 	// 一条事件，或装载一个规则文件。都要用同一个 N 回一行。
 	N      uint64         `json:"n,omitzero"`
@@ -53,11 +54,13 @@ type Up struct {
 	Args jsontext.Value `json:"args,omitzero"`
 
 	// 下面几项只有脚本进程用。
-	File   string  `json:"file,omitzero"` // 哪个规则文件
-	Loaded *Loaded `json:"loaded,omitzero"`
-	State  []Set   `json:"state,omitzero"` // 随回答一起存下
-	Log    string  `json:"log,omitzero"`
-	Fatal  string  `json:"fatal,omitzero"` // 马上要退出了，是 N 这次运行害的
+	Steps    []Action `json:"steps,omitzero"`
+	Finished bool     `json:"finished,omitzero"`
+	File     string   `json:"file,omitzero"` // 哪个规则文件
+	Loaded   *Loaded  `json:"loaded,omitzero"`
+	State    []Set    `json:"state,omitzero"` // 随回答一起存下
+	Log      string   `json:"log,omitzero"`
+	Fatal    string   `json:"fatal,omitzero"` // 马上要退出了，是 N 这次运行害的
 }
 
 // Rule 指一个规则文件里的第几条，从 0 数。
@@ -78,7 +81,7 @@ type Load struct {
 	Config string   `json:"config"`
 	Ops    []string `json:"ops"` // 能用哪些操作
 	// Dry 是只看会做什么：运行命令也交给底座，由它记下来。
-	Dry bool `json:"dry,omitzero"`
+	Dry bool `json:"dry,omitzero" kit:"default"`
 }
 
 // Loaded 是装载的结果。
@@ -90,6 +93,7 @@ type Loaded struct {
 
 // Listen 是一条规则在听什么。
 type Listen struct {
+	Flow    string         `json:"flow,omitzero"`
 	Name    string         `json:"name,omitzero"`
 	Line    int            `json:"line"`
 	Match   jsontext.Value `json:"match"`

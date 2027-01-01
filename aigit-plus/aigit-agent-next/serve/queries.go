@@ -10,6 +10,7 @@ import (
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/match"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
@@ -256,9 +257,18 @@ func files(c *Call) (any, error) {
 			}
 		}
 	}
+	turn, _ := c.Args["turn"].(string)
+	var filter match.Match
+	if pattern, ok := c.Args["path"].(string); ok {
+		selected, err := condition(map[string]any{"match": map[string]string{"path": pattern}})
+		if err != nil {
+			return nil, err
+		}
+		filter = *selected
+	}
 	var out []access
 	err = r.log.Visit(uint64(max(0, since)), func(e *event.Event) {
-		if e.Type != event.ToolStart || !m.Hits(e) {
+		if e.Type != event.ToolStart || !m.Hits(e) || turn != "" && (e.Turn == nil || *e.Turn != turn) {
 			return
 		}
 		if name != "" && e.Session != name || name == "" && c.Args["all"] != true && !live[e.Session] {
@@ -267,11 +277,17 @@ func files(c *Call) (any, error) {
 		tool := e.Tool()
 		item := access{Session: e.Session, Dir: e.Dir, At: e.At, Actor: e.Actor, Turn: e.Turn}
 		for _, read := range tool.Reads {
+			if c.Args["wrote"] == true || !filter.PathHits(read.Path) {
+				continue
+			}
 			item.Kind, item.Path, item.Read = "read", read.Path, &read
 			out = append(out, item)
 		}
 		if tool.Writes != nil {
 			for _, path := range *tool.Writes {
+				if !filter.PathHits(path) {
+					continue
+				}
 				item.Kind, item.Path, item.Read = "write", path, nil
 				out = append(out, item)
 			}

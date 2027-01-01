@@ -42,7 +42,9 @@ type Plugin struct {
 	Name string // 回答时写的名字
 	// Group 是一起听的一组，事件按先后一条条给它们。一个规则文件是一组，一个插件自己是一组。
 	Group string
-	Where string     // 规则写在哪个文件的第几行
+	Where string // 规则写在哪个文件的第几行
+	Flow  *pipe.Replay
+	Mode  string
 	Rule  *pipe.Rule // 是规则时，脚本进程里的第几条
 	Serve bool       // 一直开着，不是每次一启
 
@@ -198,6 +200,9 @@ func (p *Plugin) picks(e *event.Event, answer bool) (c call, ok bool) {
 	}
 	return c, ok
 }
+
+// Want 是脚本登记时要求随事件带上的内容。
+func (p *Plugin) Want() []string { return p.entries[0].Want }
 
 // Hears 看它听不听这条事件，agent 等不等它回答。给试跑用。
 func (p *Plugin) Hears(e *event.Event) (heard, waits bool) {
