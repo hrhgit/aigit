@@ -33,7 +33,7 @@ fn w16_unverified_stop_with_confirmed_bg_hold_delivers_reverted_once_and_keeps_h
     let a = scene.dir("a");
 
     scene.write("a", "f.txt", "one\nv1\nthree\n");
-    let land = scene.aigit_quiet(&a, &["land", "-m", "L1"]);
+    let land = scene.aigit_as(&a, &["land", "-m", "L1"], &[("AIGIT_AGENT", "claude/s1")]);
     let l1 = land["entry"]["candidate"].as_str().unwrap().to_string();
     scene.aigit_quiet(&a, &["sync"]);
     let rev = scene.aigit_quiet(&scene.repo, &["revert", &l1, "-m", "undo-w16"]);

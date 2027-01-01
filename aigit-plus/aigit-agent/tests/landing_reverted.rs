@@ -7,6 +7,8 @@ use common::{Scene, undelivered, wait_dir_caught_up, wait_for};
 use serde_json::Value;
 use std::fs;
 
+mod authors;
+
 fn run_plugins(scene: &Scene) {
     wait_for("aigit plugin run finishes", || {
         scene.aigit(&scene.repo, &["plugin", "run"])["running"] == false
@@ -273,7 +275,7 @@ fn batch_rollback_persists_every_event_before_advancing_the_cursor() {
     let mut expected = Vec::new();
     for i in 0..22 {
         scene.write("a", &format!("{i}.txt"), "landed\n");
-        let land = scene.aigit_quiet(&a, &["land"]);
+        let land = scene.aigit_as(&a, &["land"], &[("AIGIT_AGENT", "claude/batch")]);
         let commit = land["entry"]["candidate"].as_str().unwrap();
         expected.push(commit.to_owned());
         scene.aigit_quiet(&a, &["sync"]);
@@ -292,12 +294,14 @@ fn batch_rollback_persists_every_event_before_advancing_the_cursor() {
         .collect();
     assert_eq!(recent, expected.iter().rev().take(20).collect::<Vec<_>>());
     let message = Scene::said(&scene.stop("a", "batch", Some(0), false));
+    assert!(!message.contains("另有 2 次撤回"), "{message}");
     for id in recent {
         assert!(message.contains(id), "{message}");
     }
+    let touched = Scene::said(&scene.read_file("a", "batch", "21.txt"));
     assert!(
-        message.contains("另有 2 次撤回") && message.contains("aigit status --all-reverted"),
-        "{message}"
+        touched.contains("另有 2 次撤回") && touched.contains("aigit status --all-reverted"),
+        "{touched}"
     );
     assert_eq!(
         scene.state("a")["inbox"]["reverted_seen"]
@@ -318,14 +322,15 @@ fn v08_v09_older_revert_delivered_no_false_overflow_and_midturn_overflow() {
 
     // Land L0 on old.txt first, then 20 newer landings L1..L20 on f.txt.
     scene.write("a", "old.txt", "old-l0\n");
-    let l0 = scene.aigit_quiet(&a, &["land"])["entry"]["candidate"]
+    let author = &[("AIGIT_AGENT", "claude/s1")];
+    let l0 = scene.aigit_as(&a, &["land"], author)["entry"]["candidate"]
         .as_str()
         .unwrap()
         .to_owned();
     scene.aigit_quiet(&a, &["sync"]);
     for i in 1..=20 {
         scene.write("a", "f.txt", &format!("one\nl{i}\nthree\n"));
-        scene.aigit_quiet(&a, &["land"]);
+        scene.aigit_as(&a, &["land"], author);
         scene.aigit_quiet(&a, &["sync"]);
     }
     // Roll back L1..L20 (20 newer landings) to L0 and deliver them.
@@ -358,7 +363,7 @@ fn v08_v09_older_revert_delivered_no_false_overflow_and_midturn_overflow() {
     let base = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
     for i in 0..22 {
         scene.write("a", "f.txt", &format!("one\nbatch-{i}\nthree\n"));
-        scene.aigit_quiet(&a, &["land"]);
+        scene.aigit_as(&a, &["land"], author);
         scene.aigit_quiet(&a, &["sync"]);
     }
     let bulk = scene.aigit_quiet(&scene.repo, &["revert", "--to", &base, "-m", "bulk-22"]);

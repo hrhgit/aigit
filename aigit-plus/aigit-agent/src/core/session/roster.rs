@@ -27,6 +27,9 @@ impl DirState {
             if note.slot == Some(slot) {
                 note.slot = None;
                 note.reset_delivery();
+                if crate::core::reverted::is_note(note) && !note.finished() {
+                    crate::core::reverted::leave_file_note(note);
+                }
             } else if note.pending.as_ref().is_some_and(|p| p.slot == slot) {
                 note.pending = None;
             }

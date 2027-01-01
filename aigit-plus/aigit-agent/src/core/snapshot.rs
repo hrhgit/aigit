@@ -165,6 +165,8 @@ impl LastLanded {
 /// (`status --json` and `dirs --status --json`, Req 2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RevertedItem {
+    pub author: Option<String>,
+    pub reverter: Option<String>,
     pub landing: String,
     pub revert_commit: String,
     pub change: String,
@@ -178,6 +180,8 @@ impl RevertedItem {
     pub fn from_value(v: &Value) -> Option<RevertedItem> {
         let landing = text(&v["landing"]).filter(|s| !s.is_empty())?;
         Some(RevertedItem {
+            author: text(&v["landing_agent"]).filter(|s| !s.is_empty()),
+            reverter: text(&v["revert_agent"]).filter(|s| !s.is_empty()),
             landing,
             revert_commit: v["revert_commit"].as_str().unwrap_or("").to_string(),
             change: v["change"].as_str().unwrap_or("").to_string(),

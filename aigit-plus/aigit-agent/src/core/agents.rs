@@ -268,9 +268,7 @@ impl DirState {
                 if w.finished() {
                     return drop_note(w, at);
                 }
-                if !w.due_next_turn {
-                    w.todo = false;
-                }
+                super::reverted::leave_file_note(w);
             } else if !w.todo
                 && !w.has_explicit_recipients()
                 && w.from != super::delivery::note::TELL

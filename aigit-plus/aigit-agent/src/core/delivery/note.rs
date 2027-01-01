@@ -443,7 +443,7 @@ impl Note {
         }
         match &self.to {
             RecipientSpec::Ids { ids } if !ids.is_empty() => self.all_explicit_recipients_read(),
-            RecipientSpec::Shared => false,
+            RecipientSpec::Shared => self.once && self.said.is_some() && reverted::is_note(self),
             _ => self.said.is_some(),
         }
     }

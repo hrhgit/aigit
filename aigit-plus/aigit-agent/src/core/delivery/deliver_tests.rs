@@ -509,11 +509,14 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
 fn truncated_handover_only_finishes_notices_in_the_message() {
     use crate::core::{reverted, snapshot::RevertedItem};
     let mut state = DirState::fresh("work");
+    state.session.id = Some("s1".into());
+    state.session.host = Some("claude".into());
     reverted::notify(&mut state, &[], 0);
     let items = (0..20)
         .map(|i| RevertedItem {
             landing: format!("{i:040x}"),
             revert_commit: format!("r{i}"),
+            author: Some("claude/s1".into()),
             title: format!("change {i}"),
             reason: "长".repeat(900),
             ..Default::default()

@@ -215,7 +215,13 @@ pub fn not_landed(signal: &str) -> String {
 }
 
 /// Todo spoken once when a landing from this directory was reverted on main.
-pub fn reverted_landing(title: &str, reason: &str, paths: &[String], landing: &str) -> String {
+pub fn reverted_landing(
+    title: &str,
+    reason: &str,
+    paths: &[String],
+    landing: &str,
+    personal: bool,
+) -> String {
     let title = if title.trim().is_empty() {
         "上次修改"
     } else {
@@ -232,9 +238,30 @@ pub fn reverted_landing(title: &str, reason: &str, paths: &[String], landing: &s
     } else {
         files(paths)
     };
+    let subject = if personal {
+        "你落地的"
+    } else {
+        "本目录落地的"
+    };
+    let action = if personal {
+        "；要的话自己从里面拿回来再改"
+    } else {
+        ""
+    };
     format!(
-        "你落地的“{title}”被撤回了{explanation}。改到的文件：{file_list}。原来的内容在提交 {landing}，用 `git show {landing}` 看；要的话自己从里面拿回来再改。"
+        "{subject}“{title}”被撤回了{explanation}。改到的文件：{file_list}。原来的内容在提交 {landing}，用 `git show {landing}` 看{action}。"
     )
+}
+
+pub fn neutral_revert(text: &str) -> String {
+    // Only change our own framing, never the quoted title or reason.
+    let Some(body) = text.strip_prefix("你落地的") else {
+        return text.to_owned();
+    };
+    let body = body
+        .strip_suffix("；要的话自己从里面拿回来再改。")
+        .unwrap_or(body);
+    format!("本目录落地的{body}。")
 }
 
 /// Extra reverted landings in this refresh beyond the 20-item status window.

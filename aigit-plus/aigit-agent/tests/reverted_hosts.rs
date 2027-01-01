@@ -180,7 +180,7 @@ fn f21_host_dsh_turn_end_delivers_on_next_pre_step() {
 }
 
 #[test]
-fn r18_deferred_revert_survives_a_session_change() {
+fn r18_deferred_revert_becomes_a_file_note_when_the_author_ends() {
     dsh_deferred_revert(true);
 }
 
@@ -252,7 +252,7 @@ fn dsh_deferred_revert(new_session: bool) {
     assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
 
     // Next turn's `agent/pre-step` MUST deliver the reverted todo as `action: "context"`!
-    let session = if new_session {
+    if new_session {
         scene.host_hook(
             "dsh",
             "session/disposed",
@@ -263,18 +263,27 @@ fn dsh_deferred_revert(new_session: bool) {
             "agent/created",
             &json!({"session_id":"d2","cwd":dir,"source":"startup"}),
         ));
-        if start.to_string().contains("被撤回了") {
-            assert!(start.to_string().contains(&format!("git show {l1}")));
-            let next = parse_stdout(&scene.host_hook("dsh", "agent/pre-step", &json!({"dsh_event":"agent/pre-step","session_id":"d2","cwd":dir,"turn":3,"step":1})));
-            assert!(!next.to_string().contains("被撤回了"));
-            return;
-        }
-        "d2"
-    } else {
-        "d1"
-    };
+        assert!(!start.to_string().contains("被撤回了"), "{start}");
+        let next = parse_stdout(&scene.host_hook(
+            "dsh",
+            "agent/pre-step",
+            &json!({"session_id":"d2","cwd":dir,"turn":3,"step":1}),
+        ));
+        assert!(!next.to_string().contains("被撤回了"), "{next}");
+        let edit = json!({
+            "dsh_event": "tools/post-execute", "session_id": "d2", "cwd": dir,
+            "tool_name": "edit", "tool_input": {"file_path": path}, "tool_result": {"is_error": false}
+        });
+        let touched = parse_stdout(&scene.host_hook("dsh", "tools/post-execute", &edit));
+        assert!(
+            touched.to_string().contains(&format!("git show {l1}")),
+            "{touched}"
+        );
+        assert!(!touched.to_string().contains("你落地的"), "{touched}");
+        return;
+    }
     let pre_next = json!({
-        "dsh_event": "agent/pre-step", "session_id": session, "cwd": dir, "turn": 3, "step": 1
+        "dsh_event": "agent/pre-step", "session_id": "d1", "cwd": dir, "turn": 3, "step": 1
     });
     let next_out = parse_stdout(&scene.host_hook("dsh", "agent/pre-step", &pre_next));
     assert_eq!(

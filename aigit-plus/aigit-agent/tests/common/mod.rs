@@ -162,10 +162,14 @@ impl Scene {
 
     /// `aigit -C dir args… --json` with `AIGIT_NO_RUNNER=1`, parsed.
     pub fn aigit_quiet(&self, dir: &Path, args: &[&str]) -> Value {
+        self.aigit_as(dir, args, &[])
+    }
+
+    pub fn aigit_as(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
         let mut cmd = Command::new(bin_dir().join("aigit"));
         cmd.arg("-C").arg(dir).args(args).arg("--json");
         self.env(&mut cmd);
-        cmd.env("AIGIT_NO_RUNNER", "1");
+        cmd.env("AIGIT_NO_RUNNER", "1").envs(env.iter().copied());
         let out = cmd.output().expect("run aigit");
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
             panic!(

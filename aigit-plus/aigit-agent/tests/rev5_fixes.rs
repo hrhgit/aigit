@@ -206,7 +206,7 @@ fn x31_only_a_commit_that_lands_flushes_reverted_notice_even_while_bg_open() {
         json!({"hookEventName": "SessionStart", "conversationId": "ag1", "rootConversationId": "ag1", "cwd": a}),
     );
     scene.write("a", "f.txt", "one\nv1\nthree\n");
-    let l1 = scene.aigit_quiet(&a, &["land", "-m", "bg-L1"])["entry"]["candidate"]
+    let l1 = scene.aigit_as(&a, &["land", "-m", "bg-L1"], &[("AIGIT_AGENT", "agy/ag1")])["entry"]["candidate"]
         .as_str()
         .unwrap()
         .to_string();

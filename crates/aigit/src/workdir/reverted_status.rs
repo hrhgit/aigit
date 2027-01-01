@@ -31,6 +31,7 @@ pub(super) fn history(center: &Center, gitdir: &Path) -> Result<Vec<Value>> {
 
 /// Decoded revert/rollback commit message cached per revert commit SHA.
 struct DecodedReason {
+    agent: Option<String>,
     reason: String,
     body: String,
     default_rollback: bool,
@@ -326,6 +327,7 @@ impl Reports {
             self.reasons.insert(
                 revert.into(),
                 Some(DecodedReason {
+                    agent: undo.trailers(aigit_core::trailers::AGENT).pop(),
                     reason,
                     body,
                     default_rollback,
@@ -400,6 +402,8 @@ impl Reports {
             list.push(json!({
                 "landing": commit,
                 "revert_commit": revert,
+                "landing_agent": info.trailers(aigit_core::trailers::AGENT).pop(),
+                "revert_agent": decoded.agent,
                 "change": change["id"],
                 "version": landing["version"],
                 "title": info.subject(),

@@ -314,6 +314,41 @@ fn git_for_dir(dir: &Path) -> Option<Git> {
     }
 }
 
+/// Resolve the caller before opening the center: whoami may itself query it.
+/// Explicit stamps, including an empty stamp, take precedence.
+pub(crate) fn identify_caller(dir: &Path) {
+    if std::env::var_os("AIGIT_AGENT").is_some() || std::env::var_os("AIGIT_DIR").is_some() {
+        return;
+    }
+    let git = git_for_dir(dir);
+    let Ok(path) = locate::locate(git.as_ref(), "agent") else {
+        return;
+    };
+    let mut cmd = platform::hook_command(&path);
+    cmd.args(["whoami", "--json"]).current_dir(dir);
+    exec::as_command(&mut cmd, true);
+    let Ok(out) = cmd.output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let Ok(reply) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return;
+    };
+    if reply["ok"] == true
+        && let Some(agent) = reply["agent"].as_str()
+        && let Some((host, session)) = agent.split_once('/')
+        && aigit_core::names::plain(host)
+        && !session.is_empty()
+        && session.trim() == session
+        && !session.contains(['\n', '\r', '\0'])
+    {
+        // SAFETY: dispatch runs before any CLI workers start.
+        unsafe { std::env::set_var("AIGIT_AGENT", agent) };
+    }
+}
+
 /// Discover installed `aigit-<name>` external commands visible from `dir`,
 /// using the exact same `Git` handle and directory search list as `run_external`.
 pub(crate) fn external_commands(dir: &Path, builtins: &HashSet<&str>) -> Vec<String> {

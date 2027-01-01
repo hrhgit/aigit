@@ -9,7 +9,7 @@
 | `directory` | 宿主确认命令来自它，当前工作目录只有该宿主的一个请求正在运行 |
 | `machine` | 当前只能确定机器，包括普通终端、多个候选或来源不明 |
 
-`aigit message send` 可用 `--from-agent` 覆盖自动识别。`aigit card new` 和按当前卡操作的命令也使用这套判断。宿主的记录钩子继续以事件及已登记的会话为准，用同一种 `宿主/会话号` 格式记版本。手动运行内核的 `aigit publish` 仍按其现有约定读取 `AIGIT_AGENT`。经 `aigit agent start` 启动的会话由新宿主提供身份，父进程的 `AIGIT_AGENT` 和各家声明的会话变量会在启动时清掉。
+`aigit message send` 可用 `--from-agent` 覆盖自动识别。`aigit card new` 和按当前卡操作的命令也使用这套判断。宿主的记录钩子继续以事件及已登记的会话为准，用同一种 `宿主/会话号` 格式记版本。直接运行 `aigit publish`、`aigit land`、`aigit revert` 时，命令行优先使用显式的 `AIGIT_AGENT`，未设置时询问 `aigit agent whoami --json`。空值、插件缺失或无法识别时留空。自动观察用的 `publish --agent-on-change` 沿用调用方给的身份。经 `aigit agent start` 启动的会话由新宿主提供身份，父进程的 `AIGIT_AGENT` 和各家声明的会话变量会在启动时清掉。
 
 | 随包宿主 | 读哪个环境变量 | 验证 |
 | --- | --- | --- |

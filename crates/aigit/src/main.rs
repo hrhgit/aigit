@@ -259,6 +259,17 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             code: res.code,
         });
     }
+    if matches!(
+        cli.cmd,
+        Cmd::Land { .. }
+            | Cmd::Revert { .. }
+            | Cmd::Publish {
+                agent_on_change: false,
+                ..
+            }
+    ) {
+        plugin::identify_caller(&dir);
+    }
     let background = matches!(
         cli.cmd,
         Cmd::Queue {
