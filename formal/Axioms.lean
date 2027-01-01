@@ -602,6 +602,9 @@ import AigitFormal
 #print axioms Cleanup.Ordered.once
 #print axioms Cleanup.Ordered.clear_requires_all
 #print axioms Cleanup.Ordered.order_matters
+#print axioms Cleanup.PathGroups.recover
+#print axioms Cleanup.PathGroups.once
+#print axioms Cleanup.PathGroups.least
 #print axioms Cleanup.Offline.choices_spec
 #print axioms Cleanup.Offline.attainable
 #print axioms Cleanup.Offline.least

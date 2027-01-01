@@ -32,6 +32,8 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 [Statistics](AigitFormal/Cleanup/Statistics.lean) 验证按批累计、免排序的条件。[Ordered](AigitFormal/Cleanup/Ordered.lean) 验证保留原遍历顺序时，一次取数也能同时得到首个私密文件与依赖顺序的核对结果。需要确认无私密文件时，所有可能含有它的目录都要查。
 
+[PathGroups](AigitFormal/Cleanup/PathGroups.lean) 验证同套规则下各组路径可合并查询，按每组的条数找回各自首个命中。只通过匹配程序得知结果时，有路径最少查一次，空输入无需调用。
+
 ## 测试怎么排（`AigitFormal/TestSchedule.lean`）
 
 还没实现的方案，先证道理。证了固定槽位一定挡得住短任务，不设槽位时等待的上限，长任务什么条件下一定跑完，以及合并相同测试、缩小范围各要什么前提才不出错。只证模型，没有对照文件。指标和实测见[测试怎么排](../docs/plan-native/test-scheduling.md)。
