@@ -1,11 +1,9 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -46,8 +44,8 @@ func (l *lease) renewed(asked, done time.Time) {
 
 // hold 是空的时候没有占位，各方法都不做事。
 type hold struct {
-	root, key string
-	lease     lease
+	kit.WorktreeHold
+	lease lease
 }
 
 // takeHold 占住目录。没接入的目录或找不到 aigit 时不占，命令照样能跑。
@@ -58,9 +56,9 @@ func takeHold(p place, scratch string) (*hold, error) {
 	if _, err := exec.LookPath(kit.Command(p.dir, "").Path); err != nil {
 		return nil, nil
 	}
-	h := &hold{root: p.git.WorkTree, key: fmt.Sprintf("aigit-run-%016x", kit.FNV1a64(scratch))}
+	h := &hold{WorktreeHold: kit.RunHold(p.git.WorkTree, scratch)}
 	h.lease.heldAt = time.Now()
-	return h, h.ask(h.key, "--for", strconv.Itoa(leaseSecs))
+	return h, h.For(leaseSecs)
 }
 
 func connected(git *kit.Git) bool {
@@ -78,18 +76,13 @@ func connected(git *kit.Git) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func (h *hold) ask(args ...string) error {
-	var answer map[string]any
-	return kit.Aigit(h.root, &answer, append(append([]string{"hold"}, args...), "--json")...)
-}
-
 // renewIfDue 没续上不停命令，这不怪它，占位通常也撑得到重试。
 func (h *hold) renewIfDue() {
 	asked := time.Now()
 	if h == nil || !h.lease.due(asked) {
 		return
 	}
-	err := h.ask(h.key, "--for", strconv.Itoa(leaseSecs))
+	err := h.For(leaseSecs)
 	if err == nil {
 		h.lease.renewed(asked, time.Now())
 		return
@@ -107,9 +100,9 @@ func (h *hold) release() {
 	}
 	h.lease.check(time.Now())
 	if h.lease.lapsed {
-		warn("hold_lapsed", "运行期间目录占位断过，主干的新内容可能已并进 %s。结果可疑就重跑一次", h.root)
+		warn("hold_lapsed", "运行期间目录占位断过，主干的新内容可能已并进 %s。结果可疑就重跑一次", h.Dir)
 	}
-	if err := h.ask("--release", h.key); err != nil {
+	if err := h.Release(); err != nil {
 		warn(kit.AsError(err).Code, "没能放开目录占位：%v", err)
 	}
 }

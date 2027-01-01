@@ -4,7 +4,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"slices"
@@ -60,9 +59,7 @@ type work struct {
 }
 
 func digest(text string) string {
-	hash := fnv.New64a()
-	_, _ = hash.Write([]byte(text))
-	return fmt.Sprintf("%016x", hash.Sum64())
+	return fmt.Sprintf("%016x", kit.FNV1a64(text))
 }
 
 func load(e event) (*work, error) {
@@ -133,7 +130,7 @@ func (w *work) start(key string, j job, background bool) error {
 		if seconds == 0 {
 			j.Hold = ""
 		} else {
-			err = kit.Aigit(w.Dir, &holdList{}, "hold", j.Hold, "--for", strconv.Itoa(seconds), "--json")
+			err = kit.WorktreeHold{Dir: w.Dir, Key: j.Hold}.For(seconds)
 		}
 	}
 	w.Open[key] = j

@@ -117,6 +117,10 @@ pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
 pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
     let (file, created) = open_nofollow(path, true)?;
     verify_not_symlink_after_open(path)?;
+    try_exclusive(file, created)
+}
+
+fn try_exclusive(file: File, created: bool) -> io::Result<Option<FileLock>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(FileLock { file, created })),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -212,22 +216,37 @@ pub fn try_lock_in_existing_dir(path: &Path) -> io::Result<Option<FileLock>> {
     try_lock_checked(path, false)
 }
 
+/// 只接手已经发布的普通文件，不新建、不等待。占用中返回 None，
+/// 路径消失或换成另一份文件时返回错误，调用方须重新核对资源。
+pub fn try_lock_existing_file(path: &Path) -> io::Result<Option<FileLock>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "锁路径不是普通文件",
+        ));
+    }
+    let Some(lock) = try_exclusive(File::open(path)?, false)? else {
+        return Ok(None);
+    };
+    if !platform::same_inode(lock.file(), path)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "锁文件已被替换"));
+    }
+    Ok(Some(lock))
+}
+
 fn try_lock_checked(path: &Path, create_parent: bool) -> io::Result<Option<FileLock>> {
     let mut backoff = Duration::from_millis(1);
     loop {
         let (file, created) = open_nofollow(path, create_parent)?;
-        match file.try_lock() {
-            Ok(()) => {
-                if platform::same_inode(&file, path)? {
-                    return Ok(Some(FileLock { file, created }));
-                }
-                let _ = file.unlock();
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_millis(10));
-            }
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => return Err(e),
+        let Some(lock) = try_exclusive(file, created)? else {
+            return Ok(None);
+        };
+        if platform::same_inode(lock.file(), path)? {
+            return Ok(Some(lock));
         }
+        drop(lock);
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(10));
     }
 }
 
@@ -378,10 +397,15 @@ mod tests {
 
         // 不存在的锁文件探测为不忙且不会建文件。
         assert!(!probe_lock_busy(&path).unwrap());
+        assert_eq!(
+            try_lock_existing_file(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         assert!(!path.exists());
 
         let sh1 = lock_shared_checked(&path).unwrap();
         assert!(sh1.was_created());
+        assert!(try_lock_existing_file(&path).unwrap().is_none());
         let sh2 = lock_shared_checked(&path).unwrap();
         assert!(!sh2.was_created());
         assert!(try_lock_exclusive_checked(&path).unwrap().is_none());
@@ -392,6 +416,10 @@ mod tests {
         drop(sh2);
         assert!(!probe_lock_busy(&path).unwrap());
 
+        let existing = try_lock_existing_file(&path).unwrap().unwrap();
+        assert!(!existing.was_created());
+        assert!(try_lock_exclusive_checked(&path).unwrap().is_none());
+        drop(existing);
         let ex = try_lock_exclusive_checked(&path).unwrap().unwrap();
         assert!(!ex.was_created());
         assert!(probe_lock_busy(&path).unwrap());
@@ -429,6 +457,7 @@ mod tests {
         assert!(lock_shared_checked(&link).is_err());
         assert!(try_lock_exclusive_checked(&link).is_err());
         assert!(probe_lock_busy(&link).is_err());
+        assert!(try_lock_existing_file(&link).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -3,12 +3,12 @@
 use crate::find::{CACHEDIR_TAG_SIGNATURE, CacheCandidate, CacheScope, CacheWhy};
 use crate::inuse;
 use crate::measure::MeasuredCache;
-use aigit_plugin_kit::platform;
+use aigit_plugin_kit::fsutil::{self, FileLock};
 use serde::Deserialize;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, TryLockError};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const TAG: &str = "CACHEDIR.TAG";
@@ -167,23 +167,17 @@ fn complete(path: &Path) -> Option<()> {
 
 /// Probe without creating files even in preview. The live sweep keeps this
 /// handle until the old generation has been detached.
-pub(crate) fn acquire(candidate: &CacheCandidate) -> Result<Option<File>, &'static str> {
+pub(crate) fn acquire(candidate: &CacheCandidate) -> Result<Option<FileLock>, &'static str> {
     let CacheScope::Build { lock, .. } = &candidate.scope else {
         return Ok(None);
     };
-    if !regular(lock) {
+    let guard = fsutil::try_lock_existing_file(lock)
+        .map_err(|_| inuse::REASON_CHANGED)?
+        .ok_or(BUSY)?;
+    if !matches_entry(candidate) {
         return Err(inuse::REASON_CHANGED);
     }
-    let file = File::open(lock).map_err(|_| inuse::REASON_CHANGED)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(BUSY),
-        Err(_) => return Err(inuse::REASON_CHANGED),
-    }
-    if !platform::same_inode(&file, lock).unwrap_or(false) || !matches_entry(candidate) {
-        return Err(inuse::REASON_CHANGED);
-    }
-    Ok(Some(file))
+    Ok(Some(guard))
 }
 
 pub(crate) fn matches_entry(candidate: &CacheCandidate) -> bool {

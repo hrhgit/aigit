@@ -40,15 +40,11 @@ func (r *repo) held(dir, key string) (bool, error) {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return false, nil
 	}
-	var reply struct {
-		Holds []struct {
-			Key string `json:"key"`
-		} `json:"holds"`
-	}
-	if err := kit.Aigit(dir, &reply, "hold", "--list", "--json"); err != nil {
+	holds, err := kit.Holds(dir)
+	if err != nil {
 		return false, err
 	}
-	for _, hold := range reply.Holds {
+	for _, hold := range holds {
 		if hold.Key == key {
 			return true, nil
 		}

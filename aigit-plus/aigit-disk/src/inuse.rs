@@ -2,10 +2,8 @@
 
 use crate::find::{CacheCandidate, CacheProtection};
 use crate::measure::MeasuredCache;
-use crate::{Error, Result};
-use aigit_plugin_kit::aigit;
-use aigit_plugin_kit::fsutil::{self, FileLock};
-use std::path::Path;
+pub use aigit_plugin_kit::aigit::is_worktree_held;
+pub(crate) use aigit_plugin_kit::aigit::try_worktree_lock;
 
 pub const REASON_LOCKED: &str = "locked";
 pub const REASON_CHANGED: &str = "changed";
@@ -100,50 +98,6 @@ pub(crate) fn protection_reason(cache: &CacheCandidate) -> Option<&'static str> 
         (Some(CacheProtection::Changed), _) => Some(REASON_CHANGED),
         _ => None,
     }
-}
-
-/// 占位写入者和移走缓存的一方共用命令行的工作目录锁。只试一次，
-/// 避免持有清理锁等另一个正在操作工作目录的命令。拿到后还要重新查占位。
-pub(crate) fn try_worktree_lock(gitdir: &Path) -> Result<Option<FileLock>> {
-    Ok(fsutil::try_lock_in_existing_dir(
-        &gitdir.join("aigit-work.lock"),
-    )?)
-}
-
-/// 询问一个工作目录是否正被 `aigit hold` 占着。
-pub fn is_worktree_held(worktree: &Path) -> Result<bool> {
-    let mut cmd = aigit::command(worktree);
-    cmd.args(["hold", "--list", "--json"]);
-    let out = aigit::output_result(&mut cmd, None)?;
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    if out.code == 0 && val["ok"] == true {
-        return val["held"].as_bool().ok_or_else(|| {
-            Error::new(
-                "aigit",
-                format!(
-                    "工作目录 {} 的占位结果缺少布尔字段 held",
-                    worktree.display()
-                ),
-            )
-        });
-    }
-    let msg = val["message"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| out.stderr.trim().to_string());
-    Err(Error::new(
-        "aigit",
-        format!(
-            "查询工作目录 {} 的占位失败：{}",
-            worktree.display(),
-            if msg.is_empty() {
-                "退出码非 0"
-            } else {
-                &msg
-            }
-        ),
-    ))
 }
 
 /// 给人看的不清原因中文说明。

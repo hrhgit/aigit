@@ -79,12 +79,7 @@ func publish(dir, session string, paths, release []string, follow bool) (snapsho
 	for _, p := range paths {
 		args = append(args, "--path", p)
 	}
-	for _, key := range release {
-		args = append(args, "--release-hold", key)
-	}
-	if follow {
-		args = append(args, "--catch-up")
-	}
+	args = kit.ReleaseOnPublish(args, release, follow)
 	cmd := kit.Command(dir, "", args...)
 	cmd.Env = append(cmd.Env, "AIGIT_AGENT="+session)
 	var s snapshot
@@ -113,19 +108,12 @@ func commandError(cmd *exec.Cmd, err error, data []byte) error {
 	return err
 }
 
-type holdList struct {
-	Holds []struct {
-		Key   string `json:"key"`
-		Until *int64 `json:"until"`
-	} `json:"holds"`
-}
-
 func occupied(dir string) (bool, error) {
-	var list holdList
-	if err := kit.Aigit(dir, &list, "hold", "--list", "--json"); err != nil {
+	holds, err := kit.Holds(dir)
+	if err != nil {
 		return false, err
 	}
-	for _, h := range list.Holds {
+	for _, h := range holds {
 		if h.Until != nil && !managedHold(h.Key) {
 			return true, nil
 		}
@@ -134,8 +122,8 @@ func occupied(dir string) (bool, error) {
 }
 
 func managedHold(key string) bool {
-	for _, prefix := range []string{"aigit-run-", "aigit-agent-bg-", "aigit-agent-tool-"} {
-		if id, ok := strings.CutPrefix(key, prefix); ok && len(id) == 16 && strings.Trim(id, "0123456789abcdefABCDEF") == "" {
+	for _, prefix := range []string{kit.RunHoldPrefix, "aigit-agent-bg-", "aigit-agent-tool-"} {
+		if kit.HashedHoldKey(key, prefix) {
 			return true
 		}
 	}

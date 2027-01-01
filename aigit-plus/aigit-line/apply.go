@@ -55,37 +55,31 @@ func (r *repo) workStatus() (*statusReply, error) {
 
 type work struct {
 	*repo
-	temp, hold, base, head, tree string
-	session                      *string
-	conflicted                   bool
+	temp, base, head, tree string
+	hold                   kit.WorktreeHold
+	session                *string
+	conflicted             bool
 }
 
-func (r *repo) hold(key string, seconds int) error {
-	args := []string{"hold", "--release", key, "--json"}
-	if seconds > 0 {
-		args = []string{"hold", key, "--for", fmt.Sprint(seconds), "--json"}
-	}
-	return kit.Aigit(r.root, &struct{}{}, args...)
-}
 func (r *repo) openWork() (*work, error) {
 	temp, err := os.MkdirTemp("", "aigit-line-")
 	if err != nil {
 		return nil, err
 	}
-	w := &work{repo: r, temp: temp, hold: filepath.Base(temp)}
-	if err := r.hold(w.hold, 3600); err != nil {
+	w := &work{repo: r, temp: temp, hold: kit.WorktreeHold{Dir: r.root, Key: filepath.Base(temp)}}
+	if err := w.hold.For(3600); err != nil {
 		_ = os.RemoveAll(temp)
 		return nil, err
 	}
 	if err := w.publish(); err != nil {
-		_ = r.hold(w.hold, 0)
+		_ = w.hold.Release()
 		_ = os.RemoveAll(temp)
 		return nil, err
 	}
 	return w, nil
 }
 func (w *work) close() {
-	if err := w.repo.hold(w.hold, 0); err != nil {
+	if err := w.hold.Release(); err != nil {
 		e := kit.AsError(err)
 		kit.Log(kit.LevelWarn, e.Code, "aigit-line: "+e.Message)
 	}

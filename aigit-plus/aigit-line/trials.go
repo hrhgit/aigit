@@ -11,6 +11,10 @@ import (
 
 const longHold = 365 * 24 * 60 * 60
 
+func (e *experiment) worktreeHold(dir string) kit.WorktreeHold {
+	return kit.WorktreeHold{Dir: dir, Key: e.hold()}
+}
+
 func (r *repo) trial(o options) error {
 	all, err := r.experiments()
 	if err != nil {
@@ -89,12 +93,12 @@ func (r *repo) startTrial(dir string, topic *string) error {
 	}
 	defer func() { _ = os.Remove(temp) }()
 	e := experiment{ID: filepath.Base(temp)}
-	if err := r.hold(e.hold(), longHold); err != nil {
+	if err := e.worktreeHold(r.root).For(longHold); err != nil {
 		return err
 	}
 	err = r.saveFirst(&e, dir, topic)
 	if err != nil {
-		_ = r.hold(e.hold(), 0)
+		_ = e.worktreeHold(r.root).Release()
 		return err
 	}
 	r.app.Say(map[string]any{"ok": true, "experiment": e.ID, "version": 0, "hold": e.hold()}, "已占住目录并保存实验第 0 版")
@@ -158,7 +162,7 @@ func (r *repo) changeVersion(e *experiment, n uint64) ([]string, *uint64, error)
 }
 func (r *repo) switchTo(e *experiment, n uint64, selecting bool) error {
 	if selecting {
-		if err := r.hold(e.hold(), longHold); err != nil {
+		if err := e.worktreeHold(r.root).For(longHold); err != nil {
 			return err
 		}
 	}
@@ -218,7 +222,7 @@ func (r *repo) discard(e *experiment) error {
 	if err != nil {
 		return err
 	}
-	if err := r.hold(e.hold(), 0); err != nil {
+	if err := e.worktreeHold(r.root).Release(); err != nil {
 		return err
 	}
 	if err := r.finish(e, "ended-none", e.first().Commit); err != nil {
@@ -246,12 +250,12 @@ func (r *repo) land(e *experiment, message *string) error {
 	if message != nil {
 		args = append(args, "-m", *message)
 	}
-	if err := r.hold(e.hold(), 0); err != nil {
+	if err := e.worktreeHold(r.root).Release(); err != nil {
 		return err
 	}
 	var report jsontext.Value
 	if err := kit.Aigit(r.root, &report, append(args, "--json")...); err != nil {
-		if restore := r.hold(e.hold(), longHold); restore != nil {
+		if restore := e.worktreeHold(r.root).For(longHold); restore != nil {
 			return restore
 		}
 		return err

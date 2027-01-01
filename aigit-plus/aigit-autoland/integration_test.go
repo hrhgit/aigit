@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/kittest"
 )
 
@@ -215,6 +216,24 @@ func TestWritersAndExternalHold(t *testing.T) {
 	s.want("b", 0)
 	s.counts(2, 1, 1)
 }
+
+// run 的占位只挡跟进，不挡排队。看上去相似的外部键仍须等主人放开。
+func TestRunnerKeepsItsHoldAcrossLanding(t *testing.T) {
+	s := setup(t)
+	run := kit.RunHold(s.Dir, t.TempDir())
+	external := "aigit-run-123456789abcdefg"
+	s.Aigit("hold", run.Key, "--for", "60")
+	s.Aigit("hold", external, "--for", "60")
+	s.write("edited")
+	s.stop()
+	s.want("seed", 2)
+	s.Aigit("hold", "--release", external)
+	s.stop()
+	s.want("edited", 1)
+	s.Aigit("hold", "--release", run.Key)
+	s.want("edited", 0)
+}
+
 func TestChildrenAndTasks(t *testing.T) {
 	s := setup(t)
 	s.write("a")

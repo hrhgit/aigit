@@ -7,8 +7,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+mod holds;
 pub mod identity;
 mod session;
+pub use holds::{hold, is_run_hold, is_worktree_held, try_worktree_lock};
 pub use session::{SessionDelivery, SessionOutcome, SessionReport, SessionRoute};
 
 pub use crate::plugin_path::{
@@ -338,42 +340,6 @@ pub fn set_points_with(
             }
         });
     crate::err(code, msg)
-}
-
-/// `aigit-run` 的占位只让主干暂缓并入工作目录。自动落地可照常排队，不能替测试放开这个键。
-/// 见 docs/plus/run.md。
-const RUN_HOLD_PREFIX: &str = "aigit-run-";
-
-pub fn is_run_hold(key: &str) -> bool {
-    key.strip_prefix(RUN_HOLD_PREFIX)
-        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// 占着工作目录 `dir` 一阵（`aigit -C <dir> hold <key> --for <秒>`）：这期间主干的
-/// 新内容不自动并进来，到时自动放开；`secs` 是 `None` 时放开这个 key 的占用
-/// （`aigit -C <dir> hold --release <key>`）。后台命令、构建、测试在用目录时用它，不用自己起进程占锁。回答有
-/// `held`、`holds`（每项 `key`、`until`、`left`）。
-pub fn hold(dir: &Path, key: &str, secs: Option<u64>) -> crate::Result<Value> {
-    let secs = secs.map(|secs| secs.to_string());
-    let mut args = vec!["hold"];
-    match &secs {
-        Some(secs) => args.extend([key, "--for", secs.as_str()]),
-        None => args.extend(["--release", key]),
-    }
-    args.push("--json");
-    match json(dir, &args) {
-        Some((true, value)) if crate::center::is_ok_response(&value) => Ok(value),
-        Some((_, value)) => {
-            let code: Cow<'static, str> = value["error"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| Cow::Owned(s.to_string()))
-                .unwrap_or(Cow::Borrowed("aigit"));
-            let message = value["message"].as_str().unwrap_or("aigit hold 没有成功");
-            crate::err(code, message.to_string())
-        }
-        None => crate::err("aigit", "没能运行 aigit hold"),
-    }
 }
 
 #[cfg(test)]
