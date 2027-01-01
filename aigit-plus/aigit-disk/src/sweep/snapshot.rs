@@ -364,7 +364,7 @@ impl Review {
         if matches!(c.scope, CacheScope::Build { .. }) {
             // This locked generation has just been checked against its complete
             // flat manifest. A nested worktree would add a .git file or directory.
-            if Sample::take(c.clone(), repo).as_ref() != Some(sample) {
+            if Sample::take(c.clone(), repo, None).as_ref() != Some(sample) {
                 return changed(&c.path);
             }
             return Ok(());
