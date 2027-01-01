@@ -460,19 +460,23 @@ fn disk_entries_match_individual_metadata_across_batches() {
                 (entry.file_name(), platform::DiskMetadata::from(&meta))
             })
             .collect();
-        let mut observed = BTreeMap::new();
-        for entry in reader.read_dir(path).unwrap() {
-            let entry = entry.unwrap();
-            assert!(
-                observed
-                    .insert(entry.name, entry.metadata.unwrap())
-                    .is_none()
-            );
+        let mut observed = reader
+            .fold_usage(path, |entries: &mut Vec<_>, dir, info| {
+                entries.push((dir, info))
+            })
+            .unwrap();
+        let mut usage: Vec<_> = expected
+            .iter()
+            .map(|(name, meta)| (meta.is_dir().then(|| name.clone()), meta.disk))
+            .collect();
+        for entries in [&mut observed, &mut usage] {
+            entries.sort_by_key(|(dir, info)| {
+                (dir.clone(), info.hardlink, info.fs_id, info.disk_bytes)
+            });
         }
+        assert_eq!(observed, usage);
         let mut sorted = reader.read_sorted(path).unwrap();
-        assert_eq!(observed.len(), expected.len());
         for (name, meta) in expected {
-            assert_eq!(observed.get(&name), Some(&meta), "{name:?}");
             let entry = sorted.next().unwrap().unwrap();
             assert_eq!(entry.name, name);
             assert_eq!(entry.metadata.unwrap(), meta, "{name:?}");

@@ -68,15 +68,37 @@ pub struct DiskReader {
 }
 
 impl DiskReader {
-    pub fn read_dir(
+    /// Total a directory without collecting ordinary files or their names.
+    /// Only directories need names to continue traversal. Skip entries that
+    /// disappear during the measurement, but propagate enumeration errors.
+    pub fn fold_usage<T: Default>(
         &mut self,
         dir: &Path,
-    ) -> io::Result<impl Iterator<Item = io::Result<DiskEntry>>> {
+        add: fn(&mut T, Option<OsString>, FileDiskInfo),
+    ) -> io::Result<T> {
         #[cfg(target_os = "macos")]
-        if let Some(entries) = macos::read(dir, &mut self.buffer) {
-            return Ok(Entries::Batch(entries.into_iter()));
+        if let Some(total) = macos::fold(dir, &mut self.buffer, |total, name, metadata| {
+            let meta = metadata.ok()?;
+            add(total, meta.is_dir().then(|| name.to_owned()), meta.disk);
+            Some(())
+        }) {
+            return Ok(total);
         }
-        fs::read_dir(dir).map(Entries::Single)
+        let mut total = T::default();
+        let entries = match fs::read_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(total),
+            other => other?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            let name = meta.is_dir().then(|| entry.file_name());
+            add(&mut total, name, file_disk_info(&meta));
+        }
+        Ok(total)
     }
 
     /// Tree fingerprints depend on the original filename order. Sort the
@@ -101,7 +123,6 @@ impl DiskReader {
 enum Entries<'a> {
     #[cfg(target_os = "macos")]
     Batch(std::vec::IntoIter<DiskEntry>),
-    Single(fs::ReadDir),
     Sorted(&'a Path, std::vec::IntoIter<io::Result<OsString>>),
 }
 
@@ -115,13 +136,6 @@ impl Iterator for Entries<'_> {
             Self::Sorted(dir, names) => names
                 .next()
                 .map(|name| name.map(|name| DiskEntry::from_name(dir, name))),
-            Self::Single(entries) => entries.next().map(|entry| {
-                let entry = entry?;
-                Ok(DiskEntry {
-                    name: entry.file_name(),
-                    metadata: entry.metadata().map(|meta| DiskMetadata::from(&meta)),
-                })
-            }),
         }
     }
 }

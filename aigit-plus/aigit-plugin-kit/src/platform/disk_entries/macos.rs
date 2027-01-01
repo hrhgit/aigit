@@ -1,10 +1,11 @@
 //! Darwin returns variable records with 4-byte field alignment. A directory
 //! must be fully decoded before its entries can be counted by the caller.
 use super::{DiskEntry, DiskMetadata, EntryType, FileDiskInfo};
-use std::ffi::OsString;
-use std::fs::File;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -22,6 +23,22 @@ const FILE: u32 =
     libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
 
 pub(super) fn read(dir: &Path, buffer: &mut Vec<u8>) -> Option<Vec<DiskEntry>> {
+    fold(dir, buffer, |entries: &mut Vec<_>, name, metadata| {
+        entries.push(DiskEntry {
+            name: name.to_owned(),
+            metadata,
+        });
+        Some(())
+    })
+}
+
+/// Keep partial results local. If the system cannot provide the whole
+/// directory the caller can discard them and use individual reads.
+pub(super) fn fold<T: Default>(
+    dir: &Path,
+    buffer: &mut Vec<u8>,
+    add: impl Fn(&mut T, &OsStr, io::Result<DiskMetadata>) -> Option<()>,
+) -> Option<T> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -37,7 +54,7 @@ pub(super) fn read(dir: &Path, buffer: &mut Vec<u8>) -> Option<Vec<DiskEntry>> {
         forkattr: 0,
     };
     buffer.resize(64 * 1024, 0);
-    let mut entries = Vec::new();
+    let mut result = T::default();
     loop {
         // SAFETY: file is open and both writable buffers live through the call.
         let count = unsafe {
@@ -53,13 +70,14 @@ pub(super) fn read(dir: &Path, buffer: &mut Vec<u8>) -> Option<Vec<DiskEntry>> {
             return None;
         }
         if count == 0 {
-            return Some(entries);
+            return Some(result);
         }
         let mut rest = buffer.as_slice();
         for _ in 0..count {
             let size = word(rest, 0)? as usize;
             let (record, tail) = rest.split_at_checked(size)?;
-            entries.push(decode(dir, record)?);
+            let (name, metadata) = decode(dir, record)?;
+            add(&mut result, name, metadata)?;
             rest = tail;
         }
     }
@@ -73,7 +91,7 @@ fn wide(record: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_ne_bytes(*record.get(offset..)?.first_chunk()?))
 }
 
-fn decode(dir: &Path, record: &[u8]) -> Option<DiskEntry> {
+fn decode<'a>(dir: &Path, record: &'a [u8]) -> Option<(&'a OsStr, io::Result<DiskMetadata>)> {
     // Length, five returned bitmaps, name reference. An error bit or a
     // missing common field changes the layout: use read_dir for this directory.
     if word(record, 4)? != COMMON {
@@ -82,11 +100,12 @@ fn decode(dir: &Path, record: &[u8]) -> Option<DiskEntry> {
     let offset = 24 + word(record, 24)? as usize;
     let length = word(record, 28)? as usize;
     let raw = record.get(offset..)?.get(..length)?.strip_suffix(&[0])?;
-    let name = OsString::from_vec(raw.to_vec());
+    let name = OsStr::from_bytes(raw);
     // Only use bulk sizes for VREG (sys/vnode.h). APFS directory link counts
     // differ from lstat, and a mount reports its covered directory's device.
     if word(record, 36)? != 1 || word(record, 16)? != FILE {
-        return Some(DiskEntry::from_name(dir, name));
+        let metadata = fs::symlink_metadata(dir.join(name)).map(|meta| DiskMetadata::from(&meta));
+        return Some((name, metadata));
     }
     // Common attributes in bit order: device, type, timespec, file ID.
     // File attributes: link count, allocated size, length of the data fork.
@@ -109,15 +128,11 @@ fn decode(dir: &Path, record: &[u8]) -> Option<DiskEntry> {
         len: wide(record, 76)?,
         modified,
     };
-    Some(DiskEntry {
-        name,
-        metadata: Ok(metadata),
-    })
+    Some((name, Ok(metadata)))
 }
 
 #[test]
 fn bulk_read_counts_the_resource_fork_but_reports_the_data_length() {
-    use std::fs;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("fork");
     fs::write(&file, b"abc").unwrap();

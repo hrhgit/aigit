@@ -4,8 +4,8 @@ use crate::{Repo, Result, format_bytes};
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -65,6 +65,23 @@ impl Usage {
 #[derive(Default)]
 pub(crate) struct Scan {
     measured: HashMap<PathBuf, (platform::FileIdentity, Contents)>,
+}
+
+/// 单层计量，文件只留下合计和跨目录去重需要的硬链接。
+#[derive(Default)]
+struct Directory {
+    files: Contents,
+    subdirs: Vec<(OsString, platform::FileDiskInfo)>,
+}
+
+impl Directory {
+    fn add(&mut self, subdir: Option<OsString>, info: platform::FileDiskInfo) {
+        if let Some(name) = subdir {
+            self.subdirs.push((name, info));
+        } else {
+            self.files.add_file(info);
+        }
+    }
 }
 
 pub(crate) fn measure<'a>(
@@ -127,23 +144,11 @@ impl Scan {
                     Some(cache) => blocks.get_mut(cache).expect("registered cache"),
                     None => &mut fixed,
                 };
-                contents.unique += dir_bytes;
-                let entries = match reader.read_dir(&dir) {
-                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    other => other?,
-                };
-                for entry in entries {
-                    let entry = entry?;
-                    let meta = match entry.metadata {
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        other => other?,
-                    };
-                    if !meta.is_dir() {
-                        contents.add_file(meta.disk);
-                        continue;
-                    }
-                    let file = meta.disk;
-                    let path = dir.join(entry.name);
+                let layer = reader.fold_usage(&dir, Directory::add)?;
+                contents.unique += dir_bytes + layer.files.unique;
+                contents.links.extend(layer.files.links);
+                for (name, file) in layer.subdirs {
+                    let path = dir.join(name);
                     if roots.contains(&path)
                         || crate::measure::is_different_fs(info.fs_id, file.fs_id)
                     {
