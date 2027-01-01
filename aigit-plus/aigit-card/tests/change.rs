@@ -69,6 +69,24 @@ fn response(repo: &TestRepo, id: &str, key: &str) -> Value {
 }
 
 #[test]
+fn paused_dispatch_can_be_edited_and_continued_from_the_sender() {
+    let (_seed, [a, b]) = pair("paused-at-creation");
+    let id = dispatch(&a, &["--paused"]);
+    relay(&a, &b);
+    assert_eq!(card(&a, &id)["confirmed"], true);
+    assert_eq!(card(&b, &id)["state"], "paused");
+    let edit = request(&a, &["card", "edit", &id, "--goal", "定稿"]);
+    relay(&a, &b);
+    assert_eq!(response(&a, &id, &edit)["ok"], true);
+    assert_eq!(card(&b, &id)["state"], "paused");
+    let resume = request(&a, &["card", "continue", &id]);
+    relay(&a, &b);
+    assert_eq!(response(&a, &id, &resume)["ok"], true);
+    assert_eq!(card(&a, &id)["state"], "waiting");
+    assert_eq!(start(&b, &id)["goal"], "定稿");
+}
+
+#[test]
 fn queued_and_stopped_cards_use_worker_rules_and_keep_dependencies() {
     let (_seed, [a, b]) = pair("queued");
     let id = dispatch(&a, &[]);

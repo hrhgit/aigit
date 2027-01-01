@@ -109,7 +109,7 @@ func (cs *cards) apply(c *card, op operation, by *caller) (string, error) {
 
 func (cs *cards) canReassign(c *card) (bool, error) {
 	launchFailed := c.State == paused && !value(c.Launch).Confirmed && (c.Reason == failed || value(c.Launch).Error != nil)
-	if c.Handoff != nil || c.State != waiting && !launchFailed {
+	if c.Handoff != nil || c.State != waiting && !launchFailed && !c.pausedAtCreation() {
 		return false, nil
 	}
 	if c.Dir == "" {

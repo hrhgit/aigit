@@ -77,6 +77,11 @@ func (c *card) awaiting() bool {
 	return c.machine == nil && c.To == nil && c.State == active && c.Result != nil
 }
 
+// 建卡时就暂停，尚未发出叫停指令，也没有要停下的进程。
+func (c *card) pausedAtCreation() bool {
+	return c.State == paused && c.Reason == stopped && c.Order == nil && c.Dir == ""
+}
+
 func (c *card) away() bool  { return c.State != closed && c.On != nil }
 func (c *card) here() bool  { return c.machine == nil && c.To != nil && c.On == nil }
 func (c *card) fresh() bool { return c.State == active && c.last >= now()-86400 }

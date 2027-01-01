@@ -136,7 +136,7 @@ func (cs *cards) beforeStart(c *card, h *history) (bool, error) {
 
 func (cs *cards) change(a *action, h *history, by *caller, revision string) (*card, string, error) {
 	if a.name == "new" {
-		return cs.create(h, a.plan, a.by, a.replaces, a.appendTo, by.agent, cs.work)
+		return cs.create(h, a, by.agent, cs.work)
 	}
 	if a.name == "edit" {
 		if err := h.collect(cs); err != nil {

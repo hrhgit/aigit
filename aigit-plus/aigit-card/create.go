@@ -17,17 +17,21 @@ func goalHint(p plan, by *string) string {
 	return ""
 }
 
-func (cs *cards) create(h *history, p plan, by, replaces, appendTo, agent *string, dir string) (*card, string, error) {
+func (cs *cards) create(h *history, a *action, agent *string, dir string) (*card, string, error) {
+	p := a.plan
 	if p.Goal == nil {
 		return nil, "", kit.Errorf("usage", "需要 --goal")
 	}
 	if err := cs.references(&p); err != nil {
 		return nil, "", err
 	}
-	if appendTo != nil {
-		if err := cs.prepareAppend(*appendTo, &p); err != nil {
+	if a.appendTo != nil {
+		if err := cs.prepareAppend(*a.appendTo, &p); err != nil {
 			return nil, "", err
 		}
+	}
+	if a.paused && p.To == nil {
+		return nil, "", kit.Errorf("usage", "--paused 需要指定派工目标或用 --append 追加到派工卡")
 	}
 	r := cs.repository
 	r.work = dir
@@ -36,8 +40,8 @@ func (cs *cards) create(h *history, p plan, by, replaces, appendTo, agent *strin
 	}
 	var old *card
 	var err error
-	if replaces != nil {
-		old, err = cs.find(*replaces)
+	if a.replaces != nil {
+		old, err = cs.find(*a.replaces)
 		if err != nil {
 			return nil, "", err
 		}
@@ -69,8 +73,11 @@ func (cs *cards) create(h *history, p plan, by, replaces, appendTo, agent *strin
 	}
 	var c *card
 	if p.To != nil {
-		c = queue(id, p, first(by, agent), main)
+		c = queue(id, p, first(a.by, agent), main)
 		c.ByDir = &dir
+		if a.paused {
+			c.State, c.Reason = paused, stopped
+		}
 	} else {
 		c = newCard(id, p, agent, dir, main, at)
 		c.OpenedAt = snap.boundary(c, at)

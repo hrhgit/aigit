@@ -55,6 +55,7 @@ type action struct {
 	ids                                  []string
 	plan                                 plan
 	by, replaces, appendTo               *string
+	paused                               bool
 	also, parts                          []string
 	op                                   operation
 	options                              watchOptions
@@ -170,6 +171,7 @@ func (a *action) flags(b *arguments) {
 			return
 		}
 		b.str(&a.replaces, "replaces", "接替并关闭旧卡")
+		f.BoolVar(&a.paused, "paused", false, "派出时先暂停，等 card continue 后再排队")
 		b.str(&a.by, "by", "发卡会话")
 	case "stop", "drop", "done":
 		op.Op = a.name

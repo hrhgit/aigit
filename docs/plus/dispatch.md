@@ -28,7 +28,7 @@ aigit card new --goal "给扫描加缓存" --model sol
 
 ## 一张卡怎么走
 
-1. `aigit card new --to …` 写下排着的卡（`waiting`），不影响发卡人自己手上的卡。
+1. `aigit card new --to …` 写下排着的卡（`waiting`），不影响发卡人自己手上的卡。加 `--paused` 时，新卡从一开始就是 `paused/stopped`。可以先用 `card edit` 修改，等 `card continue` 后才排队。追加到原会话也能用这个选项。跨机派卡时，执行机也要支持接收暂停卡。
 2. 每次写卡或收到别的机器的卡以后，`aigit-card` 把能开工的卡告诉登记了 `aigit-card.ready.<名字>` 的插件，见[任务卡](card.md#派出去的卡)。
 3. `aigit-dispatch` 为同轮普通卡启动一个后台进程，随即返回。到点的额度等待另起一批复查。每批用 `card dispatch-state` 一次取得开工信息和已占用目录，各卡并行执行，各自保留运行锁和日志。
 4. 后台进程找一个空着的工作目录，认领这张卡（`active`），再运行 `aigit agent start <宿主> --unattended`。每次启动都有新的执行号，原会话续做、自动重试、换回原机也会换号。

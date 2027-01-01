@@ -67,7 +67,7 @@ aigit -C backend run -- pytest -k 'create or update'
 | 一键初始化并接入插件/全局宿主 hook | `aigit setup [--dry-run] [--remote <远端>]` |
 | 只读诊断中心、插件与宿主接入 | `aigit setup --check` |
 | 模型快捷词 | 用户说“用 sol”这类短语时，先用 `aigit card aliases --json` 查本仓库约定。匹配 `aliases[].name` 后，派卡或新建自动派工规则时只写 `--model sol`，用户指定强度时另加 `--effort <强度>`。查不到时按完整配置派卡，缺信息就询问用户 |
-| 派给别的 agent 做（`aigit setup` 默认已启用派工） | `aigit card new --title <短标题> --goal <一行目标> --plan <步骤和背景> --done-when <怎样算做完> --to <宿主> --model <模型> --effort <强度> [--bound <这件事特有的边界>]… [--on <机器或 auto>]`。接替还没结束的旧卡加 `--replaces <旧卡号>`。用 `aigit agent models <宿主> [--on <机器>]` 查目标机器的模型和强度，`--all-machines` 查看全部机器 |
+| 派给别的 agent 做（`aigit setup` 默认已启用派工） | `aigit card new --title <短标题> --goal <一行目标> --plan <步骤和背景> --done-when <怎样算做完> --to <宿主> --model <模型> --effort <强度> [--bound <这件事特有的边界>]… [--on <机器或 auto>] [--paused]`。派卡或追加时加 `--paused`，等 `aigit card continue <卡号>` 才排队。接替还没结束的旧卡加 `--replaces <旧卡号>`。用 `aigit agent models <宿主> [--on <机器>]` 查目标机器的模型和强度，`--all-machines` 查看全部机器 |
 | 自动派工 | `aigit card watch new --every 30m --goal <目标> --plan <提示词> --to <宿主> --model <模型> --effort <强度>`。条件也可用 `--at <带时区的时间>`、`--test-failed <测试块或用例>`、`--completed <卡号>`、`--overdue <卡号> --estimate 45m`。卡号或测试名写 `'*'` 表示全部。用 `--append <派工卡号>` 代替派工配置可沿用会话。`aigit card watch ls` 查规则，`stop`、`continue`、`drop` 加规则号管理。自动检查需本仓库启用 `aigit daemon install` |
 | 给原会话排下一件事 | `aigit card new --append <派工卡号> --goal <新目标> [--plan <步骤>] [--done-when <怎样算做完>]`。可提前排或做完再加，前卡做完并落地后自动在原会话执行，新卡单独记录结果 |
 | 一张卡分几个模块，做完一个先落地 | 开卡时写 `--part <名字>=<说明>`（可多个），做完一个运行 `aigit card done --part <名字>`。别的卡用 `--after <卡号>:<名字>` 只等这一个 |

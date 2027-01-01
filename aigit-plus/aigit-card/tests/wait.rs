@@ -155,6 +155,60 @@ impl Lab {
 }
 
 #[test]
+fn paused_at_creation_only_notifies_dispatch_after_continue() {
+    let lab = Lab::new("paused-at-creation");
+    let repo = &lab.repo;
+    let created = repo.aigit(
+        &repo.repo,
+        &[
+            "card", "new", "--goal", "初稿", "--to", "codex", "--model", "m1", "--effort", "high",
+            "--paused",
+        ],
+    );
+    let id = created["card"]["id"].as_str().unwrap();
+    assert_eq!(created["card"]["state"], "paused");
+    assert_eq!(created["card"]["reason"], "stopped");
+    assert!(created["card"]["execution"].is_null());
+    let start = repo.aigit_raw(
+        &repo.repo,
+        &["card", "start", id, "--dir", lab.dir.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(start.json["error"], "not_queued");
+    let edited = repo.aigit(
+        &repo.repo,
+        &["card", "edit", id, "--goal", "定稿", "--model", "m2"],
+    );
+    assert_eq!(edited["card"]["state"], "paused");
+    let next = repo.aigit(
+        &repo.repo,
+        &["card", "new", "--append", id, "--goal", "复核", "--paused"],
+    );
+    assert_eq!(next["card"]["state"], "paused");
+    assert_eq!(next["card"]["after"], json!([id]));
+    assert!(lab.ready_calls().is_empty());
+    let resumed = repo.aigit(&repo.repo, &["card", "continue", id]);
+    assert_eq!(resumed["card"]["state"], "waiting");
+    assert!(lab.ready_has(id));
+    let started = lab.start_with_session(id, "s1");
+    assert_eq!(started["goal"], "定稿");
+    assert_eq!(started["model"], "m2");
+}
+
+#[test]
+fn paused_requires_a_dispatch_target() {
+    let lab = Lab::new("paused-without-target");
+    let out = lab.repo.aigit_raw(
+        &lab.repo.repo,
+        &["card", "new", "--goal", "自己做", "--paused"],
+        &[],
+        None,
+    );
+    assert_eq!(out.json["error"], "usage");
+}
+
+#[test]
 fn wait_blocks_start_until_check_at_then_notifies_via_tick_write_and_turn_start() {
     let lab = Lab::new("due-notify");
     let id = lab.new_dispatched("额度耗尽后等待续做");

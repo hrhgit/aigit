@@ -119,7 +119,7 @@ func (cs *cards) checkRules() ([]string, error) {
 		for _, e := range events {
 			p := w.Plan
 			p.Watch = &origin{Rule: w.ID, Number: w.Count + 1, Key: e.key, Reason: e.reason, At: at}
-			c, _, err := cs.create(nil, p, w.By, nil, w.Append, nil, w.Work)
+			c, _, err := cs.create(nil, &action{plan: p, by: w.By, appendTo: w.Append}, nil, w.Work)
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("规则 %s：%v", w.ID, err))
 				break

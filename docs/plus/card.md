@@ -13,8 +13,8 @@ aigit card new [--title <短标题>] --goal <目标> [--done-when <怎样算做�
                [--bound <不能越过的边界>]…
                [--file <路径>]… [--alters <会改变的约定>]… [--test-change <已有测试：预期怎么变>]…
                [--part <名字>=<说明>]… [--after <卡号>[:<模块名>]]… [--follows <卡号>] [--replaces <旧卡号>]
-               [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]]
-aigit card new --append <派工卡号> --goal <下一项目标> [--plan <打算>] [--done-when <怎样算做完>] …
+               [--to <宿主> --model <模型> --effort <强度> [--speed standard|fast] [--on <机器>]] [--paused]
+aigit card new --append <派工卡号> --goal <下一项目标> [--plan <打算>] [--done-when <怎样算做完>] [--paused] …
 aigit card aliases
 aigit card done [<卡号>] --result <结果> [--lesson <走不通的路>]… [--left <没做完或没验证的>]…
 aigit card done [<卡号>] --part <模块名>…
@@ -36,7 +36,7 @@ aigit card install / uninstall / status [--all-machines]
 
 `aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录、主干和有关改动都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。仅有排队等无关事件时推进查询位置。有变化时返回所选列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
-写了 `--to` 或用 `--model` 指定模型快捷词，就会派给别的 agent 做，见[派出去的卡](#派出去的卡)。
+写了 `--to` 或用 `--model` 指定模型快捷词，就会派给别的 agent 做，见[派出去的卡](#派出去的卡)。派卡或追加时加 `--paused`，新卡先暂停，用 `aigit card continue <卡号>` 才排队。
 
 ## 每一项写什么
 

@@ -44,7 +44,7 @@ func (cs *cards) notifyReady(drop []string) ([]object, error) {
 			}
 			ids = append(ids, c.ID)
 		}
-		if c.here() && c.Reason == stopped {
+		if c.here() && c.Reason == stopped && !c.pausedAtCreation() {
 			stop = append(stop, c.ID)
 		}
 	}

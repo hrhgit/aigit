@@ -189,7 +189,10 @@ func (cs *cards) effectiveWait(c *card) *wait {
 func (cs *cards) adopt(me string) (bool, error) {
 	incoming := map[string]*card{}
 	for _, c := range cs.items {
-		if c.machine == nil || c.unavailable || c.State != waiting || value(c.On) != me || cs.worker(c) != c {
+		if c.machine == nil || c.unavailable || value(c.On) != me || cs.worker(c) != c {
+			continue
+		}
+		if c.State != waiting && !c.pausedAtCreation() {
 			continue
 		}
 		if slices.ContainsFunc(cs.items, func(other *card) bool {
@@ -213,6 +216,7 @@ func (cs *cards) adopt(me string) (bool, error) {
 			return false, err
 		}
 		c := queue(id, src.plan, src.By, main)
+		c.State, c.Reason = src.State, src.Reason
 		c.On = nil
 		c.Published = src.Published
 		c.Lessons = src.Lessons
