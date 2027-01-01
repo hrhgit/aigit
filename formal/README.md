@@ -22,6 +22,10 @@ cd formal && ./check.sh
 
 [Background.lean](AigitFormal/Background.lean) 把同一目录的目标与独立检查、逐条通知分开，证明在调度时可以共用一个进程，其他目录等待时仍能接活。另证每项最多一份在跑、一次待做，真正需要独立进程时的数量、累计工作量和瞬时占用的条件上界。现行程序的重复启动、内置 Git 对照和模型前提见[后台进程与开销](../docs/plan-native/background.md)。
 
+## 整仓清理与重编成本
+
+[Cleanup](AigitFormal/Cleanup.lean) 证明了共享数据的最大可回收量、占位保护和中断恢复的条件、预留写入量时的总上限，以及计量至少要读哪些项。沿用 WarmReuse 的多语言编译成本，给出已知请求时可执行的最优方案，并证明连续按预测选择最多多花多少。[条件、反例和定向检查](../docs/plan-native/cleanup.md)
+
 ## 测试怎么排（`AigitFormal/TestSchedule.lean`）
 
 还没实现的方案，先证道理。证了固定槽位一定挡得住短任务，不设槽位时等待的上限，长任务什么条件下一定跑完，以及合并相同测试、缩小范围各要什么前提才不出错。只证模型，没有对照文件。指标和实测见[测试怎么排](../docs/plan-native/test-scheduling.md)。

@@ -13,4 +13,5 @@ import AigitFormal.WarmCopy
 import AigitFormal.WarmCost
 import AigitFormal.Background
 import AigitFormal.WarmSchedule
+import AigitFormal.Cleanup
 import AigitFormal.TestSchedule

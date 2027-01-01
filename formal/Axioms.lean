@@ -507,6 +507,51 @@ import AigitFormal
 #print axioms Background.no_fixed_work
 #print axioms Background.break_even
 
+
+-- Whole-project cleanup and rebuild cost (docs/plan-native/cleanup.md)
+#print axioms Cleanup.Block.live_mono
+#print axioms Cleanup.Project.monotone
+#print axioms Cleanup.Project.max_reclaim
+#print axioms Cleanup.Project.feasible_iff
+#print axioms Cleanup.Project.unbounded_writes
+#print axioms Cleanup.Project.sweep_suffix
+#print axioms Cleanup.Project.sweep_excess
+#print axioms Cleanup.Project.shortest_prefix
+#print axioms Cleanup.Block.last_owner
+#print axioms Cleanup.Project.deduct
+#print axioms Cleanup.Project.conservation
+#print axioms Cleanup.shared_and_pinned
+#print axioms Cleanup.Protocol.preserved
+#print axioms Cleanup.Protocol.invariant
+#print axioms Cleanup.Protocol.at_most_once
+#print axioms Cleanup.Protocol.protected_interval
+#print axioms Cleanup.Protocol.no_new_user
+#print axioms Cleanup.Protocol.recovery
+#print axioms Cleanup.Protocol.check_then_move_race
+#print axioms Cleanup.Quota.hard_limit
+#print axioms Cleanup.Quota.independent_checks_overbook
+#print axioms Cleanup.Accounting.refresh_exact
+#print axioms Cleanup.Accounting.indistinguishable
+#print axioms Cleanup.Accounting.must_read
+#print axioms Cleanup.Accounting.least_reads
+#print axioms Cleanup.Accounting.within_requires_all
+#print axioms Cleanup.Offline.choices_spec
+#print axioms Cleanup.Offline.attainable
+#print axioms Cleanup.Offline.least
+#print axioms Cleanup.Offline.impossible_iff
+#print axioms Cleanup.Offline.finer
+#print axioms Cleanup.Offline.more_room
+#print axioms Cleanup.Offline.saving_iff
+#print axioms Cleanup.Forecast.pick_spec
+#print axioms Cleanup.Forecast.legal
+#print axioms Cleanup.Forecast.cumulative
+#print axioms Cleanup.Forecast.gap
+#print axioms Cleanup.Examples.mixed_trace
+#print axioms Cleanup.Examples.dependent_hit
+#print axioms Cleanup.Examples.impossible_pins
+#print axioms Cleanup.Examples.unknown_next
+#print axioms Cleanup.Examples.sharp_prediction
+
 -- Scheduling tests without fixed places (docs/plan-native/test-scheduling.md)
 #print axioms TestSchedule.places_block
 #print axioms TestSchedule.wait_bound
