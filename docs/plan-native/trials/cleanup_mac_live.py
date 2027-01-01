@@ -143,13 +143,97 @@ def edges(lab):
     print('actual deletion', log, 'remaining', remaining)
 
 
+def sparse(lab):
+    """Change allocated blocks without changing file length or the test directory."""
+    import fcntl
+    import mmap
+    import os
+    import struct
+
+    create(lab.repo, lab.env, 'cache', 1, 4)
+    subprocess.run([lab.previous, 'sweep'], cwd=lab.repo, env=lab.env, check=True)
+    folder = lab.repo / 'src/5'
+    folder.mkdir(parents=True)
+    file = folder / '1'
+    key = str(folder.resolve())
+    diagnostic = lab.state / 'compare.json'
+    extent = b'a' * 65536
+    length = 8 * 1024 ** 2
+    offsets = [i * 1024 ** 2 for i in range(5)]
+
+    def row(path):
+        return json.loads(path.read_bytes())['rows'][key]['unique']
+
+    def compare(*flags):
+        p = subprocess.run([lab.binary, 'compare', '--json', *flags], env=lab.env,
+                           cwd=lab.repo, stdout=subprocess.PIPE)
+        result = json.loads(p.stdout)
+        assert p.returncode == (0 if result['ok'] else 1), result
+        return result
+
+    def check(action, offset, writer=None):
+        assert file.stat().st_size == length and folder.stat().st_mtime_ns == stamp
+        actual = allocated(file)
+        old = row(lab.book)
+        delta = actual - old
+        assert delta == (-1 if action == 'punch' else 1) * len(extent), (action, delta)
+        before = diagnostic.read_bytes()
+        assert row(diagnostic) == old
+        result = compare()
+        if not result['ok']:
+            diff = result['difference']
+            assert diff['path'] == key and diff['reported'] is False, diff
+            assert (diff['full']['unique'], diff['incremental']['unique']) == (actual, old)
+            assert diagnostic.read_bytes() == before
+        _, _, total, _, scan = lab.timed(lab.binary, 'sweep')
+        assert row(lab.book) == actual and total == usage(lab.repo)[0] and scan['published']
+        data = dict(action=action, offset=offset, delta=delta, measured=actual,
+                    matched=result['ok'], corrected=scan['corrected'])
+        if writer is not None:
+            data['retry_open'] = compare()['ok']
+            writer.close()
+            data['retry_closed'] = compare()['ok']
+            assert allocated(file) == actual and folder.stat().st_mtime_ns == stamp
+        print(json.dumps(data), flush=True)
+        if row(diagnostic) != actual:
+            rebuilt = compare('--rebuild')
+            assert rebuilt['ok'] and row(diagnostic) == actual
+
+    for mode in ['close', 'held', 'map']:
+        with file.open('wb') as stream:
+            stream.truncate(length)
+        stamp = folder.stat().st_mtime_ns
+        initial = compare('--rebuild')
+        assert initial['ok']
+        lab.timed(lab.binary, 'sweep')
+        if mode == 'map':
+            with file.open('r+b', buffering=0) as stream:
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as mm:
+                    for offset in offsets:
+                        mm[offset:offset + len(extent)] = extent
+                        mm.flush()
+                        check(mode, offset)
+                for offset in offsets:
+                    # Darwin sys/fcntl.h, F_PUNCHHOLE and fpunchhole_t.
+                    fcntl.fcntl(stream, 99, struct.pack('IIqq', 0, 0, offset, len(extent)))
+                    check('punch', offset)
+        else:
+            for offset in offsets:
+                with file.open('r+b', buffering=0) as writer:
+                    written = os.pwrite(writer.fileno(), extent, offset)
+                    assert written == len(extent)
+                    if mode == 'close':
+                        writer.close()
+                    check(mode, offset, writer if mode == 'held' else None)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('volume', type=Path)
     parser.add_argument('aigit', type=Path)
     parser.add_argument('disk', type=Path)
     parser.add_argument('reference', type=Path)
-    parser.add_argument('shape', choices=['history', 'fixed', 'cache', 'mixed', 'worktrees', 'edges'])
+    parser.add_argument('shape', choices=['history', 'fixed', 'cache', 'mixed', 'worktrees', 'edges', 'sparse'])
     parser.add_argument('--rounds', type=int, default=6)
     args = parser.parse_args()
     if not args.volume.is_mount() or args.volume.stat().st_dev == Path.cwd().stat().st_dev:
@@ -160,5 +244,7 @@ if __name__ == '__main__':
             history(lab)
         elif args.shape == 'edges':
             edges(lab)
+        elif args.shape == 'sparse':
+            sparse(lab)
         else:
             synthetic(lab, args.shape, args.rounds)
