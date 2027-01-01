@@ -109,9 +109,9 @@ class Batch:
     def finish(self, fd):
         scope, stream, cwd, build = self.pending.pop(fd)
         with scope, chdir(cwd):
-            messages = receive(stream)
-            if messages is not None:
-                build.save(messages)
+            reply = receive(stream)
+            if reply is not None and len(reply) >= 8:
+                build.save(reply[8:], int.from_bytes(reply[:8], 'big'))
 
 
 def listen(listener, cargo, apple):

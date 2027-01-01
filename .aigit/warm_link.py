@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from warm import CACHE_ERRORS, digest, generation, key, publish, restore, same_contents, trace
 from warm_channel import request, send
@@ -83,7 +84,9 @@ class Link:
             if local:
                 receipt['link'] = key([self.location, receipt['link']])
             receipt['folder'] = str(unit.depfile.parent)
-            publish(self.links / receipt['link'], unit.files, receipt, self.links / 'last')
+            cost_ns = receipt.pop('link_ns')
+            publish(self.links / receipt['link'], unit.files, receipt, self.links / 'last',
+                    lock='group', cost_ns=cost_ns)
         return receipt['link']
 
 
@@ -232,6 +235,7 @@ def link(args, inputs, tools):
     except CACHE_ERRORS as error:
         trace(f'Rust link: {error}')
     if not receipt:
+        start = time.monotonic_ns()
         linked = tools.run(['cc', *args], apple)
         # rustc puts its own tools first on PATH. Collect the source-level
         # symbols, then remove the absolute object paths from the executable.
@@ -240,7 +244,8 @@ def link(args, inputs, tools):
         if linked.stdout or stripped.stdout or stripped.stderr or debug.stdout or debug.stderr:
             return
         if checksum:
-            receipt = dict(link=checksum, link_output=diagnostics(args, linked.stderr))
+            receipt = dict(link=checksum, link_ns=time.monotonic_ns() - start,
+                           link_output=diagnostics(args, linked.stderr))
     return receipt
 
 

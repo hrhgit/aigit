@@ -126,19 +126,22 @@ def go_tool(args):
                         record = json.loads((directory / 'record.json').read_bytes())
                     else:
                         record = {'digest': (directory / 'checksum').read_text().strip()}
-                    restore(directory, record, files)
+                    restore(directory, record, files, lock=None if sources else 'self')
                     trace(f'Go hit {label} {identifier}')
                     result = 0
                     return result
                 except CACHE_ERRORS as error:
                     trace(f'Go restore: {error}')
+            start = time.monotonic_ns()
             result = subprocess.call(args)
+            cost = time.monotonic_ns() - start
             if result == 0:
                 try:
                     check_times(sources, started)
                     package = os.getenv('TOOLEXEC_IMPORTPATH')
                     hint = directory.parent / 'last' / key(package) if package and not sources else None
-                    publish(directory, files, {} if sources else None, hint)
+                    publish(directory, files, {} if sources else None, hint,
+                            lock=None if sources else 'self', cost_ns=cost)
                     trace(f'Go saved {label} {identifier}')
                 except CACHE_ERRORS as error:
                     trace(f'Go save: {error}')
