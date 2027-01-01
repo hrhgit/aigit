@@ -15,6 +15,10 @@ var pluginName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // 每次都先带起 CLI 的队列、跟进和事件投递。插件分别核对，一家失败不挡住下一家。
 func tick(git *kit.Git) (bool, error) {
+	return checkRepo(git, nil)
+}
+
+func checkRepo(git *kit.Git, w *worker) (bool, error) {
 	lock, err := kit.TryLock(filepath.Join(git.DataDir(), "daemon.lock"))
 	if err != nil || lock == nil {
 		return false, err
@@ -33,9 +37,13 @@ func tick(git *kit.Git) (bool, error) {
 			failures = append(failures, fmt.Sprintf("%s：%s %s", name, kit.ExitStatus(state), stderr))
 		}
 	}
-	cmd := kit.Command(git.CommonDir, "", "request")
-	cmd.Stdin = strings.NewReader(`{"protocol":2,"op":"main"}`)
-	check("aigit", cmd)
+	if w == nil {
+		cmd := kit.Command(git.CommonDir, "", "request")
+		cmd.Stdin = strings.NewReader(`{"protocol":2,"op":"main"}`)
+		check("aigit", cmd)
+	} else if err := w.main(git); err != nil {
+		failures = append(failures, fmt.Sprintf("aigit：%v", err))
+	}
 	locator := git.Plugins()
 	entries, err := git.ConfigRegexp(`^aigit\.daemon\.`, true)
 	if err != nil {

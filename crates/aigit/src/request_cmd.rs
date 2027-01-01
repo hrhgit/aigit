@@ -55,7 +55,7 @@ pub fn refused(e: &Error) -> Value {
 /// `finish()`), and the stream goes on. Empty lines are skipped. Valid lines
 /// match single-shot `aigit request` order: open center, forward request, write
 /// and flush the JSON line, run `finish()`, then clear per-line caches (`done()`).
-pub fn stream(session: &mut CenterSession) -> Result<()> {
+pub fn stream(session: &mut CenterSession, after_finish: bool) -> Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut line = String::new();
@@ -84,15 +84,14 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
         if let Some(map) = value.as_object_mut() {
             map.entry("ok").or_insert(json!(true));
         }
-        // Write and flush the answer BEFORE finish() so callers don't wait for
-        // runner/plugin kicks. If nobody is reading any more, still finish what
-        // this request already did, then stop.
-        let broken = writeln!(out, "{value}").and_then(|_| out.flush()).is_err();
+        // 普通流先回答。需要按顺序启动后续程序的调用方等本轮收尾后再读回答。
+        let mut reply = || writeln!(out, "{value}").and_then(|_| out.flush());
+        let early = (!after_finish).then(&mut reply);
         if ran_request {
             session.finish(FinishMode::normal());
             session.done();
         }
-        if broken {
+        if early.unwrap_or_else(reply).is_err() {
             return Ok(());
         }
     }

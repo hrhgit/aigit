@@ -26,6 +26,8 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 [Background.lean](AigitFormal/Background.lean) 把同一目录的目标与独立检查、逐条通知分开，证明在调度时可以共用一个进程，其他目录等待时仍能接活。另证每项最多一份在跑、一次待做，真正需要独立进程时的数量、累计工作量和瞬时占用的条件上界。现行程序的重复启动、内置 Git 对照和模型前提见[后台进程与开销](../docs/plan-native/background.md)。
 
+[DaemonReuse.lean](AigitFormal/DaemonReuse.lean) 核对仓库隔离、换版和重启失效、完整对象号的读取条件与收尾顺序。见[后台复用实测](../docs/plan-native/daemon-reuse.md)。
+
 [FollowCost.lean](AigitFormal/FollowCost.lean) 证明同一批跟进最少读多少个独立结果，给出两份暂存区按路径筛选忽略规则的条件和反例。对普通跟进的 11 步计算外部 Git 启动下限，见[跟进读取与开销](../docs/plan-native/follow-cost.md)。
 
 [FollowWrite.lean](AigitFormal/FollowWrite.lean) 核对跟进时合并私有暂存写入和刷新所需的条件、并发修改、中断恢复与启动下限。见[写入步骤和对照](../docs/plan-native/follow-write.md)。

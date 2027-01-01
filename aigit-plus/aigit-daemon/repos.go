@@ -51,11 +51,23 @@ func setRepo(dir string, on bool) (changed, alone bool, err error) {
 	return true, len(known) == 0, err
 }
 
-func interval() time.Duration {
-	text, err := global("--get", "aigit-daemon.interval")
+// 一次读取同一份全局配置，保留仓库顺序和最后一个间隔值。
+func schedule() ([]string, time.Duration, error) {
+	data, err := global("-z", "--get-regexp", `^aigit-daemon\.(repo|interval)$`)
+	var dirs []string
+	var text string
+	for record := range strings.SplitSeq(data, "\x00") {
+		key, value, _ := strings.Cut(record, "\n")
+		switch key {
+		case repoKey:
+			dirs = append(dirs, value)
+		case "aigit-daemon.interval":
+			text = value
+		}
+	}
 	seconds, parseErr := strconv.ParseUint(strings.TrimSpace(text), 10, 64)
 	if err != nil || parseErr != nil || seconds == 0 {
-		return time.Minute
+		return dirs, time.Minute, err
 	}
-	return time.Duration(seconds) * time.Second
+	return dirs, time.Duration(seconds) * time.Second, nil
 }

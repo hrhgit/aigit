@@ -196,6 +196,9 @@ pub(crate) enum Cmd {
         /// 一行一个请求，一行一个回答，读到标准输入结束
         #[arg(long)]
         stream: bool,
+        /// 每行等队列和事件收尾完成再回答，供需要按顺序启动后续程序的调用方使用
+        #[arg(long, requires = "stream")]
+        after_finish: bool,
     },
     /// git post-commit 钩子内部入口
     #[command(hide = true)]

@@ -26,6 +26,18 @@ type Refused struct {
 	Data    jsontext.Value `json:"data" kit:"optional"`
 }
 
+func readReply(output *bufio.Reader) ([]byte, bool, error) {
+	line, err := output.ReadBytes('\n')
+	if err != nil {
+		return nil, false, err
+	}
+	var reply struct {
+		OK bool `json:"ok"`
+	}
+	err = Decode(line, &reply)
+	return line, reply.OK, err
+}
+
 func (s *Stream) open() error {
 	var program string
 	if s.shared != nil {
@@ -93,14 +105,9 @@ func (s *Stream) Answer(req map[string]any, into any) (*Refused, error) {
 		}
 		n, err := s.input.Write(append(data, '\n'))
 		var line []byte
-		var reply struct {
-			OK bool `json:"ok"`
-		}
+		var ok bool
 		if err == nil {
-			line, err = s.output.ReadBytes('\n')
-		}
-		if err == nil {
-			err = Decode(line, &reply)
+			line, ok, err = readReply(s.output)
 		}
 		if err != nil {
 			s.Close()
@@ -120,7 +127,7 @@ func (s *Stream) Answer(req map[string]any, into any) (*Refused, error) {
 			}
 			return nil, &Error{Code: "aigit", Message: message}
 		}
-		if !reply.OK {
+		if !ok {
 			var refused Refused
 			if err := Decode(line, &refused); err != nil {
 				return nil, err

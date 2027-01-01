@@ -36,16 +36,19 @@ func (s state) save(home string) error {
 	return kit.WriteAtomic(filepath.Join(home, "state.json"), data)
 }
 
-func visit(dir string) (row jsontext.Value) {
+func (w *worker) visit(dir string) (row jsontext.Value) {
 	defer func() {
 		if recover() != nil {
+			w.close()
 			row, _ = json.Marshal(map[string]any{"at": time.Now().Unix(), "error": "核对时程序出错"})
 		}
 	}()
 	start := time.Now()
 	git, err := kit.DiscoverWorktree(dir)
 	if err == nil {
-		_, err = tick(git)
+		_, err = checkRepo(git, w)
+	} else {
+		w.close()
 	}
 	var message *string
 	if err != nil {
@@ -82,41 +85,63 @@ func loop(home string, watch *kit.ExeWatch) error {
 	if err := s.save(home); err != nil {
 		return err
 	}
-	busy := make(map[string]chan jsontext.Value)
+	workers := make(map[string]*worker)
+	defer func() {
+		for _, w := range workers {
+			if w.job != nil {
+				<-w.job
+			}
+			w.close()
+		}
+	}()
+	var registered []string
 	wakes := startWakes()
 	defer wakes.close()
 	var next time.Time
 	for {
 		leaving := watch.Changed()
+		changed := false
 		if !leaving && !time.Now().Before(next) {
-			next = time.Now().Add(interval())
-			dirs, err := repos()
+			dirs, interval, err := schedule()
+			next = time.Now().Add(interval)
 			if err != nil {
 				kit.Log(kit.LevelWarn, kit.AsError(err).Code, err.Error())
 			} else {
 				wakes.update(dirs)
+				registered = dirs
 				for dir := range s.Repos {
 					if !slices.Contains(dirs, dir) {
 						delete(s.Repos, dir)
+						changed = true
 					}
 				}
 				for _, dir := range dirs {
-					if busy[dir] != nil {
+					w := workers[dir]
+					if w == nil {
+						w = &worker{}
+						workers[dir] = w
+					}
+					if w.job != nil {
 						continue
 					}
-					result := make(chan jsontext.Value, 1)
-					busy[dir] = result
-					go func() { result <- visit(dir) }()
+					w.job = make(chan jsontext.Value, 1)
+					go func() { w.job <- w.visit(dir) }()
 				}
 			}
 		}
-		changed := false
-		for dir, job := range busy {
+		for dir, w := range workers {
 			select {
-			case s.Repos[dir] = <-job:
-				delete(busy, dir)
-				changed = true
+			case row := <-w.job:
+				w.job = nil
+				if slices.Contains(registered, dir) {
+					s.Repos[dir] = row
+					changed = true
+				}
 			default:
+			}
+			if w.job == nil && (leaving || !slices.Contains(registered, dir)) {
+				w.close()
+				delete(workers, dir)
 			}
 		}
 		if changed {
@@ -124,7 +149,7 @@ func loop(home string, watch *kit.ExeWatch) error {
 				return err
 			}
 		}
-		if leaving && len(busy) == 0 {
+		if leaving && len(workers) == 0 {
 			return nil
 		}
 		time.Sleep(500 * time.Millisecond)

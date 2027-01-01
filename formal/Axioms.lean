@@ -586,6 +586,15 @@ import AigitFormal
 #print axioms Background.no_fixed_work
 #print axioms Background.break_even
 
+#print axioms DaemonReuse.isolated
+#print axioms DaemonReuse.invalidated
+#print axioms DaemonReuse.restarted
+#print axioms DaemonReuse.discarded
+#print axioms DaemonReuse.sameAnswer
+#print axioms DaemonReuse.ordered_reply
+#print axioms DaemonReuse.early_reply_can_race
+#print axioms DaemonReuse.commute
+
 -- Per-worktree Git observations and launches (docs/plan-native/follow-cost.md)
 #print axioms FollowCost.shared
 #print axioms FollowCost.required

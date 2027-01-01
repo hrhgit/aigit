@@ -151,12 +151,12 @@ fn main() {
             ..
         }
     );
-    let streaming = matches!(cli.cmd, Cmd::Request { stream: true });
+    let streaming = matches!(cli.cmd, Cmd::Request { stream: true, .. });
     // A stream says its answers itself, a line each.
     let is_external = matches!(
         cli.cmd,
         Cmd::External(_)
-            | Cmd::Request { stream: true }
+            | Cmd::Request { stream: true, .. }
             | Cmd::Plugins {
                 cmd: pkg::PluginsCmd::Exec { .. }
             }
@@ -575,9 +575,12 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 told(r, plugin::remove_text)
             }
         },
-        Cmd::Request { stream } => {
+        Cmd::Request {
+            stream,
+            after_finish,
+        } => {
             if stream {
-                request_cmd::stream(session)?;
+                request_cmd::stream(session, after_finish)?;
                 return out(Value::Null, "");
             }
             let mut input = String::new();
