@@ -138,7 +138,7 @@ impl WorkDir {
     ) -> Result<RealIndexSync> {
         let real_index = self.gitdir.join("index");
         let stamp_before = read_real_index_stamp(&real_index);
-        let mut candidates = match &stamp_before {
+        let candidates = match &stamp_before {
             RealIndexStamp::Missing => {
                 return Ok(RealIndexSync {
                     cache: None,
@@ -156,8 +156,10 @@ impl WorkDir {
             RealIndexStamp::Present(_) => self.ignore_candidates(&real_index, tmp_index),
             RealIndexStamp::Uncertain => None,
         };
-        let real_scope = candidates.as_ref().map(|c| c.real_only.as_slice());
-        let mut real_ignored = self.cached_ignored(&[], real_scope)?;
+        let mut classified = match candidates.as_ref() {
+            Some(candidates) => Some(self.classify_ignored_deltas(candidates)?),
+            None => None,
+        };
         let stamp_after = read_real_index_stamp(&real_index);
         let stable_stamp = match (&stamp_before, &stamp_after) {
             (RealIndexStamp::Present(a), RealIndexStamp::Present(b)) if a == b => Some(a.clone()),
@@ -166,14 +168,17 @@ impl WorkDir {
         if stable_stamp.is_none() && candidates.is_some() {
             // A concurrent git add may have introduced another force-tracked
             // path. Discard both scopes and leave the stamp uncached.
-            candidates = None;
-            real_ignored = self.cached_ignored(&[], None)?;
+            classified = None;
         }
 
+        let (real_ignored, tmp_ignored) = match classified {
+            Some((real, tmp)) => (real, tmp),
+            None => (
+                self.cached_ignored(&[], None)?,
+                self.cached_ignored(&[("GIT_INDEX_FILE", tmp_index)], None)?,
+            ),
+        };
         let real_set: BTreeSet<Vec<u8>> = real_ignored.into_iter().collect();
-        let env = [("GIT_INDEX_FILE", tmp_index)];
-        let tmp_scope = candidates.as_ref().map(|c| c.tmp_only.as_slice());
-        let tmp_ignored = self.cached_ignored(&env, tmp_scope)?;
         let tmp_set: HashSet<&[u8]> = tmp_ignored.iter().map(Vec::as_slice).collect();
         let missing: Vec<&[u8]> = real_set
             .iter()
@@ -204,6 +209,34 @@ impl WorkDir {
             }),
             next_stamp: Some(next_stamp),
         })
+    }
+
+    /// Check only paths present in one plain index. Shared entries already
+    /// agree, and HEAD entries in the private-only set cannot be removed.
+    /// One `check-ignore --no-index` preserves the worktree's full Git rules
+    /// while answering candidates from both index files.
+    fn classify_ignored_deltas(
+        &self,
+        candidates: &IgnoreCandidates,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        let tmp_only = self.exclude_utf8_in_head(&candidates.tmp_only)?;
+        let mut paths = Vec::with_capacity(candidates.real_only.len() + tmp_only.len());
+        paths.extend(candidates.real_only.iter().cloned());
+        paths.extend(tmp_only.iter().cloned());
+        let ignored = self.check_ignore_raw(&paths, true)?;
+        let real_paths: HashSet<&[u8]> = candidates.real_only.iter().map(Vec::as_slice).collect();
+        let tmp_paths: HashSet<&[u8]> = tmp_only.iter().map(Vec::as_slice).collect();
+        let mut real_ignored = Vec::new();
+        let mut tmp_ignored = Vec::new();
+        for path in ignored {
+            if real_paths.contains(path.as_slice()) {
+                real_ignored.push(path.clone());
+            }
+            if tmp_paths.contains(path.as_slice()) {
+                tmp_ignored.push(path);
+            }
+        }
+        Ok((real_ignored, tmp_ignored))
     }
 
     /// Filter raw git paths to those currently present as addable worktree

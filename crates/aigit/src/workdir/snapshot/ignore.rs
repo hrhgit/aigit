@@ -77,7 +77,10 @@ impl WorkDir {
 
     /// Filter out UTF-8 paths already tracked in `HEAD` (in-process via git
     /// library when available), keeping all non-UTF-8 paths for a lazy check.
-    fn exclude_utf8_in_head(&self, paths: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+    pub(in crate::workdir) fn exclude_utf8_in_head(
+        &self,
+        paths: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>> {
         let utf8: Vec<&str> = paths
             .iter()
             .filter_map(|p| std::str::from_utf8(p).ok())
@@ -107,7 +110,11 @@ impl WorkDir {
     /// `.git/index`), preserving git's output order. Prepends `./` so literal
     /// names starting with `:` (such as `:ign` or `:(glob)foo`) are never
     /// parsed as pathspec magic.
-    fn check_ignore_raw(&self, paths: &[Vec<u8>], no_index: bool) -> Result<Vec<Vec<u8>>> {
+    pub(in crate::workdir) fn check_ignore_raw(
+        &self,
+        paths: &[Vec<u8>],
+        no_index: bool,
+    ) -> Result<Vec<Vec<u8>>> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }

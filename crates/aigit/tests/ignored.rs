@@ -86,6 +86,71 @@ fn same_length_indexes_reconcile_both_directions_in_one_scan() {
     assert_eq!(lab.read(&w, "gone.log"), "private only\n");
 }
 
+#[test]
+fn different_index_paths_share_one_exact_nested_ignore_query() {
+    let lab = Lab::new("ignored-delta");
+    let w = lab.connect("w");
+    lab.write(&w, ".gitignore", "");
+    lab.write(&w, "nested/drop.tmp", "private only\n");
+    lab.write(&w, "nested/keep.tmp", "negated rule\n");
+    lab.ok(&w, &["publish"]);
+
+    lab.write(&w, "nested/.gitignore", "*.tmp\n!keep.tmp\n");
+    lab.write(&w, "nested/forced.tmp", "force added\n");
+    lab.git(&w, &["add", "nested/.gitignore"]);
+    lab.git(&w, &["add", "-f", "nested/forced.tmp"]);
+
+    let gits = traced_gits(&lab, &w, "trace-delta", &["publish"]);
+    if std::env::var_os("AIGIT_NO_LIB").is_none() {
+        assert_eq!(
+            gits.iter().filter(|g| g.as_str() == "check-ignore").count(),
+            1,
+            "{gits:?}"
+        );
+        assert!(!gits.iter().any(|g| g == "ls-files"), "{gits:?}");
+    } else {
+        assert_eq!(
+            gits.iter().filter(|g| g.as_str() == "ls-files").count(),
+            2,
+            "{gits:?}"
+        );
+    }
+    lab.set_line(&w, "f.txt", 2, "verify the same snapshot contents");
+    let version = lab.ok(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let files = tree_files(&lab, &w, &version);
+    assert!(
+        files.contains(&"nested/forced.tmp".to_string()),
+        "{files:?}"
+    );
+    assert!(!files.contains(&"nested/drop.tmp".to_string()), "{files:?}");
+    assert!(files.contains(&"nested/keep.tmp".to_string()), "{files:?}");
+    assert_eq!(lab.read(&w, "nested/drop.tmp"), "private only\n");
+}
+
+#[test]
+fn private_only_head_entry_needs_no_ignore_query() {
+    let lab = Lab::new("ignored-head-delta");
+    let w = lab.connect("w");
+    lab.write(&w, ".gitignore", "keep.tmp\n");
+    lab.write(&w, "keep.tmp", "kept in head\n");
+    lab.git(&w, &["add", ".gitignore"]);
+    lab.git(&w, &["add", "-f", "keep.tmp"]);
+    lab.git(&w, &["commit", "-q", "-m", "seed ignored HEAD path"]);
+    lab.ok(&w, &["land", "-m", "seed ignored HEAD path"]);
+    lab.settle();
+    lab.git(&w, &["rm", "-q", "--cached", "keep.tmp"]);
+    let gits = traced_gits(&lab, &w, "trace-head-delta", &["publish"]);
+    if std::env::var_os("AIGIT_NO_LIB").is_none() {
+        assert!(!gits.iter().any(|g| g == "check-ignore"), "{gits:?}");
+        assert!(!gits.iter().any(|g| g == "ls-files"), "{gits:?}");
+    }
+    let head = lab.git(&w, &["rev-parse", "HEAD"]);
+    assert!(tree_files(&lab, &w, &head).contains(&"keep.tmp".to_string()));
+}
+
 // 文件先进一个版本并落上主干，再加进 .gitignore 并 git rm --cached 提交，
 // 后续 publish/land 后主干不再保留它，本地文件也还在。
 #[test]
