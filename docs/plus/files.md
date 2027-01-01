@@ -28,6 +28,7 @@
 | `class` | `by` | 依据 |
 |---|---|---|
 | `private` | `declared` | `.aigit/files/private` |
+| `keep` | `config` | 本机 Git 配置 `aigit-keep.dir` |
 | `cache` | `declared` | `.aigit/files/cache` |
 | `cache` | `tag` | 被忽略目录顶层的合法 `CACHEDIR.TAG` |
 | `cache` | `config` | 多值 Git 配置 `aigit-disk.cache` |
@@ -87,8 +88,6 @@
 
 `aigit-disk` 读取同一份文件分类声明。被忽略的目录可声明为缓存，缓存里有私密文件则整块保留。直接运行 `cargo clean` 不读取这些声明。
 
-## 第三步留底（待确认，未实现）
+## 第三步留底
 
-2027-01-02 草案建议用本机配置 `aigit-files.keep` 声明目录，也可提交 `.aigit/files/keep` 公开目录名。由插件先装好 Git 忽略并核对跟踪状态，再启用。留底排在私密之后、缓存和生成物之前，磁盘清理保留相交的整块。现有私密和缓存声明仍沿用上面的规则。
-
-建议每轮结束只保存有变化的文件，历史放在独立 Git 库，排除项目版本、主干及 GitHub。同步默认关，按目录打开，只走自建私有多机远端的专用库。首次记版本、强制暂存和并发写入的限制见[声明与入口缺口](../plan-native/files-history.md)。冲突、撤回、彻底删除及验收见[留底设计](../plan-native/files-retention.md)。
+2027-01-01 负责人确认由本机配置声明，每轮结束按变化保存，默认不同步，双改保留两份。使用[独立插件 aigit-keep](keep.md)，按私密、留底、缓存和生成物的顺序分类。留底目录不进项目版本，磁盘清理保留相交的整块。

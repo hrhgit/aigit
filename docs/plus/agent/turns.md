@@ -20,6 +20,10 @@
 - 文件名是 `store::key("<宿主>/<会话号>")`。没有会话号就不记。
 - 写入中断留下的半行，照 [who.md](who.md) 的办法用换行隔开，读时跳过。
 
+## 轮末扩展
+
+用 Git 配置 `aigit-agent.turnEnd.<名字> = v1` 登记。顶层会话的 TurnEnd 完成处理并释放目录锁后，并行调用 aigit-<名字> agent-turn-end --json，即使没有新版本或宿主不能带回文字也执行。请求含 protocol、agent、session、dir、at，答复沿用轮开始格式。轮末等保存完成，耗时计入本轮。
+
 ## 请求开头的扩展
 
 用 Git 配置 `aigit-agent.turnStart.<名字> = v1` 登记。带会话号的顶层 `TurnStart` 在记下开头、完成本次处理并释放目录锁后，若宿主能带回 `Context`，并行调用各个 `aigit-<名字> agent-turn-start --json`。按[插件查找规则](../../plugins/README.md#怎么找到插件程序)找程序，在工作目录运行。子 agent 和补记开头的 `BeforeModel` 不调用。

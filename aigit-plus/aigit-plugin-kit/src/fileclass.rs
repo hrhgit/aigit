@@ -8,6 +8,31 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+pub const KEEP: &str = "aigit-keep.dir";
+
+/// 本机配置只接受根目录下的字面目录。空目录也要保护其上层缓存。
+pub fn keep_dirs(git: &git::Git) -> Result<Vec<std::path::PathBuf>> {
+    git.config_local_all(KEEP)?
+        .into_iter()
+        .map(|value| {
+            let Some(dir) = value.strip_prefix('/').and_then(|v| v.strip_suffix('/')) else {
+                return err("config", "留底目录须以 / 开头和结尾");
+            };
+            if dir.split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.eq_ignore_ascii_case(".git")
+                    || part.contains(['\\', '*', '?', '[', ']', ':'])
+                    || part.chars().any(char::is_control)
+            }) {
+                return err("config", "留底目录须为仓库内的字面路径");
+            }
+            Ok(dir.into())
+        })
+        .collect()
+}
+
 pub const PRIVATE: &str = ".aigit/files/private";
 pub const CACHE: &str = ".aigit/files/cache";
 

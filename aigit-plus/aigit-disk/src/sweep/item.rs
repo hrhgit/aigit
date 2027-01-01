@@ -111,6 +111,7 @@ pub(super) fn process_one(
             "changed" => inuse::REASON_CHANGED,
             "locked" => inuse::REASON_LOCKED,
             "private" => inuse::REASON_PRIVATE,
+            "keep" => "keep",
             "declaration_error" => {
                 acc.record_declaration_error(
                     sample

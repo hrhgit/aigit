@@ -52,6 +52,22 @@ pub(super) fn ask(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
     )
 }
 
+pub(super) fn at_end(place: &Place, event: &HookEvent, at: u64) -> Vec<String> {
+    let plugins = &Config::load_for(place).turn_end;
+    if plugins.is_empty() {
+        return Vec::new();
+    }
+    let input = json!({
+        "protocol": 1,
+        "agent": event.host,
+        "session": event.session,
+        "dir": place.root,
+        "at": at
+    })
+    .to_string();
+    ask_plugins(place, plugins, "turnEnd", "agent-turn-end", &input, text)
+}
+
 pub(super) fn on_write(
     place: &Place,
     event: &HookEvent,
@@ -151,7 +167,7 @@ fn invoke(path: &Path, dir: &Path, subcommand: &str, input: &str) -> Result<Answ
     let output = run_with_timeout(
         &mut cmd,
         Some(input.as_bytes()),
-        Some(Duration::from_secs(1)),
+        (subcommand != "agent-turn-end").then_some(Duration::from_secs(1)),
     )
     .map_err(|e| e.to_string())?;
     let TimedOutput::Completed(output) = output else {

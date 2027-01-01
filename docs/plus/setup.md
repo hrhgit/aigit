@@ -15,7 +15,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 | 角色 | 默认安装的插件 | 说明 |
 |---|---|---|
-| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`issue`、`dispatch`、`line`、`files`、`disk`、`web`、`daemon`、`park` | 一台机器上多个工作目录 |
+| `local`（默认） | `agent`、`crosscheck`、`bigfile`、`card`、`mergedriver`、`test`、`issue`、`dispatch`、`line`、`files`、`keep`、`disk`、`web`、`daemon`、`park` | 一台机器上多个工作目录 |
 
 做好的插件默认都装，2026-12-30 负责人定，只有已冻结和已停用的除外。[后台底座](../plugins/daemon.md)（`daemon`）会给当前用户登记一个登录服务，[停放](park.md)（`park`）靠它续占位。没有 systemd 用户服务的环境（容器、部分 WSL）装不上底座，这两项写明原因后跳过，其余照装，`--check` 也算通过，环境能用了再跑一次 `aigit setup` 就补上。不要登录服务时用 `--skip daemon,park`，整台机器都不要时设环境变量 `AIGIT_NO_SERVICE=1`。
 

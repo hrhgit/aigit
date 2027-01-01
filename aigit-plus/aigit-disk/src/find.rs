@@ -80,6 +80,7 @@ impl CacheScope {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheProtection {
+    Keep,
     Private(String),
     DeclarationError,
     Changed,
@@ -119,6 +120,7 @@ pub struct WorktreeScan {
     pub generated: Vec<GeneratedEntry>,
     pub ignored_entries: Vec<IgnoredEntry>,
     pub declaration_error: Option<String>,
+    pub has_keep: bool,
 }
 
 /// 全仓库发现的全部工作目录与缓存。
@@ -359,9 +361,21 @@ fn scan(
             declaration_error.get_or_insert(e.message);
         }
     }
+    let keep = git::Git::discover(&wt.path, false)
+        .and_then(|git| aigit_plugin_kit::fileclass::keep_dirs(&git))
+        .unwrap_or_else(|e| {
+            declaration_error.get_or_insert(e.message);
+            Vec::new()
+        });
     let mut caches = dedup_nested(found);
     for cache in &mut caches {
         cache.locked = wt.locked;
+        if keep.iter().any(|dir| {
+            let path = wt.path.join(dir);
+            path.starts_with(&cache.path) || cache.path.starts_with(&path)
+        }) {
+            cache.protection = Some(CacheProtection::Keep);
+        }
     }
     let generated = if include_generated {
         generated::find_generated(&wt.path, &cfg.generated, &ignored_entries, &caches)?
@@ -379,6 +393,7 @@ fn scan(
             generated,
             ignored_entries,
             declaration_error,
+            has_keep: !keep.is_empty(),
         },
         declarations.private,
     )))

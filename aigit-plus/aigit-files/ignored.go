@@ -75,7 +75,7 @@ func classify(git *kit.Git, m *matcher, paths, dirs []string, private, cache str
 				indices = append(indices, i)
 			}
 		}
-		hits, err := m.matches(rules, pending)
+		hits, err := m.Matches(rules, pending)
 		if err != nil {
 			return err
 		}
@@ -88,6 +88,15 @@ func classify(git *kit.Git, m *matcher, paths, dirs []string, private, cache str
 	}
 	if err := apply(private, "private", "declared"); err != nil {
 		return nil, err
+	}
+	keep, err := git.KeepDirs()
+	if err != nil {
+		return nil, err
+	}
+	if len(keep) > 0 {
+		if err := apply(strings.Join(keep, "\n"), "keep", "config"); err != nil {
+			return nil, err
+		}
 	}
 	if err := apply(cache, "cache", "declared"); err != nil {
 		return nil, err
@@ -190,7 +199,7 @@ func render(items []item, exposed []exposure) string {
 		class, name string
 		summary     bool
 	}{
-		{"private", "私密", false}, {"unclassified", "未分类", false}, {"cache", "缓存", true}, {"generated", "生成物", true},
+		{"private", "私密", false}, {"keep", "留底", false}, {"unclassified", "未分类", false}, {"cache", "缓存", true}, {"generated", "生成物", true},
 	}
 	for _, g := range groups {
 		var paths []string

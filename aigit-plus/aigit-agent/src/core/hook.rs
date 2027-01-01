@@ -96,11 +96,14 @@ pub(super) fn decide_with(
         turns::after_decision(&call.place, event, at, reply.as_ref().ok());
     }
     let reply = reply?;
-    if let Some(at) = observed_at
-        && event.moment == Moment::TurnStart
-        && input.replies.context
-    {
-        let notes = super::turn_start::ask(&call.place, event, at);
+    if let Some(at) = observed_at {
+        let notes = match event.moment {
+            Moment::TurnStart if input.replies.context => {
+                super::turn_start::ask(&call.place, event, at)
+            }
+            Moment::TurnEnd if !visitor => super::turn_start::at_end(&call.place, event, at),
+            _ => return Ok(reply),
+        };
         return Ok(delivery::hook::inline_warnings(
             input.replies,
             reply,

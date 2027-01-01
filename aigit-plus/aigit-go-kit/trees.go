@@ -146,7 +146,7 @@ func (r *objectReader) ask(dir string, names []string, query objectQuery, commit
 			input.WriteString("info " + name + "^{tree}\n")
 		case commitInfo:
 			input.WriteString("info " + name + "\n")
-		default:
+		case objectBody, commitBody:
 			input.WriteString("contents " + name + "\n")
 		}
 	}

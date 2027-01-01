@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "keep",
+  "entrypoints": ["aigit-keep"],
+  "go": {"aigit-keep": "aigit-plus/aigit-keep"},
+  "interfaces": {},
+  "capabilities": {"commands": ["keep"], "points": []}
+}

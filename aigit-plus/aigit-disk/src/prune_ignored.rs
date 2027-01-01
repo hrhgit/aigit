@@ -47,6 +47,14 @@ pub fn check_ignored_and_caches(
             error,
         )));
     }
+    if scan.has_keep {
+        return Ok(Err(PruneDirEntry::keep(
+            dir_str,
+            branch.clone(),
+            "keep",
+            "工作目录有留底声明",
+        )));
+    }
     for c in &mut scan.caches {
         if let Some(CacheProtection::Private(path)) = &c.protection {
             let mut entry = PruneDirEntry::keep(

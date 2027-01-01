@@ -18,14 +18,14 @@ type exposure struct {
 }
 
 func exposures(dir string, m *matcher, private string) ([]exposure, error) {
-	if empty(private) {
+	if kit.EmptyFileRules(private) {
 		return nil, nil
 	}
 	paths, err := lsFiles(dir, "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return nil, err
 	}
-	hits, err := m.matches(private, paths)
+	hits, err := m.Matches(private, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +135,7 @@ func status(app *kit.App, git *kit.Git) error {
 		return err
 	}
 	var m matcher
-	defer m.close()
+	defer m.Close()
 	since := time.Now().Unix()
 	var alarms []map[string]any
 	lines := []string{reg.Text()}

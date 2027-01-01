@@ -289,3 +289,24 @@ fn untagged_build_directory_of_this_repository_is_a_cache() {
     );
     assert!(!target.exists());
 }
+
+#[test]
+fn keep_protects_cache_even_with_empty_subdirectory() {
+    let lab = Lab::new("keep-cache");
+    let repo = lab.repo();
+    lab.config_add("aigit-keep.dir", "/target/notes/");
+    lab.config_add("aigit-keep.dir", "/build/");
+    let cache = make_tagged_cache(&repo, "target", 20_000, 8192);
+    fs::create_dir(cache.join("notes")).unwrap();
+    lab.write(
+        &repo,
+        ".aigit/files/cache",
+        "/build/
+",
+    );
+    lab.write(&repo, "build/item", "sample");
+    let out = lab.disk(&["clean", "--now", "--json"]);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    assert!(cache.join("notes").is_dir(), "{}", out.out);
+    assert!(repo.join("build/item").is_file(), "{}", out.out);
+}

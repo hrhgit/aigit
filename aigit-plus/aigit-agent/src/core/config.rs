@@ -42,6 +42,7 @@ fn cache_or_load(key: PathBuf, load: impl FnOnce() -> Config) -> &'static Config
 pub struct Config {
     /// Registered request-start extensions and their protocol versions.
     pub turn_start: std::collections::BTreeMap<String, String>,
+    pub turn_end: std::collections::BTreeMap<String, String>,
     /// Registered before/after-write extensions and their protocol versions.
     pub on_write: std::collections::BTreeMap<String, String>,
     /// Registered extensions explaining landed commits, and their protocol versions.
@@ -79,6 +80,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             turn_start: Default::default(),
+            turn_end: Default::default(),
             on_write: Default::default(),
             origin: Default::default(),
             checks: Vec::new(),
@@ -259,6 +261,10 @@ impl Config {
                 key if key.starts_with("aigit-agent.turnstart.") => {
                     c.turn_start
                         .insert(key["aigit-agent.turnstart.".len()..].into(), value.into());
+                }
+                key if key.starts_with("aigit-agent.turnend.") => {
+                    c.turn_end
+                        .insert(key["aigit-agent.turnend.".len()..].into(), value.into());
                 }
                 key if key.starts_with("aigit-agent.onwrite.") => {
                     c.on_write

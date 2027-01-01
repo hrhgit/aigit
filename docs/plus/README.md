@@ -46,6 +46,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
 | `aigit-files` | 分类被忽略的文件，报告可能进版本的私密文件 | 装 | [files.md](files.md) |
+| `aigit-keep` | 为本机声明的目录保存独立历史，可选私有同步 | 装 | [keep.md](keep.md) |
 | `aigit-issue` | 记下发现但当次不修的问题，攒反复出现的候选 | 装 | [issue.md](issue.md) |
 | `aigit-card` | 任务卡、相关改动和请求记录 | 装 | [card.md](card.md) |
 | `aigit-dispatch` | 任务卡写明派给谁，就自动启动那个 agent | 装 | [dispatch.md](dispatch.md) |

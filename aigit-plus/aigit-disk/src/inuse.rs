@@ -95,6 +95,7 @@ pub(crate) fn protection_reason(cache: &CacheCandidate) -> Option<&'static str> 
     match (&cache.protection, cache.locked) {
         (_, true) => Some(REASON_LOCKED),
         (Some(CacheProtection::Private(_)), _) => Some(REASON_PRIVATE),
+        (Some(CacheProtection::Keep), _) => Some("keep"),
         (Some(CacheProtection::DeclarationError), _) => Some(REASON_DECLARATION),
         (Some(CacheProtection::Changed), _) => Some(REASON_CHANGED),
         _ => None,
@@ -151,6 +152,7 @@ pub fn describe_reason(reason: Option<&str>) -> String {
         None => "可清".into(),
         Some(REASON_LOCKED) => "工作目录被 Git 锁定".into(),
         Some(REASON_CHANGED) => "扫描后有变化或无法复核".into(),
+        Some("keep") => "与留底目录相交".into(),
         Some(REASON_PRIVATE) => "含声明为私密的文件".into(),
         Some(REASON_DECLARATION) => "无法核对文件分类声明".into(),
         Some(REASON_RECENT) => "刚被写过".into(),

@@ -175,7 +175,7 @@ pub(crate) fn inspect<T>(
             None
         };
         let result = read(cache, files.as_mut());
-        if files.is_some_and(|f| !f.complete || result.is_none()) {
+        if cache.protection.is_none() && files.is_some_and(|f| !f.complete || result.is_none()) {
             cache.protection = Some(CacheProtection::Changed);
         }
         results.push(result);

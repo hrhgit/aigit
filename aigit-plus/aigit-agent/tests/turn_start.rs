@@ -169,3 +169,60 @@ fn on_write_runs_before_file_edit_once_and_falls_back_after_shell_write() {
     assert_eq!(all_lines[1]["phase"], "after");
     assert_eq!(all_lines[1]["paths"], json!(["g.txt"]));
 }
+
+#[test]
+fn turn_end_calls_registered_plugin_without_a_version() {
+    let scene = Scene::new("turn-end-plugin", &["a"]);
+    let program = scene.root.join("aigit-probe");
+    write_exec(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+test "$1 $2" = 'agent-turn-end --json'
+cat > '{}'
+echo '{{"ok":true,"protocol":1,"text":null}}'
+"#,
+            scene.root.join("probe").display()
+        ),
+    );
+    scene.config("aigit.probe.program", program.to_str().unwrap());
+    scene.config("aigit-agent.turnEnd.probe", "v1");
+    let dir = scene.dir("a");
+    scene.host_reply("codex", &base(&dir, "sa", "UserPromptSubmit"));
+    assert!(!scene.root.join("probe").exists());
+    scene.host_reply("codex", &base(&dir, "sa", "Stop"));
+    let input: Value =
+        serde_json::from_slice(&fs::read(scene.root.join("probe")).unwrap()).unwrap();
+    assert_eq!(input["session"], "sa");
+    assert_eq!(input["protocol"], 1);
+}
+
+#[test]
+fn keep_saves_a_turn_with_only_ignored_changes() {
+    let scene = Scene::new("keep-turn", &["a"]);
+    let dir = scene.dir("a");
+    let bin = aigit_test_kit::cargo_bin!("aigit-keep");
+    scene.config("aigit.keep.program", bin);
+    scene.aigit(&dir, &["keep", "add", "/notes/"]);
+    let session = "one";
+    scene.host_reply("codex", &base(&dir, session, "SessionStart"));
+    for _ in 0..2 {
+        scene.host_reply("codex", &base(&dir, session, "UserPromptSubmit"));
+        scene.write("a", "notes/item", "sample");
+        scene.host_reply("codex", &base(&dir, session, "Stop"));
+        let history = scene.aigit(&dir, &["keep", "log", "/notes/"]);
+        assert_eq!(
+            history["versions"].as_array().unwrap().len(),
+            1,
+            "{history}"
+        );
+    }
+    assert_eq!(
+        scene.aigit(&dir, &["ls"])["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}

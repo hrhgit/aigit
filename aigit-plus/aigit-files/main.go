@@ -73,7 +73,7 @@ func list(app *kit.App, git *kit.Git) error {
 		return err
 	}
 	var m matcher
-	defer m.close()
+	defer m.Close()
 	items, err := scan(git, &m, private, cache)
 	if err != nil {
 		return err

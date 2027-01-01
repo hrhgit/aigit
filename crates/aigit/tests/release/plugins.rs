@@ -93,6 +93,26 @@ fn files_is_in_default_and_standalone_packages() {
 }
 
 #[test]
+fn keep_is_in_default_and_standalone_packages() {
+    for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
+        let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(
+            included_line(&out)
+                .split_whitespace()
+                .any(|bin| bin == "aigit-keep"),
+            "{out}"
+        );
+
+        let (code, out, err) =
+            run_package_sh(&["--dry-run", "--plugin", "keep", "--target", target], &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert!(out.contains("release/plugins/keep.json"), "{out}");
+        assert_eq!(included_line(&out).trim(), "aigit-keep", "{out}");
+    }
+}
+
+#[test]
 fn web_is_in_default_and_standalone_packages() {
     for target in [LINUX, WINDOWS, "aarch64-apple-darwin"] {
         let (code, out, err) = run_package_sh(&["--dry-run", "--target", target], &[]);

@@ -245,3 +245,29 @@ fn empty_listing_has_a_clear_message() {
     assert_eq!(plain.code, 0, "{}", plain.err);
     assert!(plain.out.contains("没有被忽略的文件"), "{}", plain.out);
 }
+
+#[test]
+fn local_keep_wins_over_cache_but_not_private() {
+    let r = repo("keep-class");
+    let dir = &r.repo;
+    r.config("aigit-keep.dir", "/notes/");
+    r.write(
+        dir,
+        ".gitignore",
+        "/notes/
+",
+    );
+    r.write(
+        dir, CACHE, "/notes/
+",
+    );
+    r.write(
+        dir, PRIVATE, "*.key
+",
+    );
+    r.write(dir, "notes/item", "sample");
+    r.write(dir, "notes/hidden.key", "sample");
+    let out = list(&r, dir);
+    assert_eq!(find(&out["items"], "notes")["class"], "keep");
+    assert_eq!(find(&out["items"], "notes/hidden.key")["class"], "private");
+}
