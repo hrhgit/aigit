@@ -5,7 +5,7 @@ use crate::refs;
 use crate::{Error, MANIFEST_FORMAT, Repo, Result, err};
 #[cfg(test)]
 pub(crate) use parts::decode_part_into;
-pub use parts::{read_parts_with, write_active_commit, write_forgotten_commit};
+pub use parts::{FactReader, read_parts_with, write_active_commit, write_forgotten_commit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,6 +235,14 @@ pub fn parse(
     bytes: &[u8],
     read_parts: impl FnOnce(&[String]) -> Result<Vec<u8>>,
 ) -> Result<ParsedManifest> {
+    let mut parsed = parse_header(bytes)?;
+    if let ParsedManifest::Active(record) = &mut parsed {
+        fill_versions(record, read_parts)?;
+    }
+    Ok(parsed)
+}
+
+fn parse_header(bytes: &[u8]) -> Result<ParsedManifest> {
     let val: Value = serde_json::from_slice(bytes)?;
     let Some(obj) = val.as_object() else {
         return err("manifest", "现状单不是 JSON 对象");
@@ -259,19 +267,30 @@ pub fn parse(
         let f: ForgottenManifest = serde_json::from_value(val)?;
         return Ok(ParsedManifest::Forgotten(f));
     }
-    let mut m: Manifest = serde_json::from_value(val)?;
+    let m: Manifest = serde_json::from_value(val)?;
     if m.facts.keys().ne(m.parts.fact_parts.keys()) {
         return err("manifest", "事实与分块清单不一致");
     }
-    let offer = if m.parts.versions.is_empty() {
+    Ok(ParsedManifest::Active(Box::new(m)))
+}
+
+fn fill_versions(
+    record: &mut Manifest,
+    read_parts: impl FnOnce(&[String]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let offer = if record.parts.versions.is_empty() {
         crate::versions::Offer::default()
     } else {
-        serde_json::from_slice(&read_parts(&m.parts.versions)?)?
+        serde_json::from_slice(&read_parts(&record.parts.versions)?)?
     };
-    m.changes = offer.changes;
-    m.landed = offer.landed;
-    m.pins = (!offer.pins.is_empty()).then(|| Box::new(offer.pins));
-    Ok(ParsedManifest::Active(Box::new(m)))
+    set_versions(record, offer);
+    Ok(())
+}
+
+fn set_versions(record: &mut Manifest, offer: crate::versions::Offer) {
+    record.changes = offer.changes;
+    record.landed = offer.landed;
+    record.pins = (!offer.pins.is_empty()).then(|| Box::new(offer.pins));
 }
 
 /// 比新旧：别的机器的现状单只认 `seq` 严格大于手里收下那份的（旧的后到不盖新的）。
@@ -328,17 +347,32 @@ pub fn read_commits_batch(repo: &Repo, oids: &[&str]) -> Result<Vec<Result<Parse
         .collect();
     let spec_refs: Vec<&str> = specs.iter().map(String::as_str).collect();
     let blobs = aigit_plugin_kit::git::cat_file_batch(&repo.common_dir, &spec_refs)?;
-    let mut out = Vec::with_capacity(oids.len());
-    for (oid, blob) in oids.iter().zip(blobs) {
-        match blob {
-            Some(bytes) => out.push(parse(&bytes, |ids| parts::read_versions(repo, ids))),
-            None => out.push(err(
+    let mut headers: Vec<_> = oids
+        .iter()
+        .zip(blobs)
+        .map(|(oid, blob)| match blob {
+            Some(bytes) => parse_header(&bytes),
+            None => err(
                 "manifest",
                 format!("读现状单 {oid} 失败：缺少 manifest.json"),
-            )),
+            ),
+        })
+        .collect();
+    let mut reader = parts::PartReader::new(
+        repo,
+        headers.iter().filter_map(|parsed| match parsed {
+            Ok(ParsedManifest::Active(record)) => Some(record.parts.versions.as_slice()),
+            _ => None,
+        }),
+    );
+    for parsed in &mut headers {
+        if let Ok(ParsedManifest::Active(record)) = parsed
+            && let Err(error) = fill_versions(record, |ids| reader.join(ids))
+        {
+            *parsed = Err(error);
         }
     }
-    Ok(out)
+    Ok(headers)
 }
 
 /// 批量去重读取多个现状单提交，返回 `oid -> Result<ParsedManifest>` 映射。

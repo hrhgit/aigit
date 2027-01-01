@@ -275,6 +275,11 @@ pub fn write_manifest_commit(m: &Machine, json_bytes: &[u8]) -> String {
         let repo = aigit_multi_kit::Repo::discover(m.repo(), false).unwrap();
         return aigit_multi_kit::manifest::write_active_commit(&repo, &sheet, None).unwrap();
     }
+    write_raw_manifest_commit(m, json_bytes)
+}
+
+/// 保留手工构造的清单，用于测试正常写入器不会生成的损坏内容。
+pub fn write_raw_manifest_commit(m: &Machine, json_bytes: &[u8]) -> String {
     let git = aigit_plugin_kit::platform::git_program();
     let blob = m.inner.exec(
         git,

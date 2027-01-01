@@ -6,6 +6,7 @@ use aigit_multi_kit::notify::{
     Batch, Event, PROTOCOL, Selection, Signal, Subscribe, Tips, received,
 };
 use aigit_plugin_kit::log::Level;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
 use std::sync::Arc;
@@ -176,9 +177,11 @@ fn accept(
         store_pack(repo, &pack)?;
     }
     let records = manifest::read_commits_batch(repo, &sheets)?;
-    for (machine, sheet) in machines.into_iter().zip(records) {
-        let sheet = sheet?;
-        let owner = match &sheet {
+    let mut seen_facts = BTreeSet::new();
+    let mut facts = Vec::new();
+    for (machine, sheet) in machines.into_iter().zip(&records) {
+        let sheet = sheet.as_ref().map_err(Clone::clone)?;
+        let owner = match sheet {
             ParsedManifest::Active(record) => &record.machine,
             ParsedManifest::Forgotten(record) => &record.machine,
             ParsedManifest::UnsupportedFormat { .. } => continue,
@@ -187,9 +190,9 @@ fn accept(
             return err("notify", "现状单的机器号与订阅引用不符");
         }
         if let ParsedManifest::Active(record) = sheet {
-            for name in record.facts.keys() {
-                record.read_fact(repo, name)?;
-            }
+            facts.extend(record.fact_entries().filter(|(_, name)| {
+                seen_facts.insert((&record.facts[*name], &record.parts.fact_parts[*name]))
+            }));
             if want.drafts {
                 commits.extend(
                     record
@@ -200,6 +203,10 @@ fn accept(
                 commits.extend(record.pinned_versions().cloned());
             }
         }
+    }
+    let mut reader = manifest::FactReader::for_read(repo, facts.iter().copied());
+    for (record, name) in facts {
+        reader.read(record, name)?;
     }
     if !repo.missing_commits(&commits)?.is_empty() {
         return err("notify", "订阅包缺少提交");

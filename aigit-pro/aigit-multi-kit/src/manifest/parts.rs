@@ -5,9 +5,9 @@ use crate::{Error, err, versions::Offer};
 use gix::bstr::ByteSlice;
 use gix::{
     ObjectId, Repository,
-    objs::{Commit, Tree, tree},
+    objs::{Commit, Kind, Tree, Write as _, tree},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 fn git(error: impl std::fmt::Display) -> Error {
     Error::new("git", format!("现状单对象读写失败：{error}"))
@@ -178,13 +178,25 @@ fn append(bytes: &[u8], data: &mut Vec<u8>) -> Result<()> {
         .take_while(|line| !line.is_empty())
         .find_map(|line| line.strip_prefix(b"aigit-part "))
         .ok_or_else(|| Error::new("manifest", "现状单分块缺少 aigit-part"))?;
-    // 最后还原 %，以免把原文中的 %00 等再次解码。
-    let bytes = payload
-        .replace(b"%0A", b"\n")
-        .replace(b"%0D", b"\r")
-        .replace(b"%00", b"\0")
-        .replace(b"%25", b"%");
-    data.extend_from_slice(&bytes);
+    let mut rest = payload;
+    while let Some(i) = rest.find_byte(b'%') {
+        let escaped = &rest[i..];
+        let byte = match escaped.get(..3) {
+            Some(b"%0A") => b'\n',
+            Some(b"%0D") => b'\r',
+            Some(b"%00") => b'\0',
+            Some(b"%25") => b'%',
+            _ => {
+                data.extend_from_slice(&rest[..=i]);
+                rest = &rest[i + 1..];
+                continue;
+            }
+        };
+        data.extend_from_slice(&rest[..i]);
+        data.push(byte);
+        rest = &escaped[3..];
+    }
+    data.extend_from_slice(rest);
     Ok(())
 }
 
@@ -204,31 +216,202 @@ pub fn read_parts_with(command: std::process::Command, parts: &[String]) -> Resu
     Ok(data)
 }
 
-fn join(db: &Repository, parts: &[String]) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    for part in parts {
-        append(
-            &db.find_commit(object_id(part)?).map_err(git)?.data,
-            &mut data,
-        )?;
+struct SharedPart {
+    remaining: usize,
+    decoded: Option<Result<Vec<u8>>>,
+}
+
+pub(super) struct PartReader<'repo> {
+    repo: &'repo Repo,
+    db: Option<Result<Repository>>,
+    shared: HashMap<ObjectId, SharedPart>,
+}
+
+impl<'repo> PartReader<'repo> {
+    pub(super) fn new<'plan>(
+        repo: &'repo Repo,
+        lists: impl IntoIterator<Item = &'plan [String]>,
+    ) -> Self {
+        let mut reader = Self {
+            repo,
+            db: None,
+            shared: HashMap::new(),
+        };
+        reader.plan(lists);
+        reader
     }
-    Ok(data)
+
+    fn plan<'plan>(&mut self, lists: impl IntoIterator<Item = &'plan [String]>) {
+        for id in lists
+            .into_iter()
+            .flatten()
+            .filter_map(|id| object_id(id).ok())
+        {
+            self.shared
+                .entry(id)
+                .or_insert(SharedPart {
+                    remaining: 0,
+                    decoded: None,
+                })
+                .remaining += 1;
+        }
+        self.shared.retain(|_, part| part.remaining > 1);
+    }
+
+    fn db(&mut self) -> Result<&Repository> {
+        self.db
+            .get_or_insert_with(|| gix::open(&self.repo.common_dir).map_err(git))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn join(&mut self, parts: &[String]) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.db()?;
+        let db = self
+            .db
+            .as_ref()
+            .expect("opened object database")
+            .as_ref()
+            .map_err(Clone::clone)?;
+        for id in parts {
+            let id = object_id(id)?;
+            if let Some(part) = self.shared.get_mut(&id) {
+                let decoded = part.decoded.get_or_insert_with(|| {
+                    let mut bytes = Vec::new();
+                    read_chunk(db, id, &mut bytes)?;
+                    Ok(bytes)
+                });
+                let result = decoded
+                    .as_ref()
+                    .map(|bytes| data.extend_from_slice(bytes))
+                    .map_err(Clone::clone);
+                part.remaining -= 1;
+                if part.remaining == 0 {
+                    self.shared.remove(&id);
+                }
+                result?;
+            } else {
+                read_chunk(db, id, &mut data)?;
+            }
+        }
+        Ok(data)
+    }
+}
+
+fn read_chunk(db: &Repository, id: ObjectId, data: &mut Vec<u8>) -> Result<()> {
+    let part = db.find_commit(id).map_err(git)?;
+    append(&part.data, data)
 }
 
 pub(super) fn read_versions(repo: &Repo, parts: &[String]) -> Result<Vec<u8>> {
-    let db = gix::open(&repo.common_dir).map_err(git)?;
-    join(&db, parts)
+    PartReader::new(repo, [parts]).join(parts)
+}
+
+/// 一次验收、接收或查询共用对象库。只缓存会重复用到的块，用完释放。
+pub struct FactReader<'repo> {
+    parts: PartReader<'repo>,
+    present: HashMap<ObjectId, bool>,
+}
+
+impl<'repo> FactReader<'repo> {
+    pub fn for_read<'plan>(
+        repo: &'repo Repo,
+        facts: impl IntoIterator<Item = (&'plan Manifest, &'plan str)>,
+    ) -> Self {
+        Self {
+            parts: PartReader::new(
+                repo,
+                facts.into_iter().filter_map(|(record, name)| {
+                    record.parts.fact_parts.get(name).map(Vec::as_slice)
+                }),
+            ),
+            present: HashMap::new(),
+        }
+    }
+
+    pub fn for_restore<'plan>(
+        repo: &'repo Repo,
+        facts: impl IntoIterator<Item = (&'plan Manifest, &'plan str)>,
+    ) -> Self {
+        let mut reader = Self::for_read(repo, []);
+        let mut missing = Vec::new();
+        for (record, name) in facts {
+            if let Some(oid) = record.facts.get(name)
+                && let Ok(oid) = object_id(oid)
+                && matches!(reader.has_blob(oid), Ok(false))
+                && let Some(parts) = record.parts.fact_parts.get(name)
+            {
+                missing.push(parts.as_slice());
+            }
+        }
+        reader.parts.plan(missing);
+        reader
+    }
+
+    fn has_blob(&mut self, oid: ObjectId) -> Result<bool> {
+        let db = self.parts.db()?;
+        Ok(*self
+            .present
+            .entry(oid)
+            .or_insert_with(|| db.has_object(oid)))
+    }
+
+    pub fn for_manifests<'plan>(
+        repo: &'repo Repo,
+        records: impl IntoIterator<Item = &'plan Manifest>,
+    ) -> Self {
+        Self::for_restore(repo, records.into_iter().flat_map(Manifest::fact_entries))
+    }
+
+    /// 从原始块读并核对；即使同号整份对象已存在，也验证这份块清单。
+    pub fn read(&mut self, record: &Manifest, name: &str) -> Result<Vec<u8>> {
+        self.checked_bytes(record, name).map(|(bytes, _)| bytes)
+    }
+
+    fn checked_bytes(&mut self, record: &Manifest, name: &str) -> Result<(Vec<u8>, ObjectId)> {
+        let bytes = self.parts.join(record.part_ids(name)?)?;
+        let oid = gix::objs::compute_hash(self.parts.db()?.object_hash(), Kind::Blob, &bytes)
+            .map_err(git)?;
+        if record.facts.get(name).map(String::as_str) != Some(oid.to_string().as_str()) {
+            return err("manifest", format!("事实 {name} 的内容与对象号不一致"));
+        }
+        Ok((bytes, oid))
+    }
+
+    /// 本机插件仍按完整对象号读。只写缺失的对象，并且在核对通过后才写入。
+    pub fn restore(&mut self, record: &Manifest, name: &str) -> Result<()> {
+        let oid = record
+            .facts
+            .get(name)
+            .ok_or_else(|| Error::new("manifest", format!("缺少事实 {name} 的对象号")))?;
+        let oid = object_id(oid)?;
+        if !self.has_blob(oid)? {
+            let (bytes, oid) = self.checked_bytes(record, name)?;
+            self.parts
+                .db()?
+                .write_buf_with_known_id(Kind::Blob, &bytes, oid)
+                .map_err(git)?;
+            self.present.insert(oid, true);
+        }
+        Ok(())
+    }
+
+    pub fn restore_all(&mut self, record: &Manifest) -> Result<()> {
+        for name in record.facts.keys() {
+            self.restore(record, name)?;
+        }
+        Ok(())
+    }
 }
 
 impl Manifest {
-    /// 只读站点直接取字节。组装结果必须与提供方原始 Git 对象号一致。
+    pub fn fact_entries(&self) -> impl Iterator<Item = (&Self, &str)> {
+        self.facts.keys().map(move |name| (self, name.as_str()))
+    }
+
     pub fn read_fact(&self, repo: &Repo, name: &str) -> Result<Vec<u8>> {
-        let db = gix::open(&repo.common_dir).map_err(git)?;
-        let bytes = join(&db, self.part_ids(name)?)?;
-        let oid = gix::objs::compute_hash(db.object_hash(), gix::objs::Kind::Blob, &bytes)
-            .map_err(git)?;
-        self.verify(name, &oid.to_string())?;
-        Ok(bytes)
+        FactReader::for_read(repo, [(self, name)]).read(self, name)
     }
 
     fn part_ids(&self, name: &str) -> Result<&[String]> {
@@ -239,30 +422,8 @@ impl Manifest {
             .ok_or_else(|| Error::new("manifest", format!("缺少事实 {name} 的分块")))
     }
 
-    fn verify(&self, name: &str, oid: &str) -> Result<()> {
-        if self.facts.get(name).map(String::as_str) != Some(oid) {
-            return err("manifest", format!("事实 {name} 的内容与对象号不一致"));
-        }
-        Ok(())
-    }
-
     /// 本机插件仍按完整对象号读。整份对象是缓存，Git 清扫后可从当前单子重建。
     pub fn restore_facts(&self, repo: &Repo) -> Result<()> {
-        if self.facts.is_empty() {
-            return Ok(());
-        }
-        let db = gix::open(&repo.common_dir).map_err(git)?;
-        for (name, oid) in &self.facts {
-            if !db.has_object(object_id(oid)?) {
-                // 整份事实由 Git 一批解包、一次压缩并给出对象号，避免重复计算。
-                let bytes = read_parts_with(repo.command(), self.part_ids(name)?)?;
-                let actual = repo
-                    .run_input(&["hash-object", "-w", "--stdin"], Some(&bytes))?
-                    .checked(|| format!("还原事实 {name}"))?
-                    .text();
-                self.verify(name, &actual)?;
-            }
-        }
-        Ok(())
+        FactReader::for_manifests(repo, [self]).restore_all(self)
     }
 }

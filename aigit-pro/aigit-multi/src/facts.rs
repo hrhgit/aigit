@@ -181,13 +181,7 @@ pub(crate) fn receive(
         }
     }
 
-    for oid in peers.accepted.values() {
-        if let Some(ParsedManifest::Active(record)) = peers.parsed_cache.get(oid) {
-            record.restore_facts(ctx.repo)?;
-        }
-    }
-    let mut failures = Vec::new();
-    let mut rejected = Vec::new();
+    let mut deliveries = BTreeMap::new();
     for (name, cap) in &ctx.cfg.facts {
         if *cap == Capability::Publish {
             continue;
@@ -198,11 +192,29 @@ pub(crate) fn receive(
                 continue;
             }
             if let Some(ParsedManifest::Active(record)) = peers.parsed_cache.get(oid)
-                && let Some(blob) = record.facts.get(name)
+                && record.facts.contains_key(name)
             {
-                sources.insert(machine, blob);
+                sources.insert(machine, record.as_ref());
             }
         }
+        deliveries.insert(name, sources);
+    }
+    let entries = deliveries
+        .iter()
+        .flat_map(|(name, sources)| sources.values().map(|&record| (record, name.as_str())));
+    let mut reader = manifest::FactReader::for_restore(ctx.repo, entries.clone());
+    for (record, name) in entries {
+        reader.restore(record, name)?;
+    }
+    drop(reader);
+
+    let mut failures = Vec::new();
+    let mut rejected = Vec::new();
+    for (name, records) in deliveries {
+        let sources: BTreeMap<_, _> = records
+            .into_iter()
+            .map(|(machine, record)| (machine, &record.facts[name]))
+            .collect();
         let mut args = json!({"protocol":1,"op":"receive","machine":ctx.main_info.machine,"main":main,"sources":sources});
         let provider = fact_provider(ctx.cfg, name, &mut args);
         match invoke(ctx, provider, &args) {

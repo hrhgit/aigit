@@ -127,6 +127,16 @@ pub(crate) fn accept_peers(
     let mut parsed_cache = BTreeMap::new();
     let mut peer_errors = Vec::new();
     let ts = now();
+    let candidates = incoming_refs
+        .iter()
+        .filter(|(machine, oid)| accepted.get(*machine) != Some(*oid))
+        .filter_map(|(machine, oid)| match read_results.get(oid) {
+            Some(Ok(ParsedManifest::Active(record))) if &record.machine == machine => {
+                Some(record.as_ref())
+            }
+            _ => None,
+        });
+    let mut facts = manifest::FactReader::for_manifests(repo, candidates);
     for (m, r_oid) in incoming_refs {
         let incoming = match read_results.get(r_oid) {
             Some(Ok(p)) if belongs_to(p, m) => p,
@@ -168,7 +178,7 @@ pub(crate) fn accept_peers(
             .filter(|sheet| belongs_to(sheet, m));
         if manifest::is_newer(incoming, current) {
             if let ParsedManifest::Active(record) = incoming
-                && let Err(error) = record.restore_facts(repo)
+                && let Err(error) = facts.restore_all(record)
             {
                 peer_errors.push(PeerError {
                     machine: m.clone(),

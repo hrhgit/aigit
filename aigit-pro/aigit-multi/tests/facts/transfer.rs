@@ -250,3 +250,164 @@ fn skipped_rounds_reconnect_repeated_parts_and_deletion() {
     let new = c.remote_refs()[&reference].clone();
     assert_eq!(a.inner.git(&c.remote, &["rev-list", "--count", &new]), "1");
 }
+
+#[test]
+fn shared_parts_survive_cache_cleanup_and_unregistered_facts_wait_for_query() {
+    let c = Cluster::new("shared-parts", &["first", "second", "reader"]);
+    let (a, b, reader) = (&c.machines[0], &c.machines[1], &c.machines[2]);
+    for machine in [a, b, reader] {
+        machine.install_origin();
+    }
+    let archive = b"readable after cache cleanup\n";
+    let mut expected = Vec::new();
+    for (m, tail) in [(a, b"first".as_slice()), (b, b"second".as_slice())] {
+        m.config("aigit-multi.fact.sample", "v1:publish");
+        m.config("aigit-multi.fact.archive", "v1:publish");
+        let mut bytes = vec![b'x'; 64 * 1024];
+        bytes.extend_from_slice(tail);
+        let oid = write_fact(m, "sample", &bytes);
+        let archive_oid = write_fact(m, "archive", archive);
+        m.run_once_ok();
+        let sheet = c.remote_manifest_json(&m.machine_id());
+        expected.push((m.machine_id(), oid, bytes, archive_oid, sheet));
+    }
+    let parts = |i: usize| expected[i].4["fact_parts"]["sample"].as_array().unwrap();
+    assert_eq!(parts(0)[0], parts(1)[0]);
+    assert!(parts(0)[1..].contains(&parts(0)[0]));
+    assert_eq!(expected[0].3, expected[1].3);
+    receiver(reader, "sample", 1);
+    reader.config("aigit-multi.fact.sample", "v1:receive");
+    reader.run_once_ok();
+    let check_delivery = || {
+        let sources = read(reader, "sample")["sources"].clone();
+        assert_eq!(sources.as_object().unwrap().len(), 2);
+        for (machine, oid, bytes, _, _) in &expected {
+            assert_eq!(sources[machine], *oid);
+            assert_eq!(
+                reader
+                    .inner
+                    .git(reader.repo(), &["cat-file", "blob", oid])
+                    .as_bytes(),
+                bytes
+            );
+        }
+    };
+    check_delivery();
+    let archive_oid = &expected[0].3;
+    let can_read_archive = || {
+        reader
+            .inner
+            .git_try(reader.repo(), &["cat-file", "-e", archive_oid])
+            .code
+            == 0
+    };
+    assert!(can_read_archive());
+    reader.inner.git(reader.repo(), &["gc", "--prune=now"]);
+    assert!(!can_read_archive());
+    fs::remove_file(reader.inner.bin_dir.join("aigit-sample.input")).unwrap();
+    // 接收配置变化触发新一轮交接，仍用已有抄本，只补回这次要交给插件的事实。
+    reader.config("aigit-multi.fact.sample", "v1:both");
+    reader.run_once_ok();
+    check_delivery();
+    assert!(!can_read_archive());
+    c.replace_remote_with_empty();
+    let machines = reader.multi(&["machines", "--json"]);
+    assert_eq!(machines.code, 0, "{machines:?}");
+    assert_eq!(
+        reader
+            .inner
+            .git(reader.repo(), &["cat-file", "blob", archive_oid])
+            .as_bytes(),
+        archive.strip_suffix(b"\n").unwrap()
+    );
+}
+
+#[test]
+fn bad_part_lists_keep_the_old_source_and_do_not_hide_a_valid_peer() {
+    let c = Cluster::new("bad-parts", &["bad", "good", "reader"]);
+    let (a, b, reader) = (&c.machines[0], &c.machines[1], &c.machines[2]);
+    for m in [a, b, reader] {
+        m.install_origin();
+        m.config("aigit-multi.drafts", "off");
+    }
+    let bad = a.machine_id();
+    let good = b.machine_id();
+    a.config("aigit-multi.fact.sample", "v1:publish");
+    b.config("aigit-multi.fact.sample", "v1:publish");
+    reader.config("aigit-multi.fact.sample", "v1:receive");
+    receiver(reader, "sample", 1);
+    let prior = write_fact(a, "sample", b"old bytes");
+    a.run_once_ok();
+    reader.run_once_ok();
+    let accepted = format!("refs/aigit/remote/origin/machines/{bad}");
+    let old_ref = reader.local_refs(&accepted);
+    let mut header = c.remote_manifest_json(&bad);
+    let valid_parts = header["fact_parts"]["sample"].clone();
+    header["seq"] = json!(header["seq"].as_i64().unwrap() + 100);
+    let expected_but_missing = write_fact(a, "sample", b"never transferred");
+    header["facts"]["sample"] = json!(expected_but_missing);
+    let changed = json!([valid_parts[0], valid_parts[0]]);
+    let wrong_bytes = c.root.join("wrong-bytes");
+    fs::write(&wrong_bytes, b"old bytesold bytes").unwrap();
+    let mismatch = reader.inner.git(
+        reader.repo(),
+        &["hash-object", wrong_bytes.to_str().unwrap()],
+    );
+    let missing = json!(["1".repeat(40)]);
+    let malformed = json!([a.main_commit()]);
+    for (parts, good_bytes) in [
+        (missing, b"first".as_slice()),
+        (malformed, b"second".as_slice()),
+        (changed, b"third".as_slice()),
+    ] {
+        header["fact_parts"]["sample"] = parts;
+        let oid =
+            crate::common::write_raw_manifest_commit(a, &serde_json::to_vec(&header).unwrap());
+        let update = format!("+{oid}:refs/aigit/machines/{bad}");
+        a.inner.git(a.repo(), &["push", "-q", "origin", &update]);
+        let new = write_fact(b, "sample", good_bytes);
+        b.run_once_ok();
+        let result = reader.run_once_ok();
+        assert!(
+            result["peer_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["machine"] == bad),
+            "{result}"
+        );
+        assert_eq!(reader.local_refs(&accepted), old_ref);
+        assert_eq!(
+            read(reader, "sample")["sources"],
+            json!({(&bad):prior, (&good):new})
+        );
+        assert_ne!(
+            reader
+                .inner
+                .git_try(reader.repo(), &["cat-file", "-e", &expected_but_missing])
+                .code,
+            0
+        );
+        assert_ne!(
+            reader
+                .inner
+                .git_try(reader.repo(), &["cat-file", "-e", &mismatch])
+                .code,
+            0
+        );
+    }
+    // 完整对象存在也不能替订阅校验证明这张单子的块齐全。
+    let repo = aigit_multi_kit::Repo::discover(reader.repo(), false).unwrap();
+    let mut sheet = c.remote_manifest_json(&bad);
+    sheet["fact_parts"]["sample"] = valid_parts;
+    sheet["facts"]["sample"] = json!(prior);
+    let parsed =
+        aigit_multi_kit::manifest::parse(&serde_json::to_vec(&sheet).unwrap(), |_| unreachable!())
+            .unwrap();
+    let aigit_multi_kit::manifest::ParsedManifest::Active(mut record) = parsed else {
+        panic!("expected active manifest");
+    };
+    assert_eq!(record.read_fact(&repo, "sample").unwrap(), b"old bytes");
+    record.parts.fact_parts.get_mut("sample").unwrap()[0] = "1".repeat(40);
+    assert!(record.read_fact(&repo, "sample").is_err());
+}

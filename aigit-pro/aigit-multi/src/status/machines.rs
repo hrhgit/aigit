@@ -14,10 +14,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         let info = CenterConn::new(&repo.common_dir).main_info(true)?;
         let loaded = load(repo, cfg.remote.as_deref().unwrap_or(""))?;
         // machines 的 fact_oids 可直接交插件读取。status 只查看单子，不写缓存。
-        for parsed in loaded.ok.values() {
-            if let ParsedManifest::Active(record) = parsed {
-                record.restore_facts(repo)?;
-            }
+        let records = loaded.ok.values().filter_map(|parsed| match parsed {
+            ParsedManifest::Active(record) => Some(record.as_ref()),
+            _ => None,
+        });
+        let mut facts = manifest::FactReader::for_manifests(repo, records.clone());
+        for record in records {
+            facts.restore_all(record)?;
         }
         machines = rows(
             &info.machine,
