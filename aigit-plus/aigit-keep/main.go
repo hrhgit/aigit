@@ -56,6 +56,13 @@ func main() {
 		app.Fail(err)
 	}
 	app.Say(result, text)
+	if result["ok"] == false {
+		// 轮末调用方只转发失败命令的标准错误。
+		if cmd == "agent-turn-end" && app.JSON {
+			fmt.Fprintln(os.Stderr, text)
+		}
+		os.Exit(1)
+	}
 }
 
 type turn struct {
@@ -144,41 +151,7 @@ func execute(g *kit.Git, cmd string, args []string, remote string) (map[string]a
 		}
 		return result, "已恢复并保存", nil
 	}
-	saved := 0
-	conflicts := []conflict{}
-	for _, dir := range dirs {
-		repo, err := openHistory(g, dir)
-		if err != nil {
-			return nil, "", err
-		}
-		if repo.root != g.WorkTree && len(args) == 0 {
-			continue
-		}
-		changed, err := repo.save()
-		if err != nil {
-			return nil, "", err
-		}
-		if changed {
-			saved++
-		}
-		pending, err := repo.sync()
-		if err != nil {
-			return nil, "", err
-		}
-		if pending != nil {
-			conflicts = append(conflicts, *pending)
-		}
-	}
-	result["saved"] = saved
-	result["conflicts"] = conflicts
-	message := conflictMessage(conflicts)
-	if cmd == "agent-turn-end" {
-		if message != "" {
-			result["text"] = message
-		}
-		return result, message, nil
-	}
-	return result, fmt.Sprintf("保存了 %d 个目录", saved) + message, nil
+	return saveAll(g, dirs, len(args) == 0, cmd == "agent-turn-end", result)
 }
 
 func registration(g *kit.Git, dirs []string, cmd string) (map[string]any, string, error) {

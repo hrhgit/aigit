@@ -195,3 +195,185 @@ fn cannot_use_project_or_public_remote() {
             .all(|line| !line.starts_with("aigit-keep.dir="))
     );
 }
+
+#[test]
+fn save_reports_each_failure_after_saving_and_syncing_the_rest() {
+    let r = project("partial-save");
+    let dir = &r.repo;
+    let one = r.root.join("one.git");
+    let two = r.root.join("two.git");
+    r.aigit(dir, &["keep", "add", "/three/"]);
+    for (name, remote) in [("/one/", &one), ("/two/", &two)] {
+        let url = remote.to_str().unwrap();
+        r.git(dir, &["init", "--bare", "-q", "-b", "main", url]);
+        r.aigit(dir, &["keep", "add", name, "--sync", url]);
+    }
+    fs::rename(&one, r.root.join("offline.git")).unwrap();
+    r.write(dir, ".aigit/files/private", "*.key\n");
+    r.write(dir, "one/item", "one");
+    r.write(dir, "two/item", "two");
+    r.write(dir, "three/item.key", "private");
+    let out = r.aigit_raw(dir, &["keep", "save"], &[], None);
+    assert_ne!(out.code, 0);
+    assert_eq!(r.git(&two, &["show", "main:item"]), "two");
+    assert_eq!(out.json["ok"], false);
+    assert_eq!(out.json["saved"], 2);
+    assert_eq!(out.json["conflicts"], serde_json::json!([]));
+    assert_eq!(out.json["errors"][0]["dir"], "/three/");
+    assert_eq!(out.json["errors"][0]["error"], "private");
+    assert_eq!(out.json["errors"][1]["dir"], "/one/");
+    assert_eq!(out.json["errors"][1]["error"], "offline");
+    fs::rename(r.root.join("offline.git"), &one).unwrap();
+    r.write(dir, "two/item", "next");
+    let out = r.aigit_raw(dir, &["keep", "save"], &[], None);
+    assert_ne!(out.code, 0);
+    assert_eq!(out.json["saved"], 1);
+    assert_eq!(out.json["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(r.git(&one, &["show", "main:item"]), "one");
+    assert_eq!(r.git(&two, &["show", "main:item"]), "next");
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_path_invocation_keeps_the_upgrade_link_in_pre_push() {
+    let r = project("path-hook");
+    let dir = &r.repo;
+    let link = r.bin_dir.join("aigit-keep");
+    let old = r.root.join("v1");
+    let next = r.root.join("v2");
+    fs::rename(&link, &old).unwrap();
+    std::os::unix::fs::symlink(&old, &link).unwrap();
+    let out = r.exec("aigit-keep", dir, &["add", "/one/"], &[], None);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    let hook = r.read(dir, ".git/hooks/pre-push");
+    assert!(hook.contains(link.to_str().unwrap()), "{hook}");
+    fs::rename(&old, &next).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let remote = r.root.join("push.git");
+    let url = remote.to_str().unwrap();
+    r.git(dir, &["init", "--bare", "-q", url]);
+    r.git(dir, &["push", url, "main"]);
+    let head = r.git(&remote, &["rev-parse", "refs/heads/main"]);
+    r.write(dir, "one/item", "sample");
+    r.git(dir, &["add", "-f", "one/item"]);
+    r.git(dir, &["commit", "-qm", "forced"]);
+    let refused = r.git_try(dir, &["push", url, "main"]);
+    assert_ne!(refused.code, 0);
+    assert_eq!(r.git(&remote, &["rev-parse", "refs/heads/main"]), head);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_fetch_and_push_share_a_deadline_and_retry_without_new_versions() {
+    use aigit_plugin_kit::platform::{TimedOutput, run_with_timeout};
+    use std::time::{Duration, Instant};
+    let mut r = project("network");
+    let dir = r.repo.clone();
+    let server = r.root.join("server");
+    fs::create_dir(&server).unwrap();
+    for name in ["one", "two"] {
+        let bare = server.join(name);
+        r.git(
+            &dir,
+            &["init", "--bare", "-q", "-b", "main", bare.to_str().unwrap()],
+        );
+        r.aigit(
+            &dir,
+            &[
+                "keep",
+                "add",
+                &format!("/{name}/"),
+                "--sync",
+                &format!("ssh://git@silent.invalid/{name}"),
+            ],
+        );
+        r.write(&dir, &format!("{name}/item"), name);
+    }
+    // 模拟 SSH 已启动却一直等不到应答。恢复时把同一条连接转到临时裸库。
+    r.set_env("KEEP_SERVER", server.to_str().unwrap());
+    r.write_exec(
+        r.bin_dir.join("ssh"),
+        r#"#!/bin/sh
+set -eu
+for arg do command=$arg; done
+case "$command" in
+    *git-upload-pack*) op=fetch ;;
+    *git-receive-pack*) op=push ;;
+    *) exit 1 ;;
+esac
+case "$command" in
+    */one*) repo=one ;;
+    */two*) repo=two ;;
+    *) exit 1 ;;
+esac
+if test -e "$KEEP_SERVER/$op"; then
+    echo "$$ $PPID" >> "$KEEP_SERVER/pids"
+    exec sleep 60
+fi
+if test "$op" = fetch; then
+    exec git-upload-pack "$KEEP_SERVER/$repo"
+fi
+exec git-receive-pack "$KEEP_SERVER/$repo"
+"#,
+    );
+    for (op, action) in [("fetch", "save"), ("push", "agent-turn-end")] {
+        fs::write(server.join(op), "").unwrap();
+        let event =
+            serde_json::json!({"protocol":1, "agent":"demo", "session":"one", "dir":dir, "at":1})
+                .to_string();
+        let mut cmd = r.command("aigit-keep", &dir);
+        cmd.args([action, "--json"]);
+        let start = Instant::now();
+        let out = run_with_timeout(
+            &mut cmd,
+            Some(event.as_bytes()),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let TimedOutput::Completed(out) = out else {
+            panic!("{op} 未在五秒内返回")
+        };
+        eprintln!("{op} {:?}", start.elapsed());
+        assert!(!out.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response["ok"], false);
+        if op == "push" {
+            assert_eq!(response["protocol"], 1);
+            let warning = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                warning.contains("/one/") && warning.contains("/two/"),
+                "{warning}"
+            );
+        }
+        assert_eq!(response["saved"], if op == "fetch" { 2 } else { 0 });
+        assert_eq!(response["errors"].as_array().unwrap().len(), 2);
+        for row in response["errors"].as_array().unwrap() {
+            assert_eq!(row["error"], "offline");
+        }
+        let pids = fs::read_to_string(server.join("pids")).unwrap();
+        assert_eq!(pids.lines().count(), 2);
+        for pid in pids.split_whitespace() {
+            let output = std::process::Command::new("ps")
+                .args(["-p", pid, "-o", "stat="])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stat.trim().is_empty() || stat.trim().starts_with('Z'),
+                "{pid} still running: {stat}"
+            );
+        }
+        fs::remove_file(server.join("pids")).unwrap();
+        fs::remove_file(server.join(op)).unwrap();
+        for name in ["one", "two"] {
+            let log = r.aigit(&dir, &["keep", "log", &format!("/{name}/")]);
+            assert_eq!(log["versions"].as_array().unwrap().len(), 1);
+        }
+    }
+    let result = r.aigit(&dir, &["keep", "save"]);
+    assert_eq!(result["saved"], 0);
+    for name in ["one", "two"] {
+        assert_eq!(r.git(&server.join(name), &["show", "main:item"]), name);
+    }
+}

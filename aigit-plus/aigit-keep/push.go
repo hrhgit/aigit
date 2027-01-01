@@ -39,7 +39,7 @@ func installHook(g *kit.Git) error {
 	if err != nil {
 		return err
 	}
-	program, err := filepath.Abs(os.Args[0])
+	program, err := kit.PluginLauncher()
 	if err != nil {
 		return err
 	}

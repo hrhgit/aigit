@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
+
+const networkBudget = 3 * time.Second
 
 const localRef = "refs/heads/main"
 const remoteRef = "refs/remotes/origin/main"
@@ -69,27 +72,45 @@ func (r history) state() (state, error) {
 	return s, nil
 }
 
-func (r history) fetch() (state, error) {
+// 一次保存共用一个截止时间，取回和推送都包括连接后的等待。
+func (r history) network(deadline time.Time, args ...string) error {
+	remaining := time.Until(deadline)
+	if remaining > 0 {
+		status, _, expired, err := kit.RunWithTimeout(r.command(args...), remaining)
+		if err != nil {
+			return err
+		}
+		if !expired {
+			if !status.Success() {
+				return kit.Errorf("git", "留底库 %s 失败：%s", args[0], kit.ExitStatus(status))
+			}
+			return nil
+		}
+	}
+	return kit.Errorf("offline", "私有库同步超时，本机版本已保留，下次保存再试")
+}
+
+func (r history) fetch(deadline time.Time) (state, error) {
 	remote, err := r.run("remote")
 	if err != nil || remote == "" {
 		return state{}, err
 	}
-	if _, err := r.run("fetch", "--no-tags", "--no-write-fetch-head", "--prune", "origin"); err != nil {
+	if err := r.network(deadline, "fetch", "--no-tags", "--no-write-fetch-head", "--prune", "origin"); err != nil {
 		return state{}, kit.Errorf("offline", "本机已保存，私有库未能取回，下次保存再试")
 	}
 	return r.state()
 }
 
-func (r history) push() error {
-	_, err := r.run("push", "origin", localRef+":"+localRef)
-	if err != nil {
+func (r history) push(deadline time.Time) error {
+	err := r.network(deadline, "push", "origin", localRef+":"+localRef)
+	if err != nil && !kit.IsCode(err, "offline") {
 		return kit.Errorf("sync", "本机已保存，私有库未接受推送，请重新保存核对")
 	}
-	return nil
+	return err
 }
 
-func (r history) sync() (*conflict, error) {
-	s, err := r.fetch()
+func (r history) sync(deadline time.Time) (*conflict, error) {
+	s, err := r.fetch(deadline)
 	if err != nil || !s.enabled {
 		return nil, err
 	}
@@ -115,7 +136,7 @@ func (r history) sync() (*conflict, error) {
 		return nil, err
 	}
 	if s.ahead {
-		return nil, r.push()
+		return nil, r.push(deadline)
 	}
 	return nil, nil
 }
@@ -170,7 +191,8 @@ func (r history) resolve(expected string) error {
 	if _, err := r.save(); err != nil {
 		return err
 	}
-	s, err := r.fetch()
+	deadline := time.Now().Add(networkBudget)
+	s, err := r.fetch(deadline)
 	if err != nil {
 		return err
 	}
@@ -184,5 +206,5 @@ func (r history) resolve(expected string) error {
 	if err := r.commit(tree, s.Local, s.Remote); err != nil {
 		return err
 	}
-	return r.push()
+	return r.push(deadline)
 }
