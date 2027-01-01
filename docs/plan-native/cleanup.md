@@ -31,6 +31,8 @@
 
 [缓存统计顺序](../../formal/AigitFormal/Cleanup/Statistics.lean)也可以单独验证。同一文件的各个硬链接读到的大小一致时，换序或分批处理都不改变文件数、文件与目录占用、最晚修改时间、挂载点判断和各硬链接的计费（`unordered`、`batches`）。同一份文件在两次观察之间从 2 增至 5，谁最后读就会改变计量（`unstable_link`）。复核目录树和选取首个私密文件还依赖路径或顺序。
 
+先证后改，卡 `a06f031f`。Mac 混合样本中，`du` 枚举 192 个测试目录的次数从 528 降到 192，预演和自动清理从 336 降到 192。手动实删在锁前锁后分别观察。单层大缓存预演的峰值内存从 13.04 降到 6.44 MiB，自动清理仍需计算树指纹。[分步对照、限制与复现](cleanup-scan.md)
+
 ## 换清理顺序，差别出在哪里
 
 假设项目预算 80 GiB，源码、历史和其余固定内容共 72 GiB。另有两份都能清的结果，旧的 Rust 占 8 GiB、重编需 300 CPU 秒，新的 Go 占 6 GiB、重编需 20 CPU 秒。先清一轮，随后先用 Rust 再用 Go，每批结束再检查预算。假定每次检查时两份都已过保护期，命中只读，重编写入新结果。
@@ -164,9 +166,9 @@ aigit test exec -- python3 -B docs/plan-native/trials/warm_cleanup_check.py "$V"
 在 `formal/` 下用 Lean 4.36.0 定向检查。51 条公开定理全部列入[公理检查](../../formal/Axioms.lean)，仅用 Lean 标准公理。普通重放逐模块核对，`--fresh` 从空环境重放入口和依赖。
 
 ```sh
-aigit test exec -- lake build AigitFormal.Cleanup
-aigit test exec -- lake env leanchecker -v AigitFormal.Cleanup
-aigit test exec -- lake env leanchecker --fresh AigitFormal.Cleanup
+aigit run -- lake build AigitFormal.Cleanup
+aigit run -- lake env leanchecker -v AigitFormal.Cleanup
+aigit run -- lake env leanchecker --fresh AigitFormal.Cleanup
 ```
 
 另在临时副本里分别改成共享块提前扣、忽略占位、少读第一项、把按旧序清理的预期改成 20、只枚举一种保留组合。Lean 分别在共享计量、占位交错、增量计量、混合请求、组合完整性处报错。这五项验证针对卡 `34c8febb` 的模型。程序采用的选择规则、适用范围和实测见上文。

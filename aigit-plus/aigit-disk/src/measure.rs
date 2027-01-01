@@ -476,7 +476,12 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("missing", cache.join("link")).unwrap();
         let time = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        fs::File::open(&shared).unwrap().set_modified(time).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&shared)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
         let candidate = CacheCandidate {
             path: cache.clone(),
             why: CacheWhy::Tag,
