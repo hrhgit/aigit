@@ -115,9 +115,16 @@ Mac ARM64，rustc 和 Cargo 1.100.1、Go 1.27.5、Python 3.14.7。各实验用�
 
 同一 Go 程序经两种入口并发读 12 次，计数一致。另在共享目录放入手写文件并损坏程序，修复前重编会带走手写文件。修复后调用方拿到正确程序，混放目录原样保留，移出手写文件后可以修复。定向检查覆盖磁盘插件 57 个场景、17 个单元测试，另有工作目录占位和跨卷检查。Linux 和 Windows 运行效果仍待实机核对。
 
-用已挂载的独立映像 `V` 和本次编出的插件绝对路径 `DISK`，在仓库根目录复跑。脚本只在映像里建实验仓。
+### 复现合并后的定向检查
+
+合并提交 `4f2d47da2`。上述计时用的 `aigit-disk` 的 SHA-256 为 `37846436bdccfbd7a1b2f68d168b2f53656f7719a85b19633dc9394f635c3141`，计时后调整了 `--now` 的文字提示。用已挂载的独立映像 `V`，在仓库根目录运行。脚本在映像里建实验仓，并为直接调用编译入口的步骤清掉外层的编译目录和复用设置。
 
 ~~~sh
+export CARGO_TARGET_DIR="$V/target" AIGIT_WARM_BUILD=0
+aigit test exec -- cargo build --release --offline --locked -p aigit-disk
+DISK="$CARGO_TARGET_DIR/release/aigit-disk"
+aigit test exec -- cargo test --locked --offline -p aigit-disk --test all -- build_cache:: inuse_and_space:: sweep_races:: sweep_race_guards:: install_status:: clean_rules::
+aigit test exec -- cargo test --locked --offline -p aigit-disk --lib -- project:: budget:: sweep:: space:: measure:: inuse:: events::
 aigit test exec -- python3 -B docs/plan-native/trials/cleanup_budget_check.py "$DISK" "$V"
 aigit test exec -- python3 -B docs/plan-native/trials/warm_cleanup_check.py "$V"
 aigit test exec -- python3 -B docs/plan-native/trials/warm_cleanup_check.py "$V" "$DISK"
