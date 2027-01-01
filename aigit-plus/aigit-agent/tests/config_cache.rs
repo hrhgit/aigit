@@ -292,20 +292,34 @@ fn temporary_alarm_setting_bypasses_warm_cache_without_overwriting_it() {
     };
     assert!(!waiting(&scene.agent_status("a")));
     let cache_file = scene.data().join("agent/config-cache.json");
-    let before = fs::read(&cache_file).unwrap();
+    let status_with = |key: &str, value: &str| -> serde_json::Value {
+        let mut cmd = std::process::Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
+        scene.env(&mut cmd);
+        let out = cmd
+            .current_dir(&dir)
+            .args(["status", "--json"])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", key)
+            .env("GIT_CONFIG_VALUE_0", value)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
 
-    let mut cmd = std::process::Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
-    scene.env(&mut cmd);
-    let out = cmd
-        .current_dir(&dir)
-        .args(["status", "--json"])
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "aigit-agent.alarmAfter")
-        .env("GIT_CONFIG_VALUE_0", "0")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // Transport settings allow warming the cache, but stay out of it.
+    fs::remove_file(&cache_file).unwrap();
+    let remote = status_with(
+        "credential.https://example.test.helper",
+        "private-test-marker",
+    );
+    assert!(!waiting(&remote["dirs"][0]));
+    let before = fs::read(&cache_file).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert!(!parsed["entries"].as_object().unwrap().is_empty());
+    assert!(!String::from_utf8_lossy(&before).contains("private-test-marker"));
+
+    let status = status_with("aigit-agent.alarmAfter", "0");
     assert!(waiting(&status["dirs"][0]), "{status}");
     assert_eq!(fs::read(&cache_file).unwrap(), before);
     assert!(!waiting(&scene.agent_status("a")));

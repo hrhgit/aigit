@@ -11,6 +11,7 @@ git-lib = ["dep:gix"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
+aigit-git-env.workspace = true
 clap = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 gix = { workspace = true, optional = true }

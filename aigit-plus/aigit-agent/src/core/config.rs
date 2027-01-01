@@ -231,10 +231,9 @@ impl Config {
         let mut pairs = Vec::new();
         let mut all_file_origins = true;
         for entry in entries {
-            if entry.file_path().is_none() {
-                all_file_origins = false;
-            }
             if entry.key.starts_with("aigit-agent.") || TestQueue::uses_key(&entry.key) {
+                // Only settings stored in the cache need a watched file.
+                all_file_origins &= entry.file_path().is_some();
                 pairs.push((entry.key.clone(), Some(entry.value.clone())));
             }
         }
@@ -312,12 +311,6 @@ pub(super) fn parse_bool(value: &str) -> Option<bool> {
         "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     }
-}
-
-pub(super) fn has_ephemeral_config_env() -> bool {
-    ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
 #[cfg(test)]

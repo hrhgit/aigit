@@ -352,7 +352,9 @@ fn ask_git_symlink_normalizes_to_same_state_key() {
         cmd.args(["hook", "SessionStart"]);
         scene.env(&mut cmd);
         if force_ask_git {
-            cmd.env("GIT_CONFIG_COUNT", "0");
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "aigit.test")
+                .env("GIT_CONFIG_VALUE_0", "yes");
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -352,8 +352,8 @@ fn config_queries_match_git_for_values_origins_and_changes() {
         #[cfg(feature = "git-lib")]
         aigit_plugin_kit::git::enable_git_lib();
         let path = PathBuf::from(path);
-        let git = Git::discover(&path, false).unwrap();
-        let dirs = aigit_plugin_kit::git::discover_dirs(&path, false).unwrap();
+        let git = Git::discover(&path, true).unwrap();
+        let dirs = aigit_plugin_kit::git::discover_dirs(&path, true).unwrap();
         let entries = aigit_plugin_kit::git::config_list_with_origin_at(&dirs).unwrap();
         let pairs = git.config_regexp_opt(r"^demo\.").unwrap();
         let local = git.config_local_regexp(r"^demo\.").unwrap();
@@ -377,6 +377,15 @@ fn config_queries_match_git_for_values_origins_and_changes() {
                 .any(|e| e.scope == "local" && e.key == "demo.flag")
         );
         assert!(!local.iter().any(|(k, _)| k == "demo.global"));
+        if std::env::var_os("GIT_CONFIG_COUNT").is_some() {
+            let helper = "credential.https://One.test.helper";
+            assert_eq!(
+                git.config_all(helper).unwrap(),
+                ["!dummy \"hello\"\\end\nsecond"]
+            );
+            assert!(git.config_local_all(helper).unwrap().is_empty());
+            assert_eq!(entries.iter().filter(|e| e.scope == "command").count(), 3);
+        }
         #[cfg(feature = "git-lib")]
         if std::env::var_os("AIGIT_NO_LIB").is_none() {
             let trace = PathBuf::from(std::env::var_os("GIT_TRACE2_EVENT").unwrap());
@@ -388,6 +397,7 @@ fn config_queries_match_git_for_values_origins_and_changes() {
                 if row["event"] == "start"
                     && let Some(argv) = row["argv"].as_array()
                 {
+                    assert!(!argv.iter().any(|arg| arg == "rev-parse"), "{argv:?}");
                     assert!(
                         !argv.iter().any(|arg| arg == "--null")
                             || !argv.iter().any(|arg| arg == "--list"),
@@ -422,20 +432,31 @@ fn config_queries_match_git_for_values_origins_and_changes() {
     let cfg = repo.join(".git/config");
     let base = fs::read_to_string(&cfg).unwrap();
     fs::write(&cfg, format!("{base}\n[demo]\n value =\n value = new\n value = next\n flag\n flag =\n flag\n empty =\n text = a\\nb\n[demo \"MixedCase\"]\n key = yes\n")).unwrap();
-    let run = |no_lib: bool| {
+    let run = |no_lib: bool, transport: bool| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
+        let trace = root.path().join("config-compare.trace");
+        fs::write(&trace, "").unwrap();
         cmd.args([
             "kit_git_config::config_queries_match_git_for_values_origins_and_changes",
             "--exact",
             "--nocapture",
         ])
         .env(CHILD, &repo)
-        .env("GIT_TRACE2_EVENT", root.path().join("config-compare.trace"))
+        .env("GIT_TRACE2_EVENT", &trace)
         .env("GIT_CONFIG_GLOBAL", &global)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("AIGIT_NO_LIB");
+        if transport {
+            cmd.env("GIT_CONFIG_COUNT", "3")
+                .env("GIT_CONFIG_KEY_0", "Credential.https://One.test.Helper")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", "http.https://Two.test.followRedirects")
+                .env("GIT_CONFIG_VALUE_1", "false")
+                .env("GIT_CONFIG_KEY_2", "credential.https://One.test.helper")
+                .env("GIT_CONFIG_VALUE_2", "!dummy \"hello\"\\end\nsecond");
+        }
         if no_lib {
             cmd.env("AIGIT_NO_LIB", "1");
         }
@@ -448,7 +469,9 @@ fn config_queries_match_git_for_values_origins_and_changes() {
             .unwrap()
             .to_owned()
     };
-    assert_eq!(run(false), run(true));
+    for transport in [false, true] {
+        assert_eq!(run(false, transport), run(true, transport));
+    }
 }
 
 #[test]

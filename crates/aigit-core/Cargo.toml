@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aigit-git-env.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 # `index`: the index is read here to write its tree (`inside/tree.rs`).
@@ -20,7 +21,7 @@ proptest = "1"
 name = "all"
 path = "tests/all.rs"
 
-# Mutates the test process environment.
+# Compares isolated child processes with temporary configuration.
 [[test]]
 name = "git_config_count"
 path = "tests/git_config_count.rs"

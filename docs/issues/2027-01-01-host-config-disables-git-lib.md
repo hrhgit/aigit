@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-core
 seen: 2027-01-01 ruihuas-MacBook-Air.local 26142507
 ---
@@ -13,3 +13,5 @@ seen: 2027-01-01 ruihuas-MacBook-Air.local 26142507
 **影响：** 同批工作消耗的 CPU 时间中位数从 1.81 秒升至 4.99 秒。重复读配置、列引用与解析引用占了很大一部分。
 
 **已知原因：** crates/aigit-core/src/inside/mod.rs 把 GIT_CONFIG_COUNT 的存在当成整组退出内置读取的条件，没有区分配置用途。
+
+**处理：** 内核和插件按临时配置实际内容决定是否可用内置 Git。只有 credential、http 时保留本地读取，配置查询保留来源和原始顺序。包含本地项和异常输入时交给 Git。

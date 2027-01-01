@@ -39,14 +39,8 @@ impl RepoDirs {
     }
 }
 
-/// 这些变量可以改变起点本身对应的仓库或配置。
-const DISCOVERY_ENV_VARS: [&str; 5] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-];
+/// 这些变量可以改变起点本身对应的仓库。
+const DISCOVERY_ENV_VARS: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"];
 
 /// Git 只在离开起点后检查边界。空项会改变后续路径的解析方式，
 /// 这种列表和跨文件系统的规则交给 Git 自己处理。
@@ -79,6 +73,7 @@ fn has_discovery_env() -> bool {
     DISCOVERY_ENV_VARS
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        || !super::local_config_unchanged()
 }
 
 fn flag_path(flag: &str, path: &Path) -> OsString {

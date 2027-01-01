@@ -13,6 +13,7 @@ mod tips;
 pub(crate) mod tree_edit;
 mod write;
 
+pub use aigit_git_env::local_config_unchanged;
 pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::LOCATION_VARS;
 pub use exec::{Out, RawOut};
