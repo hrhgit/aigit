@@ -2,6 +2,7 @@
 status: open
 area: aigit-agent
 seen: 2026-12-31 claude-code-dev 33ae05e8a
+seen: 2027-01-01 ruihuas-MacBook-Air.local 56024e8d
 ---
 
 # 修好 Codex 接入后，以前漏收的会话仍会一直报警
