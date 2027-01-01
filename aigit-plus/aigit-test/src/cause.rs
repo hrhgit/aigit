@@ -37,7 +37,9 @@ impl Sample {
         since: SystemTime,
     ) -> Option<Self> {
         let s = client.status().ok()?;
-        if s["record"]["state"] != "clean" || s["unfinished_write"] != false || s["merging"] == true
+        if s["record"]["state"] != "clean"
+            || s["unfinished_write"] != false
+            || !s["merging"].is_null()
         {
             return None;
         }
@@ -174,11 +176,7 @@ pub fn run(start: &Path, repo: &Repo, input: Value) -> Result<Value> {
                 cargo::interface(repo, &root, &before, &output).unwrap_or_default();
         }
     }
-    Ok(if result["cause"] == "unknown" || current() {
-        result
-    } else {
-        unknown
-    })
+    Ok(if current() { result } else { unknown })
 }
 
 fn simple(cmd: &str) -> bool {
