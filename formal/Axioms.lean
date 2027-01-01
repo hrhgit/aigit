@@ -88,6 +88,17 @@ import AigitFormal
 #print axioms Park.Frontier.accounting
 #print axioms Park.Frontier.lower
 #print axioms Park.Frontier.minimax
+#print axioms Park.History.same_result
+#print axioms Park.History.optimal
+#print axioms Park.History.witness_bound
+#print axioms Park.History.wrong_choice
+#print axioms Park.History.prediction_loss
+#print axioms Park.History.bill
+#print axioms Park.History.opportunity
+#print axioms Park.History.cheaper_iff
+#print axioms Park.History.sufficient
+#print axioms Park.History.unobserved
+#print axioms Park.History.order_iff
 #print axioms Park.landing_sound
 #print axioms Park.at_most_once
 #print axioms Park.prior_judgment

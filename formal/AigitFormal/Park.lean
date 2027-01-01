@@ -3,6 +3,7 @@ import AigitFormal.Park.Receiver
 import AigitFormal.Park.Impact
 import AigitFormal.Park.Posterior
 import AigitFormal.Park.Frontier
+import AigitFormal.Park.History
 import Lean.Data.Json
 
 namespace Park

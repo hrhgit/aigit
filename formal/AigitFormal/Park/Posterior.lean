@@ -135,7 +135,7 @@ private theorem reads (sorted : menu.Pairwise (fun i j => loss i < loss j))
     be accounted for separately. -/
 def bill (price : Nat → Nat) (ids : List Nat) := (ids.map price).sum
 
-private theorem bill_le (price : Nat → Nat) {xs ys : List Nat}
+theorem bill_le (price : Nat → Nat) {xs ys : List Nat}
     (once : xs.Nodup) (sub : xs ⊆ ys) : bill price xs ≤ bill price ys := by
   induction xs generalizing ys with
   | nil => simp [bill]
