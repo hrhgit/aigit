@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::find::{CacheCandidate, CacheProtection, CacheScope, CacheWhy, WorktreeScan};
-use aigit_plugin_kit::fileclass::{Matcher, Rules};
+use aigit_plugin_kit::fileclass::{Matcher, PathGroup, PathGroups, Rules};
 use aigit_plugin_kit::platform::DiskMetadata;
 use std::collections::HashMap;
 use std::fs;
@@ -41,8 +41,8 @@ impl DirectoryMatcher {
     }
 }
 
-fn relative_bytes(root: &Path, path: &Path) -> Vec<u8> {
-    let mut rel = Vec::new();
+fn relative_bytes(root: &Path, path: &Path, rel: &mut Vec<u8>) {
+    rel.clear();
     for part in path
         .strip_prefix(root)
         .expect("path under worktree")
@@ -53,7 +53,6 @@ fn relative_bytes(root: &Path, path: &Path) -> Vec<u8> {
         }
         rel.extend_from_slice(part.as_os_str().as_encoded_bytes());
     }
-    rel
 }
 
 /// 被忽略的目录已由 Git 找出。按层批量匹配，命中整个目录时无需再找内层。
@@ -77,7 +76,8 @@ pub(crate) fn declared_caches(
         let rels: Vec<_> = level
             .iter()
             .map(|dir| {
-                let mut rel = relative_bytes(root, dir);
+                let mut rel = Vec::new();
+                relative_bytes(root, dir, &mut rel);
                 rel.push(b'/');
                 rel
             })
@@ -127,25 +127,24 @@ pub(crate) fn declared_caches(
 /// 只在这一块需要检查时收集路径，沿用树核对的遍历顺序。
 pub(crate) struct PrivateFiles<'a> {
     root: &'a Path,
-    paths: Vec<Vec<u8>>,
+    paths: PathGroup<'a>,
+    relative: Vec<u8>,
+    error: &'a mut Option<String>,
     complete: bool,
 }
 
 impl PrivateFiles<'_> {
     pub fn observe(&mut self, path: &Path, meta: Option<&DiskMetadata>) {
         match meta {
-            Some(meta) if !meta.is_dir() => self.paths.push(relative_bytes(self.root, path)),
+            Some(meta) if !meta.is_dir() && self.error.is_none() => {
+                relative_bytes(self.root, path, &mut self.relative);
+                if let Err(error) = self.paths.push(&self.relative) {
+                    *self.error = Some(error.message);
+                }
+            }
             None => self.complete = false,
             _ => {}
         }
-    }
-
-    fn protection(self, rules: &Rules, matcher: &mut Matcher) -> Result<Option<CacheProtection>> {
-        let hits = matcher.matches(rules, &self.paths)?;
-        let private = self.paths.iter().zip(hits).find_map(|(file, hit)| {
-            hit.then(|| CacheProtection::Private(String::from_utf8_lossy(file).into_owned()))
-        });
-        Ok(private.or_else(|| (!self.complete).then_some(CacheProtection::Changed)))
     }
 }
 
@@ -159,25 +158,41 @@ pub(crate) fn inspect<T>(
 ) -> Vec<Option<T>> {
     let mut results = Vec::with_capacity(wt.caches.len());
     let private = !rules.is_empty();
+    let mut groups = PathGroups::default();
     for cache in &mut wt.caches {
-        let check = private
-            && wt.declaration_error.is_none()
-            && !cache.is_symlink
-            && only_cache_at.is_none_or(|path| path == cache.path);
-        let mut files = check.then(|| PrivateFiles {
-            root: &wt.path,
-            paths: Vec::new(),
-            complete: true,
-        });
+        let mut files = if private && wt.declaration_error.is_none() {
+            // 软链接和本次不查的块也要留一个空组，保持与缓存一一对应。
+            let paths = groups.group();
+            let check = !cache.is_symlink && only_cache_at.is_none_or(|path| path == cache.path);
+            check.then_some(PrivateFiles {
+                root: &wt.path,
+                paths,
+                relative: Vec::new(),
+                error: &mut wt.declaration_error,
+                complete: true,
+            })
+        } else {
+            None
+        };
         let result = read(cache, files.as_mut());
-        if let Some(mut files) = files {
-            files.complete &= result.is_some();
-            match files.protection(rules, matcher) {
-                Ok(protection) => cache.protection = protection,
-                Err(error) => wt.declaration_error = Some(error.message),
-            }
+        if files.is_some_and(|f| !f.complete || result.is_none()) {
+            cache.protection = Some(CacheProtection::Changed);
         }
         results.push(result);
+    }
+    if private && wt.declaration_error.is_none() {
+        match groups.first_matches(matcher, rules) {
+            Ok(files) => {
+                for (cache, file) in wt.caches.iter_mut().zip(files) {
+                    if let Some(path) = file {
+                        cache.protection = Some(CacheProtection::Private(
+                            String::from_utf8_lossy(&path).into_owned(),
+                        ));
+                    }
+                }
+            }
+            Err(error) => wt.declaration_error = Some(error.message),
+        }
     }
     if wt.declaration_error.is_some() {
         for cache in &mut wt.caches {

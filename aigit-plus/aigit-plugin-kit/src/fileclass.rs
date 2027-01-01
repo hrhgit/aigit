@@ -1,9 +1,9 @@
 //! 仓库的文件类别声明。规则由隔离的 Git 解释，路径和规则保留原始字节。
 
 use crate::{Error, Result, err, git};
-use std::ffi::CStr;
-use std::fs;
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Seek, Write};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
@@ -107,6 +107,21 @@ impl Matcher {
         if paths.is_empty() || rules.is_empty() {
             return Ok(vec![false; paths.len()]);
         }
+        let mut input = BufWriter::new(tempfile::tempfile_in(self.sandbox()?)?);
+        for path in paths {
+            write_path(&mut input, path.as_ref())?;
+        }
+        let mut replies = self.query(rules, input.into_inner().map_err(|e| e.into_error())?)?;
+        let mut hits = Vec::with_capacity(paths.len());
+        for path in paths {
+            hits.push(replies.hit(path.as_ref())?);
+        }
+        replies.finish()?;
+        Ok(hits)
+    }
+
+    /// 标准输入输出用临时文件，让 Git 和调用方都能按批读写。
+    fn query(&mut self, rules: &Rules, mut stdin: File) -> Result<Replies<BufReader<File>>> {
         let root = self.sandbox()?;
         let excludes = root.join("rules");
         fs::write(&excludes, &rules.0)?;
@@ -122,20 +137,6 @@ impl Matcher {
             "-n",
         ]);
 
-        let mut input = Vec::new();
-        for path in paths {
-            // 避免以冒号开头的文件名被 Git 当成 pathspec 魔术。
-            let path = path.as_ref();
-            if path.starts_with(b":") {
-                input.extend_from_slice(b"./");
-            }
-            input.extend_from_slice(path);
-            input.push(0);
-        }
-        // Git 在 --stdin 模式下逐条刷新输出。用临时文件作为标准输入输出，
-        // 避免大批路径在两条管道之间反复唤醒读写进程。
-        let mut stdin = tempfile::tempfile_in(root)?;
-        stdin.write_all(&input)?;
         stdin.rewind()?;
         let mut stdout = tempfile::tempfile_in(root)?;
         let output = cmd
@@ -148,9 +149,7 @@ impl Matcher {
             out.checked(|| "匹配文件分类规则（git check-ignore）".into())?;
         }
         stdout.rewind()?;
-        let mut records = Vec::new();
-        stdout.read_to_end(&mut records)?;
-        parse_matches(&records, paths)
+        Ok(Replies::new(BufReader::new(stdout)))
     }
 }
 
@@ -168,27 +167,199 @@ fn isolated<'a>(cmd: &'a mut Command, root: &Path) -> &'a mut Command {
         .env_remove("GIT_DEFAULT_REF_FORMAT")
 }
 
-fn parse_matches(mut stdout: &[u8], paths: &[impl AsRef<[u8]>]) -> Result<Vec<bool>> {
-    let invalid = || Error::new("git", "git check-ignore 返回了不完整或不同序的路径");
-    let mut field = || {
-        let value = CStr::from_bytes_until_nul(stdout).map_err(|_| invalid())?;
-        stdout = &stdout[value.to_bytes_with_nul().len()..];
-        Ok::<_, Error>(value.to_bytes())
-    };
-    let mut hits = Vec::with_capacity(paths.len());
-    for path in paths {
-        let _source = field()?;
-        let _line = field()?;
-        let pattern = field()?;
-        let echoed = field()?;
-        let path = path.as_ref();
-        if echoed != path && !(path.starts_with(b":") && echoed.strip_prefix(b"./") == Some(path)) {
-            return Err(invalid());
-        }
-        hits.push(!pattern.is_empty() && !pattern.starts_with(b"!"));
+/// 避免冒号开头的文件名被 Git 当成 pathspec 魔术。
+fn write_path(input: &mut impl Write, path: &[u8]) -> Result<()> {
+    if path.starts_with(b":") {
+        input.write_all(b"./")?;
     }
-    if !stdout.is_empty() {
+    input.write_all(path)?;
+    input.write_all(&[0])?;
+    Ok(())
+}
+
+fn invalid() -> Error {
+    Error::new("git", "git check-ignore 返回了不完整或不同序的路径")
+}
+
+fn field(reader: &mut impl BufRead, buffer: &mut Vec<u8>) -> Result<()> {
+    buffer.clear();
+    reader.read_until(0, buffer)?;
+    if buffer.pop() != Some(0) {
         return Err(invalid());
     }
-    Ok(hits)
+    Ok(())
+}
+
+struct Replies<R> {
+    output: R,
+    buffer: Vec<u8>,
+}
+
+impl<R: BufRead> Replies<R> {
+    fn new(output: R) -> Self {
+        Self {
+            output,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn hit(&mut self, path: &[u8]) -> Result<bool> {
+        field(&mut self.output, &mut self.buffer)?; // 规则文件
+        field(&mut self.output, &mut self.buffer)?; // 行号
+        field(&mut self.output, &mut self.buffer)?;
+        let matched = !self.buffer.is_empty() && !self.buffer.starts_with(b"!");
+        field(&mut self.output, &mut self.buffer)?;
+        if self.buffer != path
+            && !(path.starts_with(b":") && self.buffer.strip_prefix(b"./") == Some(path))
+        {
+            return Err(invalid());
+        }
+        Ok(matched)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if !self.output.fill_buf()?.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// 同一套规则下分组收集路径。复用交给 Git 的输入文件核实回包，
+/// 只记每组的路径数和需要还原前缀的位置。
+#[derive(Default)]
+pub struct PathGroups {
+    input: Option<BufWriter<File>>,
+    lengths: Vec<usize>,
+    escaped: VecDeque<(usize, usize)>,
+}
+
+/// 一组路径的写入端。前一组写完才能开始下一组。
+pub struct PathGroup<'a>(&'a mut PathGroups);
+
+impl PathGroup<'_> {
+    pub fn push(&mut self, path: &[u8]) -> Result<()> {
+        let groups = &mut self.0;
+        if groups.input.is_none() {
+            groups.input = Some(BufWriter::new(tempfile::tempfile()?));
+        }
+        let input = groups.input.as_mut().expect("已有输入文件");
+        write_path(input, path)?;
+        let group = groups.lengths.len() - 1;
+        if path.starts_with(b":") {
+            groups.escaped.push_back((group, groups.lengths[group]));
+        }
+        groups.lengths[group] += 1;
+        Ok(())
+    }
+}
+
+impl PathGroups {
+    /// 空组也保留位置，直到写入第一条路径才创建输入文件。
+    pub fn group(&mut self) -> PathGroup<'_> {
+        self.lengths.push(0);
+        PathGroup(self)
+    }
+
+    /// 每组取首个命中的原始路径。即使已命中也要核完这组的其余回包。
+    pub fn first_matches(
+        mut self,
+        matcher: &mut Matcher,
+        rules: &Rules,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut first = vec![None; self.lengths.len()];
+        let Some(input) = self.input.filter(|_| !rules.is_empty()) else {
+            return Ok(first);
+        };
+        let mut file = input.into_inner().map_err(|e| e.into_error())?;
+        let mut replies = matcher.query(rules, file.try_clone()?)?;
+        file.rewind()?;
+        let mut input = BufReader::new(file);
+        let mut path = Vec::new();
+        for (group, length) in self.lengths.into_iter().enumerate() {
+            for i in 0..length {
+                field(&mut input, &mut path)?;
+                let raw = if self.escaped.front() == Some(&(group, i)) {
+                    self.escaped.pop_front();
+                    path.strip_prefix(b"./").ok_or_else(invalid)?
+                } else {
+                    &path[..]
+                };
+                if replies.hit(raw)? && first[group].is_none() {
+                    first[group] = Some(raw.to_vec());
+                }
+            }
+        }
+        replies.finish()?;
+        Ok(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_matches_keep_empty_groups_raw_names_and_negation() {
+        let rules = Rules::from_patterns(["*.key", "!example.key"]);
+        let mut matcher = Matcher::default();
+        let mut groups = PathGroups::default();
+        let mut block = groups.group();
+        block.push(b"example.key").unwrap();
+        block.push(b":new\nline.key").unwrap();
+        block.push(b"later.key").unwrap();
+        groups.group();
+        let mut block = groups.group();
+        for i in 0..2048 {
+            block.push(format!("cache/part-{i}").as_bytes()).unwrap();
+        }
+        block.push(b"cache/a b.key").unwrap();
+        groups.group().push(b"example.key").unwrap();
+        groups.group().push(b":new\nline.key").unwrap();
+        let paths: &[&[u8]] = &[b"example.key", b":new\nline.key", b"cache/a b.key"];
+        assert_eq!(matcher.matches(&rules, paths).unwrap(), [false, true, true]);
+        assert_eq!(
+            groups.first_matches(&mut matcher, &rules).unwrap(),
+            [
+                Some(paths[1].to_vec()),
+                None,
+                Some(paths[2].to_vec()),
+                None,
+                Some(paths[1].to_vec())
+            ],
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_utf8_names_retain_their_original_bytes_in_each_group() {
+        let rules = Rules::from_patterns(["*.key"]);
+        let mut matcher = Matcher::default();
+        let mut groups = PathGroups::default();
+        let paths = [b"dir/\xff.key", b"dir/\xfe.key"];
+        for path in paths {
+            groups.group().push(path).unwrap();
+        }
+        assert_eq!(
+            groups.first_matches(&mut matcher, &rules).unwrap(),
+            paths.map(|name| Some(name.to_vec())),
+        );
+    }
+
+    #[test]
+    fn empty_groups_need_no_git_and_replies_must_cover_each_path() {
+        let mut matcher = Matcher::default();
+        let mut groups = PathGroups::default();
+        groups.group();
+        let rules = Rules::from_patterns(["*"]);
+        assert_eq!(groups.first_matches(&mut matcher, &rules).unwrap(), [None]);
+        assert!(matcher.sandbox.is_none());
+
+        let mut replies = Replies::new(&b"\0\0\0a\0\0\0\0b\0"[..]);
+        assert!(!replies.hit(b"a").unwrap());
+        assert!(replies.finish().is_err());
+        for invalid in [&b"\0\0\0a"[..], &b"\0\0\0b\0"[..], &b"\0\0\0"[..]] {
+            assert!(Replies::new(invalid).hit(b"a").is_err());
+        }
+    }
 }

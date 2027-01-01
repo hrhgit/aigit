@@ -115,7 +115,8 @@ fn first_private_path_and_full_size_agree_in_preview_report_and_cleanup() {
     let row = &du.json["dirs"][0]["caches"][0];
     assert_eq!(row["private_example"], "target/y.key", "{}", du.out);
     assert_eq!(row["files"], 7, "{}", du.out);
-    assert!(row["bytes"].as_u64().unwrap() >= 8193);
+    let tree = aigit_disk::measure::measure_path_excluding(&cache, &[]);
+    assert_eq!(row["bytes"], tree.bytes);
     for args in [["clean", "-n", "--json"], ["clean", "--now", "--json"]] {
         let out = lab.disk(&args);
         assert_eq!(&out.json["kept"][0], row, "{}", out.out);
@@ -127,6 +128,64 @@ fn first_private_path_and_full_size_agree_in_preview_report_and_cleanup() {
         fs::read(cache.join("y.key")).unwrap(),
         b"first in traversal"
     );
+}
+
+#[test]
+fn one_private_query_per_worktree_preserves_each_block_and_its_first_match() {
+    let lab = Lab::new("private-groups");
+    let main = lab.repo();
+    let other = lab.connect("other");
+    lab.config_set("aigit-disk.minFree", "0%");
+    for wt in [&main, &other] {
+        for block in ["build", "node_modules", "target"] {
+            make_tagged_cache(wt, block, 20_000, 4096);
+        }
+        lab.write(wt, "target/z.key", "second");
+        lab.write(wt, "target/a.key", "first");
+        lab.write(wt, "node_modules/example.key", "example");
+        lab.write(wt, "build/debug/item.key", "build");
+    }
+    lab.write(&main, ".aigit/files/private", "*.key\n!example.key\n");
+    lab.write(&other, ".aigit/files/private", "node_modules/*.key\n");
+
+    let trace = lab.root.join("trace");
+    fs::create_dir(&trace).unwrap();
+    let preview = lab.exec(
+        common::disk_bin(),
+        &main,
+        &["clean", "-n", "--json"],
+        &[
+            ("AIGIT_EXE", lab.aigit.to_str().unwrap()),
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(preview.code, 0, "{} {}", preview.out, preview.err);
+    let kept = preview.json["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 6, "{}", preview.out);
+    let expected = [
+        (main.join("target"), "target/a.key"),
+        (main.join("build"), "build/debug/item.key"),
+        (other.join("node_modules"), "node_modules/example.key"),
+    ];
+    for (path, file) in &expected {
+        let row = kept.iter().find(|r| r["path"] == json!(path)).unwrap();
+        assert_eq!(row["reason"], "private", "{row}");
+        assert_eq!(row["private_example"], *file, "{row}");
+    }
+    let clean = lab.disk(&["clean", "--now", "--json"]);
+    assert_eq!(clean.json["cleaned"].as_array().unwrap().len(), 3);
+    assert_eq!(clean.json["kept"].as_array().unwrap().len(), 3);
+    for (path, _) in expected {
+        assert!(path.is_dir());
+    }
+    assert!(!main.join("node_modules").exists());
+    assert!(!other.join("target").exists());
+    assert!(!other.join("build").exists());
+
+    let commands = common::collect_git_trace(&trace);
+    let calls = commands.iter().filter(|s| *s == "check-ignore").count();
+    assert_eq!(calls, 2, "{commands:?}");
 }
 
 #[test]

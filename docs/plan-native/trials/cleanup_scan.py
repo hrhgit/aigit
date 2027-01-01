@@ -74,14 +74,49 @@ def create(root, env, shape, groups, per_dir):
         parent = sample
         if shape == 'cache' or (shape == 'mixed' and idx % 4 == 0):
             parent = cache
-        elif shape == 'worktree':
+        elif shape in ('worktree', 'blocks'):
             parent = target
         path = parent / f'folder-{idx:04d}'
         path.mkdir()
         for number in range(per_dir):
             (path / f'item-{number:06d}').write_bytes(b'x' * (1 + number % 96))
         os.link(path / 'item-000000', sample / f'link-{idx:04d}')
+    if shape == 'blocks':
+        (target / 'CACHEDIR.TAG').unlink()
+        rules = root / '.aigit/files/cache'
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        rules.write_text('/target/folder-*/\n')
     return center
+
+
+def check_private(root, args, caches):
+    target = root / 'target'
+    if args.shape == 'blocks':
+        paths = [target / f'folder-{i:04d}' for i in range(args.groups)]
+    else:
+        paths = [target]
+    work = {Path(c['path']): c for c in caches if Path(c['path']).is_relative_to(target)}
+    assert set(work) == set(paths), list(work)
+    for path in paths:
+        expected = None
+        if args.private == 'hit':
+            if path == target:
+                expected = 'target/folder-0000/item-000000'
+            elif path.name.endswith('2'):
+                expected = f'target/{path.name}/item-000000'
+        cache = work[path]
+        assert cache.get('private_example') == expected, cache
+        assert cache['reason'] == ('private' if expected else 'space_ok'), cache
+
+
+def count_checks(root, env, binary):
+    with tempfile.TemporaryDirectory(dir=env['TMPDIR']) as tmp:
+        trace = Path(tmp) / 'git.jsonl'
+        timed(binary, 'preview', root, dict(env, GIT_TRACE2_EVENT=str(trace)))
+        with trace.open() as src:
+            events = (json.loads(line) for line in src)
+            return sum(e.get('event') == 'cmd_name' and e.get('name') == 'check-ignore'
+                       for e in events)
 
 
 def timed(binary, action, root, env):
@@ -130,7 +165,9 @@ def run(args, root):
     if args.private:
         rules = root / '.aigit/files/private'
         rules.parent.mkdir(parents=True, exist_ok=True)
-        rules.write_text('target/**/item-000000\n' if args.private == 'hit' else '*.key\n')
+        hit = 'target/folder-*2/item-000000' if args.shape == 'blocks' else 'target/**/item-000000'
+        rules.write_text(hit + '\n' if args.private == 'hit' else '*.key\n')
+        print('check-ignore', [count_checks(root, env, binary) for binary in binaries], flush=True)
     for command in ('preview', 'du', 'auto'):
         for binary in binaries:
             _, _, reference = timed(binary, command, root, env)
@@ -145,10 +182,7 @@ def run(args, root):
                 assert reference['center']['bytes'] == center_size, reference['center']['bytes']
             if args.private:
                 caches = reference['dirs'][0]['caches'] if command == 'du' else reference['kept']
-                cache = next(c for c in caches if c['path'] == str(root / 'target'))
-                expected = 'target/folder-0000/item-000000' if args.private == 'hit' else None
-                assert cache.get('private_example') == expected, cache
-                assert cache['reason'] == ('private' if expected else 'space_ok'), cache
+                check_private(root, args, caches)
         results = [[] for binary in binaries]
         for start in range(args.pairs):
             order = [(start + i) % len(binaries) for i in range(len(binaries))]
@@ -175,14 +209,14 @@ if __name__ == '__main__':
     parser.add_argument('--groups', type=int, default=192)
     parser.add_argument('--files', type=int, default=512)
     parser.add_argument('--pairs', type=int, default=3)
-    parser.add_argument('--shape', choices=['center', 'cache', 'mixed', 'worktree'], default='mixed')
+    parser.add_argument('--shape', choices=['center', 'cache', 'mixed', 'worktree', 'blocks'], default='mixed')
     parser.add_argument('--private', choices=['hit', 'miss'])
     args = parser.parse_args()
     if not args.volume.is_mount():
         parser.error('volume must be the mount point of the test image')
     if min(args.groups, args.files, args.pairs) < 1 or len(args.binaries) < 2:
         parser.error('provide two or more binaries and positive sample sizes')
-    if args.private and args.shape != 'worktree':
-        parser.error('use --shape worktree for private rules')
+    if args.private and args.shape not in ('worktree', 'blocks'):
+        parser.error('use --shape worktree or blocks for private rules')
     with tempfile.TemporaryDirectory(dir=args.volume.resolve()) as tmp:
         run(args, Path(tmp))
