@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -214,6 +215,14 @@ func TestWakeRetiresOnlyItsOwnRegistrationAndChecksStaleRoster(t *testing.T) {
 
 func TestWakeFailedStartKeepsPendingForNextCheck(t *testing.T) {
 	a, _ := wakeLab(t)
+	ready, err := ownerJSON(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updateWake(a, ready, 0); err != nil {
+		t.Fatal(err)
+	}
+	awaitOwner(t, a)
 	wakeRequest(t, a, "retry")
 	path := filepath.Join(wakeDir(a), "job.json")
 	exe := os.Getenv("AIGIT_EXE")
@@ -226,9 +235,33 @@ func TestWakeFailedStartKeepsPendingForNextCheck(t *testing.T) {
 	if err != nil || kit.Decode(data, &job) != nil || job.Key != "retry" || job.PID != 0 {
 		t.Fatalf("启动失败改变了待办 %s %v", data, err)
 	}
+	if _, err := os.Stat(filepath.Join(wakeDir(a), "ready.json")); !os.IsNotExist(err) {
+		t.Fatalf("启动失败后仍宣告就绪，同目标命令无法立即接手 %v", err)
+	}
 	t.Setenv("AIGIT_EXE", exe)
-	if _, err := updateWake(a, nil, 0); err != nil {
+	if _, err := updateWake(a, ready, 0); err != nil {
 		t.Fatal(err)
 	}
+	awaitOwner(t, a)
 	awaitChild(t, a, "retry")
+}
+
+func TestWakeFailedStartPreservesSuccessor(t *testing.T) {
+	a, _ := wakeLab(t)
+	ready, err := json.Marshal(wakeOwner{PID: os.Getpid() + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updateWake(a, ready, 0); err != nil {
+		t.Fatal(err)
+	}
+	wakeRequest(t, a, "after-handoff")
+	t.Setenv("AIGIT_EXE", filepath.Join(a, "absent"))
+	if _, err := updateWake(a, nil, 0); err == nil {
+		t.Fatal("启动失败却报告已接手")
+	}
+	got, err := os.ReadFile(filepath.Join(wakeDir(a), "ready.json"))
+	if err != nil || !slices.Equal(got, ready) {
+		t.Fatalf("旧进程撤掉了接班者的登记 %v", err)
+	}
 }
