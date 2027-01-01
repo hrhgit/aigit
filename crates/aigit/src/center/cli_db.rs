@@ -281,7 +281,7 @@ fn get_in(db: &Connection, key: &str) -> Result<Option<String>> {
         .map_err(db_err)
 }
 
-fn set_in(db: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn set_in(db: &Connection, key: &str, value: &str) -> Result<()> {
     db.prepare_cached(
         "INSERT INTO state(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2",
     )

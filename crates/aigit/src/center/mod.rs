@@ -8,7 +8,7 @@ mod cli_db;
 mod handle;
 
 pub use cli_db::CliDb;
-pub(crate) use cli_db::{db_err, is_missing_table};
+pub(crate) use cli_db::{db_err, is_missing_table, set_in};
 pub use handle::{Center, MainInfo};
 
 use aigit_core::platform::{self, FileIdentity};
