@@ -125,6 +125,35 @@ impl Git {
         self.classify_ref_update(name, new, old, out)
     }
 
+    /// The caller also requires this branch to remain checked out. Only
+    /// ordinary linked worktree branches qualify for a direct loose update.
+    pub fn advance_checkout_branch(
+        &self,
+        name: &str,
+        new: &str,
+        old: &str,
+        message: &str,
+    ) -> Result<RefUpdate> {
+        let result = self.inside(|lib| lib.advance_checkout_branch(self, name, new, old, message));
+        match result {
+            Some(Ok(RefUpdate::LockBusy { detail })) => {
+                self.classify_ref_failure(name, new, Some(old), detail)
+            }
+            Some(Ok(outcome)) => Ok(outcome),
+            // A failed append can leave a history entry even though the
+            // branch is still at old. Keep the journal and its witness in
+            // that case: "busy" would cause the scheduler to append again.
+            Some(Err(e)) => match self.classify_ref_failure(name, new, Some(old), e.to_string())? {
+                RefUpdate::LockBusy { detail } => Err(Error::new(
+                    "git",
+                    format!("引用 {name} 的历史可能只写了一部分：{detail}"),
+                )),
+                outcome => Ok(outcome),
+            },
+            None => self.update_ref(name, new, Some(old), Some(message)),
+        }
+    }
+
     /// Move `name` from `old` to `new` and drop the ref `spent`, in one step
     /// of git's: both, or neither.
     pub fn update_and_drop(
@@ -152,6 +181,16 @@ impl Git {
         if out.code == 0 {
             return Ok(RefUpdate::Moved);
         }
+        self.classify_ref_failure(name, new, old, out.stderr.trim().to_string())
+    }
+
+    fn classify_ref_failure(
+        &self,
+        name: &str,
+        new: &str,
+        old: Option<&str>,
+        detail: String,
+    ) -> Result<RefUpdate> {
         let now = if name == "HEAD" {
             self.rev("HEAD")?
         } else {
@@ -164,9 +203,7 @@ impl Git {
         if old.is_some() && now.as_deref() != expected {
             return Ok(RefUpdate::Raced { now });
         }
-        Ok(RefUpdate::LockBusy {
-            detail: out.stderr.trim().to_string(),
-        })
+        Ok(RefUpdate::LockBusy { detail })
     }
 
     /// Drop the ref `name` itself. Always git's to do: taking a ref out of

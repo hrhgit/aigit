@@ -6,11 +6,19 @@ use gix::objs::Kind;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
 
+pub(super) fn tidy(text: &str) -> bool {
+    let edge = |c: char| c <= ' ' || ".,:;<>\"\\'".contains(c);
+    !text.is_empty()
+        && !text.starts_with(edge)
+        && !text.ends_with(edge)
+        && !text.contains(['<', '>', '\n', '\0'])
+}
+
 impl Inside {
     /// Whether the refs that keep a history are the usual ones: branches and
     /// HEAD, nothing of ours. That is so when nothing is set about it, and
     /// with what `git init` sets in a repository with a work tree.
-    fn usual_histories(&self) -> bool {
+    pub(super) fn usual_histories(&self) -> bool {
         self.config_opt("core.logAllRefUpdates")
             .is_some_and(|set| match set.last() {
                 None => true,
@@ -18,25 +26,44 @@ impl Inside {
             })
     }
 
-    /// Whether git would run nothing of the repository's own when a ref
-    /// moves. It runs the `reference-transaction` hook; the library does not.
-    fn no_hook(&self) -> bool {
-        // Hooks kept somewhere else are not looked for: git moves the refs.
+    /// A configured hook or a nonstandard hook directory needs Git.
+    pub(super) fn no_hook(&self, name: &str) -> bool {
         if !self
-            .config("core.hooksPath")
-            .is_some_and(|set| set.is_empty())
+            .config_opt("core.hooksPath")
+            .is_some_and(|v| v.is_empty())
+            || !self.config_entries("hook").is_some_and(|v| v.is_empty())
         {
             return false;
         }
         let hooks = self.repo.common_dir().join("hooks");
-        crate::platform::git_hook_names("reference-transaction")
-            .iter()
-            .all(|name| {
+        crate::platform::git_hook_names(name).iter().all(|name| {
+            matches!(
+                std::fs::symlink_metadata(hooks.join(name)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+    }
+
+    /// Configurations where writing or refreshing an index can run user
+    /// code, select other entries or change its format are Git's to handle.
+    pub(crate) fn ordinary_index_writes(&self) -> Option<()> {
+        if !self.no_hook("post-index-change")
+            || !self.config_entries("index")?.is_empty()
+            || self.config_entries("core")?.iter().any(|(key, _)| {
                 matches!(
-                    std::fs::symlink_metadata(hooks.join(name)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    key.as_str(),
+                    "core.fsmonitor"
+                        | "core.splitindex"
+                        | "core.sparsecheckout"
+                        | "core.ignorestat"
+                        | "core.untrackedcache"
                 )
             })
+            || std::env::var_os("GIT_INDEX_VERSION").is_some()
+        {
+            return None;
+        }
+        Some(())
     }
 
     /// A commit object, written as `git commit-tree` writes it.
@@ -49,13 +76,6 @@ impl Inside {
         time: i64,
     ) -> Option<String> {
         // git tidies names and refuses some messages; those are left to it.
-        let tidy = |text: &str| {
-            let edge = |c: char| c <= ' ' || ".,:;<>\"\\'".contains(c);
-            !text.is_empty()
-                && !text.starts_with(edge)
-                && !text.ends_with(edge)
-                && !text.contains(['<', '>', '\n', '\0'])
-        };
         if !tidy(&who.name) || !tidy(&who.email) || message.contains('\0') || message.is_empty() {
             return None;
         }
@@ -89,7 +109,10 @@ impl Inside {
     /// it there, wherever it was). `None`: not done here. No ref is moved
     /// from a known place here, and none is deleted: see `Git::update_ref`.
     pub(crate) fn create_ref(&self, name: &str, new: &str) -> Option<()> {
-        if !name.starts_with("refs/aigit/") || !self.usual_histories() || !self.no_hook() {
+        if !name.starts_with("refs/aigit/")
+            || !self.usual_histories()
+            || !self.no_hook("reference-transaction")
+        {
             return None;
         }
         self.fresh()?;

@@ -4,7 +4,7 @@ use crate::common::{LINES, Lab, MAIN, Run};
 use std::fs;
 use std::path::Path;
 
-fn at_pause(
+pub(super) fn at_pause(
     lab: &Lab,
     dir: &Path,
     args: &[&str],

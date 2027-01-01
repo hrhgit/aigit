@@ -193,9 +193,8 @@ impl WriteStep {
         git: &Git,
         journal: Option<&Path>,
         name: &str,
-        from: &str,
         to: &str,
-        message: &str,
+        advance: impl FnOnce() -> Result<RefUpdate>,
     ) -> Result<RefUpdate> {
         if let Some(path) = journal {
             Self::forget_witness(path)?;
@@ -207,7 +206,7 @@ impl WriteStep {
             step.save(path)?;
             failpoint("ref_recorded");
         }
-        let res = git.update_ref(name, to, Some(from), Some(message))?;
+        let res = advance()?;
         if let Some(path) = journal
             && !res.is_at_target()
             && !raced_past(git, &res, to)?
@@ -259,11 +258,21 @@ impl WriteStep {
         step.finish(center, wd, path)
     }
 
-    /// Only the ignored-file check happens before invoking Git. A failed
-    /// read-tree may have written a subset, so settle it just like a crash.
+    /// A failed read-tree may have written an unknown subset. In-process
+    /// checkout knows exactly how far it got, even if an unwritten file now
+    /// contains the target bytes. Narrow the journal before settling it.
     pub(crate) fn apply_files(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         if let Err(e) = wd.apply(&self.files.from, &self.files.to) {
-            if e.data["ignored"].is_array() {
+            if let Some(written) = e.data["written_tree"].as_str() {
+                if written == self.files.from {
+                    Self::clear(path)?;
+                } else {
+                    let mut step = self.clone();
+                    step.files.to = written.to_owned();
+                    step.save(path)?;
+                    step.finish(center, wd, path)?;
+                }
+            } else if e.data["ignored"].is_array() {
                 Self::clear(path)?;
             } else if e.code == "changed" {
                 self.finish(center, wd, path)?;

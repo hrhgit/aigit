@@ -4,7 +4,7 @@ use super::done::reached_main;
 use super::follow::FollowOutcome;
 use super::follow_steps::{FollowSteps, Target};
 use super::state::Following;
-use super::write::{FinalizeOutcome, StagedPlan};
+use super::write::{FinalizeOutcome, FollowSample, IndexMove, StagedPlan};
 use super::{WorkDir, git_busy, strings, text};
 use crate::center::Center;
 use crate::mirror::Who;
@@ -244,6 +244,7 @@ fn blocked_paths(
     conflicts: &[String],
     written: &[String],
     own: &BTreeSet<String>,
+    sample: Option<FollowSample>,
 ) -> Result<(BTreeSet<String>, bool)> {
     let mut blocked: BTreeSet<String> = conflicts.iter().cloned().collect();
     blocked.extend(written.iter().filter(|p| own.contains(*p)).cloned());
@@ -252,7 +253,14 @@ fn blocked_paths(
     }
     let trees = [head, base, main].map(|c| center.git.tree_of(c));
     let [head_tree, base_tree, main_tree] = trees;
-    match wd.staged_check(center, &head_tree?, &base_tree?, &main_tree?, false)? {
+    match wd.staged_check_on(
+        center,
+        &head_tree?,
+        &base_tree?,
+        &main_tree?,
+        IndexMove::Follow,
+        sample,
+    )? {
         StagedPlan::Blocked(paths) => Ok((paths.into_iter().collect(), true)),
         _ => Ok((blocked, false)),
     }
@@ -300,7 +308,7 @@ fn apply_catch_up(
     target: &Target,
     error_main: &str,
 ) -> Result<CatchUpOutcome> {
-    let staged = wd.stage_snapshot(center)?;
+    let (staged, sample) = wd.stage_follow_snapshot(center, head)?;
     let tree = staged.tree().to_string();
     let m = target.merge(center, wd, &tree, base)?;
     let commit_base = target.commit_base(center, head, base)?;
@@ -313,8 +321,9 @@ fn apply_catch_up(
         .into_iter()
         .collect();
     let conflicts = strings(&m["conflicts"]);
-    let (blocked, staged_only) =
-        blocked_paths(center, wd, head, base, &main, &conflicts, &written, &own)?;
+    let (blocked, staged_only) = blocked_paths(
+        center, wd, head, base, &main, &conflicts, &written, &own, sample,
+    )?;
     let is_conflict = !conflicts.is_empty();
     if let Some(blocked) = record_local_block(
         center,

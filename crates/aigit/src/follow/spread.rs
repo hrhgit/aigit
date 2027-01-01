@@ -15,7 +15,7 @@ use crate::workdir::{
     write::WORK_JOURNAL,
 };
 use aigit_core::error::{Error, Result};
-use aigit_core::git::{MAIN, TreeComparisons};
+use aigit_core::git::{CheckoutBatch, MAIN};
 use aigit_core::platform::{self, LockContext, test_pause};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -131,7 +131,7 @@ fn spread_main_checkout(
 struct Job {
     wt: Worktree,
     row: Ticket,
-    comparisons: TreeComparisons,
+    checkout_batch: CheckoutBatch,
 }
 
 fn attempt(center: &Center, job: &Job, target: &Target) -> Result<DirResult> {
@@ -160,7 +160,7 @@ fn attempt(center: &Center, job: &Job, target: &Target) -> Result<DirResult> {
             });
         }
     };
-    wd.git.share_tree_comparisons(&job.comparisons);
+    wd.git.share_checkout_batch(&job.checkout_batch);
     center.git.rest();
     if !center.cli.current(target, &job.row)?
         || center.git.ref_commit(MAIN)?.as_ref() != Some(&target.main)
@@ -280,7 +280,7 @@ struct Batch<'a> {
     skip: &'a [PathBuf],
     live: Option<HashMap<String, Worktree>>,
     pages: Mutex<Pages>,
-    comparisons: TreeComparisons,
+    checkout_batch: CheckoutBatch,
 }
 
 impl Batch<'_> {
@@ -330,7 +330,7 @@ impl Batch<'_> {
             let job = Job {
                 wt,
                 row,
-                comparisons: self.comparisons.clone(),
+                checkout_batch: self.checkout_batch.clone(),
             };
             if let Some(dir) = consume(center, job, self.goal)?.brought {
                 brought.push(dir);
@@ -485,7 +485,7 @@ pub(super) fn run_pass(center: &Center, skip: &[PathBuf], recheck: bool) -> Resu
             skip,
             live,
             pages: Mutex::new(pages),
-            comparisons: TreeComparisons::default(),
+            checkout_batch: CheckoutBatch::default(),
         };
         outcome.brought = batch.run(center, workers)?;
         outcome.brought.sort();

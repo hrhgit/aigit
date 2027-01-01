@@ -7,7 +7,7 @@ use gix::index::{State, Version};
 
 /// A sorted, single-stage index of regular files with no special flags.
 #[derive(Debug)]
-pub struct PlainIndex(State);
+pub struct PlainIndex(pub(crate) State);
 
 impl PlainIndex {
     pub fn paths(&self) -> impl ExactSizeIterator<Item = &[u8]> {

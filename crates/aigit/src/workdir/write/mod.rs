@@ -9,6 +9,7 @@
 //! Snapshot-side real-index reading stays in `workdir::real_index`.
 
 mod apply;
+mod checkout_index;
 mod finalize;
 mod index_guard;
 mod index_undo;
@@ -27,6 +28,7 @@ pub(crate) use recover_files::{MAIN_JOURNAL, WORK_JOURNAL, WriteStep, raced_past
 // Workdir-internal entry (invisible outside `crate::workdir`).
 pub(super) use apply::witnessed_index_lock;
 pub(super) use finalize::FinalizeOutcome;
+pub(super) use index_guard::FollowSample;
 pub(super) use index_undo::{
     IndexEntry, RawDiffEntry, diff_cached_index, diff_tree_entries, path_to_utf8,
 };

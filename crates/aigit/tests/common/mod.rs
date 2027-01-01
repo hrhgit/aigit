@@ -102,6 +102,14 @@ impl Lab {
             "AIGIT_TEST_HELD",
             "AIGIT_TEST_ERRORPOINT",
             "AIGIT_TEST_PAUSE",
+            // Keep the lab's ordinary index and identity independent of the
+            // process launching the tests. Individual cases can override below.
+            "TZ",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+            "GIT_ATTR_SOURCE",
+            "GIT_INDEX_VERSION",
             "GIT_DIR",
             "GIT_INDEX_FILE",
             "GIT_WORK_TREE",
@@ -137,6 +145,7 @@ impl Lab {
         c.current_dir(dir)
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join(".config"))
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for (k, v) in &self.env {

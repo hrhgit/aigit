@@ -12,6 +12,7 @@ mod read;
 mod tips;
 mod tree_changes;
 pub(crate) mod tree_edit;
+mod worktree;
 mod write;
 
 pub use crate::inside::PlainIndex;
@@ -23,8 +24,9 @@ pub use history::{StepBatch, StepCommit};
 pub use merge::{Merge, MergeAsk};
 pub(crate) use policy::{MergePolicy, POLICY_CORE_KEYS, POLICY_SECTIONS};
 pub use read::parse_actor;
-pub use tree_changes::{TreeChange, TreeComparisons};
+pub use tree_changes::{CheckoutBatch, TreeChange};
 pub use tree_edit::{ExistingEntry, TreeEdit, TreeEditor, TreeMode};
+pub use worktree::{PreparedCheckout, VerifiedWorktree};
 pub use write::RefUpdate;
 
 use crate::error::{Result, err};
@@ -100,8 +102,8 @@ pub struct Git {
     /// Structured tree-diff cache keyed by full `(a, b)` tree ids so `changed`
     /// and `added` avoid serializing/deserializing strings on miss or hit.
     diffs: Arc<Mutex<DiffCache>>,
-    /// Detailed tree comparisons shared only by the workers in one batch.
-    comparisons: Option<TreeComparisons>,
+    /// Immutable answers shared only by the workers in one checkout batch.
+    checkout_batch: Option<CheckoutBatch>,
     /// Per-request trunk history caches so `advance` + `record_main_transition` and
     /// `effective_base` / `conflict::refresh` do not repeat walks (R-28, R-38).
     history_cache: Arc<Mutex<HistoryCache>>,
@@ -247,7 +249,7 @@ impl Git {
             gitdir: None,
             facts: Arc::default(),
             diffs: Arc::default(),
-            comparisons: None,
+            checkout_batch: None,
             history_cache: Arc::default(),
             lib: Arc::default(),
             started: Arc::default(),
@@ -298,7 +300,7 @@ impl Git {
             gitdir,
             facts: self.facts.clone(),
             diffs: self.diffs.clone(),
-            comparisons: self.comparisons.clone(),
+            checkout_batch: self.checkout_batch.clone(),
             history_cache: self.history_cache.clone(),
             lib: self.lib.clone(),
             started: self.started.clone(),
@@ -332,6 +334,13 @@ impl Git {
     /// Decode an ordinary index snapshot. Leave all other formats to Git.
     pub fn plain_index(&self, bytes: &[u8]) -> Option<PlainIndex> {
         self.inside(|lib| lib.plain_index(bytes))
+    }
+
+    /// Can an already checked ordinary index stand in for a Git index write?
+    pub fn ordinary_index_writes(&self) -> bool {
+        self.gitdir.as_ref().is_some_and(|dir| {
+            matches!(dir.join("config.worktree").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        }) && self.inside(Inside::ordinary_index_writes).is_some()
     }
 
     /// Where the HEAD of the work tree with the git directory `gitdir` is:

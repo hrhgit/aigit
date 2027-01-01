@@ -10,6 +10,7 @@
 //!   merge is clean on those paths, and refuses otherwise.
 use super::super::WorkDir;
 use super::apply::{IndexCopy, IndexMove};
+use super::checkout_index::IndexEdit;
 use super::index_undo::{IndexPathRecord, diff_tree_entries, overlaps, path_to_utf8};
 use super::recover_files::WriteStep;
 use crate::center::Center;
@@ -17,6 +18,28 @@ use aigit_core::error::{Result, err};
 use aigit_core::platform::failpoint;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// Both indexes represent exactly HEAD. This excludes real-only forced
+/// additions even in an ignored directory that the worktree scan skipped.
+/// Keep the very same original for the final locked comparison.
+pub(in crate::workdir) struct FollowSample {
+    copy: IndexCopy,
+    files: aigit_core::git::VerifiedWorktree,
+}
+
+impl FollowSample {
+    pub(in crate::workdir) fn check(
+        wd: &WorkDir,
+        index: &Path,
+        tree: &str,
+    ) -> Result<Option<Self>> {
+        let Some(files) = wd.git.unchanged_worktree(index, tree) else {
+            return Ok(None);
+        };
+        let copy = IndexCopy::capture(wd, Some(tree))?;
+        Ok((copy.plain_tree.as_deref() == Some(tree)).then_some(Self { copy, files }))
+    }
+}
 
 pub(crate) enum StagedPlan {
     Ready,
@@ -46,14 +69,44 @@ pub(crate) struct IndexWrite {
     from: String,
     to: String,
     mode: IndexMove,
+    edit: IndexEdit,
 }
 
 impl IndexWrite {
+    pub(super) fn try_checkout_files(
+        &mut self,
+        wd: &WorkDir,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
+        if let IndexEdit::Replace(slot) = &mut self.edit
+            && self.from == from
+            && self.to == to
+            && let Some(original) = &self.copy.original
+            && original.get(4..8) == Some(2u32.to_be_bytes().as_slice())
+            && let Some(sample) = slot.take()
+            && let Some(edit) = IndexEdit::replace_files(wd, *sample, &self.records, from, to)?
+        {
+            self.edit = edit;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn remember_checkout(&mut self, wd: &WorkDir, from: &str, to: &str) {
+        if matches!(self.edit, IndexEdit::Replace(_))
+            && self.from == from
+            && self.to == to
+            && let Some(original) = &self.copy.original
+            && let Some(checked) = IndexEdit::checkout(wd, to, original)
+        {
+            self.edit = checked;
+        }
+    }
+
     pub(super) fn apply(&self, wd: &WorkDir, journal: Option<&Path>) -> Result<()> {
-        let replace =
-            self.mode == IndexMove::Follow && self.copy.plain_tree.as_deref() == Some(&self.from);
         self.copy
-            .edit(wd, &self.records, self.to.len(), journal, replace)
+            .edit(wd, &self.records, self.to.len(), journal, &self.edit)
     }
 
     /// Checkout files and install the prepared index under `index.lock`,
@@ -172,16 +225,34 @@ impl WorkDir {
         theirs_tree: &str,
         carry: bool,
     ) -> Result<StagedPlan> {
-        let copy = IndexCopy::capture(self, Some(head_tree))?;
         let mode = if carry {
             IndexMove::Sync
         } else {
             IndexMove::Follow
         };
+        self.staged_check_on(center, head_tree, base_tree, theirs_tree, mode, None)
+    }
+
+    pub(in crate::workdir) fn staged_check_on(
+        &self,
+        center: &Center,
+        head_tree: &str,
+        base_tree: &str,
+        theirs_tree: &str,
+        mode: IndexMove,
+        sample: Option<FollowSample>,
+    ) -> Result<StagedPlan> {
+        let (copy, files) = match sample {
+            Some(sample) => (sample.copy, Some(sample.files)),
+            None => (IndexCopy::capture(self, Some(head_tree))?, None),
+        };
         let plan = self.plan_move(center, copy, head_tree, base_tree, theirs_tree, mode)?;
         match plan {
             Err(paths) => Ok(StagedPlan::Blocked(paths)),
-            Ok(write) => {
+            Ok(mut write) => {
+                if let IndexEdit::Replace(slot) = &mut write.edit {
+                    *slot = files.map(Box::new);
+                }
                 self.checked_index.replace(Some(write));
                 Ok(StagedPlan::Ready)
             }
@@ -242,6 +313,11 @@ impl WorkDir {
             }
         }
         Ok(Ok(IndexWrite {
+            edit: if mode == IndexMove::Follow && copy.plain_tree.as_deref() == Some(base) {
+                IndexEdit::Replace(None)
+            } else {
+                IndexEdit::Replay
+            },
             records,
             already_staged,
             copy,
@@ -305,6 +381,7 @@ impl WorkDir {
             return err("blocked", staged_why(&unsafe_paths));
         }
         self.checked_index.replace(Some(IndexWrite {
+            edit: IndexEdit::Replay,
             copy,
             records,
             already_staged: false,

@@ -34,6 +34,7 @@ import AigitFormal.Background
 import AigitFormal.DaemonReuse
 import AigitFormal.FollowCost
 import AigitFormal.FollowWrite
+import AigitFormal.FollowInside
 import AigitFormal.WarmSchedule
 import AigitFormal.Cleanup
 import AigitFormal.TestSchedule

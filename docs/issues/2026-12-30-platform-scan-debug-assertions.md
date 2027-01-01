@@ -5,6 +5,7 @@ seen: 2026-12-30 ruihuas-MacBook-Air.local 8a1985d4f0df3813869297c2ab90c358bca72
 seen: 2026-12-31 ruihuas-MacBook-Air.local 978684e8
 seen: 2026-12-31 claude-code-dev 2824ffa6
 seen: 2026-12-31 ruihuas-MacBook-Air.local a1bb29b5
+seen: 2027-01-02 ruihuas-MacBook-Air.local 8411c7423
 ---
 
 # 平台代码检查把安装中断测试的 cfg!(debug_assertions) 判成了平台调用

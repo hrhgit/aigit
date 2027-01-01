@@ -1,21 +1,21 @@
 # 能在各种系统上用
 
-- 一个程序 `aigit`，用 Rust 写，程序编入内核的 Native store、命令行状态库用的 SQLite 和 Git 库 gitoxide。运行时仍然要装 git（2.45 以上）：读写文件、索引、合并、移动引用都是启动 git 做的，git 库只在进程里回答零碎的询问、从 aigit 自己的索引写树，见下面“少启动 git”。要求 2.45 是因为从这一版起 `merge-tree` 可以直接接树，见 [最低 git 版本](merge-check.md#最低-git-版本)。Ubuntu 24.04 自带的是 2.43，要先从 git 官方的 `ppa:git-core/ppa` 升级。
+- 一个程序 `aigit`，用 Rust 写，程序编入内核的 Native store、命令行状态库用的 SQLite 和 Git 库 gitoxide。运行时仍然要装 git（2.45 以上）：合并、主干推进、特殊索引和文件转换等仍需 Git。普通目录跟进可以在进程内完成，见下面“少启动 git”。要求 2.45 是因为从这一版起 `merge-tree` 可以直接接树，见 [最低 git 版本](merge-check.md#最低-git-版本)。Ubuntu 24.04 自带的是 2.43，要先从 git 官方的 `ppa:git-core/ppa` 升级。
 - 内核不直接用只有某个系统才有的接口。这类调用（后台拉起进程、结束检查程序和插件的进程）集中在 `platform.rs` 一个文件里，有测试检查别处没有。
 - 文件锁用 Rust 标准库的，Linux、macOS、Windows 都有。
 - `hooks/` 下的文件名：Linux、macOS 上是 `pre-land`；Windows 上依次找 `pre-land.exe`、`pre-land.cmd`、`pre-land.bat`、`pre-land`，不带扩展名的当脚本，用 git 自带的 sh 运行。
 - 少启动 git。Windows 上启动一个进程比 Linux 慢得多（约 30 毫秒）。所以：
   - 一条命令里不会变的答案（一个提交的树、两个提交的共同祖先、谁是谁的祖先）只问一次；合并结果、两棵树差在哪些文件，存在库里。
   - 零碎的询问在 aigit 进程里由编进来的 git 库回答，不启动 git：一个名字现在指向哪个提交、提交的树和内容、谁是谁的祖先、共同祖先（含第一父提交线共同祖先）、两棵树差在哪些文件、主干第一父提交线及可达区间的按批历史与对象完整性校验、读配置、仓库在哪里（工作目录的顶和 git 目录）、HEAD 在哪个提交和哪个分支上、写提交对象、不校验旧值地写 aigit 自己的引用（版本、候选、放弃前的备份）。调用外部 `git` 时在统一入口（除 `git config` 外）固定带 `-c log.showSignature=false`，避免 `log.showSignature=true` 干扰日志解析；作者名解析与 git 的 `split_ident_line` 口径一致。
-  - 移动和删除引用一律起一个 git 来做（`git update-ref --no-deref`），推进主干、移动工作目录的分支和 HEAD 都在内。git 库做不得：它先读 `packed-refs`、后加锁，正好撞上 `git pack-refs`（`git gc` 里会做）时，它拿去比的是加锁前读到的旧位置，主干会被拉回旧提交、刚落地的内容丢掉；删除打包过的引用时，它还会照旧内容把整个文件重写一遍。这两种情况外部审核都复现了。git 是拿着锁读的。落地时“主干前进”和“删掉用完的候选”合成一次 `git update-ref --stdin`，要么都做，要么都不做。
+  - 除下面的自动跟进外，移动和删除引用仍由 `git update-ref --no-deref` 处理。不能直接采用 git 库的引用事务：它先读 `packed-refs`、后加锁，正好撞上 `git pack-refs`（`git gc` 里会做）时，它拿去比的是加锁前读到的旧位置，主干会被拉回旧提交、刚落地的内容丢掉；删除打包过的引用时，它还会照旧内容把整个文件重写一遍。这两种情况外部审核都复现了。git 是拿着锁读的。落地时“主干前进”和“删掉用完的候选”合成一次 `git update-ref --stdin`，要么都做，要么都不做。
   - git 程序是标准，git 库只在最普通的情况下回答。它拿不准的一律不答，aigit 照原来的办法起一个 git 去问：git 库说“没有这个名字”的时候；出错的时候。
   - 这些仓库 git 库不打开，什么都不答：属于别的用户、用 SHA-256、引用用 reftable 存、设了 grafts、浅克隆（`.git/shallow`）或 `core.worktree`。环境里设了会改变 git 读什么的变量（`GIT_NAMESPACE`、`GIT_CONFIG_PARAMETERS` 这一类）时也一样。照样能用，只是慢，见 `not-doing.md`。
   - 配置随工作目录不同的仓库：每个工作目录有自己的配置（`extensions.worktreeConfig`），或者配置里有按条件带进来的文件（`includeIf`，按所在的分支、按 git 目录的位置）。git 每次被问，都看自己在哪个工作目录、那里现在在哪个分支上；git 库只在打开仓库时读一次，读到的不一定是 git 在那个工作目录读到的。所以这种仓库里凡是要看配置才能答的都交给 git：读配置和名字、仓库在哪里、写提交对象、新建引用。对象和引用照样由 git 库读。
   - git 库读配置时只算 git 自己也读的来源：各级配置文件和它们带进来的文件，还有 `GIT_CONFIG_COUNT` 这一组环境变量。git 库自己从别的环境变量变出来的设置、aigit 打开它时交代给它的设置（不看替换），不算配置。
   - 宿主用 `GIT_CONFIG_COUNT` 只传 `credential.*` 和 `http.*` 时，内核和插件仍可在进程内找仓库、读配置和引用。插件按原顺序保留临时设置的值和来源，agent 的本机配置缓存只存用到的设置。外部 Git 仍收到全部临时配置。混有其他键、缺项、格式异常、另设 `GIT_CONFIG` 或 `GIT_CONFIG_PARAMETERS` 时交给 Git。判断由 [aigit-git-env](../../crates/aigit-git-env/src/lib.rs) 共用。
-  - git 库只读对象和引用、写提交对象、不校验旧值地写 aigit 自己的引用（新建或覆盖 `refs/aigit/` 下无需比对旧位置的引用），还有记版本时从 aigit 自己的索引写树（`git write-tree` 的活）。写树有三处不照 git 做：(1) 不核对索引文件末尾的校验和；(2) 算出的树不写回索引的 `TREE` 扩展；(3) 索引里记着的树或算出的树若已在对象库里就直接复用，不逐个确认里面的 blob 都在（新写的树仍逐个确认）。三处都接受：进程内写树只用在发版本的热路径上，索引刚由 git 写完，真正落主干仍由 git 组装提交和校验（见 `performance/write-tree.md`）。工作目录里的文件、写索引、合并，按旧值移动和删除引用，始终由 git 做。索引不寻常时（空的、有冲突、有 `git add -N` 登记的条目、分成两个文件、稀疏的、读不出来的）写树也交给 git。还有两处也留给 git：问 git 的版本；第一次建主干引用（要“没有才建”，只发生一次）。
+  - 记版本时可以从 aigit 自己的索引写树（`git write-tree` 的活）。写树有三处不照 git 做：(1) 不核对索引文件末尾的校验和；(2) 算出的树不写回索引的 `TREE` 扩展；(3) 索引里记着的树或算出的树若已在对象库里就直接复用，不逐个确认里面的 blob 都在（新写的树仍逐个确认）。三处都接受：进程内写树只用在发版本的热路径上，索引刚由 git 写完，真正落主干仍由 git 组装提交和校验（见 `performance/write-tree.md`）。合并仍由 git 做。索引不寻常时（空的、有冲突、有 `git add -N` 登记的条目、分成两个文件、稀疏的、读不出来的）写树也交给 git。还有两处也留给 git：问 git 的版本；第一次建主干引用（要“没有才建”，只发生一次）。
   - git 库写的和 git 写的一样：同样的内容得到同一个提交号；它新建的引用，git 读到的就是那个提交。有测试逐条比对，Linux 上自动跑，Windows 上手工跑过。
-  - git 库不碰会留记录（reflog）的引用：分支和工作目录的 HEAD 都由 git 移动，记录里的时间、时区、说明都是 git 自己写的。仓库设了 `core.logAllRefUpdates=always`（aigit 自己的引用也留记录）时，新建引用也交给 git。
+  - [自动跟进](../plan-native/follow-inside.md)时，先核对两个索引的实际条目、校验和及工作目录的文件。普通文件在写前再查一次，暂存区仍在锁内核对原件、按日志安装。其他写入交给 git。只有接入的工作目录在 `refs/heads/aigit/` 下的普通分支可以在进程内移动。拿住 HEAD 和分支两把锁后重读分支名和单独存放的旧位置，向已有的两份历史各追加一条，再安装新位置。绝不从缓存的 `packed-refs` 判断旧位置，也不改它。遇到钩子、特殊历史设置或只能从打包文件读的位置，仍交给 git。仓库设了 `core.logAllRefUpdates=always` 时，新建引用也交给 git。
   - 仓库里装了 git 的 `reference-transaction` hook（引用一动 git 就叫它），或者设了 `core.hooksPath`：新建引用也交给 git 做，hook 照样被叫到。
   - 配置在 git 库打开仓库时读一次（每条命令一次，放掉文件之后再问时重读）。命令进行中有人改了配置，这条命令看不到。
   - git 库不记引用的位置。对 `refs/` 下的常驻松散引用（如 `refs/aigit/main`、`refs/heads/main`）直接读松散文件，不重读 `packed-refs`（git 的 `files` 后端规定松散引用优先于 `packed-refs`）；松散文件不存在或是符号引用时再重读 `packed-refs`（它自己只在这个文件的修改时间变了才重读，同一秒里改两次就会读到旧的），见 `performance/loose-refs.md`。

@@ -5,8 +5,11 @@
 //! gitoxide, without starting anything. The git program stays the reference:
 //! whatever the library is not sure of (a repository it does not open, an
 //! error, a name that is not there, anything unusual) is `None` here, and the
-//! caller starts a git for it as before. Files in the work tree and merges
-//! are never touched from here. Indexes are only read (`tree.rs`).
+//! caller starts a git for it as before. Checked-out loose branches use
+//! the locked protocol in checkout_ref. Once a log was touched, a failure
+//! is returned to the journal, never retried through Git. The caller owns
+//! files and index installation. This module reads indexes (`tree.rs`).
+mod checkout_ref;
 mod config;
 mod edit_tree;
 mod history;

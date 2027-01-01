@@ -508,14 +508,11 @@ fn advance_worktree(
         }
         return moved_now(center, req);
     }
-    let res = WriteStep::move_ref(
-        &center.git,
-        Some(&journal_path),
-        req.branch,
-        req.from,
-        req.to,
-        req.message,
-    )?;
+    let res = WriteStep::move_ref(&center.git, Some(&journal_path), req.branch, req.to, || {
+        center
+            .git
+            .update_ref(req.branch, req.to, Some(req.from), Some(req.message))
+    })?;
     wd.clear_position();
     let past = raced_past(&center.git, &res, req.to)?;
     match res {

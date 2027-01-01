@@ -363,7 +363,7 @@ fn tree_paths_present_subdir_non_utf8_and_missing_subtree_parity() {
 
 #[test]
 fn shared_tree_changes_keep_both_modes_gitlinks_and_raw_paths() {
-    use aigit_core::git::{ExistingEntry::File, TreeComparisons, TreeMode::*};
+    use aigit_core::git::{CheckoutBatch, ExistingEntry::File, TreeMode::*};
     use std::sync::Arc;
 
     let repo = Repo::new("tree-changes");
@@ -382,10 +382,10 @@ fn shared_tree_changes_keep_both_modes_gitlinks_and_raw_paths() {
         &format!("100755,{blob},top.txt"),
     ]);
     let tree = repo.git(&["write-tree"]);
-    let batch = TreeComparisons::default();
+    let batch = CheckoutBatch::default();
     let compare = |how| {
         let mut git = repo.open(how);
-        git.share_tree_comparisons(&batch);
+        git.share_checkout_batch(&batch);
         git.tree_changes(&tree, &commit)
     };
     if library_is_off() {

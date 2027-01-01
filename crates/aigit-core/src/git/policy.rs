@@ -314,6 +314,30 @@ fn read_policy(
 
 type Found = std::result::Result<Option<PathBuf>, ()>;
 
+/// A plain byte comparison is only conclusive in the absence of external
+/// attribute rules. The caller checks per-directory files and configuration.
+pub(super) fn no_external_attributes(git: &Git) -> Option<()> {
+    if std::env::var_os("GIT_ATTR_SOURCE").is_some() {
+        return None;
+    }
+    let global = global_attributes(git, None, false).ok()??.ok()?;
+    for path in [
+        Some(git.common.join("info/attributes")),
+        global,
+        system_attributes().ok()?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !path.is_absolute()
+            || !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// The global attributes file, where git looks for it: `core.attributesFile`
 /// (`~` and `~/` against the home directory; a relative path against where
 /// merges run, the shared git directory), or else

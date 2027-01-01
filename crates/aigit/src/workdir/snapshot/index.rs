@@ -7,6 +7,7 @@ use super::walk::check_wt_on_err;
 use crate::workdir::WorkDir;
 use crate::workdir::private_index;
 use crate::workdir::state::STATE;
+use crate::workdir::write::FollowSample;
 use aigit_core::error::Result;
 use aigit_core::platform::failpoint;
 use std::fs::{self, File};
@@ -103,7 +104,7 @@ impl Drop for TempIndex {
     }
 }
 
-/// Uncommitted snapshot built inside a `TempIndex`.
+/// Uncommitted snapshot. An already verified private index needs no copy.
 ///
 /// Dropping it cleans up the temp file without modifying `aigit-index` or
 /// `state.index`. Calling `commit` re-verifies worktree liveness, clears
@@ -111,7 +112,7 @@ impl Drop for TempIndex {
 /// refreshed real-index stamp.
 pub(in crate::workdir) struct StagedSnapshot {
     tree: String,
-    tmp: TempIndex,
+    tmp: Option<TempIndex>,
     next_stamp: Option<Option<String>>,
 }
 
@@ -135,7 +136,9 @@ impl StagedSnapshot {
     ) -> Result<String> {
         wd.ensure_worktree()?;
         wd.clear_index_snapshot()?;
-        self.tmp.commit()?;
+        if let Some(tmp) = self.tmp {
+            tmp.commit()?;
+        }
         if let Some(stamp) = self.next_stamp
             && wd.state.real_index_stamp != stamp
         {
@@ -231,10 +234,77 @@ impl WorkDir {
 
     pub(super) fn build_full_temp_index(&self) -> Result<StagedSnapshot> {
         let (tmp, next_stamp) = self.sample_full_index(false)?;
+        self.full_snapshot(tmp, next_stamp)
+    }
+
+    /// When both indexes match HEAD and the files are clean, there are
+    /// no real-only ignored entries to add or private-only entries to drop.
+    /// Leave the stamp alone. The later checkout may replace the index.
+    pub(in crate::workdir) fn stage_follow_snapshot(
+        &mut self,
+        center: &crate::center::Center,
+        head: &str,
+    ) -> Result<(StagedSnapshot, Option<FollowSample>)> {
+        self.ensure_worktree()?;
+        self.check_no_pending_write(center)?;
+        let tree = self
+            .git
+            .has_library()
+            .then(|| self.git.tree_of(head).ok())
+            .flatten();
+        let private = self.gitdir.join(INDEX);
+        // The workdir lock owns this index. Do not reinstall identical
+        // bytes. A stale trust record or leftover lock needs normal setup.
+        if let Some(tree) = tree.as_ref()
+            && self
+                .state
+                .index
+                .get()
+                .is_none_or(|trust| trust.head == head)
+            && private.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            && matches!(
+                self.gitdir.join(format!("{INDEX}.lock")).try_exists(),
+                Ok(false)
+            )
+            && let Some(sample) = FollowSample::check(self, &private, tree)?
+        {
+            return Ok((
+                StagedSnapshot {
+                    tree: tree.clone(),
+                    tmp: None,
+                    next_stamp: None,
+                },
+                Some(sample),
+            ));
+        }
+        let (tmp, reuse) = self.prepare_temp_index(false)?;
+        // The first snapshot still needs to seed a missing private index.
+        if !tmp.had_private
+            && let Some(tree) = tree
+            && let Some(sample) = FollowSample::check(self, &tmp.tmp_path, &tree)?
+        {
+            return Ok((
+                StagedSnapshot {
+                    tree,
+                    tmp: Some(tmp),
+                    next_stamp: None,
+                },
+                Some(sample),
+            ));
+        }
+        let (tmp, next_stamp) = self.add_all(tmp, reuse)?;
+        Ok((self.full_snapshot(tmp, next_stamp)?, None))
+    }
+
+    fn full_snapshot(
+        &self,
+        tmp: TempIndex,
+        next_stamp: Option<Option<String>>,
+    ) -> Result<StagedSnapshot> {
         let tree = tmp.write_tree(self)?;
         Ok(StagedSnapshot {
             tree,
-            tmp,
+            tmp: Some(tmp),
             next_stamp,
         })
     }
@@ -245,6 +315,14 @@ impl WorkDir {
     ) -> Result<(TempIndex, Option<Option<String>>)> {
         self.ensure_worktree()?;
         let (tmp, reuse_private) = self.prepare_temp_index(readonly)?;
+        self.add_all(tmp, reuse_private)
+    }
+
+    fn add_all(
+        &self,
+        tmp: TempIndex,
+        reuse_private: bool,
+    ) -> Result<(TempIndex, Option<Option<String>>)> {
         let index = tmp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
@@ -291,7 +369,7 @@ impl WorkDir {
         let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
         Ok(Some(StagedSnapshot {
             tree,
-            tmp,
+            tmp: Some(tmp),
             next_stamp: None,
         }))
     }

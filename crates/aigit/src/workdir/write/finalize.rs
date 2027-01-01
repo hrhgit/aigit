@@ -91,7 +91,14 @@ impl WorkDir {
             return Ok(AdvanceOutcome::AlreadyThere);
         }
         let target = branch.unwrap_or("HEAD");
-        let res = match WriteStep::move_ref(&self.git, journal, target, from, to, message)? {
+        let advance = || {
+            if mode == IndexMove::Follow && target.starts_with("refs/heads/aigit/") {
+                self.git.advance_checkout_branch(target, to, from, message)
+            } else {
+                self.git.update_ref(target, to, Some(from), Some(message))
+            }
+        };
+        let res = match WriteStep::move_ref(&self.git, journal, target, to, advance)? {
             RefUpdate::Moved => Ok(AdvanceOutcome::Advanced),
             RefUpdate::AlreadyThere => Ok(AdvanceOutcome::AlreadyThere),
             res @ RefUpdate::Raced { .. } if raced_past(&self.git, &res, to)? => {

@@ -3,6 +3,7 @@ use super::super::WorkDir;
 use super::super::private_index;
 use super::super::scan::test_edit;
 use super::super::snapshot::{INDEX, files_below};
+use super::checkout_index::IndexEdit;
 use super::index_undo::IndexPathRecord;
 use super::recover_files::WriteStep;
 use aigit_core::error::{Error, Result, err};
@@ -10,11 +11,12 @@ use aigit_core::platform::{
     FileIdentity, FileStamp, failpoint, file_identity, file_stamp, test_pause,
 };
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Reason for moving a worktree's index together with its HEAD.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,11 @@ impl WorkDir {
         if let Some(lost) = self.ignored_in_the_way(from, to)? {
             return Err(lost.into_error());
         }
+        if let Some(write) = self.checked_index.borrow_mut().as_mut()
+            && write.try_checkout_files(self, from, to)?
+        {
+            return Ok(());
+        }
         let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         let read = ["read-tree", "-m", "-u", from, to];
@@ -91,6 +98,9 @@ impl WorkDir {
             let text = "Git 没能写完工作目录，请检查文件是否被占用、是否有本地改动挡住写入，以及文件转换程序能否正常运行";
             let data = json!({"detail": out.stderr.trim()});
             return Err(Error::new("changed", text).with(data));
+        }
+        if let Some(write) = self.checked_index.borrow_mut().as_mut() {
+            write.remember_checkout(self, from, to);
         }
         Ok(())
     }
@@ -314,8 +324,11 @@ impl Drop for IndexLock {
 pub(super) struct IndexCopy {
     real: PathBuf,
     path: PathBuf,
-    original: Option<Vec<u8>>,
+    pub(super) original: Option<Vec<u8>>,
     pub(super) plain_tree: Option<String>,
+    // A whole-index replacement needs the original bytes for comparison
+    // but never asks Git to edit the scratch file. Seed it on first use.
+    pending_seed: Cell<Option<SystemTime>>,
     stamp: Option<FileStamp>,
     permissions: Option<fs::Permissions>,
     split: bool,
@@ -343,6 +356,7 @@ impl IndexCopy {
             path,
             original: None,
             plain_tree: None,
+            pending_seed: Cell::new(None),
             stamp: None,
             permissions: None,
             split: false,
@@ -356,15 +370,18 @@ impl IndexCopy {
                 if copy.stamp != file_stamp(&copy.real) {
                     return Err(index_changed());
                 }
-                file.write_all(&bytes)?;
-                // Preserve git's racy-clean check for equal-size edits in the same tick.
-                file.set_modified(meta.modified()?)?;
-                drop(file);
-                if let Some(plain) = wd.git.plain_index(&bytes) {
-                    copy.plain_tree = expected
-                        .filter(|tree| plain.matches_tree(tree))
-                        .map(str::to_owned);
+                let plain = wd.git.plain_index(&bytes);
+                copy.plain_tree = expected
+                    .filter(|tree| plain.as_ref().is_some_and(|index| index.matches_tree(tree)))
+                    .map(str::to_owned);
+                if copy.plain_tree.is_some() {
+                    copy.pending_seed.set(Some(meta.modified()?));
                 } else {
+                    file.write_all(&bytes)?;
+                    file.set_modified(meta.modified()?)?;
+                }
+                drop(file);
+                if plain.is_none() {
                     // Git warns and silently drops unknown optional extensions.
                     // Read the copy before any git command can rewrite it.
                     let shared = wd.git.exec(SHARED_PATH, &copy.env()?, None)?;
@@ -389,6 +406,16 @@ impl IndexCopy {
     }
 
     pub(super) fn env(&self) -> Result<[(&'static str, &str); 1]> {
+        if let Some(modified) = self.pending_seed.get() {
+            let mut file = File::options()
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?;
+            file.write_all(self.original.as_deref().ok_or_else(index_changed)?)?;
+            // Preserve Git's racy-clean check for edits in the same tick.
+            file.set_modified(modified)?;
+            self.pending_seed.set(None);
+        }
         let path = self
             .path
             .to_str()
@@ -542,7 +569,7 @@ impl IndexCopy {
         records: &[IndexPathRecord],
         hash_len: usize,
         journal: Option<&Path>,
-        replace: bool,
+        edit: &IndexEdit,
     ) -> Result<()> {
         if journal.is_none() {
             // A previous aborted step has been settled; this forward move
@@ -552,7 +579,10 @@ impl IndexCopy {
         // --index-info must be last. For one existing regular file, --cacheinfo
         // takes the exact mode and object before --refresh reads the worktree.
         // No --add or --replace: the checked copy must already have this path.
-        let changed = if replace
+        let changed = if edit.prepare(&self.path)? {
+            self.pending_seed.set(None);
+            true
+        } else if matches!(edit, IndexEdit::Replace(_))
             && let [record] = records
             && record.before.is_some()
             && let Some(after) = &record.after
