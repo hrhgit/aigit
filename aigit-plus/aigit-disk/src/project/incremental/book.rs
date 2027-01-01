@@ -1,6 +1,7 @@
 //! A cursor and the rows it describes are read and published as one generation.
-use super::{Roots, Rows, Walk, macos};
+use super::{Roots, Rows, Walk};
 use crate::{Result, err, remove};
+use aigit_fs::history;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -48,7 +49,7 @@ pub(super) fn observe<'a>(
         .collect::<std::io::Result<BTreeSet<_>>>()?;
     walk.before = before.rows;
     let (next, changes) = match check {
-        Some((state, early)) => macos::observe(
+        Some((state, early)) => history::observe(
             &roots,
             &before.roots,
             Some(&mut |root, device| {
@@ -57,11 +58,8 @@ pub(super) fn observe<'a>(
                 }
             }),
         ),
-        None => macos::observe(&roots, &before.roots, None),
+        None => history::observe(&roots, &before.roots, None),
     };
-    walk.changes = changes;
-    for c in walk.changes.values_mut() {
-        walk.aliases.append(&mut c.aliases);
-    }
+    walk.observations = changes;
     Ok(next)
 }

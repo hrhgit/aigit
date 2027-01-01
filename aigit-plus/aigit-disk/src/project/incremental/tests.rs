@@ -1,4 +1,5 @@
 use super::*;
+use aigit_fs::history::Changes;
 use aigit_test_kit::TestRepo;
 
 fn run(dir: &Path, before: Rows, changes: Changes) -> Walk {
@@ -6,7 +7,7 @@ fn run(dir: &Path, before: Rows, changes: Changes) -> Walk {
         before,
         ..Walk::default()
     };
-    walk.changes.insert(dir.to_owned(), changes);
+    walk.observations.by_root.insert(dir.to_owned(), changes);
     let mut reader = DiskReader::default();
     walk.layer(&mut reader, dir, &dir.join("disk")).unwrap();
     walk
@@ -74,7 +75,9 @@ fn replacement_and_state_are_not_reusable_even_without_events() {
         before: now.after,
         ..Walk::default()
     };
-    walk.changes.insert(dir.clone(), Changes::default());
+    walk.observations
+        .by_root
+        .insert(dir.clone(), Changes::default());
     walk.layer(&mut DiskReader::default(), dir, dir).unwrap();
     assert_eq!(walk.read, 1);
     assert!(walk.after.is_empty());
@@ -133,7 +136,7 @@ fn verified_sweep_corrects_missed_writes_and_never_takes_a_stale_prefetch() {
             fs::write(&f, vec![5; bytes]).unwrap();
             events.dirs.insert(dir.clone());
         }
-        walk.changes.insert(repo.clone(), events);
+        walk.observations.by_root.insert(repo.clone(), events);
         let actual = walk.verified_layer(&mut reader, &dir, &state).unwrap();
         let expected = platform::file_disk_info(&fs::metadata(&f).unwrap()).disk_bytes;
         assert_eq!(actual.files.unique, expected);

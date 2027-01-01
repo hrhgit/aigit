@@ -2,7 +2,7 @@
 //! pending work or writes the cleanup state, holds, or budget.
 use super::super::{Scan, Usage};
 use super::book::{Book, FORMAT, load, observe};
-use super::{Roots, Walk, macos};
+use super::{Roots, Walk, clock};
 use crate::config::Config;
 use crate::measure::MeasuredCache;
 use crate::remove::{self, DiskWorkspace};
@@ -24,7 +24,7 @@ struct Cost {
 }
 
 fn timed<T>(run: impl FnOnce() -> T) -> (T, Cost) {
-    timed_by(macos::time_us, run)
+    timed_by(clock::time_us, run)
 }
 
 fn timed_by<T>(clock: fn() -> u64, run: impl FnOnce() -> T) -> (T, Cost) {
@@ -62,7 +62,7 @@ fn pass(repo: &Repo, cfg: &Config, when: i64, before: Option<Book>) -> Result<Pa
             let worker = before
                 .map(|book| {
                     std::thread::Builder::new().spawn_scoped(scope, || {
-                        timed_by(macos::thread_us, || {
+                        timed_by(clock::thread_us, || {
                             observe(
                                 &mut walk,
                                 &repo.common_dir,
@@ -74,7 +74,7 @@ fn pass(repo: &Repo, cfg: &Config, when: i64, before: Option<Book>) -> Result<Pa
                     })
                 })
                 .transpose()?;
-            let caches = timed_by(macos::discovery_us, || {
+            let caches = timed_by(clock::discovery_us, || {
                 sweep::measure_for_du(repo, &worktrees, cfg, &mut scan)
             });
             let events = match worker {
@@ -135,10 +135,17 @@ fn pass(repo: &Repo, cfg: &Config, when: i64, before: Option<Book>) -> Result<Pa
 
 impl Pass {
     fn report(&self, elapsed: &Cost) -> Value {
-        let events: usize = self.walk.changes.values().map(|c| c.events).sum();
+        let events: usize = self
+            .walk
+            .observations
+            .by_root
+            .values()
+            .map(|c| c.events)
+            .sum();
         let gaps: Vec<_> = self
             .walk
-            .changes
+            .observations
+            .by_root
             .iter()
             .filter_map(|(root, c)| Some(json!({"root": root, "reason": c.gap?})))
             .collect();
@@ -155,7 +162,7 @@ impl Pass {
             "projected_bytes": self.projected_bytes, "bytes": self.usage.bytes, "center_bytes": self.usage.center_bytes,
             "read": self.walk.read, "reused": self.walk.reused, "shared": self.walk.shared,
             "files_read": self.walk.files_read, "files_saved": self.walk.files_saved,
-            "alias_ids": self.walk.aliases.len(), "events": events, "rescan": gaps, "plan": plan,
+            "alias_ids": self.walk.observations.aliases.len(), "events": events, "rescan": gaps, "plan": plan,
             "cost": elapsed, "phases": self.costs,
         })
     }
@@ -173,7 +180,7 @@ impl Pass {
                 "kind": "directory", "path": path,
                 "full": self.walk.after.get(path).map(brief),
                 "incremental": other.walk.after.get(path).map(brief),
-                "reported": !other.walk.reusable(path),
+                "reported": other.walk.observations.dirty(path),
             })
         };
         let mut left = self.walk.after.iter();

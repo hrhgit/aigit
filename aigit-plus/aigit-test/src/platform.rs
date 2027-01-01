@@ -93,61 +93,21 @@ pub(crate) fn build_outputs(dir: &Path) -> Option<(std::path::PathBuf, u64)> {
 /// 一个 out 目录里可能有几千个增量编译产生的对象文件。一次读一批名字和长度。
 #[cfg(target_os = "macos")]
 fn bulk_outputs(dir: &Path) -> Option<(std::path::PathBuf, u64)> {
-    use std::os::fd::AsRawFd;
+    use aigit_plugin_kit::platform::DiskReader;
     use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
 
-    let file = std::fs::File::open(dir).ok()?;
-    let mut attrs = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: libc::ATTR_FILE_DATALENGTH,
-        forkattr: 0,
-    };
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut dep = None;
-    let mut bytes = 0;
-    loop {
-        // SAFETY: file 在调用期间保持打开，两个指针都指向有效的可写内存。
-        let count = unsafe {
-            libc::getattrlistbulk(
-                file.as_raw_fd(),
-                std::ptr::from_mut(&mut attrs).cast(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                0,
-            )
-        };
-        if count < 0 {
-            return None;
-        }
-        if count == 0 {
-            return Some((dep?, bytes));
-        }
-        let mut rest = buffer.as_slice();
-        for _ in 0..count {
-            // 记录依次为长度、五组属性位、名字引用、文件长度、名字。
-            let len = u32::from_ne_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-            let (record, tail) = rest.split_at_checked(len)?;
-            rest = tail;
-            let flags = u32::from_ne_bytes(record.get(16..20)?.try_into().ok()?);
-            if flags != libc::ATTR_FILE_DATALENGTH {
+    let (dep, bytes) = DiskReader::default().bulk_lengths(
+        dir,
+        |(dep, bytes): &mut (Option<PathBuf>, u64), name, len| {
+            *bytes += len;
+            if name.as_bytes().ends_with(b".d") && dep.replace(dir.join(name)).is_some() {
                 return None;
             }
-            let offset = u32::from_ne_bytes(record.get(24..28)?.try_into().ok()?) as usize;
-            let length = u32::from_ne_bytes(record.get(28..32)?.try_into().ok()?) as usize;
-            bytes += u64::from_ne_bytes(record.get(32..40)?.try_into().ok()?);
-            let name = record
-                .get(24 + offset..)?
-                .get(..length)?
-                .strip_suffix(&[0])?;
-            if name.ends_with(b".d") && dep.replace(dir.join(OsStr::from_bytes(name))).is_some() {
-                return None;
-            }
-        }
-    }
+            Some(())
+        },
+    )?;
+    Some((dep?, bytes))
 }
 
 /// Cumulative user and system CPU time consumed by reaped child processes.

@@ -12,6 +12,7 @@ name = "aigit-disk"
 path = "src/main.rs"
 
 [dependencies]
+aigit-fs = { workspace = true, features = ["history"] }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

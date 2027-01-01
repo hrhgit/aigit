@@ -116,12 +116,23 @@ dependencies = [
 name = "aigit-disk"
 version = "0.4.0"
 dependencies = [
+ "aigit-fs",
  "aigit-plugin-kit",
  "aigit-test-kit",
  "clap",
  "libc",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "aigit-fs"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "nix",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -295,6 +306,7 @@ dependencies = [
 name = "aigit-plugin-kit"
 version = "0.4.0"
 dependencies = [
+ "aigit-fs",
  "aigit-git-env",
  "aigit-test-kit",
  "clap",

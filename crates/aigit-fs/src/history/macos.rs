@@ -1,6 +1,6 @@
 //! FSEvents can suggest what changed. Only an independent walk can certify
 //! this round. Keep all Darwin paths, event flags and C lifetimes here.
-use super::{Changes, Roots};
+use super::{Changes, Observations, Roots};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, c_char, c_void};
@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
 
 #[derive(Serialize, Deserialize, Clone)]
-pub(super) struct Cursor {
+pub struct Cursor {
     history: [u8; 16],
     position: u64,
     inode: u64,
@@ -80,38 +80,6 @@ unsafe extern "C" {
     fn CFRunLoopRunInMode(mode: Ref, seconds: f64, return_after_source: u8) -> i32;
     fn CFRunLoopGetCurrent() -> Ref;
     static kCFRunLoopDefaultMode: Ref;
-}
-
-fn usage_us(who: libc::c_int) -> u64 {
-    // SAFETY: getrusage initializes usage on success.
-    let mut usage = std::mem::MaybeUninit::uninit();
-    if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    let usage = unsafe { usage.assume_init() };
-    [usage.ru_utime, usage.ru_stime]
-        .iter()
-        .map(|t| (t.tv_sec * 1_000_000 + i64::from(t.tv_usec)) as u64)
-        .sum()
-}
-
-pub(super) fn time_us() -> u64 {
-    usage_us(libc::RUSAGE_SELF) + usage_us(libc::RUSAGE_CHILDREN)
-}
-
-// These two timers overlap. Only discovery launches subprocesses.
-pub(super) fn thread_us() -> u64 {
-    let mut t = std::mem::MaybeUninit::uninit();
-    // SAFETY: clock_gettime initializes t on success.
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, t.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    let t = unsafe { t.assume_init() };
-    (t.tv_sec * 1_000_000 + t.tv_nsec / 1_000) as u64
-}
-
-pub(super) fn discovery_us() -> u64 {
-    thread_us() + usage_us(libc::RUSAGE_CHILDREN)
 }
 
 fn uuid(device: i32) -> Option<[u8; 16]> {
@@ -345,7 +313,7 @@ fn replay(device: i32, since: u64, batch: &mut Batch<'_>, check: Option<&mut Che
     }
 }
 
-pub(super) type Check<'a> = dyn FnMut(&Path, u64) + 'a;
+pub type Check<'a> = dyn FnMut(&Path, u64) + 'a;
 
 fn changes(
     root: &Path,
@@ -394,29 +362,29 @@ fn changes(
     (Some(next), batch.changes)
 }
 
-type Observations = BTreeMap<PathBuf, Changes>;
-
 /// A relative stream accepts a single path. A parent on the same volume
 /// already includes its nested roots (in particular a checkout's .git).
-pub(super) fn observe(
+pub fn observe(
     roots: &BTreeSet<PathBuf>,
     old: &Roots,
     mut check: Option<&mut Check<'_>>,
 ) -> (Roots, Observations) {
     let mut next = Roots::new();
-    let mut observations = Observations::new();
+    let mut observations = Observations::default();
     let mut devices = BTreeMap::new();
     let mut shared = BTreeSet::new();
     for root in roots {
         let Some(meta) = fs::symlink_metadata(root).ok().filter(|m| m.is_dir()) else {
-            observations.insert(root.clone(), Changes::gap("missing_root"));
+            observations
+                .by_root
+                .insert(root.clone(), Changes::gap("missing_root"));
             continue;
         };
         let device = meta.dev() as i32;
         if root.ancestors().skip(1).find_map(|p| devices.get(p)) == Some(&device) {
             continue;
         }
-        let (cursor, changes) = changes(
+        let (cursor, mut changes) = changes(
             root,
             old.get(root),
             device,
@@ -429,12 +397,13 @@ pub(super) fn observe(
         if changes.unknown_alias {
             shared.insert(device);
         }
-        observations.insert(root.clone(), changes);
+        observations.aliases.append(&mut changes.aliases);
+        observations.by_root.insert(root.clone(), changes);
         devices.insert(root.clone(), device);
     }
     for (root, device) in devices {
         if shared.contains(&device)
-            && let Some(c) = observations.get_mut(&root)
+            && let Some(c) = observations.by_root.get_mut(&root)
             && c.gap.is_none()
         {
             c.invalidate("hardlink");

@@ -4,12 +4,12 @@ use super::super::{Scan, Usage};
 use super::book::{self, Book, FORMAT};
 use super::{Counted, Directory, DiskReader, Roots, Walk, stamp};
 use crate::{Repo, Result, err, remove};
+use aigit_fs::history::CheckedDirectories;
 use aigit_plugin_kit::{fsutil, platform};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const FILE: &str = "usage.json";
 
@@ -24,7 +24,7 @@ impl Walk {
     /// A parent with shared files has no row. Check its identity directly,
     /// without resolving old paths through a symlink or another volume.
     pub(super) fn prefetch(&mut self, root: &Path, device: u64, state: &Path) {
-        let mut checked = HashSet::<&Path>::from([root]);
+        let mut checked = CheckedDirectories::new(root, device);
         let mut reader = DiskReader::default();
         for (path, row) in self
             .before
@@ -32,40 +32,8 @@ impl Walk {
             .take_while(|(path, _)| path.starts_with(root))
         {
             let dir = path.as_path();
-            if dir.starts_with(state)
-                || row.id.0 != device
-                || dir
-                    .strip_prefix(root)
-                    .unwrap()
-                    .components()
-                    .any(|part| !matches!(part, Component::Normal(_)))
-            {
-                continue;
-            }
-            if dir != root {
-                let mut parents = dir
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|p| !checked.contains(p))
-                    .collect::<Vec<_>>();
-                while let Some(parent) = parents.pop() {
-                    if !stamp(parent).is_ok_and(|(id, _)| id.0 == device) {
-                        break;
-                    }
-                    checked.insert(parent);
-                }
-                if !dir.parent().is_some_and(|p| checked.contains(p)) {
-                    continue;
-                }
-            }
-            let Ok((id, modified)) = stamp(dir) else {
-                continue;
-            };
-            if id != row.id {
-                continue;
-            }
-            checked.insert(dir);
-            if modified == row.modified
+            if !dir.starts_with(state)
+                && checked.matches(dir, row.id, row.modified)
                 && let Ok(sample) = reader.fold_usage(dir, Counted::add)
             {
                 self.sampled += 1;
@@ -83,13 +51,7 @@ impl Walk {
     ) -> io::Result<Directory> {
         let (id, modified) = stamp(dir)?;
         let fixed = !dir.starts_with(state);
-        let previous = self.before.remove(dir).filter(|row| {
-            fixed
-                && row.id == id
-                && row.modified == modified
-                && self.reusable(dir)
-                && !row.affected(&self.aliases)
-        });
+        let previous = self.matching_row(dir, fixed, id, modified);
         let current = if previous.is_some()
             && let Some(sample) = self.prefetched.remove(dir)
         {
@@ -195,9 +157,9 @@ impl Round {
             "read":walk.read, "files_read":walk.files_read, "prefetched":walk.early,
             "discarded":walk.sampled - walk.early, "discarded_files":walk.sampled_files,
             "verified":walk.verified, "reused":walk.reused, "corrected":walk.corrected,
-            "partial":walk.changes.values().filter(|c| c.partial).count(),
-            "events":walk.changes.values().map(|c| c.events).sum::<usize>(),
-            "rescan":walk.changes.values().filter_map(|c| c.gap).collect::<Vec<_>>(),
+            "partial":walk.observations.by_root.values().filter(|c| c.partial).count(),
+            "events":walk.observations.by_root.values().map(|c| c.events).sum::<usize>(),
+            "rescan":walk.observations.by_root.values().filter_map(|c| c.gap).collect::<Vec<_>>(),
         });
         Ok((usage, scan))
     }

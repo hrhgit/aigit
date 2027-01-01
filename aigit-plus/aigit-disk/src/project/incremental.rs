@@ -1,15 +1,17 @@
 //! Per-directory charges and volume history. Only the diagnostic pass
 //! trusts an unverified row, and it compares with a separate full pass.
 mod book;
+mod clock;
 mod compare;
-mod macos;
 mod production;
 pub(super) use production::Round;
 
 use super::Directory;
-use aigit_plugin_kit::platform::{self, DiskReader};
+use aigit_fs::DiskReader;
+use aigit_fs::history::{Observations, Roots, stamp};
+use aigit_plugin_kit::platform;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -17,38 +19,7 @@ use std::time::SystemTime;
 
 pub use compare::compare_usage;
 
-#[derive(Default)]
-struct Changes {
-    gap: Option<&'static str>,
-    partial: bool,
-    dirs: HashSet<PathBuf>,
-    trees: HashSet<PathBuf>,
-    events: usize,
-    aliases: BTreeSet<(u64, u64)>,
-    unknown_alias: bool,
-}
-
-impl Changes {
-    fn gap(reason: &'static str) -> Self {
-        Self {
-            gap: Some(reason),
-            ..Self::default()
-        }
-    }
-
-    fn invalidate(&mut self, reason: &'static str) {
-        self.gap = Some(reason);
-    }
-
-    fn dirty(&self, path: &Path) -> bool {
-        self.gap.is_some()
-            || self.dirs.contains(path)
-            || (!self.trees.is_empty() && path.ancestors().any(|a| self.trees.contains(a)))
-    }
-}
-
 type Rows = BTreeMap<PathBuf, Row>;
-type Roots = BTreeMap<PathBuf, macos::Cursor>;
 
 /// A layer never supplies subdirectory sizes or file identities for the new
 /// round. Recheck real children without traversing a cached symlink or mount.
@@ -62,17 +33,6 @@ struct Row {
     // Such holes can only cause extra reads.
     file_ids: Option<(u64, u64)>,
     children: Vec<String>,
-}
-
-fn stamp(dir: &Path) -> io::Result<((u64, u64), SystemTime)> {
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::ErrorKind::NotADirectory.into());
-    }
-    let (dev, id, _) = platform::file_disk_info(&meta)
-        .hardlink
-        .ok_or(io::ErrorKind::Unsupported)?;
-    Ok(((dev, id), meta.modified()?))
 }
 
 impl Row {
@@ -111,8 +71,7 @@ struct Walk {
     early: usize,
     sampled: usize,
     sampled_files: u64,
-    changes: BTreeMap<PathBuf, Changes>,
-    aliases: BTreeSet<(u64, u64)>,
+    observations: Observations,
     after: Rows,
     read: usize,
     reused: usize,
@@ -145,10 +104,20 @@ impl Counted {
 }
 
 impl Walk {
-    fn reusable(&self, dir: &Path) -> bool {
-        dir.ancestors()
-            .find_map(|a| self.changes.get(a))
-            .is_some_and(|c| !c.dirty(dir))
+    fn matching_row(
+        &mut self,
+        dir: &Path,
+        fixed: bool,
+        id: (u64, u64),
+        modified: SystemTime,
+    ) -> Option<Row> {
+        self.before.remove(dir).filter(|row| {
+            fixed
+                && row.id == id
+                && row.modified == modified
+                && !self.observations.dirty(dir)
+                && !row.affected(&self.observations.aliases)
+        })
     }
 
     fn layer(
@@ -159,12 +128,7 @@ impl Walk {
     ) -> io::Result<Directory> {
         let fixed = !dir.starts_with(state);
         let (id, modified) = stamp(dir)?;
-        if fixed
-            && let Some(row) = self.before.remove(dir)
-            && self.reusable(dir)
-            && row.id == id
-            && row.modified == modified
-            && !row.affected(&self.aliases)
+        if let Some(row) = self.matching_row(dir, fixed, id, modified)
             && let Some(layer) = row.restore(dir)
         {
             self.reused += 1;

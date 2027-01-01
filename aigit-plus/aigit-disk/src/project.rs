@@ -1,6 +1,7 @@
 //! 整仓预算按登记的工作目录和 Git 公共目录核算。缓存只是其中允许回收的一部分。
 use crate::measure::Contents;
 use crate::{Repo, Result, format_bytes};
+use aigit_fs::DiskReader;
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -219,7 +220,7 @@ impl Scan {
         repo: &'a Repo,
         worktrees: impl Iterator<Item = &'a PathBuf>,
         caches: impl Iterator<Item = &'a PathBuf>,
-        mut read: impl FnMut(&mut platform::DiskReader, &Path) -> std::io::Result<Directory>,
+        mut read: impl FnMut(&mut DiskReader, &Path) -> std::io::Result<Directory>,
     ) -> Result<Usage> {
         let mut roots = HashSet::new();
         for root in worktrees.chain(std::iter::once(&repo.common_dir)) {
@@ -247,7 +248,7 @@ impl Scan {
         let mut center_files: Option<Contents> = None;
         let mut fixed = Contents::default();
         let mut blocks: HashMap<PathBuf, Contents> = HashMap::new();
-        let mut reader = platform::DiskReader::default();
+        let mut reader = DiskReader::default();
         // 嵌套的工作目录和 .git 从各自根部开始，父目录遇到它们就跳过。
         for root in &roots {
             let info = platform::file_disk_info(&fs::symlink_metadata(root)?);

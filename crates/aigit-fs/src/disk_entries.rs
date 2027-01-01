@@ -68,6 +68,18 @@ pub struct DiskReader {
 }
 
 impl DiskReader {
+    /// Read names and data lengths in batches where supported. An unavailable
+    /// attribute or a rejected record discards the partial result. Callers
+    /// must keep all partial work in the supplied accumulator.
+    #[cfg(target_os = "macos")]
+    pub fn bulk_lengths<T: Default>(
+        &mut self,
+        dir: &Path,
+        add: impl Fn(&mut T, &std::ffi::OsStr, u64) -> Option<()>,
+    ) -> Option<T> {
+        macos::lengths(dir, &mut self.buffer, add)
+    }
+
     /// Total a directory without collecting ordinary files or their names.
     /// Only directories need names to continue traversal. Skip entries that
     /// disappear during the measurement, but propagate enumeration errors.

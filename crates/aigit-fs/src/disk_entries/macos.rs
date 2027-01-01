@@ -39,6 +39,36 @@ pub(super) fn fold<T: Default>(
     buffer: &mut Vec<u8>,
     add: impl Fn(&mut T, &OsStr, io::Result<DiskMetadata>) -> Option<()>,
 ) -> Option<T> {
+    records(dir, buffer, COMMON, FILE, |result, record| {
+        let (name, metadata) = decode(dir, record)?;
+        add(result, name, metadata)
+    })
+}
+
+/// For directories containing many build products, request only the name
+/// and length of the data fork. This layout has no device or timestamps.
+pub(super) fn lengths<T: Default>(
+    dir: &Path,
+    buffer: &mut Vec<u8>,
+    add: impl Fn(&mut T, &OsStr, u64) -> Option<()>,
+) -> Option<T> {
+    let common = libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME;
+    let file = libc::ATTR_FILE_DATALENGTH;
+    records(dir, buffer, common, file, |result, record| {
+        if word(record, 4)? != common || word(record, 16)? != file {
+            return None;
+        }
+        add(result, name(record)?, wide(record, 32)?)
+    })
+}
+
+fn records<T: Default>(
+    dir: &Path,
+    buffer: &mut Vec<u8>,
+    common: u32,
+    file_attrs: u32,
+    add: impl Fn(&mut T, &[u8]) -> Option<()>,
+) -> Option<T> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -47,10 +77,10 @@ pub(super) fn fold<T: Default>(
     let mut attrs = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
-        commonattr: COMMON | ATTR_CMN_ERROR,
+        commonattr: common | ATTR_CMN_ERROR,
         volattr: 0,
         dirattr: 0,
-        fileattr: FILE,
+        fileattr: file_attrs,
         forkattr: 0,
     };
     buffer.resize(64 * 1024, 0);
@@ -76,8 +106,7 @@ pub(super) fn fold<T: Default>(
         for _ in 0..count {
             let size = word(rest, 0)? as usize;
             let (record, tail) = rest.split_at_checked(size)?;
-            let (name, metadata) = decode(dir, record)?;
-            add(&mut result, name, metadata)?;
+            add(&mut result, record)?;
             rest = tail;
         }
     }
@@ -91,16 +120,20 @@ fn wide(record: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_ne_bytes(*record.get(offset..)?.first_chunk()?))
 }
 
+fn name(record: &[u8]) -> Option<&OsStr> {
+    let offset = 24 + word(record, 24)? as usize;
+    let length = word(record, 28)? as usize;
+    let raw = record.get(offset..)?.get(..length)?.strip_suffix(&[0])?;
+    Some(OsStr::from_bytes(raw))
+}
+
 fn decode<'a>(dir: &Path, record: &'a [u8]) -> Option<(&'a OsStr, io::Result<DiskMetadata>)> {
     // Length, five returned bitmaps, name reference. An error bit or a
     // missing common field changes the layout: use read_dir for this directory.
     if word(record, 4)? != COMMON {
         return None;
     }
-    let offset = 24 + word(record, 24)? as usize;
-    let length = word(record, 28)? as usize;
-    let raw = record.get(offset..)?.get(..length)?.strip_suffix(&[0])?;
-    let name = OsStr::from_bytes(raw);
+    let name = name(record)?;
     // Only use bulk sizes for VREG (sys/vnode.h). APFS directory link counts
     // differ from lstat, and a mount reports its covered directory's device.
     if word(record, 36)? != 1 || word(record, 16)? != FILE {
@@ -143,4 +176,27 @@ fn bulk_read_counts_the_resource_fork_but_reports_the_data_length() {
     let entry = entries.pop().unwrap();
     assert_eq!(entry.name, "fork");
     assert_eq!(entry.metadata.unwrap(), expected);
+}
+
+#[test]
+fn bulk_lengths_read_names_and_data_forks_and_drop_partial_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.d");
+    fs::write(&file, b"abc").unwrap();
+    fs::write(file.join("..namedfork/rsrc"), [7; 8193]).unwrap();
+    fs::write(dir.path().join("b.o"), b"hello").unwrap();
+    let mut reader = super::DiskReader::default();
+    let mut entries = reader
+        .bulk_lengths(dir.path(), |entries: &mut Vec<_>, name, len| {
+            entries.push((name.to_owned(), len));
+            Some(())
+        })
+        .expect("macOS bulk lengths");
+    entries.sort();
+    assert_eq!(entries, [("a.d".into(), 3), ("b.o".into(), 5)]);
+    let rejected = reader.bulk_lengths(dir.path(), |count: &mut usize, _, _| {
+        *count += 1;
+        (*count < 2).then_some(())
+    });
+    assert_eq!(rejected, None);
 }

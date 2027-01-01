@@ -2,7 +2,8 @@
 use super::{CacheCandidate, CacheScope, CacheWhy, has_cachedir_tag};
 use crate::measure::{Contents, Layer, is_different_fs};
 use crate::project::{Center, Scan};
-use aigit_plugin_kit::platform::{self, DiskMetadata, DiskReader, EntryType};
+use aigit_fs::{DiskMetadata, DiskReader, EntryType};
+use aigit_plugin_kit::platform;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;

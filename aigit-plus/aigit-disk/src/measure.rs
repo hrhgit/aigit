@@ -2,7 +2,8 @@
 //! 记下所有文件和目录（含根）修改时间的最大值，检测内部是否挂载了别的文件系统。
 
 use crate::find::CacheCandidate;
-use aigit_plugin_kit::platform::{self, DiskMetadata, DiskReader, EntryType, FileDiskInfo};
+use aigit_fs::{DiskMetadata, DiskReader, EntryType, FileDiskInfo, visit_files};
+use aigit_plugin_kit::platform;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
@@ -30,10 +31,8 @@ pub struct TreeStats {
     pub files: u64,
 }
 
-/// 纯函数：判断子目录是否落在与缓存根目录不同的文件系统上。
-pub fn is_different_fs(root_fs: Option<u64>, entry_fs: Option<u64>) -> bool {
-    matches!((root_fs, entry_fs), (Some(a), Some(b)) if a != b)
-}
+pub(crate) use aigit_fs::has_mount as cache_has_mount;
+pub use aigit_fs::is_different_fs;
 
 /// 从 `Metadata` 取修改时间（Unix 秒）。
 pub fn mtime_secs(meta: &Metadata) -> i64 {
@@ -85,33 +84,6 @@ impl Contents {
 fn add_file_usage(info: FileDiskInfo, contents: &mut Contents, stats: &mut TreeStats) {
     stats.files += 1;
     stats.bytes = stats.bytes.saturating_add(contents.add_file(info));
-}
-
-/// 回收工作目录时只需检查缓存内的挂载点。普通文件不参与判断，软链接不跟随。
-pub(crate) fn cache_has_mount(root: &Path) -> std::io::Result<bool> {
-    let meta = fs::symlink_metadata(root)?;
-    if !meta.is_dir() {
-        return Err(std::io::ErrorKind::NotADirectory.into());
-    }
-    let root_fs = platform::file_disk_info(&meta).fs_id;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let meta = entry.metadata()?;
-            if !meta.is_dir() {
-                return Err(std::io::ErrorKind::NotADirectory.into());
-            }
-            if is_different_fs(root_fs, platform::file_disk_info(&meta).fs_id) {
-                return Ok(true);
-            }
-            stack.push(entry.path());
-        }
-    }
-    Ok(false)
 }
 
 /// 一层读完后只需保留文件合计、最晚写入时间、子目录和要报告的软链接。
@@ -277,33 +249,13 @@ pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStat
         add_file_usage(platform::file_disk_info(&root_meta), &mut seen, &mut stats);
         return stats;
     }
-    let root_fs = platform::file_disk_info(&root_meta).fs_id;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if exclude_dirs.iter().any(|ex| ex == &dir) {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if exclude_dirs.iter().any(|ex| ex == &p) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_dir() {
-                let entry_fs = platform::file_disk_info(&meta).fs_id;
-                if is_different_fs(root_fs, entry_fs) {
-                    continue;
-                }
-                stack.push(p);
-            } else {
-                add_file_usage(platform::file_disk_info(&meta), &mut seen, &mut stats);
-            }
-        }
+    if !exclude_dirs.iter().any(|ex| ex == path) {
+        visit_files(
+            path,
+            &root_meta,
+            |entry| exclude_dirs.iter().any(|ex| ex == entry),
+            |meta| add_file_usage(platform::file_disk_info(meta), &mut seen, &mut stats),
+        );
     }
     stats
 }
@@ -331,32 +283,13 @@ pub fn last_touched_time(wt_path: &Path, skip_paths: &[PathBuf]) -> i64 {
     let mut latest: i64 = 0;
 
     if let Ok(root_meta) = fs::symlink_metadata(wt_path) {
-        let root_fs = platform::file_disk_info(&root_meta).fs_id;
         let dot_git = wt_path.join(".git");
-        let mut stack = vec![wt_path.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p == dot_git || skip_paths.iter().any(|s| s == &p) {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if meta.file_type().is_dir() {
-                    let entry_fs = platform::file_disk_info(&meta).fs_id;
-                    if is_different_fs(root_fs, entry_fs) {
-                        continue;
-                    }
-                    stack.push(p);
-                } else {
-                    latest = latest.max(mtime_secs(&meta));
-                }
-            }
-        }
+        visit_files(
+            wt_path,
+            &root_meta,
+            |entry| entry == dot_git || skip_paths.iter().any(|s| s == entry),
+            |meta| latest = latest.max(mtime_secs(meta)),
+        );
     }
 
     if let Ok(dirs) = aigit_plugin_kit::git::discover_dirs(wt_path, false) {

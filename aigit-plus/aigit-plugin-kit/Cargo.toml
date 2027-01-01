@@ -19,6 +19,7 @@ regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
+aigit-fs.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

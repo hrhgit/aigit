@@ -29,6 +29,7 @@ members = [
     "aigit-pro/aigit-max/aigit-max-kit",
     "aigit-pro/aigit-multi-kit",
     "aigit-pro/aigit-multi",
+    "crates/aigit-fs",
 ]
 # 旧的多机插件，已停用，见 docs/plus/upstream/
 exclude = [
@@ -47,6 +48,7 @@ serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
 gix = { version = "0.91", default-features = false, features = ["revision", "sha1"] }
+aigit-fs = { path = "crates/aigit-fs" }
 
 [profile.dev]
 debug = "line-tables-only"

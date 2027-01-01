@@ -11,21 +11,12 @@
 #[path = "dirfs_linux.rs"]
 mod imp;
 
-use super::FileIdentity;
+use super::{EntryType, FileIdentity};
 use std::io::{self, ErrorKind};
 
 /// 当前平台是否提供经过实机验证的目录句柄相对安全文件系统原语（当前仅 Linux）。
 pub const fn supports_pinned_dir_ops() -> bool {
     cfg!(target_os = "linux")
-}
-
-/// 目录条目类型（不跟随符号链接）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EntryType {
-    Dir,
-    File,
-    Symlink,
-    Other,
 }
 
 /// 来自 `fstat` / `fstatat(..., AT_SYMLINK_NOFOLLOW)` 的元数据快照。

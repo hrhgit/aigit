@@ -13,23 +13,20 @@ mod imp;
 pub use imp::finish_orphan_group;
 
 mod dirfs;
-mod disk_entries;
 mod exe;
 #[cfg(target_os = "macos")]
 mod group_macos;
 mod run;
-mod space;
 mod wsl;
 
-pub use dirfs::{
-    DirFd, DirStat, EntryType, PinnedNode, is_symlink_or_not_dir_error, supports_pinned_dir_ops,
+pub use aigit_fs::{
+    DiskEntry, DiskMetadata, DiskReader, EntryType, FileDiskInfo, FsSpace, file_disk_info, fs_space,
 };
-pub use disk_entries::{DiskEntry, DiskMetadata, DiskReader};
+pub use dirfs::{DirFd, DirStat, PinnedNode, is_symlink_or_not_dir_error, supports_pinned_dir_ops};
 pub use exe::{
     ExeFingerprint, ExeStatus, ExeWatch, PLUGIN_LAUNCHER_ENV, invoked_exe, plugin_launcher,
 };
 pub use run::{TimedOutput, run_with_timeout};
-pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
 pub use wsl::{WslShare, is_wsl, path_in_wsl, wsl_command, wsl_share};
 
 use std::ffi::{OsStr, OsString};
