@@ -52,6 +52,33 @@ fn add_file_usage(meta: &Metadata, seen: &mut HashSet<(u64, u64)>, stats: &mut T
     stats.bytes = stats.bytes.saturating_add(info.disk_bytes);
 }
 
+/// 回收工作目录时只需检查缓存内的挂载点。普通文件不参与判断，软链接不跟随。
+pub(crate) fn cache_has_mount(root: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    let root_fs = platform::file_disk_info(&meta).fs_id;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if !meta.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            if is_different_fs(root_fs, platform::file_disk_info(&meta).fs_id) {
+                return Ok(true);
+            }
+            stack.push(entry.path());
+        }
+    }
+    Ok(false)
+}
+
 /// 量一块缓存；若在发现后已被删掉（`NotFound`）则返回 `None`。
 pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
     measure_observed(candidate, |_, _| {})
@@ -277,6 +304,24 @@ mod tests {
         assert!(!is_different_fs(Some(1), Some(1)));
         assert!(!is_different_fs(None, Some(2)));
         assert!(!is_different_fs(Some(1), None));
+    }
+
+    #[test]
+    fn mount_check_requires_a_real_cache_directory() {
+        let root = tmp_dir("mount");
+        let cache = root.join("cache");
+        fs::create_dir_all(cache.join("nested")).unwrap();
+        fs::write(cache.join("nested/file"), b"ok").unwrap();
+        assert!(!cache_has_mount(&cache).unwrap());
+        assert!(cache_has_mount(&cache.join("nested/file")).is_err());
+        fs::remove_dir_all(&cache).unwrap();
+        assert!(cache_has_mount(&cache).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, &cache).unwrap();
+            assert!(cache_has_mount(&cache).is_err());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

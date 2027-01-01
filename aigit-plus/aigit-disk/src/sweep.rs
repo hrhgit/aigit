@@ -125,7 +125,13 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
         .iter()
         .flat_map(|wt| &wt.caches)
         .chain(&discover.center_caches)
-        .filter_map(|c| Sample::take(c.clone(), repo))
+        .filter_map(|c| {
+            if opts.dry_run {
+                Sample::preview(c.clone())
+            } else {
+                Sample::take(c.clone(), repo)
+            }
+        })
         .collect();
     samples.sort_by(|a, b| {
         a.measured

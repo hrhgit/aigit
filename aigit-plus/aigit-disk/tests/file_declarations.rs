@@ -118,7 +118,25 @@ fn untagged_build_directory_of_this_repository_is_a_cache() {
     lab.write(&wt, "target/debug/app", "built");
     lab.write(&wt, "target/go/aigit-card", "built");
     common::set_tree_age(&wt.join("target"), 20_000);
+    let du = lab.disk(&["du", "--json"]);
+    let worker = du.json["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dir| dir["dir"] == json!(wt))
+        .expect("worker in du");
+    let cache = &worker["caches"][0];
+    assert_eq!(cache["why"], "declared", "{}", du.out);
+    let target = wt.join("target");
+    let preview = lab.disk(&["clean", "-n", "--json"]);
+    assert_eq!(preview.json["cleaned"][0]["path"], json!(target));
+    assert_eq!(preview.json["cleaned"][0]["bytes"], cache["bytes"]);
+    assert!(target.is_dir());
     let clean = lab.disk(&["clean", "--json"]);
-    assert_eq!(clean.json["cleaned"][0]["why"], "declared", "{}", clean.out);
-    assert!(!wt.join("target").exists());
+    assert_eq!(
+        clean.json["cleaned"], preview.json["cleaned"],
+        "{}",
+        clean.out
+    );
+    assert!(!target.exists());
 }

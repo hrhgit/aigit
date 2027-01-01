@@ -488,7 +488,15 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
             let Ok(children) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut subdirs: Vec<PathBuf> = children.flatten().map(|e| e.path()).collect();
+            // 只有目录和指向目录的软链接可能是缓存。文件系统没给出类型时仍逐个核对。
+            let mut subdirs: Vec<PathBuf> = children
+                .flatten()
+                .filter(|entry| match entry.file_type() {
+                    Ok(kind) => kind.is_dir() || kind.is_symlink(),
+                    Err(_) => true,
+                })
+                .map(|entry| entry.path())
+                .collect();
             subdirs.sort();
             for sub in subdirs.into_iter().rev() {
                 stack.push(sub);

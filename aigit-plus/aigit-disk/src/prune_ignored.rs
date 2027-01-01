@@ -83,16 +83,17 @@ pub fn check_ignored_and_caches(
                 "缓存目录里包含本仓库的工作目录，不动",
             )));
         }
-        if let Some(m) = measure::measure_cache(c.clone())
-            && m.has_mount
-        {
-            return Ok(Err(PruneDirEntry::keep(
-                dir_str,
-                branch.clone(),
-                REASON_MOUNT,
-                "缓存目录里挂着别的文件系统，不动",
-            )));
-        }
+        let (reason, message) = match measure::cache_has_mount(&c.path) {
+            Ok(false) => continue,
+            Ok(true) => (REASON_MOUNT, "缓存目录里挂着别的文件系统，不动"),
+            Err(_) => (REASON_CHANGED, "无法核对缓存目录的挂载情况，不动"),
+        };
+        return Ok(Err(PruneDirEntry::keep(
+            dir_str,
+            branch.clone(),
+            reason,
+            message,
+        )));
     }
     let judged = owned::judge(&wt.path, &scan.generated);
     let drill: Vec<PathBuf> = judged
