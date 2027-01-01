@@ -226,3 +226,59 @@ func TestExpiresDuringCheck(t *testing.T) {
 		}
 	})
 }
+
+// 没有回音又查不清的，下次随 hook 再说一遍并写明，不再从外面叫它。迟到的回音仍算数。
+func TestRetriesWithoutWaking(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.jsonl")
+	b := openBook(t, path)
+	defer func() { b.Close() }()
+	m := note(oldID, "old")
+	m.Need, m.Wake, m.When = Act, true, []When{word(now)}
+	if _, err := b.Accept([]*Message{m}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Ripen(session, Moment{}); err != nil {
+		t.Fatal(err)
+	}
+	offer := func(way Way, try string) string {
+		t.Helper()
+		taken := b.Take(Slot{Session: session, Way: way, Busy: true})
+		all := make([]*Message, len(taken))
+		for i := range taken {
+			all[i] = &taken[i]
+		}
+		sent, err := b.Send(all, way, try)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _, _ := Compose(sent, MaxText)
+		return text
+	}
+	if text := offer(Interrupt, "1"); !strings.Contains(text, oldID) || strings.Contains(text, "送到过") {
+		t.Fatalf("头一次：%s", text)
+	}
+	for _, try := range []string{"1", "2"} {
+		if err := b.Doubt(try, []string{oldID}, "没有回音"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Retry(try, []string{oldID}); err != nil {
+			t.Fatal(err)
+		}
+		for _, way := range []Way{Wake, Interrupt} {
+			if text := offer(way, "x"); text != "" {
+				t.Fatalf("不该再从外面叫它：%s", text)
+			}
+		}
+		if try == "1" {
+			if text := offer(Text, "2"); !strings.Contains(text, oldID) || !strings.Contains(text, "可能已经送到过") {
+				t.Fatalf("应当再说一遍并写明：%s", text)
+			}
+		}
+	}
+	if err := b.Ack("2", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.List(func(Message) bool { return true }); got[0].State != Delivered {
+		t.Fatalf("迟到的回音应当算数：%+v", got[0])
+	}
+}

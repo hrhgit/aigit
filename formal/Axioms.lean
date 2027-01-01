@@ -971,3 +971,6 @@ import AigitFormal
 #print axioms Notice.Kinds.safe_unrecorded_after
 #print axioms Notice.Kinds.all_repaired
 #print axioms Notice.Kinds.lossy_has_history
+#print axioms Notice.Base.complete_iff
+#print axioms Notice.Base.shipped_loses
+#print axioms Notice.Base.once

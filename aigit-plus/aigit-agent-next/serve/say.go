@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/message"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
@@ -86,7 +87,7 @@ type sayArgs struct {
 	Key    *string            `json:"key"`
 	Until  any                `json:"until"`
 	Check  bool               `json:"check"`
-	Revive bool               `json:"revive"`
+	Revive *bool              `json:"revive"`
 	Cause  *string            `json:"cause"`
 	ID     string             `json:"id"`
 }
@@ -140,7 +141,7 @@ func say(c *Call) (any, error) {
 	for _, v := range to {
 		m := &message.Message{
 			ID: wire.NewID(), Request: request, From: a.From, To: v.name, Actor: a.Actor, Text: a.Text,
-			When: a.When, Need: a.Need, Wake: *a.Wake, Key: a.Key, Until: until, Check: a.Check, Revive: a.Revive,
+			When: a.When, Need: a.Need, Wake: *a.Wake, Key: a.Key, Until: until, Check: a.Check, Revive: *a.Revive,
 			Cause: a.Cause, Origin: origin, At: now, State: message.Waiting,
 		}
 		if a.Cause != nil && s.causedBy(*a.Cause, v, origin) {
@@ -175,6 +176,9 @@ func (a *sayArgs) complete() error {
 	usage := func(format string, args ...any) error { return kit.Errorf("usage", format, args...) }
 	if len(a.To) == 0 || strings.TrimSpace(a.Text) == "" {
 		return usage("要写明送给谁和说什么")
+	}
+	if a.Revive == nil {
+		a.Revive = event.Ptr(true)
 	}
 	if a.Need == "" {
 		a.Need = message.Act
@@ -244,8 +248,8 @@ func (s *Service) pick(a *sayArgs) ([]view, error) {
 		switch {
 		case !ok:
 			return nil, kit.Errorf("no_session", "没有会话 %s，用 aigit agent sessions --everywhere 看有哪些", t.Session)
-		case v.phase == session.Ended && !a.Revive:
-			return nil, kit.Errorf("session_ended", "会话 %s 已经结束。写 --revive 就留到它续开时送", t.Session)
+		case v.phase == session.Ended && !*a.Revive:
+			return nil, kit.Errorf("session_ended", "会话 %s 已经结束，这句话写明了不留", t.Session)
 		case a.Actor != nil && !slices.Contains(v.actors, *a.Actor):
 			return nil, kit.Errorf("no_actor", "会话 %s 里没有在跑的子 agent %s", t.Session, *a.Actor)
 		}
@@ -390,6 +394,7 @@ func (h Held) text() string {
 		message.Halted:      "它是被人或额度停下的，等用户发话",
 		message.Refused:     "没送成：" + h.Detail,
 		message.NoInterrupt: "没能停下手上的一轮：" + h.Detail,
+		message.Unheard:     "送出过一次，没有回音，等它下次能带话时再说",
 	}[h.Reason]
 	switch {
 	case h.State == message.Unsure:

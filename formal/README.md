@@ -20,7 +20,7 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 ## 少说多余的话，又不漏该说的
 
-[Notice/Complete](AigitFormal/Notice/Complete.lean) 给出一种通知不漏的充分必要条件，[Notice/Kinds](AigitFormal/Notice/Kinds.lean) 按代码逐种判断现有通知。[Notice/Source](AigitFormal/Notice/Source.lean) 证明按文件记录来源说明时，任意操作顺序下碰到的文件都不漏说，也不说没列出的文件，并给出现行规则漏说的反例。[Notice/Finish](AigitFormal/Notice/Finish.lean) 证明续做派工卡时何时可以只催落地，以及为何不能凭查看命令自动签收结果。规则已证明，程序尚未照它改，没有重放。见[规则、前提和反例](../docs/plan-local/notice-rules.md)。
+[Notice/Complete](AigitFormal/Notice/Complete.lean) 给出一种通知不漏的充分必要条件，[Notice/Kinds](AigitFormal/Notice/Kinds.lean) 按代码逐种判断现有通知。[Notice/Base](AigitFormal/Notice/Base.lean) 证明新底座收下的话不漏所需的三条规则，以及回音都清楚时不重复。[Notice/Source](AigitFormal/Notice/Source.lean) 证明按文件记录来源说明时，任意操作顺序下碰到的文件都不漏说，也不说没列出的文件，并给出现行规则漏说的反例。[Notice/Finish](AigitFormal/Notice/Finish.lean) 证明续做派工卡时何时可以只催落地，以及为何不能凭查看命令自动签收结果。规则已证明，程序尚未照它改，没有重放。见[规则、前提和反例](../docs/plan-local/notice-rules.md)。
 
 ## 从现成目录复制编译结果（`AigitFormal/WarmCopy.lean`）
 

@@ -63,6 +63,7 @@ const (
 	NoInterrupt = "no_interrupt" // 没能停下手上的一轮，又没给别的时机
 	Halted      = "halted"       // 它是被人或额度停下的，留到用户下次发话
 	Streak      = "streak"       // 已经连着让它接着做了几次，留到用户下次发话
+	Unheard     = "unheard"      // 送出过，没有回音，也查不清，等它下次能带话时再说
 )
 
 // 固定的几个时机。
@@ -131,7 +132,7 @@ type Message struct {
 	Key     *string `json:"key"`
 	Until   *int64  `json:"until"`
 	Check   bool    `json:"check,omitzero"`
-	Revive  bool    `json:"revive,omitzero"`
+	Revive  bool    `json:"revive,omitzero" doc:"会话结束了也留着，等它回来"`
 	Cause   *string `json:"cause"`
 	Origin  Place   `json:"origin"`
 
@@ -139,6 +140,7 @@ type Message struct {
 	State  State   `json:"state"`
 	Since  int64   `json:"since" doc:"什么时候到这一步的"`
 	Ripe   bool    `json:"ripe" doc:"等的时候到了，一有机会就送"`
+	Again  bool    `json:"again,omitzero" doc:"送出过，没有回音。再说时写明，也只随 hook 送"`
 	Via    *Way    `json:"via"`
 	Reason *string `json:"reason"`
 	Detail string  `json:"detail,omitzero" doc:"给人看的说明"`
@@ -168,6 +170,13 @@ func (m *Message) Urgent() bool { return m.wants(now) }
 func (m *Message) Patient() bool {
 	m.When = slices.DeleteFunc(slices.Clone(m.When), func(w When) bool { return w.Word == now })
 	return len(m.When) > 0
+}
+
+// settle 不再停下手上的一轮，改成下一次能带话时说。
+func (m *Message) settle() {
+	if m.Urgent() && !m.Patient() {
+		m.When = []When{word(next)}
+	}
 }
 
 // Drop 是不送了。
@@ -227,9 +236,9 @@ func (m *Message) fits(s Slot) bool {
 	case Continue:
 		return !m.Urgent() && m.Need == Act
 	case Wake:
-		return m.Wake
+		return m.Wake && !m.Again
 	case Interrupt:
-		return m.Urgent()
+		return m.Urgent() && !m.Again
 	}
 	return false
 }

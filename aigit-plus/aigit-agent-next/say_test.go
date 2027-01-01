@@ -37,7 +37,7 @@ func TestSayRefuses(t *testing.T) {
 		}
 	}
 	r.fire(onEnd, "")
-	if got := r.refused("say", r.to, "还在吗"); got != "session_ended" {
+	if got := r.refused("say", r.to, "还在吗", "--revive=false"); got != "session_ended" {
 		t.Errorf("应当报 session_ended：%s", got)
 	}
 }
@@ -198,7 +198,7 @@ func TestCheckedBeforeSending(t *testing.T) {
 	}
 }
 
-// 子 agent 的话在它自己停下时说，不说给主 agent。它结束了就丢掉。
+// 子 agent 的话在它自己停下时说，不说给主 agent。它结束了，没办的交给会话，只是看看的丢掉。
 func TestSayToActor(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, "claude")
@@ -208,7 +208,9 @@ func TestSayToActor(t *testing.T) {
 	}
 	sub("SubagentStart")
 	m := r.say("多看一个目录", "--actor", "a1")
-	late := r.say("来不及了", "--actor", "a1", "--when", `{"type":"tool.*","path":"never"}`)
+	never := `{"type":"tool.*","path":"never"}`
+	late := r.say("换个人办", "--actor", "a1", "--when", never)
+	look := r.say("看一眼", "--actor", "a1", "--when", never, "--need", "read")
 	if out := r.fire(onStep, ""); strings.Contains(out, "多看") {
 		t.Errorf("说给了主 agent：%s", out)
 	}
@@ -217,24 +219,34 @@ func TestSayToActor(t *testing.T) {
 	if out := sub("SubagentStop"); out != "" {
 		t.Errorf("应当停下：%s", out)
 	}
-	r.becomes(late.ID, "dropped", "ended")
+	r.becomes(look.ID, "dropped", "ended")
+	r.eventually("没有交给会话", func() bool { return strings.Contains(r.message(late.ID).Text, "a1") })
+	has(t, r.fire(onStop, ""), "换个人办", "原本要子 agent a1 办")
+	r.becomes(late.ID, "delivered", "")
 }
 
-// 会话结束时没送的丢掉。写了 revive 的留到它续开。
+// 会话结束时没送的留到它回来，结束以后才来的也留。写明不留的丢掉。
 func TestEndedAndRevived(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, "claude")
 	r.begin()
-	gone := r.say("来不及了", "--when", `{"type":"tool.*","path":"never"}`)
-	kept := r.say("等你回来", "--when", "next", "--revive")
+	gone := r.say("来不及了", "--when", `{"type":"tool.*","path":"never"}`, "--revive=false")
+	kept := r.say("等你回来", "--when", "next")
 	r.fire(onEnd, "")
 	r.becomes(gone.ID, "dropped", "ended")
+	after := r.say("你派的卡做完了", "--when", "next", "--need", "read")
 	if m := r.message(kept.ID); m.State != "waiting" {
 		t.Errorf("应当留着：%+v", m)
 	}
-	r.fire(onStart, "resume")
-	has(t, r.fire(onPrompt, "继续"), "等你回来")
+	// 看看就行的一回来就说，要动手的等它开工。
+	out := r.fire(onStart, "resume") + r.fire(onPrompt, "继续")
+	for _, want := range []string{"等你回来", "你派的卡做完了"} {
+		if strings.Count(out, want) != 1 {
+			t.Errorf("%s 应当说一遍：%s", want, out)
+		}
+	}
 	r.becomes(kept.ID, "delivered", "")
+	r.becomes(after.ID, "delivered", "")
 }
 
 // 按条件挑会话，当场挑定，之后来的不算。
@@ -379,11 +391,21 @@ func TestFollowsTheSessionAcrossDirectories(t *testing.T) {
 }
 
 // hook 程序拿到回答就被宿主杀了，没来得及确认：到时候去会话记录里查，证明没送到就再送。
+// 查不清的，等会话又有动静再说一遍，写明可能送到过。
 func TestUnconfirmedHookAnswer(t *testing.T) {
 	if testing.Short() {
 		t.Skip("要等十几秒")
 	}
 	t.Parallel()
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprint(known), func(t *testing.T) {
+			t.Parallel()
+			unconfirmed(t, known)
+		})
+	}
+}
+
+func unconfirmed(t *testing.T, known bool) {
 	r := newRig(t, "claude")
 	r.begin()
 	m := r.say("没说出去", "--when", "next")
@@ -400,11 +422,30 @@ func TestUnconfirmedHookAnswer(t *testing.T) {
 	if why != "" || !strings.Contains(string(reply.Data), m.ID) || r.message(m.ID).State != "sending" {
 		t.Fatalf("应当正在送：%s %s", why, reply.Data)
 	}
-	r.remember(payload{"type": "api-request", "timestamp": time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)})
-	for until := time.Now().Add(30 * time.Second); r.message(m.ID).State != "waiting"; time.Sleep(200 * time.Millisecond) {
-		if time.Now().After(until) {
-			t.Fatalf("没有接着等：%+v", r.message(m.ID))
+	want := "unsure"
+	if known {
+		want = "waiting"
+		r.remember(payload{"type": "api-request", "timestamp": time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)})
+	}
+	reaches := func(state string) {
+		t.Helper()
+		for until := time.Now().Add(30 * time.Second); r.message(m.ID).State != state; time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(until) {
+				t.Fatalf("没有走到 %s：%+v", state, r.message(m.ID))
+			}
 		}
 	}
-	has(t, r.fire(onStep, ""), "没说出去")
+	reaches(want)
+	if !known {
+		if out := r.fire(onStep, ""); strings.Contains(out, "没说出去") {
+			t.Errorf("还没再查就说了：%s", out)
+		}
+		reaches("waiting")
+	}
+	out := r.fire(onStep, "")
+	has(t, out, "没说出去")
+	if strings.Contains(out, "可能已经送到过") == known {
+		t.Errorf("说法不对：%s", out)
+	}
+	r.becomes(m.ID, "delivered", "")
 }

@@ -52,6 +52,9 @@ func Compose(all []*Message, room int) (text string, used, rest []*Message) {
 	var parts []string
 	for _, m := range all {
 		head := "[" + m.From + " " + m.Mark() + " "
+		if m.Again {
+			head += "（可能已经送到过，办过就不用再办）"
+		}
 		left := room - utf8.RuneCountInString(head) - 2
 		limit := left
 		if m.Need == Read {

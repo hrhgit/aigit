@@ -249,6 +249,9 @@ func (s *Service) trace(v view, sent host.Sent, all []message.Message, ended, gi
 	case problem != nil || len(missing) == 0:
 	case err == nil && (t.Settled || ended):
 		problem = s.mail.Refuse(try, missing, "会话记录里没有这句话")
+	case all[0].State == message.Unsure && v.last > all[0].Since:
+		// 会话又有了动静，仍然说不清它收到没有。
+		problem = s.mail.Retry(try, missing)
 	case giveUp && err != nil:
 		problem = s.mail.Doubt(try, missing, err.Error())
 	case giveUp:

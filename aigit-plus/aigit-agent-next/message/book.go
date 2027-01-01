@@ -310,10 +310,12 @@ func (b *Book) Ack(try string, ok bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.change(b.ids(func(m *Message) bool {
-		return (m.State == Sending || m.State == Unsure) && m.Try.ID == try && !m.Via.Outside()
+		// 正要再说一遍时才来的回音也算数。
+		open := m.State == Sending || m.State == Unsure || ok && m.Again && m.State == Waiting
+		return open && m.Try.ID == try && !m.Via.Outside()
 	}), func(m *Message) {
 		if ok {
-			m.State = Delivered
+			m.State, m.Reason, m.Detail = Delivered, nil, ""
 		} else {
 			back(m, Refused, "没能写给宿主")
 		}
@@ -363,6 +365,18 @@ func (b *Book) Doubt(try string, ids []string, detail string) error {
 	return b.change(b.open(try, ids), func(m *Message) { m.State, m.Detail = Unsure, detail })
 }
 
+// Retry 把查不清的退回去，等它下次能带话时再说一遍。只随 hook 送，那条路
+// 有回音，也不会为了同一句话一遍遍叫醒它。
+func (b *Book) Retry(try string, ids []string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.change(b.open(try, ids), func(m *Message) {
+		back(m, Unheard, "送出过一次，没有回音")
+		m.Again = true
+		m.settle()
+	})
+}
+
 // Interrupted 在重启时一次处理上次从外面送到一半的消息。
 func (b *Book) Interrupted() error {
 	b.mu.Lock()
@@ -392,17 +406,26 @@ func (b *Book) Note(ids []string, reason, detail string) {
 	}), func(m *Message) { m.Reason, m.Detail = &reason, detail })
 }
 
-// End 是会话或子 agent 结束了，还没送的丢掉。写了 revive 的留着，等会话再来。
+// End 是会话或子 agent 结束了。给会话的留着等它回来，写明不留的才丢。
+// 要子 agent 办、还没说的交给会话，只给子 agent 看看的随它去。
 func (b *Book) End(session string, gone func(Message) bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ids := b.ids(func(m *Message) bool {
-		return m.To == session && !m.State.Over() && m.Gone == nil && !m.Revive && gone(*m)
+	pass := func(m *Message) bool { return m.Actor != nil && m.Revive && m.Need == Act }
+	left := func(keep bool) []string {
+		return b.ids(func(m *Message) bool {
+			return m.To == session && !m.State.Over() && m.Gone == nil && gone(*m) && pass(m) == keep &&
+				(keep && m.State == Waiting || !keep && (m.Actor != nil || !m.Revive))
+		})
+	}
+	up := b.edited(left(true), func(m *Message) {
+		m.Text = "（原本要子 agent " + *m.Actor + " 办，它已经结束）" + m.Text
+		m.Actor, m.When, m.Wake = nil, Usual(false), true
 	})
-	return b.save(b.withdrawn(ids, Ended))
+	return b.save(slices.Concat(up, b.withdrawn(left(false), Ended)))
 }
 
-// Tidy 丢掉过期的，忘掉早就送完的和一直查不清的。
+// Tidy 丢掉过期的，忘掉早就送完的。没说成的一直留着。
 func (b *Book) Tidy() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -410,7 +433,7 @@ func (b *Book) Tidy() error {
 		return err
 	}
 	old := millis(time.Now().Add(-keepOver))
-	for _, id := range b.ids(func(m *Message) bool { return (m.State.Over() || m.State == Unsure) && m.Since < old }) {
+	for _, id := range b.ids(func(m *Message) bool { return m.State.Over() && m.Since < old }) {
 		if err := b.table.Put(id, nil); err != nil {
 			return err
 		}
