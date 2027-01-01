@@ -483,6 +483,30 @@ import AigitFormal
 #print axioms WarmSchedule.deadline
 #print axioms WarmSchedule.wait_break_even
 #print axioms WarmSchedule.shorter_path
+
+-- Shared background service, independent jobs and resource bounds
+#print axioms Background.valid_step
+#print axioms Background.stale
+#print axioms Background.no_lost_wake
+#print axioms Background.drain
+#print axioms Background.accounting
+#print axioms Background.bounds
+#print axioms Background.one_service
+#print axioms Background.service_count
+#print axioms Background.parallel
+#print axioms Background.isolated_count
+#print axioms Background.no_fixed_cap
+#print axioms Background.fits_iff
+#print axioms Background.required_processes
+#print axioms Background.duplicate_wakes
+#print axioms Background.tight
+#print axioms Background.separate_effects
+#print axioms Background.totals
+#print axioms Background.peak
+#print axioms Background.work
+#print axioms Background.no_fixed_work
+#print axioms Background.break_even
+
 -- Scheduling tests without fixed places (docs/plan-native/test-scheduling.md)
 #print axioms TestSchedule.places_block
 #print axioms TestSchedule.wait_bound

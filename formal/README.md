@@ -18,6 +18,10 @@ cd formal && ./check.sh
 
 [WarmCopy](AigitFormal/WarmCopy.lean) 给出和从头编译结果一致的条件、路径漏记的反例与按项选择的编译成本下界。见[复制现成目录](../docs/plan-native/warm-copy.md)。[WarmCost](AigitFormal/WarmCost.lean) 进一步证明多语言请求共用结果时的最低编译工作量、总 CPU 收支条件、用时下界和预估偏差的影响。[WarmReuse](AigitFormal/WarmReuse.lean) 进一步给出核对次数、按块写入、并发取回和多语言混合请求的成本下界。[WarmSchedule](AigitFormal/WarmSchedule.lean) 给出依赖关系已知时的最早完成时间、等待与重新编译的取舍，以及缩短并行分支能省的时间上限。模型前提与实际工具的对照见[多语言并发与总成本](../docs/plan-native/warm-cost.md)和[跨目录复用与剩余开销](../docs/plan-native/warm-edge.md)。
 
+## 后台需要多少进程
+
+[Background.lean](AigitFormal/Background.lean) 把同一目录的目标与独立检查、逐条通知分开，证明在调度时可以共用一个进程，其他目录等待时仍能接活。另证每项最多一份在跑、一次待做，真正需要独立进程时的数量、累计工作量和瞬时占用的条件上界。现行程序的重复启动、内置 Git 对照和模型前提见[后台进程与开销](../docs/plan-native/background.md)。
+
 ## 测试怎么排（`AigitFormal/TestSchedule.lean`）
 
 还没实现的方案，先证道理。证了固定槽位一定挡得住短任务，不设槽位时等待的上限，长任务什么条件下一定跑完，以及合并相同测试、缩小范围各要什么前提才不出错。只证模型，没有对照文件。指标和实测见[测试怎么排](../docs/plan-native/test-scheduling.md)。
