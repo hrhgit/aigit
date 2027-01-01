@@ -73,6 +73,8 @@ pub(crate) struct Scan {
     measured: HashMap<PathBuf, (platform::FileIdentity, Contents)>,
     pub center: Option<Center>,
     report_center: bool,
+    #[cfg(target_os = "macos")]
+    round: Option<Result<Box<incremental::Round>>>,
 }
 
 /// 找标记时合计经过的目录，在缓存边界停下。清理器自己会改动 disk/，单独量。
@@ -122,6 +124,7 @@ impl Center {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn measure<'a>(
     repo: &'a Repo,
     worktrees: impl Iterator<Item = &'a PathBuf>,
@@ -140,6 +143,64 @@ impl Scan {
 
     pub(crate) fn record(&mut self, path: &Path, id: platform::FileIdentity, contents: Contents) {
         self.measured.insert(path.to_path_buf(), (id, contents));
+    }
+
+    /// 与找缓存共用一份工作目录清单。手动实删在锁外取样时没有 scan。
+    pub(crate) fn discover<T>(
+        _repo: &Repo,
+        _worktrees: &[aigit_plugin_kit::git::WorktreeInfo],
+        scan: Option<&mut Self>,
+        collect: impl FnOnce(Option<&mut Self>) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(target_os = "macos")]
+        if let Some(scan) = scan {
+            return std::thread::scope(|scope| {
+                let task = std::thread::Builder::new().spawn_scoped(scope, || {
+                    incremental::Round::start(_repo, _worktrees.iter().map(|w| &w.path), true)
+                });
+                let result = collect(Some(scan));
+                scan.round = Some(
+                    task.map_err(crate::Error::from)
+                        .and_then(|worker| {
+                            worker.join().map_err(|_| {
+                                crate::Error::new("usage_failed", "读取上次计量记录意外中止")
+                            })?
+                        })
+                        .map(Box::new),
+                );
+                result
+            });
+        }
+        collect(scan)
+    }
+
+    /// 日常计量专用。删除前的独立复核始终走 finish，从空表开始。
+    pub(crate) fn complete<'a>(
+        self,
+        repo: &'a Repo,
+        worktrees: impl Iterator<Item = &'a PathBuf> + Clone,
+        caches: impl Iterator<Item = &'a PathBuf>,
+        _publish: bool,
+    ) -> Result<(Usage, Value)> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut scan = self;
+            let round = scan.round.take().unwrap_or_else(|| {
+                incremental::Round::start(repo, worktrees.clone(), false).map(Box::new)
+            });
+            match round {
+                Ok(round) => round.finish(scan, repo, worktrees, caches, _publish),
+                Err(error) => {
+                    let usage = scan.finish(repo, worktrees, caches)?;
+                    Ok((
+                        usage,
+                        json!({"published":false, "reused":0, "error":error.code}),
+                    ))
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok((self.finish(repo, worktrees, caches)?, Value::Null))
     }
 
     pub(crate) fn finish<'a>(

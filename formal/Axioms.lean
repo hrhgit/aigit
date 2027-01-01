@@ -845,6 +845,8 @@ import AigitFormal
 #print axioms Cleanup.SinglePass.saving_iff
 #print axioms Cleanup.SinglePass.shared_scopes
 #print axioms Cleanup.Incremental.exact_iff
+#print axioms Cleanup.Incremental.verified
+#print axioms Cleanup.Incremental.verified_balance
 #print axioms Cleanup.Incremental.alias_range
 #print axioms Cleanup.Incremental.rounds
 #print axioms Cleanup.Incremental.expand

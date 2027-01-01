@@ -21,8 +21,10 @@ pub(super) fn append(
     check_optional_regular_file(&path, "disk/sweep.log").map_err(map_error)?;
     let mut kept = BTreeMap::new();
     let mut errors = Vec::new();
+    let mut scan = None;
     let (status, cleaned, freed, failed) = match result {
         Ok(SweepOutcome::Done(report) | SweepOutcome::PartialBusy(report)) => {
+            scan = report.project.get("scan");
             errors.extend(report.failed.iter().take(5).map(|entry| json!(entry)));
             for entry in &report.kept {
                 if let Some(reason) = entry.reason {
@@ -47,11 +49,14 @@ pub(super) fn append(
             ("failed", 0, 0, 0)
         }
     };
-    let line = json!({
+    let mut line = json!({
         "time": started_at, "trigger": trigger, "status": status,
         "cleaned": cleaned, "freed": freed, "kept": kept, "failed": failed,
         "elapsed_ms": elapsed.as_millis(), "errors": errors,
     });
+    if let Some(stats) = scan {
+        line["scan"] = stats.clone();
+    }
     let mut log = OpenOptions::new().create(true).append(true).open(&path)?;
     log.write_all(format!("{line}\n").as_bytes())?;
     fsutil::trim_log_if_large(&path, fsutil::DEFAULT_LOG_MAX, fsutil::DEFAULT_LOG_KEEP);

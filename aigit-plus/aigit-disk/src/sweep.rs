@@ -184,22 +184,27 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
     let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
         .then(crate::project::Scan::default);
-    let (discover, mut samples) = discover_worktrees(
-        repo,
-        &repo.worktrees()?,
-        &cfg,
-        scan.as_mut(),
-        false,
-        opts.dry_run,
-    )?;
-    let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
-    samples.extend(discover.center_caches.iter().filter_map(|c| {
-        if opts.dry_run {
-            Sample::preview(c.clone(), scan.as_mut(), None)
-        } else {
-            Sample::take(c.clone(), repo, scan.as_mut(), None)
-        }
-    }));
+    let worktrees = repo.worktrees()?;
+    let (discover, samples, filter_dirs) =
+        crate::project::Scan::discover(repo, &worktrees, scan.as_mut(), |mut scan| {
+            let (discover, mut samples) = discover_worktrees(
+                repo,
+                &worktrees,
+                &cfg,
+                scan.as_deref_mut(),
+                false,
+                opts.dry_run,
+            )?;
+            let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
+            samples.extend(discover.center_caches.iter().filter_map(|c| {
+                if opts.dry_run {
+                    Sample::preview(c.clone(), scan.as_deref_mut(), None)
+                } else {
+                    Sample::take(c.clone(), repo, scan.as_deref_mut(), None)
+                }
+            }));
+            Ok((discover, samples, filter_dirs))
+        })?;
     Ok(Plan {
         credit,
         common_id,
@@ -376,13 +381,15 @@ fn execute(
     } = plan;
     let cfg = &cfg;
     let mut tracker = register_all_filesystems(repo, &discover, &samples, opts.dry_run);
+    let mut scan_stats = serde_json::Value::Null;
     if cfg.max_project_size.is_some() {
         let roots = discover.worktrees.iter().map(|wt| &wt.path);
         let caches = samples.iter().map(|s| &s.measured.candidate.path);
-        tracker.project = Some(match scan {
-            Some(scan) => scan.finish(repo, roots, caches)?,
-            None => crate::project::measure(repo, roots, caches)?,
-        });
+        let (usage, stats) =
+            scan.unwrap_or_default()
+                .complete(repo, roots, caches, disk.is_some())?;
+        tracker.project = Some(usage);
+        scan_stats = stats;
     }
     tracker.build_goal = crate::budget::goal(
         repo,
@@ -442,7 +449,7 @@ fn execute(
         interrupted_at = Some(samples.len());
     }
 
-    let outcome = finish_execute(
+    let mut outcome = finish_execute(
         opts,
         cfg,
         &filter_dirs,
@@ -454,6 +461,11 @@ fn execute(
         acc,
         started_at,
     )?;
+    if !scan_stats.is_null()
+        && let SweepOutcome::Done(report) | SweepOutcome::PartialBusy(report) = &mut outcome
+    {
+        report.project["scan"] = scan_stats;
+    }
     if let Some(disk) = disk
         && matches!(outcome, SweepOutcome::Done(_))
     {

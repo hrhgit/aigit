@@ -80,6 +80,20 @@
 - `skipped_procs`：不再查进程，固定为 `null`。`prune --json` 里的同名字段也一样。
 - `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置。
 
+## Mac 日常计量记录
+
+`du` 和设置整仓上限后的 `clean`（含预演）在 `project.scan` 返回本轮计量信息。自动清理和手动实删有报告时，`disk/sweep.log` 同行写 `scan`。旧记录读不了、版本不支持或文件是链接时保留原件，改做完整计量，报告 `published=false`、`reused=0` 和 `error` 错误码。没有旧文件时正常建账。
+
+| 字段 | 含义 |
+| --- | --- |
+| `generation`、`published` | 已写入的代数（从 1 开始），只读时为借用的代数或 0。本轮是否替换了记录 |
+| `read`、`files_read` | 计入合计的固定目录层及直属非目录项数，含采用的预读。缓存与已合计的中心样本另计 |
+| `prefetched`、`discarded`、`discarded_files` | 采用的预读层数，未采用的预读层数及其非目录项数。统计成功列举量时将丢弃量分别加回 |
+| `verified`、`reused`、`corrected` | 参加核对的旧行数，核实后沿用和按当轮实测纠正的行数，后两者相加等于前者。`reused` 仍读了文件，与对账命令的免读口径不同 |
+| `events`、`partial`、`rescan` | 收到的路径事件数、未等到历史结束标记的根数、整片重读的原因列表。程序只取已经送达的通知，列表为空也不保证所有变化都已送达 |
+
+`disk/usage.json` 存本机路径、目录明细、各根的历史位置和代数。仅在清理锁内用权限 `0600` 的同目录临时文件一次替换，可重新计算。删除前的独立复核和 `status` 不读取这份文件。
+
 ## Mac 跨轮计量对账
 
 `aigit disk compare [--rebuild] --json` 返回下表。两遍都量完但有差异时仍返回整份报告，退出码为 1。锁忙（`busy`）、版本不支持（`compare_format`）、读取变化的线程意外退出（`compare_failed`）或无法读取等执行错误用通常的错误对象。

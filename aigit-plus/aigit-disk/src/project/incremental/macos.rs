@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> Ref;
     fn FSEventStreamScheduleWithRunLoop(stream: Ref, run_loop: Ref, mode: Ref);
     fn FSEventStreamStart(stream: Ref) -> u8;
+    fn FSEventStreamFlushAsync(stream: Ref) -> u64;
     fn FSEventStreamFlushSync(stream: Ref);
     fn FSEventStreamStop(stream: Ref);
     fn FSEventStreamInvalidate(stream: Ref);
@@ -76,6 +77,7 @@ unsafe extern "C" {
     fn CFNumberGetValue(number: Ref, kind: isize, value: *mut i64) -> u8;
     fn CFStringGetMaximumSizeOfFileSystemRepresentation(string: Ref) -> isize;
     fn CFStringGetFileSystemRepresentation(string: Ref, buffer: *mut c_char, size: isize) -> u8;
+    fn CFRunLoopRunInMode(mode: Ref, seconds: f64, return_after_source: u8) -> i32;
     fn CFRunLoopGetCurrent() -> Ref;
     static kCFRunLoopDefaultMode: Ref;
 }
@@ -281,10 +283,11 @@ unsafe extern "C" fn collect(
     }
 }
 
-fn replay(device: i32, since: u64, batch: &mut Batch<'_>) -> bool {
+fn replay(device: i32, since: u64, batch: &mut Batch<'_>, check: Option<&mut Check<'_>>) -> bool {
     let Ok(name) = CString::new(batch.relative.as_os_str().as_bytes()) else {
         return false;
     };
+    let (root, volume) = (batch.root, batch.device);
     let mut context = Context {
         version: 0,
         info: std::ptr::from_mut(batch).cast(),
@@ -320,7 +323,17 @@ fn replay(device: i32, since: u64, batch: &mut Batch<'_>) -> bool {
             FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
             started = FSEventStreamStart(stream) != 0;
             if started {
-                FSEventStreamFlushSync(stream);
+                if let Some(check) = check {
+                    // Real accounting independently measures every candidate.
+                    // Process already delivered hints after doing that work.
+                    // Never wait for a notification to establish correctness.
+                    FSEventStreamFlushAsync(stream);
+                    check(root, volume);
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 0);
+                } else {
+                    // Diagnostic replay needs the full history barrier.
+                    FSEventStreamFlushSync(stream);
+                }
                 FSEventStreamStop(stream);
             }
             FSEventStreamInvalidate(stream);
@@ -332,11 +345,14 @@ fn replay(device: i32, since: u64, batch: &mut Batch<'_>) -> bool {
     }
 }
 
+pub(super) type Check<'a> = dyn FnMut(&Path, u64) + 'a;
+
 fn changes(
     root: &Path,
     old: Option<&Cursor>,
     device: i32,
     inode: u64,
+    check: Option<&mut Check<'_>>,
 ) -> (Option<Cursor>, Changes) {
     let Some(history) = uuid(device) else {
         return (None, Changes::gap("no_history"));
@@ -365,9 +381,15 @@ fn changes(
         changes: Changes::default(),
         complete: false,
     };
-    if !replay(device, old.position, &mut batch) || !batch.complete || uuid(device) != Some(history)
-    {
+    let verified = check.is_some();
+    if !replay(device, old.position, &mut batch, check) || uuid(device) != Some(history) {
         return (None, Changes::gap("incomplete_history"));
+    }
+    if !batch.complete {
+        if !verified {
+            return (None, Changes::gap("incomplete_history"));
+        }
+        batch.changes.partial = true;
     }
     (Some(next), batch.changes)
 }
@@ -376,7 +398,11 @@ type Observations = BTreeMap<PathBuf, Changes>;
 
 /// A relative stream accepts a single path. A parent on the same volume
 /// already includes its nested roots (in particular a checkout's .git).
-pub(super) fn observe(roots: &BTreeSet<PathBuf>, old: &Roots) -> (Roots, Observations) {
+pub(super) fn observe(
+    roots: &BTreeSet<PathBuf>,
+    old: &Roots,
+    mut check: Option<&mut Check<'_>>,
+) -> (Roots, Observations) {
     let mut next = Roots::new();
     let mut observations = Observations::new();
     let mut devices = BTreeMap::new();
@@ -390,7 +416,13 @@ pub(super) fn observe(roots: &BTreeSet<PathBuf>, old: &Roots) -> (Roots, Observa
         if root.ancestors().skip(1).find_map(|p| devices.get(p)) == Some(&device) {
             continue;
         }
-        let (cursor, changes) = changes(root, old.get(root), device, meta.ino());
+        let (cursor, changes) = changes(
+            root,
+            old.get(root),
+            device,
+            meta.ino(),
+            check.as_deref_mut(),
+        );
         if let Some(cursor) = cursor {
             next.insert(root.clone(), cursor);
         }

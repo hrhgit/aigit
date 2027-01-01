@@ -132,8 +132,16 @@ pub(crate) fn held_worktrees(discover: &find::DiscoverResult) -> Result<DirMap<b
 pub fn collect(repo: &Repo) -> Result<Value> {
     let cfg = Config::load(repo)?;
     let mut scan = crate::project::Scan::for_du();
+    let worktrees = repo.worktrees()?;
     let (discover, all_measured) =
-        sweep::measure_for_du(repo, &repo.worktrees()?, &cfg, &mut scan)?;
+        crate::project::Scan::discover(repo, &worktrees, Some(&mut scan), |scan| {
+            sweep::measure_for_du(
+                repo,
+                &worktrees,
+                &cfg,
+                scan.expect("du measures the project"),
+            )
+        })?;
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let held_map = held_worktrees(&discover)?;
@@ -150,12 +158,16 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     }
     tracker.register_path(&repo.common_dir);
     let fs_before = tracker.snapshots(&cfg);
-    let usage = scan.finish(
+    let (usage, stats) = scan.complete(
         repo,
         discover.worktrees.iter().map(|wt| &wt.path),
         all_measured.iter().map(|m| &m.candidate.path),
+        false,
     )?;
-    let project = crate::project::report(Some(usage.bytes), cfg.max_project_size);
+    let mut project = crate::project::report(Some(usage.bytes), cfg.max_project_size);
+    if !stats.is_null() {
+        project["scan"] = stats;
+    }
     let center_bytes = usage.center_bytes;
     tracker.project = Some(usage);
     tracker.build_goal = crate::budget::goal(

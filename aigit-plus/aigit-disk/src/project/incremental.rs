@@ -1,7 +1,10 @@
-//! Compare only. Nothing here provides credit for new writes or authority to
-//! delete. The normal budget check always uses project::measure.
+//! Per-directory charges and volume history. Only the diagnostic pass
+//! trusts an unverified row, and it compares with a separate full pass.
+mod book;
 mod compare;
 mod macos;
+mod production;
+pub(super) use production::Round;
 
 use super::Directory;
 use aigit_plugin_kit::platform::{self, DiskReader};
@@ -17,6 +20,7 @@ pub use compare::compare_usage;
 #[derive(Default)]
 struct Changes {
     gap: Option<&'static str>,
+    partial: bool,
     dirs: HashSet<PathBuf>,
     trees: HashSet<PathBuf>,
     events: usize,
@@ -101,6 +105,12 @@ impl Row {
 #[derive(Default)]
 struct Walk {
     before: Rows,
+    prefetched: std::collections::HashMap<PathBuf, Counted>,
+    verified: usize,
+    corrected: usize,
+    early: usize,
+    sampled: usize,
+    sampled_files: u64,
     changes: BTreeMap<PathBuf, Changes>,
     aliases: BTreeSet<(u64, u64)>,
     after: Rows,
@@ -163,13 +173,49 @@ impl Walk {
             return Ok(layer);
         }
 
+        let current = reader.fold_usage(dir, Counted::add)?;
+        Ok(self.record(dir, fixed, id, modified, current, None))
+    }
+
+    fn record(
+        &mut self,
+        dir: &Path,
+        fixed: bool,
+        id: (u64, u64),
+        modified: SystemTime,
+        current: Counted,
+        previous: Option<Row>,
+    ) -> Directory {
         let Counted {
             layer,
             files,
             file_ids,
-        } = reader.fold_usage(dir, Counted::add)?;
+        } = current;
         self.read += 1;
         self.files_read += files;
+        if let Some(row) = previous {
+            self.verified += 1;
+            if layer.files.links.is_empty()
+                && row.unique == layer.files.unique
+                && row.entries == files
+                && row.file_ids == file_ids
+                && row.children.len() == layer.subdirs.len()
+                && layer.subdirs.iter().all(|(name, _)| {
+                    name.to_str().is_some_and(|name| {
+                        row.children
+                            .binary_search_by(|old| old.as_str().cmp(name))
+                            .is_ok()
+                    })
+                })
+            {
+                // Reuse the names and charge after checking the complete layer.
+                // Current directory metadata comes from the same observation.
+                self.reused += 1;
+                self.after.insert(dir.to_owned(), row);
+                return layer;
+            }
+            self.corrected += 1;
+        }
         if !layer.files.links.is_empty() {
             self.shared += 1;
         } else if fixed
@@ -181,19 +227,17 @@ impl Walk {
                 .collect::<Option<Vec<_>>>()
         {
             children.sort_unstable();
-            self.after.insert(
-                dir.to_owned(),
-                Row {
-                    id,
-                    modified,
-                    unique: layer.files.unique,
-                    entries: files,
-                    file_ids,
-                    children,
-                },
-            );
+            let fresh = Row {
+                id,
+                modified,
+                unique: layer.files.unique,
+                entries: files,
+                file_ids,
+                children,
+            };
+            self.after.insert(dir.to_owned(), fresh);
         }
-        Ok(layer)
+        layer
     }
 }
 

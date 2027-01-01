@@ -1,48 +1,21 @@
 //! The comparison runs outside the automatic cleanup path. It never consumes
 //! pending work or writes the cleanup state, holds, or budget.
 use super::super::{Scan, Usage};
-use super::{Roots, Rows, Walk, macos};
+use super::book::{Book, FORMAT, load, observe};
+use super::{Roots, Walk, macos};
 use crate::config::Config;
 use crate::measure::MeasuredCache;
 use crate::remove::{self, DiskWorkspace};
 use crate::space::SpaceTracker;
 use crate::{Repo, Result, budget, du, err, report::CacheReport, sweep};
 use aigit_plugin_kit::{fsutil, git};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Instant;
 
-const FORMAT: u32 = 1;
 const FILE: &str = "compare.json";
-
-#[derive(Default, Deserialize, Serialize)]
-struct Book {
-    version: u32,
-    generation: u64,
-    roots: Roots,
-    rows: Rows,
-}
-
-fn load(path: &Path) -> Result<Book> {
-    remove::check_optional_regular_file(path, FILE).map_err(remove::map_error)?;
-    let data = match fs::read(path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Book::default()),
-        Err(e) => return Err(e.into()),
-    };
-    let book: Book = serde_json::from_slice(&data)?;
-    if book.version != FORMAT {
-        return err(
-            "compare_format",
-            format!("不支持第 {} 版计量记录，已保留原文件", book.version),
-        );
-    }
-    Ok(book)
-}
 
 #[derive(Default, Serialize)]
 struct Cost {
@@ -76,27 +49,6 @@ struct Pass {
     costs: Value,
 }
 
-fn observe(
-    walk: &mut Walk,
-    common: &Path,
-    worktrees: &[git::WorktreeInfo],
-    before: Book,
-) -> Result<Roots> {
-    let roots = worktrees
-        .iter()
-        .map(|wt| wt.path.as_path())
-        .chain(std::iter::once(common))
-        .map(fs::canonicalize)
-        .collect::<std::io::Result<BTreeSet<_>>>()?;
-    let (next, changes) = macos::observe(&roots, &before.roots);
-    walk.changes = changes;
-    for c in walk.changes.values_mut() {
-        walk.aliases.append(&mut c.aliases);
-    }
-    walk.before = before.rows;
-    Ok(next)
-}
-
 fn pass(repo: &Repo, cfg: &Config, when: i64, before: Option<Book>) -> Result<Pass> {
     git::clear_queries();
     let mut scan = Scan::for_du();
@@ -104,14 +56,20 @@ fn pass(repo: &Repo, cfg: &Config, when: i64, before: Option<Book>) -> Result<Pa
     let worktrees = worktrees?;
     let mut walk = Walk::default();
     // Take one root list per pass. Wait for both operations before restoring
-    // any rows. Only compare uses an event stream, never du or cleanup.
+    // any rows. Only compare runs two independent passes.
     let ((samples, mut discovery), (history, journal)) =
         std::thread::scope(|scope| -> Result<_> {
             let worker = before
                 .map(|book| {
                     std::thread::Builder::new().spawn_scoped(scope, || {
                         timed_by(macos::thread_us, || {
-                            observe(&mut walk, &repo.common_dir, &worktrees, book)
+                            observe(
+                                &mut walk,
+                                &repo.common_dir,
+                                worktrees.iter().map(|wt| &wt.path),
+                                book,
+                                None,
+                            )
                         })
                     })
                 })
@@ -285,7 +243,7 @@ pub fn compare_usage(repo: &Repo, rebuild: bool) -> Result<Comparison> {
     };
     let cfg = Config::load(repo)?;
     let path = disk.state_dir().join(FILE);
-    let (book, load_cost) = timed(|| load(&path));
+    let (book, load_cost) = timed(|| load(&path, FILE));
     let mut book = book?;
     if rebuild {
         book.roots.clear();

@@ -100,3 +100,57 @@ fn alias_in_another_root_checks_the_volume_and_both_ends_of_the_range() {
     };
     assert!(malformed.affected(&BTreeSet::new()));
 }
+
+#[test]
+fn verified_sweep_corrects_missed_writes_and_never_takes_a_stale_prefetch() {
+    let lab = TestRepo::scratch("aigit-disk", "usage-missed");
+    let repo = &lab.repo;
+    let dir = repo.join("shared-parent/leaf");
+    let state = repo.join("disk");
+    fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("artifact");
+    fs::write(&f, [7; 96]).unwrap();
+    let mut old = run(&dir, Rows::new(), Changes::default()).after;
+    let dev = old[&dir].id.0;
+    let mut reader = DiskReader::default();
+    for (bytes, late, expect_correction) in [
+        (16384, false, 1),
+        (16384, false, 0),
+        (96, false, 1),
+        (65536, true, 0),
+    ] {
+        let mut walk = Walk {
+            before: old,
+            ..Walk::default()
+        };
+        let mut events = Changes::default();
+        if !late {
+            fs::write(&f, vec![3; bytes]).unwrap();
+        }
+        walk.prefetch(repo, dev, &state);
+        assert_eq!(walk.prefetched.len(), 1);
+        if late {
+            fs::write(&f, vec![5; bytes]).unwrap();
+            events.dirs.insert(dir.clone());
+        }
+        walk.changes.insert(repo.clone(), events);
+        let actual = walk.verified_layer(&mut reader, &dir, &state).unwrap();
+        let expected = platform::file_disk_info(&fs::metadata(&f).unwrap()).disk_bytes;
+        assert_eq!(actual.files.unique, expected);
+        assert_eq!(walk.after[&dir].unique, expected);
+        assert_eq!(walk.corrected, expect_correction);
+        assert_eq!(walk.early, usize::from(!late));
+        old = walk.after;
+    }
+    // The parent wasn't in the old table. Even if the leaf itself is
+    // identical, prefetch must never reach it through the new symlink.
+    let moved = lab.root.join("moved");
+    fs::rename(repo.join("shared-parent"), &moved).unwrap();
+    std::os::unix::fs::symlink(moved, repo.join("shared-parent")).unwrap();
+    let mut walk = Walk {
+        before: old,
+        ..Walk::default()
+    };
+    walk.prefetch(repo, dev, &state);
+    assert!(walk.prefetched.is_empty());
+}

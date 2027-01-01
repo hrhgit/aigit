@@ -38,7 +38,7 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 [SinglePass](AigitFormal/Cleanup/SinglePass.lean) 证明同一份数据下，合并发现缓存、项目计量和中心文件统计可以做到每个目录只读一次。项目与中心分开去重，目录占用只进项目账。观察成本固定时，任何给出精确项目用量的算法至少要付出这一遍的读取成本。[证明的条件](../docs/plan-native/cleanup.md#一轮里能省几遍)
 
-[Incremental](AigitFormal/Cleanup/Incremental.lean) 证明跨轮明细准确的充要条件是重查范围覆盖每一处变化。另核对扫描中写入、改名和硬链接、漏记后扩大范围、整代替换和拒绝旧结果。若两项成本固定，查变化和找缓存并行至多省掉其中较短一项的时间。系统能否报告所有变化仍要[实机对账](../docs/plan-native/cleanup-incremental-mac.md)。
+[Incremental](AigitFormal/Cleanup/Incremental.lean) 证明跨轮明细准确的充要条件是重查范围覆盖每一处变化。即使系统漏报，只沿用经本轮独立核实的明细、其余取实测值，合计和扣除同期预留后的余额仍与本轮实测一致。另核对扫描中写入、改名和硬链接、漏记后扩大范围、整代替换和拒绝旧结果。若两项成本固定，查变化和找缓存并行至多省掉其中较短一项的时间。系统能否报告所有变化仍要[实机对账](../docs/plan-native/cleanup-incremental-mac.md)。
 
 [Statistics](AigitFormal/Cleanup/Statistics.lean) 验证按批累计、免排序的条件。[Ordered](AigitFormal/Cleanup/Ordered.lean) 验证保留原遍历顺序时，一次取数也能同时得到首个私密文件与依赖顺序的核对结果。需要确认无私密文件时，所有可能含有它的目录都要查。
 

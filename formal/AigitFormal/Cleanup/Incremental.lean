@@ -29,6 +29,29 @@ theorem exact_iff (a b : Rows α) (d : Mark) : redo a b d = b ↔ Covers a b d :
     · simp [redo, h]
     · simp [redo, covers k h]
 
+/-- Reports may miss arbitrary changes. Check the remaining candidates
+    against this round's own measurement. A failed check must use the
+    fresh value, which also covers absent or newly shared rows. -/
+theorem verified {old live : Rows α} {reported rejected : Mark}
+    (checked : ∀ k, reported k = false → rejected k = false → old k = live k) :
+    redo old live (fun k => reported k || rejected k) = live := by
+  apply (exact_iff ..).mpr
+  intro k diff
+  cases h : reported k with
+  | true => simp [h]
+  | false =>
+    cases r : rejected k with
+    | true => simp [r]
+    | false => exact (diff (checked k h r)).elim
+
+/-- For any accounting function, the same concurrent debits leave the
+    same balance as measuring from scratch. No journal coverage premise. -/
+theorem verified_balance {old live : Rows α} {reported rejected : Mark}
+    (checked : ∀ k, reported k = false → rejected k = false → old k = live k)
+    (used : Rows α → Nat) (limit debits : Nat) :
+    limit - used (redo old live (fun k => reported k || rejected k)) - debits =
+    limit - used live - debits := by rw [verified checked]
+
 /-- If an alias event gives the old file ID, any row whose ID interval
     overlaps the event is re-read. Holes in the interval cost extra reads
     but cannot hide an affected row. Missing IDs require broader coverage. -/
