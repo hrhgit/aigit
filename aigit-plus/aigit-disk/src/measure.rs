@@ -45,11 +45,27 @@ pub fn mtime_secs(meta: &Metadata) -> i64 {
 /// 一个计量范围内，普通文件和目录直接合计，硬链接留下身份供跨范围去重。
 #[derive(Debug, Default)]
 pub(crate) struct Contents {
+    // 中心文件合计只收文件，项目占用和可回收量还要算目录本身。
     pub unique: u64,
+    pub directories: u64,
     pub links: HashMap<(u64, u64), u64>,
 }
 
 impl Contents {
+    pub fn exclusive(&self) -> u64 {
+        self.unique + self.directories
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        self.unique + self.links.values().sum::<u64>()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.unique += other.unique;
+        self.directories += other.directories;
+        self.links.extend(other.links);
+    }
+
     /// 返回这个文件给本范围新增的字节数，供只计文件的缓存报告使用。
     pub fn add_file(&mut self, info: FileDiskInfo) -> u64 {
         if let Some((dev, ino, count)) = info.hardlink
@@ -174,7 +190,7 @@ pub(crate) fn measure_accounted(
                     has_mount = true;
                     continue;
                 }
-                contents.unique += meta.disk.disk_bytes;
+                contents.directories += meta.disk.disk_bytes;
                 subdirs.push(path);
             } else {
                 add_file_usage(meta.disk, &mut contents, &mut stats);

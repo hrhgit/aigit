@@ -10,7 +10,7 @@ use self::checks::LiveChecks;
 use self::snapshot::Sample;
 use self::state_io::{probe_state_stamp, save_state};
 use crate::config::Config;
-use crate::find::{DiscoverResult, discover_caches};
+use crate::find::{self, DiscoverResult};
 use crate::inuse::{self, Verdict};
 use crate::measure::MeasuredCache;
 use crate::pending;
@@ -128,11 +128,11 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     } else {
         crate::budget::before_scan(&repo.state_dir, cfg.max_project_size.is_some())?
     };
-    let discover = discover_caches(repo, &cfg)?;
-    let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
     // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
     let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
         .then(crate::project::Scan::default);
+    let discover = find::discover(repo, &cfg, false, scan.as_mut())?;
+    let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
     let samples: Vec<_> = discover
         .worktrees
         .iter()

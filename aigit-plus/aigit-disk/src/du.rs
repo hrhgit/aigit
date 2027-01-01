@@ -145,10 +145,10 @@ fn measure_all_caches(
 /// 收集 `aigit disk du --json` 的完整报告。
 pub fn collect(repo: &Repo) -> Result<Value> {
     let cfg = Config::load(repo)?;
-    let discover = find::discover_all(repo, &cfg)?;
+    let mut scan = crate::project::Scan::for_du();
+    let discover = find::discover(repo, &cfg, true, Some(&mut scan))?;
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
-    let mut scan = crate::project::Scan::default();
     let (held_map, all_measured) = measure_all_caches(&discover, &mut scan)?;
 
     let mut tracker = SpaceTracker::new(true);
@@ -169,6 +169,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         all_measured.iter().map(|m| &m.candidate.path),
     )?;
     let project = crate::project::report(Some(usage.bytes), cfg.max_project_size);
+    let center_bytes = usage.center_bytes;
     tracker.project = Some(usage);
     tracker.build_goal = crate::budget::goal(
         repo,
@@ -205,11 +206,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         dir_rows.push(row);
     }
 
-    let center_bytes = if repo.data_dir.is_dir() {
-        measure::measure_path_excluding(&repo.data_dir, &[]).bytes
-    } else {
-        0
-    };
+    let center_bytes = center_bytes.unwrap_or_else(|| {
+        if repo.data_dir.is_dir() {
+            measure::measure_path_excluding(&repo.data_dir, &[]).bytes
+        } else {
+            0
+        }
+    });
     let filesystems: Vec<Value> = fs_before
         .iter()
         .map(|f| {

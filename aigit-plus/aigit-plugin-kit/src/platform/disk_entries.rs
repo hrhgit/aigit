@@ -76,27 +76,49 @@ impl DiskReader {
         dir: &Path,
         add: fn(&mut T, Option<OsString>, FileDiskInfo),
     ) -> io::Result<T> {
+        self.fold(dir, true, |total, name, meta| add(total, name, meta.disk))
+    }
+
+    /// Keep directory and symlink names, and require complete metadata.
+    /// Ordinary files contribute their metadata without allocating a name.
+    pub fn fold_metadata<T: Default>(
+        &mut self,
+        dir: &Path,
+        add: impl Fn(&mut T, Option<OsString>, DiskMetadata),
+    ) -> io::Result<T> {
+        self.fold(dir, false, add)
+    }
+
+    fn fold<T: Default>(
+        &mut self,
+        dir: &Path,
+        usage_only: bool,
+        add: impl Fn(&mut T, Option<OsString>, DiskMetadata),
+    ) -> io::Result<T> {
+        let named =
+            |meta: &DiskMetadata| meta.is_dir() || (!usage_only && meta.kind == EntryType::Symlink);
         #[cfg(target_os = "macos")]
         if let Some(total) = macos::fold(dir, &mut self.buffer, |total, name, metadata| {
             let meta = metadata.ok()?;
-            add(total, meta.is_dir().then(|| name.to_owned()), meta.disk);
+            add(total, named(&meta).then(|| name.to_owned()), meta);
             Some(())
         }) {
             return Ok(total);
         }
         let mut total = T::default();
         let entries = match fs::read_dir(dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(total),
+            Err(e) if usage_only && e.kind() == io::ErrorKind::NotFound => return Ok(total),
             other => other?,
         };
         for entry in entries {
             let entry = entry?;
             let meta = match entry.metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if usage_only && e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
             };
-            let name = meta.is_dir().then(|| entry.file_name());
-            add(&mut total, name, file_disk_info(&meta));
+            let meta = DiskMetadata::from(&meta);
+            let name = named(&meta).then(|| entry.file_name());
+            add(&mut total, name, meta);
         }
         Ok(total)
     }
