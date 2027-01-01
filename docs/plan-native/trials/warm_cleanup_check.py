@@ -1,6 +1,7 @@
 """Exercise the cleanup contract through the Mac Rust and Go build drivers."""
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fcntl
 import json
 import os
@@ -84,6 +85,19 @@ def compile_go(tree, cache, mode):
             else:
                 assert metadata(tag, 'self', 1) is None
         assert not list((cache / 'go-compile').rglob('CACHEDIR.TAG'))
+        # A failed digest check must not authorize recursively deleting a
+        # mixed directory while repairing it. Remove the extra file and retry.
+        entry.write_bytes(b'broken')
+        extra.write_text('keep')
+        for mixed in (True, False):
+            (tree / 'program').unlink()
+            subprocess.run(command, cwd=tree, check=True)
+            assert (tree / 'program').read_bytes() == reference
+            if mixed:
+                assert extra.read_text() == 'keep' and entry.read_bytes() == b'broken'
+                extra.unlink()
+            else:
+                assert entry.stat().st_size > len(b'broken') and metadata(tag, 'self', 0) > 0
 
 
 def compile_rust(tree, cache):
@@ -143,6 +157,22 @@ def no_space(tree, cache):
     for name in ['build-budget.lock', 'build-debit.lock']:
         (state / name).touch()
     budget = state / 'build-budget.json'
+    # Adding a marker to an existing entry saves no compiler work. Even
+    # repeated hits without credit should not ask the cleaner for space.
+    import warm
+    budget.write_text(json.dumps(dict(version=1, limit=32 << 20, remaining=0)))
+    old = cache / 'go-link' / warm.key('-buildid=trial/foo/bar/trial')
+    (old / 'CACHEDIR.TAG').unlink()
+    for _ in range(2):
+        warm.record_hit(old, {'program', 'checksum'}, 'self')
+        try:
+            warm.publish(cache / 'native' / warm.key('data'), {'data': tree / 'program'}, {},
+                         lock='self', cost_ns=0)
+        except OSError as error:
+            assert error.errno == errno.ENOSPC
+        else:
+            raise AssertionError('native copy bypassed a zero balance')
+    assert not (old / 'CACHEDIR.TAG').exists() and 'request' not in json.loads(budget.read_bytes())
     (tree / 'app/main.go').write_text('package main\nfunc main() { println("new") }\n')
     original = set((cache / 'go-link').glob('*/CACHEDIR.TAG'))
     for remaining in (0, 32 << 20):

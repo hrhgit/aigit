@@ -45,8 +45,9 @@ def allocation(directory, files, metadata_bytes):
 
 
 @contextmanager
-def locked(path, mode):
-    with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), 'r+b') as stream:
+def locked(path, mode, *, create=False):
+    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    with os.fdopen(os.open(path, flags, 0o644), 'r+b') as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError('invalid build budget lock')
         fcntl.flock(stream, mode)
@@ -65,15 +66,16 @@ def debit(state, limit, amount, entry):
         if (budget['version'] != 1 or budget['limit'] != limit or
                 type(remaining) is not int or not 0 <= remaining <= limit):
             raise OSError(errno.ENOSPC, 'project build budget unavailable')
-        previous = budget.get('request') or {}
+        previous = (budget.get('request') or {}).get('entry')
         if amount > remaining:
-            # Only a second miss for the same key can request eviction. A single
-            # oversized build must not cause unrelated caches to be discarded.
-            budget['request'] = dict(entry=entry, bytes=amount,
-                                     repeated=previous.get('entry') == entry)
+            # Keep one outstanding request across unrelated misses (A,B,A,B).
+            # A sweep retires it after consideration or a round without reuse.
+            if not entry or amount > limit or previous not in (None, entry):
+                raise OSError(errno.ENOSPC, 'insufficient space for shared build output')
+            budget['request'] = dict(entry=entry, bytes=amount, repeated=previous == entry)
         else:
             budget['remaining'] -= amount
-            if previous.get('entry') == entry:
+            if entry and previous == entry:
                 budget.pop('request', None)
         with tempfile.TemporaryDirectory(dir=state) as name:
             pending = Path(name) / 'budget'
@@ -84,31 +86,26 @@ def debit(state, limit, amount, entry):
 
 
 @contextmanager
-def reserve(directory, files, metadata_bytes):
+def reserve(directory, files, metadata_bytes, *, reclaim):
     common = next((p.parent.parent for p in directory.parents
                    if p.name == 'v1' and p.parent.name == 'aigit-build-cache'), None)
     # Standalone block-sharing calls can target a private scratch directory.
     limit = project_limit(common) if common is not None else None
     if limit is None:
-        yield True
+        yield
         return
     state = common / 'aigit' / 'disk'
     if state.parent.is_symlink() or state.is_symlink():
         raise ValueError('invalid project budget directory')
-    gate = state / 'build-budget.lock'
-    # A repo checkout can advance before the installed disk plugin. The first
-    # measuring sweep creates the permanent gate to start shared accounting.
-    # Once started, even a missing or damaged balance blocks new publications.
-    if not os.path.lexists(gate) and not os.path.lexists(state / 'build-budget.json'):
-        if os.getenv('AIGIT_WARM_TRACE') == '1':
+    state.mkdir(parents=True, exist_ok=True)
+    amount = allocation(directory, files, metadata_bytes)
+    # An older installed disk plugin cannot issue credit. The first measuring
+    # sweep drains these early publications before creating the debit lock.
+    with locked(state / 'build-budget.lock', fcntl.LOCK_SH, create=True):
+        if os.path.lexists(state / 'build-debit.lock') or os.path.lexists(state / 'build-budget.json'):
+            entry = directory.relative_to(common / 'aigit-build-cache' / 'v1').as_posix()
+            debit(state, limit, amount, entry if reclaim else None)
+        elif os.getenv('AIGIT_WARM_TRACE') == '1':
             print('aigit warm: saving before the first budget sweep; no credit issued yet',
                   file=sys.stderr)
-        yield True
-        return
-    amount = allocation(directory, files, metadata_bytes)
-    # Sweeps take this exclusively just at the two accounting boundaries.
-    # Waiting compilers hold no per-sweep lock while actually compiling.
-    with locked(gate, fcntl.LOCK_SH):
-        entry = directory.relative_to(common / 'aigit-build-cache' / 'v1').as_posix()
-        debit(state, limit, amount, entry)
-        yield True
+        yield

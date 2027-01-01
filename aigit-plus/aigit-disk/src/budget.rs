@@ -4,7 +4,9 @@
 use crate::config::Config;
 use crate::find::CacheScope;
 use crate::measure::MeasuredCache;
-use crate::remove::{check_optional_real_dir, check_optional_regular_file, map_error};
+use crate::remove::{
+    check_optional_real_dir, check_optional_regular_file, ensure_real_dir, map_error,
+};
 use crate::{Repo, Result, err, inuse};
 use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,8 @@ struct Request {
     entry: String,
     bytes: u64,
     repeated: bool,
+    #[serde(default)]
+    carried: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,13 +63,20 @@ pub(crate) fn available(state: &Path, limit: u64) -> Result<Option<u64>> {
         .map(|c| c.remaining))
 }
 
-pub(crate) fn before_scan(state: &Path) -> Result<Option<Credit>> {
+pub(crate) fn before_scan(state: &Path, enabled: bool) -> Result<Option<Credit>> {
     check_optional_real_dir(state, "disk").map_err(map_error)?;
-    if !state.join(FILE).try_exists()? {
+    if !enabled && !state.join(FILE).try_exists()? {
         return Ok(None);
     }
+    ensure_real_dir(state, "disk").map_err(map_error)?;
     check_optional_regular_file(&state.join(GATE), GATE).map_err(map_error)?;
     let _gate = fsutil::lock_exclusive_checked(&state.join(GATE))?;
+    // Finish pre-activation publications before taking the first sample. From
+    // now on, publishers need valid credit even if the ledger disappears.
+    check_optional_regular_file(&state.join(DEBIT), DEBIT).map_err(map_error)?;
+    if enabled && !state.join(DEBIT).try_exists()? {
+        drop(fsutil::lock_exclusive_checked(&state.join(DEBIT))?);
+    }
     read(state)
 }
 
@@ -133,15 +144,21 @@ pub(crate) fn reconcile(
     };
     let after = read(state)?;
     let remaining = balance(used, limit, before.as_ref(), after.as_ref());
-    let request = after
+    let mut request = after
         .filter(|c| c.limit == limit)
         .and_then(|c| c.request)
-        .filter(|r| {
-            r.bytes > remaining
-                && (!r.repeated || before.as_ref().and_then(|c| c.request.as_ref()) != Some(r))
-        });
-    // Publishers use this shorter lock only to make concurrent debits atomic.
-    drop(fsutil::lock_exclusive_checked(&state.join(DEBIT))?);
+        .filter(|r| r.bytes > remaining);
+    if let Some(pending) = &mut request
+        && before.as_ref().and_then(|c| c.request.as_ref()) == Some(pending)
+    {
+        // Retain the first refusal for one more sweep, so interleaved builds
+        // can signal reuse without a growing list of past failures.
+        if pending.repeated || pending.carried {
+            request = None;
+        } else {
+            pending.carried = true;
+        }
+    }
     let credit = Credit {
         version: 1,
         limit,

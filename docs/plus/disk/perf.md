@@ -75,7 +75,7 @@ macOS 27.3 arm64，Git 2.56.1。在同一台开发机的同一仓库里对比本
 2. 带标记但没被 git 忽略的目录不动；标记文件开头不是那行签名的不算（`tests/clean_rules.rs`）。
 3. `aigit-disk.cache` 配了 `node_modules`：各层的 `node_modules` 都清；没配时不动，`du` 里列在“其它被忽略的”（`tests/clean_rules.rs`）。
 4. 空间够时一块都不清，`--now` 照清（`tests/clean_rules.rs`）；`hold` 和刚写过的挡住清理（`tests/inuse_and_space.rs`）；没有标记、只有声明的 `target/` 也会清（`tests/file_declarations.rs`）。
-5. 空间紧时最久没写的先清，回到线以内就停，刚写过的不动（`tests/clean_rules.rs`、`tests/inuse_and_space.rs`）；没得清时出 `low_space`，空间回来后撤掉；连着 3 圈删不掉出 `clean_failed`，修好后撤掉（`tests/inuse_and_space.rs`）。
+5. 空间紧时普通缓存按最久没写的先清，回到线以内就停，刚写过的不动（`tests/clean_rules.rs`、`tests/inuse_and_space.rs`）。没得清时出 `low_space`，空间回来后撤掉。连着 3 圈删不掉出 `clean_failed`，修好后撤掉。共享编译结果另测成本、连续清理、占位和混放文件（`tests/build_cache.rs`）。[复用计量与多语言实测](../../plan-native/cleanup.md#mac-定向实测)
 6. 清到一半被杀：下一圈先清空 `trash/`；工作目录里没有多出改了名的目录，`aigit status` 里没有多出改动（`tests/edge_and_events.rs`）。
 7. 缓存和数据目录不在同一个文件系统：原地删；缓存是软链接不动并报 `link`；里面挂着别的文件系统的判定由单元测试覆盖（`tests/edge_and_events.rs`、`src/measure.rs`、`src/inuse.rs`）。
 8. `clean -n` 什么都不改，每一块都说清为什么清、为什么不清（`tests/clean_rules.rs`）。

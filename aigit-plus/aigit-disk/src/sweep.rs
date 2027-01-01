@@ -126,7 +126,7 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     let credit = if opts.dry_run {
         crate::budget::read(&repo.state_dir)?
     } else {
-        crate::budget::before_scan(&repo.state_dir)?
+        crate::budget::before_scan(&repo.state_dir, cfg.max_project_size.is_some())?
     };
     let discover = discover_all(repo, &cfg)?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;

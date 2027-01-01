@@ -180,7 +180,7 @@ pub fn render_report(r: &SweepReport) -> String {
     if r.exhausted {
         lines.push("提示：空间仍然紧张，已无可自动清理的缓存。".into());
     } else if r.kept.iter().any(|k| k.reason == Some(inuse::REASON_SPACE)) {
-        lines.push("提示：空间够用时不清。现在就要清，加 --now。".into());
+        lines.push("提示：加 --now 可跳过空间和写入时间条件。".into());
     }
     lines.join("\n")
 }

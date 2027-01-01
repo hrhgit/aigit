@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / '.aigit'))
 from warm_budget import allocation, reserve
@@ -40,27 +41,52 @@ def check(root, disk):
     def remaining():
         return json.loads(budget.read_bytes())['remaining']
 
-    def request(_):
+    def available():
+        status = json.loads(subprocess.check_output([disk, 'status', '--json'], cwd=root))
+        return status['project']['build_remaining']
+
+    def request(_, target=directory, *, reclaim=True):
         try:
-            with reserve(directory, files, [200, 65]):
+            with reserve(target, files, [200, 65], reclaim=reclaim):
                 return True
         except (OSError, ValueError):
             return False
 
-    assert sweep(preview=True)['dry_run'] and not budget.exists()
+    def during_scan(name, admitted):
+        pause = root.parent / name
+        pause.mkdir()
+        env = dict(os.environ, AIGIT_DISK_TEST_PAUSE=f'before_sweep_lock:{pause}')
+        with subprocess.Popen([disk, 'clean', '--json'], cwd=root, env=env,
+                              stdout=subprocess.PIPE) as cleaner:
+            try:
+                while not (pause / 'reached').exists():
+                    assert cleaner.poll() is None, 'sweep exited before reaching the pause'
+                    time.sleep(0.01)
+                assert request(0) == admitted
+            finally:
+                (pause / 'go').touch()
+            report = json.loads(cleaner.communicate()[0])
+            assert cleaner.returncode == 0
+        assert remaining() == report['project']['remaining'] - (charge if admitted else 0)
+        return report
+
+    assert sweep(preview=True)['dry_run'] and available() is None and not budget.exists()
     assert request(0) and not budget.exists(), 'previews must not activate a write protocol'
-    report = sweep()
+    report = during_scan('activation', False)
     before = remaining()
     assert before == report['project']['remaining'] and charge < before < 2 * charge
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert sum(pool.map(request, range(8))) == 1
-    assert remaining() == before - charge
+    assert available() == remaining() == before - charge
     assert sweep(preview=True)['dry_run'] and remaining() == before - charge
     # Simulate a publication that stopped after the debit. Only a complete
     # measurement can release this space again.
     assert sweep()['project']['remaining'] == remaining() > charge
+    during_scan('active', True)
+    assert not request(0), 'a concurrent grant was issued again at the end of the sweep'
+    sweep()
     with (state / 'build-budget.lock').open('rb') as gate:
-        with reserve(directory, files, [200, 65]):
+        with reserve(directory, files, [200, 65], reclaim=True):
             try:
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -68,14 +94,14 @@ def check(root, disk):
             else:
                 raise AssertionError('sweep crossed an unfinished publication')
     git('config', 'aigit-disk.maxProjectSize', '32m')
-    assert not request(0), 'old limit must not supply new credit'
+    assert available() is None and not request(0), 'old limit must not supply new credit'
     sweep()
     assert request(0) and request(1) and not request(2)
     git('config', '--unset', 'aigit-disk.maxProjectSize')
     assert request(0)
     sweep()
     assert not budget.exists()
-    print('build budget: 1 of 8 admitted, interrupted charge recovered, 2 of 3 after resize')
+    print('first scan and concurrent debit protected, 1 of 8 admitted, interrupted charge recovered, 2 of 3 after resize')
 
     # Existing cheap build fills the project but does not exceed its quota.
     # Only repeated denied requests justify making space in advance.
@@ -89,8 +115,13 @@ def check(root, disk):
     (old / 'checksum').write_text('0' * 64 + '\n')
     git('config', 'aigit-disk.maxProjectSize', '24m')
     assert not sweep()['cleaned'] and remaining() < charge
-    assert not request(0) and not sweep()['cleaned']
-    assert not request(0)
+    assert not request(0, reclaim=False) and not request(1, reclaim=False)
+    assert 'request' not in json.loads(budget.read_bytes()) and not sweep()['cleaned']
+    other = cache / ('c' * 64)
+    assert not request(0, other) and not sweep()['cleaned'] and not sweep()['cleaned']
+    assert 'request' not in json.loads(budget.read_bytes()), 'a stale request should retire'
+    assert not request(0) and not request(1, other) and not sweep()['cleaned']
+    assert not request(0) and not request(1, other)
     with old.with_suffix('.lock').open('rb') as held:
         fcntl.flock(held, fcntl.LOCK_SH)
         assert not sweep(preview=True)['cleaned']
@@ -98,12 +129,16 @@ def check(root, disk):
     assert sweep()['cleaned'][0]['path'] == str(old) and not old.exists()
     assert request(0)
     budget.unlink()
-    assert not request(0)
+    assert available() is None and not request(0)
     sweep()
     budget.write_text('{')
-    assert not request(0)
-    assert sweep()['project']['remaining'] == remaining() > charge
-    print('two denied writes: only the idle build was reclaimed; damaged ledger remeasured')
+    assert available() is None and not request(0)
+    assert sweep()['project']['remaining'] == available() == remaining() > charge
+    unknown = json.dumps(dict(version=2, limit=24 << 20, remaining=24 << 20))
+    budget.write_text(unknown)
+    rejected = subprocess.run([disk, 'clean', '--json'], cwd=root, capture_output=True)
+    assert rejected.returncode and budget.read_text() == unknown and not request(0)
+    print('interleaved requests: only the idle build was reclaimed; damaged ledger remeasured')
 
 
 if __name__ == '__main__':

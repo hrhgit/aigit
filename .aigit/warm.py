@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager, nullcontext
 import ctypes
-import errno
 import fcntl
 import hashlib
 import json
@@ -260,13 +259,10 @@ def marker(lock, cost_ns, hits):
     return SIGNATURE + json.dumps(data, separators=(',', ':')).encode() + b'\n'
 
 
-@contextmanager
-def admission(directory, files, sizes):
+def admission(directory, files, sizes, *, cost_ns=None):
     from warm_budget import reserve
-    with reserve(directory, files, sizes) as admitted:
-        if not admitted:
-            raise OSError(errno.ENOSPC, 'project build budget unavailable')
-        yield
+    # A marker or a block-sharing copy cannot save a future compilation.
+    return reserve(directory, files, sizes, reclaim=bool(cost_ns))
 
 
 def tag_verified_entry(directory, fd, names, lock):
@@ -330,6 +326,25 @@ def metadata_size(files, record):
     return len(json.dumps(dict(record, digest=value, generation=generations)))
 
 
+def check_replacement(directory, pending, lock):
+    # After the swap the temporary directory owns the old generation. Never
+    # let its cleanup remove additions that the build does not produce.
+    if directory.is_symlink():
+        raise ValueError('refusing to replace a linked directory')
+    expected = set(os.listdir(pending))
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name not in expected or not entry.is_file(follow_symlinks=False):
+                raise ValueError(f'unrecognized build output: {entry.name}')
+            if entry.name == TAG:
+                data = (directory / TAG).read_bytes()
+                if not data.startswith(SIGNATURE):
+                    raise ValueError('unknown build marker')
+                tag = json.loads(data[len(SIGNATURE):])
+                if tag['version'] != 1 or tag['lock'] != lock:
+                    raise ValueError('unknown build marker')
+
+
 def publish(directory, files, record, hint=None, *, verified=None, lock=None, cost_ns=None):
     # The per-key lock covers the whole read, build and publish sequence.
     # A failed verification can leave a damaged entry to replace.
@@ -339,7 +354,7 @@ def publish(directory, files, record, hint=None, *, verified=None, lock=None, co
     slot = nullcontext()
     if lock:
         tag = marker(lock, cost_ns, 0)
-        slot = admission(directory, files, [len(tag), metadata_size(files, record)])
+        slot = admission(directory, files, [len(tag), metadata_size(files, record)], cost_ns=cost_ns)
     with slot, tempfile.TemporaryDirectory(dir=directory.parent) as name:
         pending = Path(name)
         hashes = {}
@@ -361,6 +376,7 @@ def publish(directory, files, record, hint=None, *, verified=None, lock=None, co
         if lock:
             (pending / TAG).write_bytes(tag)
         if directory.is_dir():
+            check_replacement(directory, pending, lock)
             # renamex_np(RENAME_SWAP) leaves the old entry in the scratch
             # directory so the usual cleanup removes only this cache entry.
             if _SYSTEM.renamex_np(os.fsencode(pending), os.fsencode(directory), 2):
