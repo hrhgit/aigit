@@ -14,14 +14,14 @@ def Agrees (stable : List Nat) (old now : Snapshot) : Prop :=
   ∀ k ∈ stable, now k = old k
 
 /-- Any terminating adaptive algorithm that observes one current size per
-    query. It can choose the next unit based on all answers so far. -/
-inductive Query (α : Type) where
+    query (or one richer observation). It can choose the next unit based on all answers so far. -/
+inductive Query (α : Type) (β : Type := Nat) where
   | done (answer : α)
-  | read (k : Nat) (next : Nat → Query α)
+  | read (k : Nat) (next : β → Query α β)
 
-variable {α : Type}
+variable {α β : Type}
 
-def Query.run (now : Snapshot) : Query α → α × List Nat
+def Query.run (now : Nat → β) : Query α β → α × List Nat
   | .done a => (a, [])
   | .read k next =>
     let tail := run now (next (now k))
@@ -53,7 +53,7 @@ theorem refresh_exact {stable : List Nat} {old now : Snapshot} (same : Agrees st
   simp [refresh, scan_result, total, eq]
 
 /-- The sequence of future queries is unchanged too. -/
-theorem indistinguishable (q : Query α) {now other : Snapshot}
+theorem indistinguishable (q : Query α β) {now other : Nat → β}
     (same : ∀ k ∈ (q.run now).2, now k = other k) : q.run now = q.run other := by
   induction q with
   | done => rfl

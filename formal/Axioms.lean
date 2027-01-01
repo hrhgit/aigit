@@ -562,6 +562,12 @@ import AigitFormal
 #print axioms Cleanup.Accounting.must_read
 #print axioms Cleanup.Accounting.least_reads
 #print axioms Cleanup.Accounting.within_requires_all
+#print axioms Cleanup.SinglePass.grouped
+#print axioms Cleanup.SinglePass.once
+#print axioms Cleanup.SinglePass.required
+#print axioms Cleanup.SinglePass.least
+#print axioms Cleanup.SinglePass.saving_iff
+#print axioms Cleanup.SinglePass.shared_scopes
 #print axioms Cleanup.Offline.choices_spec
 #print axioms Cleanup.Offline.attainable
 #print axioms Cleanup.Offline.least
