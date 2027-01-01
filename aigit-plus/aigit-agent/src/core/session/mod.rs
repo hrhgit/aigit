@@ -238,7 +238,8 @@ pub(super) fn enter(
         } else if state.session.ended.is_some() {
             state.session.woken = None;
             for note in &mut state.inbox.notes {
-                if note.for_root(state.session.slot)
+                if note.todo
+                    && note.for_root(state.session.slot)
                     && event.session.as_ref().is_some_and(|id| note.to.matches(id))
                 {
                     note.due_next_turn = false;

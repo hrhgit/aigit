@@ -20,14 +20,33 @@ pub fn is_note(note: &Note) -> bool {
     note.from == CORE && is_key(&note.key)
 }
 
-/// A closed session leaves a file note for whoever next touches the change.
-pub fn leave_file_note(note: &mut Note) {
+/// The session that landed it is gone. Its own notice waits for it as a plain
+/// note, so nobody is woken or restarted for it. Returns the one for whoever
+/// touches the files meanwhile, which the author never hears as well.
+/// `None` when that was done before, or the notice had no author.
+pub fn author_left(note: &mut Note) -> Option<Note> {
+    let RecipientSpec::Ids { ids } = &note.to else {
+        return None;
+    };
+    if !note.todo {
+        return None;
+    }
+    let mut files = Note::new(
+        RecipientSpec::Shared,
+        CORE,
+        &format!("{}:files", note.key),
+        false,
+        note.paths.clone(),
+        texts::neutral_revert(&note.text),
+    );
+    files.once = true;
+    files.since = note.since;
+    files.read_by = ids.iter().map(|id| (id.clone(), note.since)).collect();
     note.todo = false;
-    note.to = RecipientSpec::Shared;
     note.slot = None;
-    note.due_next_turn = false;
     note.clear_turn_triggers();
-    note.text = texts::neutral_revert(&note.text);
+    note.due_next_turn = true;
+    Some(files)
 }
 
 pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
@@ -46,15 +65,21 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
         if rev.author.is_some() && rev.author == rev.reverter {
             continue;
         }
-        let owner = rev.author.as_deref().and_then(|address| {
-            let (host, id) = address.split_once('/')?;
-            let root = state.session.roots().find(|root| {
-                root.ended.is_none()
-                    && root.host.as_deref() == Some(host)
-                    && root.id.as_deref() == Some(id)
-            })?;
-            Some((id, root.slot))
-        });
+        // Notes are addressed by session id alone, so an id that another host
+        // is using here cannot be told apart and counts as no author.
+        let owner = rev
+            .author
+            .as_deref()
+            .and_then(|address| address.split_once('/'))
+            .filter(|(host, id)| {
+                !id.is_empty()
+                    && !state.session.roots().any(|root| {
+                        root.ended.is_none()
+                            && root.id.as_deref() == Some(id)
+                            && root.host.as_deref() != Some(host)
+                    })
+            })
+            .map(|(_, id)| id);
         let text = texts::reverted_landing(
             &rev.title,
             &rev.reason,
@@ -63,7 +88,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             owner.is_some(),
         );
         let mut note = Note::new(
-            owner.map_or(RecipientSpec::Shared, |(id, _)| RecipientSpec::one(id)),
+            owner.map_or(RecipientSpec::Shared, RecipientSpec::one),
             CORE,
             &format!("reverted:{}:{}", rev.revert_commit, rev.landing),
             owner.is_some(),
@@ -71,7 +96,16 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             text,
         );
         note.once = true;
-        note.slot = owner.map(|(_, slot)| slot);
+        note.slot = state
+            .session
+            .roots()
+            .find(|root| root.ended.is_none() && owner.is_some() && root.id.as_deref() == owner)
+            .map(|root| root.slot);
+        if note.slot.is_none()
+            && let Some(files) = author_left(&mut note)
+        {
+            state.put(files, false);
+        }
 
         state.put(note, false);
         overflow_files.extend(rev.files.iter().cloned());

@@ -24,17 +24,19 @@ impl DirState {
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
         self.forget_writers(&files);
+        let mut left = Vec::new();
         for note in &mut self.inbox.notes {
             if note.slot == Some(slot) {
                 note.slot = None;
                 note.reset_delivery();
                 if crate::core::reverted::is_note(note) && !note.finished() {
-                    crate::core::reverted::leave_file_note(note);
+                    left.extend(crate::core::reverted::author_left(note));
                 }
             } else {
                 note.pending.retain(|p| p.slot != slot);
             }
         }
+        self.inbox.notes.extend(left);
         for key in keys {
             self.withdraw(
                 crate::core::delivery::note::CORE,

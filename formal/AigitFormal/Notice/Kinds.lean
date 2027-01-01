@@ -64,8 +64,9 @@ def before (recorded extends_ : Bool) : List Row := [
     decision or a change elsewhere. -/
 def after (recorded : Bool) : List Row := (before recorded true).map fun r =>
   match r.name with
-  -- Goes to the session that landed it. Once that one ends, anybody's.
-  | "reverted" => { r with kind := { addressed := recorded, kept := false } }
+  -- Goes to the session that landed it and waits for it there. Whoever touches
+  -- the files meanwhile is told apart from that.
+  | "reverted" => { r with kind := { addressed := recorded } }
   | "source" => { r with kind := { always := false } }
   | _ => { r with kind := { addressed := r.kind.addressed } }
 
@@ -81,7 +82,7 @@ theorem lossy_before : names (before true true) false =
   decide
 
 /-- What the repair leaves open. -/
-theorem lossy_after : names (after true) false = ["reverted", "source"] := by
+theorem lossy_after : names (after true) false = ["source"] := by
   decide
 
 /-- Without a recorded writer only the ones sent to a named session hold. -/

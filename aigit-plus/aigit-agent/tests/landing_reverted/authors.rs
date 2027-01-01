@@ -112,31 +112,71 @@ fn identical_session_ids_on_different_hosts_do_not_match() {
 }
 
 #[test]
-fn ended_author_does_not_transfer_a_todo_to_bob() {
+fn ended_author_still_hears_it_when_back_and_bob_sees_the_file_note() {
     let scene = shared();
     let commit = land(&scene, &[("AIGIT_AGENT", "claude/alice")]);
     scene.session_end("a", "alice");
     revert_and_deliver(&scene, &commit, "ended");
+    bob_then_alice(&scene, &commit);
+}
+
+fn prompt(scene: &Scene, session: &str) -> String {
+    let event = common::base(&scene.dir("a"), session, "UserPromptSubmit");
+    Scene::said(&scene.hook(&event))
+}
+
+/// Bob learns of it from the file only. Alice hears her own on coming back,
+/// without touching the file, and then nothing more.
+fn bob_then_alice(scene: &Scene, commit: &str) {
+    assert!(!prompt(scene, "bob").contains("被撤回了"));
     assert!(!Scene::said(&scene.stop("a", "bob", Some(0), false)).contains("被撤回了"));
     let heard = Scene::said(&scene.read_file("a", "bob", "f.txt"));
     assert!(
-        heard.contains("被撤回了") && !heard.contains("你落地的"),
+        heard.contains(commit) && !heard.contains("你落地的"),
         "{heard}"
     );
+    alice_returns(scene, commit);
+}
+
+fn alice_returns(scene: &Scene, commit: &str) {
+    assert!(!Scene::said(&scene.session_start("a", "alice")).contains("被撤回了"));
+    let heard = prompt(scene, "alice");
+    assert!(
+        heard.contains("你落地的") && heard.contains(commit),
+        "{heard}"
+    );
+    assert!(!Scene::said(&scene.read_file("a", "alice", "f.txt")).contains("被撤回了"));
+    assert!(!prompt(scene, "alice").contains("被撤回了"));
+    assert!(!Scene::said(&scene.stop("a", "alice", Some(0), false)).contains("被撤回了"));
 }
 
 #[test]
-fn ending_one_of_two_sessions_downgrades_a_pending_notice() {
+fn author_back_first_hears_it_once_and_leaves_the_file_note() {
     let scene = shared();
     let commit = land(&scene, &[("AIGIT_AGENT", "claude/alice")]);
-    revert_and_deliver(&scene, &commit, "pending");
     scene.session_end("a", "alice");
-    assert!(!Scene::said(&scene.stop("a", "bob", Some(0), false)).contains("被撤回了"));
+    scene.session_end("a", "bob");
+    revert_and_deliver(&scene, &commit, "both away");
+    // Coming and going without a turn neither loses nor repeats it.
+    scene.session_start("a", "alice");
+    scene.session_end("a", "alice");
+    alice_returns(&scene, &commit);
+    scene.session_start("a", "bob");
     let heard = Scene::said(&scene.read_file("a", "bob", "f.txt"));
     assert!(
         heard.contains(&commit) && !heard.contains("你落地的"),
         "{heard}"
     );
+    assert!(!Scene::said(&scene.read_file("a", "bob", "f.txt")).contains("被撤回了"));
+}
+
+#[test]
+fn ending_one_of_two_sessions_keeps_its_pending_notice_for_it() {
+    let scene = shared();
+    let commit = land(&scene, &[("AIGIT_AGENT", "claude/alice")]);
+    revert_and_deliver(&scene, &commit, "pending");
+    scene.session_end("a", "alice");
+    bob_then_alice(&scene, &commit);
 }
 
 #[test]

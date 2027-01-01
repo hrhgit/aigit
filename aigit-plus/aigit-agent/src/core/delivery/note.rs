@@ -454,14 +454,10 @@ impl Note {
 
     /// Whether its reader must hear it by the turn boundary even without
     /// touching a file again. What only matters for a file in use (sources,
-    /// `caught-up`, `peer:*`) waits for that file, and so does a reverted
-    /// landing left over from an ended session.
+    /// `caught-up`, `peer:*`) waits for that file.
     pub(super) fn is_due_at_turn_boundary(&self) -> bool {
         self.todo
-            || (self.has_explicit_recipients()
-                && self.access.is_none()
-                && !self.settles_per_file()
-                && !reverted::is_note(self))
+            || (self.has_explicit_recipients() && self.access.is_none() && !self.settles_per_file())
     }
 
     pub(in crate::core) fn is_unfinished_todo(&self) -> bool {

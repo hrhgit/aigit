@@ -254,6 +254,7 @@ impl DirState {
             self.close_root(at);
             return;
         }
+        let mut left = Vec::new();
         self.inbox.notes.retain_mut(|w| {
             if w.access.is_some() {
                 return false;
@@ -265,7 +266,7 @@ impl DirState {
                 if w.finished() {
                     return drop_note(w, at);
                 }
-                super::reverted::leave_file_note(w);
+                left.extend(super::reverted::author_left(w));
             } else if !w.todo
                 && !w.has_explicit_recipients()
                 && w.from != super::delivery::note::TELL
@@ -275,6 +276,7 @@ impl DirState {
             w.clear_turn_triggers();
             true
         });
+        self.inbox.notes.extend(left);
         self.session.clear_on_end(at);
         super::landing::on_session_reset(self);
     }
