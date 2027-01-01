@@ -470,10 +470,18 @@ impl IndexCopy {
         }
         let env = self.env()?;
         // Fill stat data as in git checkout. Dirty files may fail to refresh.
-        let mut args = vec!["update-index"];
-        if let Some(entry) = replacement {
-            args.extend(["--cacheinfo", entry]);
-        }
+        let mut args = match replacement {
+            // Git on macOS can compose argv paths. Match the original index
+            // bytes just as --index-info does when reading from stdin.
+            Some(entry) => vec![
+                "-c",
+                "core.precomposeUnicode=false",
+                "update-index",
+                "--cacheinfo",
+                entry,
+            ],
+            None => vec!["update-index"],
+        };
         args.extend(["-q", "--unmerged", "--ignore-submodules", "--refresh"]);
         let refresh = wd.git.exec(&args, &env, None)?;
         if !matches!(refresh.code, 0 | 1) {

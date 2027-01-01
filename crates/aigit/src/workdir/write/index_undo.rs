@@ -224,7 +224,10 @@ fn read_index(
     env: &[(&str, &str)],
     paths: &[IndexPathRecord],
 ) -> Result<BTreeMap<Vec<u8>, RealIndexState>> {
+    // These literal paths are already spelled exactly as in the Git tree.
     let mut args = vec![
+        "-c",
+        "core.precomposeUnicode=false",
         "--literal-pathspecs",
         "ls-files",
         "-v",

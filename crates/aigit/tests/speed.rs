@@ -108,6 +108,33 @@ fn clean_follow_needs_at_most_four_gits_per_directory() {
     assert!(idle.is_empty(), "{idle:?}");
 }
 
+#[test]
+fn clean_follow_keeps_decomposed_index_path_when_git_precomposes_arguments() {
+    let lab = Lab::new("speed-follow-decomposed");
+    let repo = lab.repo();
+    let path = "e\u{301}.txt";
+    lab.git(&repo, &["config", "core.precomposeUnicode", "false"]);
+    lab.write(&repo, path, "old\n");
+    lab.quiet(&repo, &["land", "-m", "seed decomposed name"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    let peer = lab.connect("peer");
+    lab.write(&repo, path, "new\n");
+    lab.quiet(&repo, &["land", "-m", "advance"]);
+    let target = lab.main();
+    assert_ne!(lab.git(&peer, &["rev-parse", "HEAD"]), target);
+    lab.git(&repo, &["config", "core.precomposeUnicode", "true"]);
+    let gits = started(&lab, &repo, "trace-follow", &["queue", "run"]);
+    assert_eq!(lab.git(&peer, &["rev-parse", "HEAD"]), target, "{gits:?}");
+    assert_eq!(lab.read(&peer, path), "new\n");
+    assert_eq!(
+        lab.git(&peer, &["write-tree"]),
+        lab.git(&repo, &["rev-parse", "refs/aigit/main^{tree}"])
+    );
+    if std::env::var_os("AIGIT_NO_LIB").is_none() {
+        assert_eq!(gits.iter().filter(|g| *g == "update-index").count(), 1);
+    }
+}
+
 // publish、status 的回答里带着 HEAD 在哪个提交：插件用不着再起一个 git 去问。
 #[test]
 fn a_report_says_where_head_is() {
