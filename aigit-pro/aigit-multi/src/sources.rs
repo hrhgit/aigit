@@ -153,8 +153,8 @@ pub(crate) fn missing_objects<'a>(
     repo: &Repo,
     ids: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<String>> {
-    let ids: BTreeSet<_> = ids.cloned().collect();
-    repo.missing_commits(&ids.into_iter().collect::<Vec<_>>())
+    let ids: BTreeSet<_> = ids.collect();
+    repo.missing_commits(&ids.into_iter().cloned().collect::<Vec<_>>())
 }
 
 fn fetch_sources<'a>(

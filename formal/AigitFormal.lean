@@ -14,6 +14,7 @@ import AigitFormal.Multi.Joint
 import AigitFormal.Multi.Cost
 import AigitFormal.Multi.Evidence
 import AigitFormal.Multi.Pipe
+import AigitFormal.Multi.Slot
 import AigitFormal.Multi.Pending
 import AigitFormal.Multi.PendingTight
 import AigitFormal.Multi.Echo

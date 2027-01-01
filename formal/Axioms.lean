@@ -252,6 +252,10 @@ import AigitFormal
 #print axioms Multi.Pipe.bounded
 #print axioms Multi.Pipe.compact
 #print axioms Multi.Pipe.broken_chain
+#print axioms Multi.Slot.preserves
+#print axioms Multi.Slot.bounds
+#print axioms Multi.Slot.tight
+#print axioms Multi.Slot.coupled
 #print axioms Multi.Pending.reader
 #print axioms Multi.Pending.worker
 #print axioms Multi.Pending.preserves

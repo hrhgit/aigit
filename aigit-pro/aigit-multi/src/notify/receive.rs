@@ -54,7 +54,9 @@ pub(super) fn baseline(
             have.insert(key, oid);
         }
     }
-    let missing = repo.missing_commits(&have.values().cloned().collect::<Vec<_>>())?;
+    let missing: BTreeSet<_> = crate::sources::missing_objects(repo, have.values())?
+        .into_iter()
+        .collect();
     have.retain(|_, oid| !missing.contains(oid));
     Ok(have)
 }
@@ -159,7 +161,7 @@ fn accept(
             {
                 return err("notify", "订阅提交号不符");
             }
-            commits.push(oid.clone());
+            commits.push(oid);
             if let Some(machine) = refs::parse_machine_ref(name) {
                 machines.push(machine);
                 sheets.push(oid.as_str());
@@ -198,9 +200,9 @@ fn accept(
                     record
                         .changes
                         .values()
-                        .filter_map(|entry| entry.latest.clone()),
+                        .filter_map(|entry| entry.latest.as_ref()),
                 );
-                commits.extend(record.pinned_versions().cloned());
+                commits.extend(record.pinned_versions());
             }
         }
     }
@@ -208,7 +210,8 @@ fn accept(
     for (record, name) in facts {
         reader.read(record, name)?;
     }
-    if !repo.missing_commits(&commits)?.is_empty() {
+    // 草稿引用、现状单和指定版可以指向同一个提交。引用逐条验，提交按号验一次。
+    if !crate::sources::missing_objects(repo, commits.into_iter())?.is_empty() {
         return err("notify", "订阅包缺少提交");
     }
     Ok(())
