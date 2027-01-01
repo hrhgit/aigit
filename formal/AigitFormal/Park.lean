@@ -1,5 +1,6 @@
 import AigitFormal.Park.Progress
 import AigitFormal.Park.Receiver
+import AigitFormal.Park.Impact
 import Lean.Data.Json
 
 namespace Park
