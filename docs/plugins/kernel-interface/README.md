@@ -25,7 +25,7 @@
 |---|---|---|
 | `main` | 读主干、最新事件序号 `last_event`、排着的条目数 `wanted`、机器号 `machine`、合并规则指纹 `merge_rules`（`mirror` 由命令行层补） | `aigit-web`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
 | `changes` | 统一读改动：按 `ids`、`open: true`、`all: true`（最多一个）及筛选 `attached: true`、`dir_id`、`heads` 组合查询（AND），按 `with` 附明细，可同快照带 `events` | `aigit-plugin-kit`（供 `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-card`、`aigit-web`）、命令行（`ls`/`show`） |
-| `events` | 按序号、`change`、`kinds`/`exclude` 读事件，交出前保证序号已落盘（`on_disk: true` 只读已落盘不刷盘） | 命令行（`events`/`plugin run`；`aigit-plugin-kit`、`aigit-web` 等经 `aigit events`） |
+| `events` | 按序号、`change`、`kinds`/`exclude` 读事件，`wait_ms` 可等到有匹配项。交出前保证序号已落盘（`on_disk: true` 只读已落盘不刷盘） | 命令行（`events`/`plugin run`）、`aigit-multi`、经 `aigit events` 读取的网页等 |
 | `queue` | 列出排着的条目或全部条目（`all: true`），或按 `entry` 查单条；每条带 `checks` 与现算的 `state` | `aigit-web`、命令行（`queue ls`/`queue wait`/`queue run`/`queue retry`） |
 | `merge` | 按内核唯一合并规则和缓存做三方合并；可带可选 `theirs`（提交或树），省略时用当前主干 | 命令行（`sync`/`merge`/重放与接上版本） |
 | `publish` | 记下改动的新版本、基线、标题、标签、工作目录 `dir` 与 `head`；支持 `expect.latest` | 命令行（`publish`/`sync`/`land`；`aigit-agent` 等经命令行） |

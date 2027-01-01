@@ -39,7 +39,7 @@
 | `dir_id` | 非空 string | 否 | 无 | 筛选最近来自指定工作目录编号的改动 |
 | `heads` | 非空 string[] | 否 | 无 | 筛选至少有一版 `head` 在列表中的改动 |
 | `with` | string[] | 否 | `[]` | 附加明细，只认 `versions`、`conflicts`、`landings`、`queue`、`dir` |
-| `events` | object | 否 | 无 | 同快照读事件，键同 `events` 请求（`since`/`limit`/`kinds`/`exclude`/`on_disk`，不含 `change`） |
+| `events` | object | 否 | 无 | 同快照立即读事件，可写 `since`/`limit`/`kinds`/`exclude`/`on_disk` |
 | `on_disk` | bool | 否 | `false` | 截断 `last_event`、`next` 与未落盘的 `opened_seq` 到 `events_durable`、不刷盘 |
 
 作用域（`ids`/`open`/`all`，最多填一个）与筛选（`attached`/`dir_id`/`heads`）可自由组合（逻辑与，至少填一项）。不写作用域而只写 `dir_id` 或 `heads` 时查询范围包含已关闭改动；只写 `attached: true` 仅含开着的改动。
@@ -87,6 +87,9 @@
 | `kinds` | string[] | 否 | `[]` | 只保留这些种类（空列表等同不筛选） |
 | `exclude` | string[] | 否 | `[]` | 跳过这些种类（与 `kinds` 可同时写） |
 | `on_disk` | bool | 否 | `false` | 只读 `seq <= events_durable` 的事件且不刷盘 |
+| `wait_ms` | i64 | 否 | `0` | 没有匹配项时最多等多少毫秒，非负。省略、零或 `null` 立即读一次 |
+
+仅单独的 `events` 请求支持等待。等到匹配项就返回，到时再核对一次，仍无匹配项则返回空数组和当前游标。流式调用按行顺序处理，等待期间该连接的下一条请求也要等。调用方按回答的 `next` 续读。
 
 回答：`{"events": [{"seq","time","kind","change","data"}], "next": i64}`。使用 `kinds`/`exclude` 且返回条数少于 `limit` 时，`next` 越过已落盘的跳过事件（不超过 `events_durable`）。
 

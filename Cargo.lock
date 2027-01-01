@@ -79,6 +79,7 @@ dependencies = [
 name = "aigit-core"
 version = "0.4.0"
 dependencies = [
+ "aigit-fs",
  "aigit-git",
  "aigit-store",
  "getrandom",

@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aigit-fs.workspace = true
 aigit-git = { workspace = true, features = ["index"] }
 serde_json.workspace = true
 serde.workspace = true

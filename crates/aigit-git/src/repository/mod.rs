@@ -85,6 +85,12 @@ impl Repository {
     /// symlinked, per-worktree, or anything unusual (caller falls back to
     /// `fresh()` + `gix`).
     pub fn loose_ref_id(&self, name: &str) -> Option<gix::ObjectId> {
+        Self::loose_ref_id_at(self.repo.common_dir(), name)
+    }
+
+    /// Same probe after dropping the repository handle for a long wait.
+    /// Caller must already have established the files backend with open().
+    pub fn loose_ref_id_at(common: &Path, name: &str) -> Option<gix::ObjectId> {
         if !name.starts_with("refs/")
             || name.starts_with("refs/bisect/")
             || name.starts_with("refs/worktree/")
@@ -94,7 +100,7 @@ impl Repository {
         {
             return None;
         }
-        let mut path = self.repo.common_dir().to_path_buf();
+        let mut path = common.to_path_buf();
         for part in name.split('/') {
             path.push(part);
         }

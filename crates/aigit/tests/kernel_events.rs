@@ -168,6 +168,113 @@ fn durable(lab: &Lab) -> i64 {
 }
 
 #[test]
+fn event_wait_is_optional_and_only_valid_on_a_standalone_read() {
+    let lab = Lab::new("events-wait-check");
+    let since = durable(&lab);
+    for wait in [json!(-1), json!(1.5), json!("1")] {
+        let reply = lab.request(json!({"op":"events", "wait_ms":wait}));
+        assert_eq!(reply.json["error"], "usage", "{}", reply.out);
+    }
+    let nested = lab.request(json!({"op":"changes", "ids":[], "events":{"wait_ms":0}}));
+    assert_eq!(nested.json["error"], "usage", "{}", nested.out);
+    let plain = lab.request(json!({"op":"events", "since":since}));
+    for wait in [json!(0), json!(null)] {
+        let reply = lab.request(json!({"op":"events", "since":since, "wait_ms":wait}));
+        assert_eq!(plain.json, reply.json);
+    }
+}
+
+#[test]
+fn wait_checks_durable_cursor_even_without_another_file_write() {
+    let lab = Lab::new("events-wait-watermark");
+    let (since, last) = seed_events(&lab, 2);
+    let args = json!({"op":"events", "since":since, "on_disk":true, "wait_ms":20});
+    let empty = lab.request(args);
+    assert_eq!(empty.json["events"], json!([]), "{}", empty.out);
+    assert_eq!(empty.json["next"], since);
+    assert_eq!(durable(&lab), since);
+
+    let gate = lab.root.join("await-sync");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("events_wait={}", gate.display());
+    let req = json!({"protocol":2, "op":"events", "since":since, "on_disk":true,
+                     "wait_ms":30000, "kinds":["note"], "limit":1})
+    .to_string();
+    let result = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["request"],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                Some(&req),
+            )
+        });
+        lab.wait_until("empty on-disk event read", || {
+            gate.join("reached").exists() || reader.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        let db = aigit_store::Database::open(&lab.data().join("state.db"), false).unwrap();
+        db.sync_events().unwrap();
+        std::fs::write(gate.join("go"), "").unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(result.code, 0, "{} {}", result.err, result.out);
+    assert_eq!(result.json["events"].as_array().unwrap().len(), 1);
+    assert_eq!(result.json["events"][0]["seq"], last - 1);
+    assert_eq!(result.json["next"], last - 1);
+    let tail = lab.request(json!({"op":"events", "since":last - 1, "wait_ms":30000}));
+    assert_eq!(tail.json["events"][0]["seq"], last);
+}
+
+#[test]
+fn waiting_reader_notices_external_main_even_when_git_packs_the_ref() {
+    let lab = Lab::new("wait-external-main");
+    let repo = lab.repo();
+    let parent = lab.main();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{parent}^{{tree}}")]);
+    let next = lab.git(
+        &repo,
+        &["commit-tree", &tree, "-p", &parent, "-m", "external"],
+    );
+    let since = durable(&lab).to_string();
+    let gate = lab.root.join("before-ref-update");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("events_wait={}", gate.display());
+    let result = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            lab.run(
+                &repo,
+                &[
+                    "events",
+                    "--since",
+                    &since,
+                    "--wait",
+                    "30",
+                    "--kind",
+                    "main_advanced",
+                ],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        lab.wait_until("waiting before ref update", || {
+            gate.join("reached").exists() || reader.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        lab.git(&repo, &["update-ref", crate::common::MAIN, &next, &parent]);
+        lab.git(&repo, &["pack-refs", "--all"]);
+        std::fs::write(gate.join("go"), "").unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(result.code, 0, "{} {}", result.err, result.out);
+    assert_eq!(
+        result.json["events"][0]["data"]["to"], next,
+        "{}",
+        result.out
+    );
+}
+
+#[test]
 fn waiting_process_resumes_from_the_same_cursor_after_compaction() {
     use aigit_store::{Database, Durability};
     use std::fs;

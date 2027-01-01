@@ -4,7 +4,7 @@
 use crate::center::Center;
 use crate::queue::{self, RUNNER_LOCK};
 use crate::workdir::{cli_entry, not_landed, rejection};
-use aigit_core::error::Result;
+use aigit_core::error::{Error, Result};
 use aigit_core::platform;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -25,26 +25,16 @@ pub struct EventsAsk {
 /// `aigit events`: the events after `since` (of the kinds asked), waiting
 /// up to `wait` seconds for one when there is none yet.
 pub fn events(center: &Center, ask_for: &EventsAsk) -> Result<Value> {
-    let wait = ask_for.wait.unwrap_or(0);
-    if wait > 0 {
+    let wait_ms = i64::try_from(Duration::from_secs(ask_for.wait.unwrap_or(0)).as_millis())
+        .map_err(|_| Error::new("usage", "--wait 换算成毫秒后超出整数范围"))?;
+    if wait_ms > 0 {
         center.done();
     }
-    let until = Instant::now() + Duration::from_secs(wait);
-    let mut since = ask_for.since;
-    loop {
-        let req = json!({
-            "op": "events", "since": since, "change": ask_for.change,
-            "limit": ask_for.limit, "kinds": ask_for.kinds, "exclude": ask_for.exclude,
-        });
-        let r = center.ask(req)?;
-        let found = r["events"].as_array().is_some_and(|e| !e.is_empty());
-        if found || Instant::now() >= until {
-            return Ok(r);
-        }
-        since = r["next"].as_i64().unwrap_or(since).max(since);
-        center.done();
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    center.ask(json!({
+        "op": "events", "since": ask_for.since, "change": ask_for.change,
+        "limit": ask_for.limit, "kinds": ask_for.kinds, "exclude": ask_for.exclude,
+        "wait_ms": wait_ms,
+    }))
 }
 
 /// Options for waiting on one queue entry (`entry`).

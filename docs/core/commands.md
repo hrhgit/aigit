@@ -73,7 +73,9 @@
 
 **中心机器号与合并规则指纹。** `{"protocol":2,"op":"main"}` 和 `aigit status --json` 的回答带上 `machine`（本机中心的持久随机机器号，建中心或首次查询时自动生成）和 `merge_rules`（当前生效的合并规则——见 `merge-check.md` 的“合并规则”——经统一规范化后的 16 位十六进制 FNV-1a 指纹，内置 git 库和 `git` 进程结果一致）。
 
-**按类型过滤事件：`events` 的 `kinds` 与 `exclude`。** `{"protocol":2,"op":"events",…}` 可带 `kinds`（只要这几种，空列表和不写一样）和 `exclude`（跳过这几种，如 `["main_advanced"]`），两者可一起写，在截断 `limit` 之前过滤；没有合适的事件或返回条数少于 `limit` 时，`next` 越过跳过的事件，只越到已落盘的最新序号为止。`aigit events` 的 `--kind`、`--exclude` 就是这两个字段，`--wait` 时只等合适的事件。
+**按类型过滤事件。** `{"protocol":2,"op":"events",…}` 可带 `kinds`（只要这几种，空列表和不写一样）和 `exclude`（跳过这几种，如 `["main_advanced"]`），两者可一起写，在截断 `limit` 之前过滤。没有合适的事件或返回条数少于 `limit` 时，`next` 越过跳过的事件，只越到已落盘的最新序号为止。`aigit events` 的 `--kind`、`--exclude` 就是这两个字段。
+
+**等到有合适的事件。** `aigit events --wait 秒` 把秒数换成 `events` 请求的 `wait_ms`（非负整数毫秒）。有匹配项立即返回，到时仍没有就返回空列表和 `next`。等待中放开读锁，其他命令可以写入和整理数据文件。网页和多机程序可以使用同一个[读请求](../plugins/kernel-interface/reads.md#events)。
 
 **最新的事件序号与排着的条目数：`main` 的 `last_event` 与 `wanted`。** `{"protocol":2,"op":"main"}`（以及 `op:"changes"`）的回答带 `last_event`（已落盘的最新事件序号）；`main` 另带 `wanted`（排着的条目数），命令出口靠这一条查询判断空队列。
 

@@ -117,7 +117,8 @@ pub(super) fn execute_unlocked(
                 Some(ch) => events::Scope::ChangeAndCenter(ch),
                 None => events::Scope::All,
             };
-            events::events(store, &events_ask(req, scope, &only, &skip))
+            let wait = std::time::Duration::from_millis(a.int("wait_ms").unwrap_or(0) as u64);
+            events::events(store, events_ask(req, scope, &only, &skip), main, wait)
         }
         "queue" => {
             let all = a.flag("all");

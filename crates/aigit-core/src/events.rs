@@ -1,8 +1,10 @@
 //! Kernel event stream reads (`events`).
 use crate::error::Result;
 use crate::store::Connection;
-use crate::store::{Store, parsed, test_pause};
+use crate::store::{MAIN, Store, parsed, test_pause};
+use aigit_fs::watch::FileWatch;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 mod query;
 
@@ -86,10 +88,70 @@ pub(crate) fn read_in(db: &Connection, durable: i64, ask: &Ask<'_>) -> Result<Va
 
 /// Events after `since`, in order (`read_in`), read in one snapshot along with
 /// whether all visible events were already durable in that snapshot.
-pub(crate) fn events(store: &Store, ask: &Ask<'_>) -> Result<(Value, bool)> {
+fn snapshot(store: &Store, ask: &Ask<'_>) -> Result<(Value, bool)> {
     store.read_snapshot(|db| {
         let (last_event, durable) = Store::event_watermarks_in(db)?;
         let out = read_in(db, durable, ask)?;
         Ok((out, ask.on_disk || last_event <= durable))
     })
+}
+
+/// Arm before reading so a write between the read and the wait wakes us.
+/// A file notification can precede publication of the mapped end or durable
+/// watermark. Keep the CLI's 100 ms recheck even on a quiet descriptor.
+pub(crate) fn events(
+    store: &Store,
+    mut ask: Ask<'_>,
+    main: &str,
+    wait: Duration,
+) -> Result<(Value, bool)> {
+    if wait.is_zero() {
+        return snapshot(store, &ask);
+    }
+    let start = Instant::now();
+    let path = store.dir.join("state.db");
+    let mut watch = FileWatch::open(&path).ok();
+    let mut reconciled = main.to_owned();
+    let mut files = store.git.has_library();
+    let mut first = true;
+    loop {
+        let (reply, durable) = snapshot(store, &ask)?;
+        if reply["events"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            || start.elapsed() >= wait
+        {
+            return Ok((reply, durable));
+        }
+        if !durable {
+            store.ensure_events_durable()?;
+        }
+        ask.since = ask.since.max(reply["next"].as_i64().unwrap_or(ask.since));
+        // No read lease or Git packs should stay open while sleeping.
+        store.done();
+        if first {
+            test_pause("events_wait");
+            first = false;
+        }
+        let pause = wait
+            .saturating_sub(start.elapsed())
+            .min(Duration::from_millis(100));
+        match watch.as_ref().map(|file| file.wait(pause)) {
+            Some(Ok(true)) => watch = FileWatch::open(&path).ok(),
+            Some(Ok(false)) => {}
+            _ => {
+                watch = None;
+                std::thread::sleep(pause);
+            }
+        }
+        // A Git ref can move without a center write. Only a known loose ref
+        // lets us skip reopening Git. Packed or unusual refs need a full read.
+        if !files
+            || !aigit_git::Repository::loose_ref_id_at(&store.git.common, MAIN)
+                .is_some_and(|id| id.to_string() == reconciled)
+        {
+            (reconciled, _) = store.opening_reconcile_unlocked(false)?;
+            files = store.git.has_library();
+        }
+    }
 }

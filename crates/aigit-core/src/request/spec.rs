@@ -123,6 +123,7 @@ pub(super) const REQUEST_SPECS: &[RequestSpec] = &[
             ("since", Ty::Int),
             ("change", Ty::Str),
             ("limit", Ty::Int),
+            ("wait_ms", Ty::Int),
             ("kinds", Ty::StrList),
             ("exclude", Ty::StrList),
             ("on_disk", Ty::Bool),
@@ -330,8 +331,11 @@ fn check_typed(spec: &RequestSpec, path: &str, val: &Value, ty: Ty) -> Result<()
             }
         }
         Ty::Int => {
-            if val.as_i64().is_none() {
+            let Some(value) = val.as_i64() else {
                 return err("usage", format!("请求的 {path} 要是整数"));
+            };
+            if path == "wait_ms" && value < 0 {
+                return err("usage", "请求的 wait_ms 要是非负整数");
             }
         }
         Ty::Bool => {
