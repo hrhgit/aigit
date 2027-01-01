@@ -1,12 +1,11 @@
-//! 每条连接只记上一份引用表。首批从请求中的提交号算起，之后每批承接上一批。
+//! 引用旧值只看上一批。已确认的对象属于这条连接，删掉引用也不必重传。
 //! 对方收完一批才发下一批，等待期间的变化合进下一批。收得慢时只会跳过中间状态，不会越排越长。
-use super::{Event, RefWatch, Signal};
+use super::{Event, RefWatch, Signal, idle};
 use crate::{Repo, Result, err, refs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::mpsc;
 
 pub const PROTOCOL: u8 = 3;
 pub type Tips = BTreeMap<String, String>;
@@ -102,9 +101,12 @@ fn changes(before: &Tips, after: &Tips) -> BTreeMap<String, Change> {
     result
 }
 
-fn pack(repo: &Repo, previous: &Tips, changes: &BTreeMap<String, Change>) -> Result<Vec<u8>> {
+fn pack(
+    repo: &Repo,
+    known: &BTreeSet<String>,
+    changes: &BTreeMap<String, Change>,
+) -> Result<Vec<u8>> {
     let mut revisions = String::new();
-    let known: BTreeSet<_> = previous.values().collect();
     for oid in changes
         .values()
         .filter_map(|c| c.new.as_ref())
@@ -119,7 +121,7 @@ fn pack(repo: &Repo, previous: &Tips, changes: &BTreeMap<String, Change>) -> Res
         return Ok(Vec::new());
     }
     // 断线期间旧单子可能已经被清扫。只减去服务器还能读到的提交。
-    let known: Vec<_> = known.into_iter().cloned().collect();
+    let known: Vec<_> = known.iter().cloned().collect();
     let missing: BTreeSet<_> = repo.missing_commits(&known)?.into_iter().collect();
     for oid in known {
         if !missing.contains(&oid) {
@@ -176,7 +178,9 @@ pub(super) fn serve(repo: &Repo, once: bool) -> Result<()> {
     }
     // 一行是一次收妥。读到头表示对方断开，发送端随线程结束释放。
     let (sender, received) = mpsc::channel();
+    let (closed, until_eof) = io::pipe()?;
     std::thread::spawn(move || {
+        let _until_eof = until_eof;
         for line in io::stdin().lock().lines() {
             if line.is_err() || sender.send(()).is_err() {
                 return;
@@ -185,18 +189,29 @@ pub(super) fn serve(repo: &Repo, once: bool) -> Result<()> {
     });
     let roots = want.roots();
     let mut watch = RefWatch::new(&repo.common_dir, &roots);
+    // 缺失多级目录时，中间一层在登记期间出现也要重新选取监听位置。
+    watch.add_parents(
+        &repo.common_dir,
+        roots
+            .iter()
+            .map(|s| s.trim_end_matches('/').to_owned())
+            .chain(std::iter::once("reftable/tables.list".to_owned())),
+    );
     let heads = std::iter::once(&want.branch).chain(&want.candidate);
     watch.add_parents(&repo.common_dir, heads.map(|b| refs::remote_main_ref(b)));
+    let drafts = want.drafts.then(|| repo.common_dir.join("refs/aigit/v"));
+    let mut scanned = None;
+    let mut known: BTreeSet<_> = previous.values().cloned().collect();
     let mut initial = true;
     loop {
+        if let Some(root) = &drafts {
+            watch.draft_dirs(root, &mut scanned)?;
+        }
         let mut current = repo.list_refs_many(&roots)?;
         current.retain(|name, _| want.includes(name));
-        // 新建的版本目录在读引用之后才开始观察。登记后立即核对其中的变化。
-        let observed = watch.files.len();
-        watch.add_parents(&repo.common_dir, current.keys().cloned());
         if initial || current != previous {
             let changes = changes(&previous, &current);
-            let data = pack(repo, &previous, &changes)?;
+            let data = pack(repo, &known, &changes)?;
             let batch = Batch {
                 protocol: PROTOCOL,
                 changes,
@@ -209,18 +224,15 @@ pub(super) fn serve(repo: &Repo, once: bool) -> Result<()> {
             if once && !initial {
                 return Ok(());
             }
-            previous = current;
-            initial = false;
             if received.recv().is_err() {
                 return Ok(());
             }
+            known.extend(batch.changes.into_values().filter_map(|change| change.new));
+            previous = current;
+            initial = false;
         }
-        while observed == watch.files.len() && !watch.changed() {
-            if let Err(RecvTimeoutError::Disconnected) =
-                received.recv_timeout(Duration::from_millis(250))
-            {
-                return Ok(());
-            }
+        if !idle::wait(&mut watch, &closed, &received) {
+            return Ok(());
         }
     }
 }

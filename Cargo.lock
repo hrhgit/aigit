@@ -262,6 +262,7 @@ version = "0.4.0"
 dependencies = [
  "aigit-plugin-kit",
  "gix",
+ "nix",
  "serde",
  "serde_json",
 ]

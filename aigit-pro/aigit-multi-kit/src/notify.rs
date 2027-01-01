@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod idle;
 mod subscription;
 pub use subscription::{Batch, Change, PROTOCOL, Selection, Subscribe, Tips, received};
 

@@ -85,11 +85,16 @@ def check_batch(frame, payload, old, new, objects):
 
 
 class Server:
-    def __init__(self, source, trace):
+    def __init__(self, source, trace, binary="aigit-multi", go=False):
         self.trace = trace
         env = dict(source.env, GIT_TRACE2_EVENT=str(trace))
+        command = [binary, "wait", "--connected", "--", str(source.path)]
+        if go:
+            env["SSH_ORIGINAL_COMMAND"] = "aigit-multi wait --connected -- 'project.git'"
+            command = [binary, "serve", str(source.path), "--machine", "trial",
+                       "--name", "tester", "--email", "trial@example.invalid"]
         self.child = subprocess.Popen(
-            ["aigit-multi", "wait", "--connected", "--", str(source.path)],
+            command,
             cwd=source.path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.up = self.down = self.pack = 0
 
@@ -125,7 +130,7 @@ class Server:
                     pack=self.pack, wire=self.up + self.down)
 
 
-def replay(root, name, batches, idle_seconds):
+def replay(root, name, batches, idle_seconds, sender=Server):
     env = environment(root)
     source, dest = Repo(root / "source", env), Repo(root / "dest", env)
     commits = {}
@@ -145,7 +150,7 @@ def replay(root, name, batches, idle_seconds):
                     sessions.append(server.close())
                     server = None
                 else:
-                    server = Server(source, root / "trace-0")
+                    server = sender(source, root / "trace-0")
                     check(server.line(), dict(protocol=3, event="ready"))
             old = dest.git("rev-parse", BRANCH)
             check(old, commits[base])
@@ -158,7 +163,7 @@ def replay(root, name, batches, idle_seconds):
             if server is None:
                 # A genuine offline interval. The receiver still has only
                 # the last saved ref when the next connection is opened.
-                server = Server(source, root / f"trace-{len(sessions)}")
+                server = sender(source, root / f"trace-{len(sessions)}")
                 check(server.line(), dict(protocol=3, event="ready"))
             start = monotonic()
             if b["connect"]:

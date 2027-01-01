@@ -8,3 +8,6 @@ gix = { workspace = true, features = ["sha256"] }
 serde.workspace = true
 serde_json.workspace = true
 aigit-plugin-kit = { path = "../../aigit-plus/aigit-plugin-kit" }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+nix = { version = "0.31", features = ["event", "inotify"] }

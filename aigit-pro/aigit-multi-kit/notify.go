@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
@@ -83,11 +82,7 @@ func changes(before, after map[string]string) map[string]RefChange {
 	return out
 }
 
-func pack(repo *kit.Git, previous map[string]string, delta map[string]RefChange) ([]byte, error) {
-	known := map[string]bool{}
-	for _, id := range previous {
-		known[id] = true
-	}
+func pack(repo *kit.Git, known map[string]bool, delta map[string]RefChange) ([]byte, error) {
 	tips := map[string]bool{}
 	for _, change := range delta {
 		if change.New != nil && !known[*change.New] {
@@ -111,30 +106,21 @@ func pack(repo *kit.Git, previous map[string]string, delta map[string]RefChange)
 	return repo.Run([]byte(strings.Join(revisions, "\n")+"\n"), "pack-objects", "--stdout", "--revs", "--thin", "--delta-base-offset")
 }
 
-// 文件戳只决定何时再问 Git。子目录在第一次列出引用后才加入，需要立即复查一次。
-type stamp struct {
-	exists   bool
-	modified time.Time
-	size     int64
-}
-
-func stat(path string) stamp {
-	info, err := os.Stat(path)
-	if err != nil {
-		return stamp{}
-	}
-	return stamp{true, info.ModTime(), info.Size()}
+// 文件戳只决定何时再问 Git。目录换名重建时也要核对文件身份。
+func stat(path string) kit.FileStamp {
+	stamp, _ := kit.Stamp(path)
+	return stamp
 }
 
 // RefWatch 监视引用目录、打包引用和 reftable 的文件戳，只用于决定要不要再问 Git。
 type RefWatch struct {
 	dir   string
-	files map[string]stamp
+	files map[string]kit.FileStamp
 }
 
 // NewRefWatch 登记 packed-refs、reftable 与指定引用根目录的初始文件戳。
 func NewRefWatch(dir string, roots ...string) *RefWatch {
-	w := &RefWatch{dir: filepath.Clean(dir), files: map[string]stamp{}}
+	w := &RefWatch{dir: filepath.Clean(dir), files: map[string]kit.FileStamp{}}
 	for _, name := range append([]string{"packed-refs", "reftable/tables.list"}, roots...) {
 		path := filepath.Join(w.dir, name)
 		w.files[path] = stat(path)
@@ -169,9 +155,8 @@ func (w *RefWatch) Changed() bool {
 // Count 返回当前已监视的路径数，用于判断本轮是否新增了引用父目录。
 func (w *RefWatch) Count() int { return len(w.files) }
 
-func emitBatch(repo *kit.Git, out io.Writer, previous, current map[string]string) error {
-	delta := changes(previous, current)
-	data, err := pack(repo, previous, delta)
+func emitBatch(repo *kit.Git, out io.Writer, known map[string]bool, delta map[string]RefChange) error {
+	data, err := pack(repo, known, delta)
 	if err != nil {
 		return err
 	}
@@ -211,15 +196,24 @@ func Serve(path string, in io.Reader, out io.Writer) error {
 		return kit.Errorf("notify_protocol", "订阅协议 %d 不受支持，需要 %d", request.Protocol, NotifyProtocol)
 	}
 	want, previous := request.Want, request.Have
+	// 引用旧值只看上一批。已确认的对象属于这条连接，删掉引用也不必重传。
+	known := map[string]bool{}
 	for name, oid := range previous {
 		if !want.includes(name) || !kit.ValidOID(oid) || len(oid) != 40 {
 			return kit.Errorf("notify", "订阅基线无效")
 		}
+		known[oid] = true
 	}
+	closed, untilEOF, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closed.Close() }()
 	received := make(chan struct{})
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
+		defer func() { _ = untilEOF.Close() }()
 		defer close(received)
 		for {
 			ack, err := reader.ReadBytes('\n')
@@ -237,40 +231,46 @@ func Serve(path string, in io.Reader, out io.Writer) error {
 	}()
 	roots := want.roots()
 	files := NewRefWatch(repo.CommonDir, roots...)
+	// 缺失多级目录时，中间一层在登记期间出现也要重新选取监听位置。
+	files.AddParents(roots...)
+	files.AddParents("reftable/tables.list")
 	files.AddParents(Branch(want.Branch))
 	if want.Candidate != nil {
 		files.AddParents(Branch(*want.Candidate))
 	}
+	var scanned kit.FileStamp
 	for first := true; ; first = false {
+		if want.Drafts {
+			if err := files.draftDirs(&scanned); err != nil {
+				return err
+			}
+		}
 		current, err := repo.ListRefs(roots...)
 		if err != nil {
 			return err
 		}
-		observed := files.Count()
 		for name := range current {
 			if !want.includes(name) {
 				delete(current, name)
-				continue
 			}
-			files.AddParents(name)
 		}
 		if first || !maps.Equal(current, previous) {
-			if err = emitBatch(repo, out, previous, current); err != nil {
+			delta := changes(previous, current)
+			if err = emitBatch(repo, out, known, delta); err != nil {
 				return err
 			}
-			previous = current
 			if _, ok := <-received; !ok {
 				return nil
 			}
-		}
-		for observed == files.Count() && !files.Changed() {
-			select {
-			case _, ok := <-received:
-				if !ok {
-					return nil
+			for _, change := range delta {
+				if change.New != nil {
+					known[*change.New] = true
 				}
-			case <-time.After(250 * time.Millisecond):
 			}
+			previous = current
+		}
+		if !files.wait(closed, received) {
+			return nil
 		}
 	}
 }
