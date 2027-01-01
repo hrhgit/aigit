@@ -283,7 +283,7 @@ function renderCards() {
 
   return cards.map((c) => {
     const [text, kind] = CARD_STATE[c.reason || c.state] || [c.state, ""];
-    const goal = (c.goal || "").trim().split("\n")[0];
+    const goal = (c.title || c.goal || "").trim().split("\n")[0];
     const machine = c.worker_machine || c.on || c.machine || localMachine();
     const place = machineName(machine);
     const attrs = `data-card="${esc(c.id)}" data-goal="${esc(goal)}" data-place="${esc(place)}" data-machine="${esc(machine)}"`;

@@ -12,7 +12,7 @@ import (
 func goalHint(p plan, by *string) string {
 	goal := strings.TrimSpace(value(p.Goal))
 	if by == nil && (strings.Contains(goal, "\n") || utf8.RuneCountInString(goal) > 120) {
-		return "目标只写一行就够，列表和提醒里只显示第一行。步骤和背景放 --plan，怎样算做完放 --done-when，可以用 aigit card edit 挪过去"
+		return "目标只写一行就够，列表和提醒里只显示 --title，没写就显示目标的第一行。步骤和背景放 --plan，怎样算做完放 --done-when，可以用 aigit card edit 挪过去"
 	}
 	return ""
 }

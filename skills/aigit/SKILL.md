@@ -11,7 +11,7 @@ description: 并行开发、多智能体或多工作目录协作、或仓库启�
 
 在启用了 aigit 的仓库里工作，遵守四条基本约定：
 
-- **改代码前先开任务卡（装了 `aigit-card` 时）**：只要会修改代码或任何文件——**无论改动多小，哪怕是在对话中顺手改几行**——动手改文件前都必须先用 `aigit card new --goal …` 开一张任务卡，目标只写一行，另写预计改动的文件或目录（`--file`）。会让别人照旧写就出错的接口、格式变化才写 `--alters`，没有就不填。做完后用 `aigit card done --result …` 记一句结果，没做完或没验证的（没编译、没跑测试）逐条写 `--left`；中途不用再管任务卡。纯问答、只读调研不改文件时不用开卡。
+- **改代码前先开任务卡（装了 `aigit-card` 时）**：只要会修改代码或任何文件——**无论改动多小，哪怕是在对话中顺手改几行**——动手改文件前都必须先用 `aigit card new --title … --goal …` 开一张任务卡，标题 15 个字以内，目标只写一行，另写预计改动的文件或目录（`--file`）。会让别人照旧写就出错的接口、格式变化才写 `--alters`，没有就不填。做完后用 `aigit card done --result …` 记一句结果，没做完或没验证的（没编译、没跑测试）逐条写 `--left`；中途不用再管任务卡。纯问答、只读调研不改文件时不用开卡。
 - **照平时那样干活**：已接 `aigit-agent` hook（Claude Code、Codex、Antigravity/`agy`、`dsh` 等，可用 `aigit setup --check` 确认）时，正常改文件、提交或不提交都可以。**不要每改一步都手动跑 `aigit publish` 或 `aigit land`**，hook 会自动记版本、提示冲突并落地。准备提交时发现工作区已干净，可能是改动已经自动落地；需要确认时运行 `aigit status` 或 `git log` 查看落地记录，避免重复应用改动。
 - **其他会话同时改项目是正常的**：同仓可能有其他工作目录或会话并行修改，主干和当前目录都可能随时出现不属于当前任务的改动。**不要因此惊慌、回退或覆盖他人的修改**，只专注并改动自己任务的范围；想确认陌生改动的来源时，用 `aigit who <文件>` 或 `aigit dirs --status` 查看。
 - **只做定向验证，不跑全仓测试和全仓检查**：只运行与自己改动相关的构建、单测和定向检查（格式化也只针对自己改过的文件），**默认不要跑全仓测试、全仓格式化或无关模块检查**（除非用户明确要求，或当前任务本身就是汇合验收）。看到主干或其他目录的测试失败、警报时，先确认是否与自己的改动有关（主干状态、其他目录警报与本目录待办可能同时出现）；确属其他并行任务或未就绪依赖的，保留现状并如实说明即可，不要顺手改无关模块或跳过断言。
@@ -67,7 +67,7 @@ aigit -C backend test exec -- pytest -k 'create or update'
 | 一键初始化并接入插件/全局宿主 hook | `aigit setup [--dry-run] [--remote <远端>]` |
 | 只读诊断中心、插件与宿主接入 | `aigit setup --check` |
 | 模型快捷词 | 用户说“用 sol”这类短语时，先用 `aigit card aliases --json` 查本仓库约定。匹配 `aliases[].name` 后，派卡或新建自动派工规则时只写 `--model sol`，用户指定强度时另加 `--effort <强度>`。查不到时按完整配置派卡，缺信息就询问用户 |
-| 派给别的 agent 做（`aigit setup` 默认已启用派工） | `aigit card new --goal <一行目标> --plan <步骤和背景> --done-when <怎样算做完> --to <宿主> --model <模型> --effort <强度> [--bound <这件事特有的边界>]… [--on <机器或 auto>]`。接替还没结束的旧卡加 `--replaces <旧卡号>`。用 `aigit agent models <宿主> [--on <机器>]` 查目标机器的模型和强度，`--all-machines` 查看全部机器 |
+| 派给别的 agent 做（`aigit setup` 默认已启用派工） | `aigit card new --title <短标题> --goal <一行目标> --plan <步骤和背景> --done-when <怎样算做完> --to <宿主> --model <模型> --effort <强度> [--bound <这件事特有的边界>]… [--on <机器或 auto>]`。接替还没结束的旧卡加 `--replaces <旧卡号>`。用 `aigit agent models <宿主> [--on <机器>]` 查目标机器的模型和强度，`--all-machines` 查看全部机器 |
 | 自动派工 | `aigit card watch new --every 30m --goal <目标> --plan <提示词> --to <宿主> --model <模型> --effort <强度>`。条件也可用 `--at <带时区的时间>`、`--test-failed <测试块或用例>`、`--completed <卡号>`、`--overdue <卡号> --estimate 45m`。卡号或测试名写 `'*'` 表示全部。用 `--append <派工卡号>` 代替派工配置可沿用会话。`aigit card watch ls` 查规则，`stop`、`continue`、`drop` 加规则号管理。自动检查需本仓库启用 `aigit daemon install` |
 | 给原会话排下一件事 | `aigit card new --append <派工卡号> --goal <新目标> [--plan <步骤>] [--done-when <怎样算做完>]`。可提前排或做完再加，前卡做完并落地后自动在原会话执行，新卡单独记录结果 |
 | 一张卡分几个模块，做完一个先落地 | 开卡时写 `--part <名字>=<说明>`（可多个），做完一个运行 `aigit card done --part <名字>`。别的卡用 `--after <卡号>:<名字>` 只等这一个 |

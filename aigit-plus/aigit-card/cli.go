@@ -129,6 +129,7 @@ func (b *arguments) model(model, effort, speed **string) {
 }
 
 func (b *arguments) planFlags(p *plan) {
+	b.str(&p.Title, "title", "短标题，15 个字以内，列表和提醒里用它代替目标")
 	b.str(&p.Goal, "goal", "要做成什么，只写一行。步骤和背景放 --plan")
 	b.str(&p.DoneWhen, "done-when", "怎样算做完，包括要跑通哪些测试")
 	b.str(&p.Plan, "plan", "步骤、背景和先读哪些文件")

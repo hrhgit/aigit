@@ -11,6 +11,7 @@ type related struct {
 	ID       string  `json:"id"`
 	Agent    *string `json:"agent"`
 	Dir      string  `json:"dir"`
+	Title    *string `json:"title,omitzero"`
 	Goal     *string `json:"goal"`
 	Auto     bool    `json:"auto"`
 	Machine  *string `json:"machine"`
@@ -30,8 +31,7 @@ func location(id *string) string {
 	return " 在 " + short(*id) + " 上"
 }
 
-func headline(goal *string, auto bool) string {
-	p := plan{Goal: goal}
+func headline(p plan, auto bool) string {
 	s := p.headline()
 	if s == "" {
 		s = "原话未知"
@@ -50,7 +50,7 @@ func (r related) display() string {
 	} else if r.Why == "lesson" {
 		why = value(r.File) + " 的教训 " + value(r.Text)
 	}
-	return oneLine(fmt.Sprintf("%s %s %s · %s%s", r.ID, author, headline(r.Goal, r.Auto), why, location(r.Machine)))
+	return oneLine(fmt.Sprintf("%s %s %s · %s%s", r.ID, author, headline(plan{Title: r.Title, Goal: r.Goal}, r.Auto), why, location(r.Machine)))
 }
 
 func overlap(a, b []string) *string {
@@ -73,7 +73,7 @@ func relation(current, c *card) *related {
 	if c.ID == current.ID && equal(c.machine, current.machine) || c.away() {
 		return nil
 	}
-	row := &related{ID: c.ID, Agent: c.Agent, Dir: c.Dir, Goal: c.Goal, Auto: c.Auto, Machine: c.machine, Last: c.last, at: *first(c.End, &c.Start), Why: "files"}
+	row := &related{ID: c.ID, Agent: c.Agent, Dir: c.Dir, Title: c.Title, Goal: c.Goal, Auto: c.Auto, Machine: c.machine, Last: c.last, at: *first(c.End, &c.Start), Why: "files"}
 	a := slices.Concat(current.Files, current.actual)
 	if c.State != active {
 		if len(c.Lessons) == 0 {

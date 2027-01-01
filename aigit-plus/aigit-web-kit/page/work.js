@@ -67,7 +67,8 @@ function load(data) {
     const m = machineOf(raw.machine);
     const key = `t/${raw.machine || ""}/${raw.id}`;
     const task = { ...raw, key, m };
-    task.title = linesOf(task.goal)[0] || "没有目标";
+    task.named = !!task.title;
+    task.title ||= linesOf(task.goal)[0] || "没有目标";
     task.planPaths = [...new Set((task.files || []).map(normPath).filter(Boolean))];
     task.actualPaths = [...new Set((task.actual || []).map(normPath).filter(Boolean))];
     task.allPaths = [...new Set([...task.actualPaths, ...task.planPaths])];
@@ -91,7 +92,7 @@ function load(data) {
       : Math.max(task.end || task.last || task.start, maxTurnStop, maxLand);
     if (task.state === "waiting") task.stop = Math.max(task.stop, NOW);
     task.words = [
-      task.id, task.goal, task.result, task.done_when, task.plan, task.wait?.reason, ...(task.bounds || []), ...(task.lessons || []),
+      task.id, task.title, task.goal, task.result, task.done_when, task.plan, task.wait?.reason, ...(task.bounds || []), ...(task.lessons || []),
       ...task.allPaths, task.dir, m.name, host(task.agent),
       ...task.turns.flatMap((q) => [q.text, q.reply]),
       ...(task.landings || []).flatMap((l) => [l.subject, ...(l.files || [])]),
@@ -489,7 +490,7 @@ function splitRef(ref) {
 
 function taskDetail(task) {
   const [word, pillCls] = cardState(task);
-  const restGoal = linesOf(task.goal).slice(1).join("\n");
+  const restGoal = linesOf(task.goal).slice(task.named ? 0 : 1).join("\n");
   const sub = [
     M.length > 1 && task.m.name,
     task.agent && host(task.agent),

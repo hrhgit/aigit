@@ -46,14 +46,14 @@ func required(req object, key string) (string, error) {
 
 func cardArgs(req object) ([]string, error) {
 	args := []string{"card", "new", "--by=web"}
-	for _, key := range []string{"goal", "to", "model", "effort", "done_when", "on"} {
+	for _, key := range []string{"title", "goal", "to", "model", "effort", "done_when", "on"} {
 		value := strings.TrimSpace(str(req[key]))
 		if utf8.RuneCountInString(value) > maxText {
 			return nil, fmt.Errorf("%s 最多 %d 个字", key, maxText)
 		}
 		if value != "" {
 			args = append(args, "--"+strings.ReplaceAll(key, "_", "-")+"="+value)
-		} else if key != "done_when" && key != "on" {
+		} else if key != "title" && key != "done_when" && key != "on" {
 			return nil, fmt.Errorf("要写明 %s", key)
 		}
 	}

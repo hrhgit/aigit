@@ -101,12 +101,17 @@ func (p *plan) assigns() bool {
 	return p.To != nil || p.Model != nil || p.Effort != nil || p.Speed != nil || p.On != nil
 }
 
+// headline 是列表和提醒里显示的一行：标题，没写就是目标的第一行。
 func (p *plan) headline() string {
+	if title := oneLine(value(p.Title)); title != "" {
+		return title
+	}
 	line, _, _ := strings.Cut(strings.TrimSpace(value(p.Goal)), "\n")
 	return strings.TrimSuffix(line, "\r")
 }
 
 func (p *plan) update(q plan) {
+	p.Title = first(q.Title, p.Title)
 	p.Goal = first(q.Goal, p.Goal)
 	p.DoneWhen = first(q.DoneWhen, p.DoneWhen)
 	p.Plan = first(q.Plan, p.Plan)

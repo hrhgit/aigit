@@ -1,6 +1,7 @@
 package main
 
 type plan struct {
+	Title    *string  `json:"title,omitzero" kit:"optional"`
 	Goal     *string  `json:"goal"`
 	DoneWhen *string  `json:"done_when"`
 	Plan     *string  `json:"plan"`

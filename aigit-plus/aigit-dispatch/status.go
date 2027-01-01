@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json/jsontext"
 	"fmt"
 	"os"
@@ -44,6 +45,7 @@ type cardStatus struct {
 	Worker    *string  `json:"worker_machine"`
 	Running   *bool    `json:"running"`
 	Confirmed *bool    `json:"confirmed"`
+	Title     *string  `json:"title" kit:"optional"`
 	Goal      *string  `json:"goal"`
 	To        *string  `json:"to"`
 	Wait      *waiting `json:"wait"`
@@ -64,8 +66,8 @@ func (s cardStatus) line() string {
 	case s.Running == nil:
 		desc = "尚未上报是否在跑"
 	}
-	goal, _, _ := strings.Cut(strings.TrimSpace(value(s.Goal)), "\n")
-	line := fmt.Sprintf("%s %s %s %s", *s.ID, desc, value(s.To), strings.TrimSuffix(goal, "\r"))
+	name, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(value(s.Title), value(s.Goal))), "\n")
+	line := fmt.Sprintf("%s %s %s %s", *s.ID, desc, value(s.To), strings.TrimSuffix(name, "\r"))
 	if s.Worker != nil {
 		id := []rune(*s.Worker)
 		line += " 在 " + string(id[:min(8, len(id))]) + " 上"

@@ -190,7 +190,7 @@ func (h *history) readDetails(c *card, op operation) (object, error) {
 	data := object{"ok": true}
 	if op.Full {
 		row := h.detail(c)
-		for _, k := range []string{"requests", "reply", "turns_available", "actual", "goal", "result", "lessons", "left", "plan", "bounds", "files", "tests", "alters", "done_when"} {
+		for _, k := range []string{"requests", "reply", "turns_available", "actual", "title", "goal", "result", "lessons", "left", "plan", "bounds", "files", "tests", "alters", "done_when"} {
 			data[k] = row[k]
 		}
 	}

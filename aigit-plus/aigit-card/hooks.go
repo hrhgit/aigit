@@ -164,7 +164,7 @@ func (r repository) turnStart() error {
 			c = nil
 		}
 	}
-	text := "改任何代码或文件前请先开任务卡：`aigit card new --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。只是问答不用写。"
+	text := "改任何代码或文件前请先开任务卡：`aigit card new --title … --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。只是问答不用写。"
 	if c != nil {
 		if c.EditPending {
 			cs.notifyEdit(c)

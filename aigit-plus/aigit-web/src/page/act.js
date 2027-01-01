@@ -14,6 +14,7 @@ const PLANS = {
     return {
       title: "发任务卡",
       body: `<p class="muted">发出后，指定的 agent 立刻在自己的工作目录里开工，不询问权限，做完自动落地。</p>
+        ${field("title", "短标题（可不填）")}
         <p><label>目标<textarea id="card-goal" rows="4"></textarea></label></p>
         ${field("done_when", "怎样算做完（可不填）")}
         <p><label>边界，不能越过的，一行一条（可不填）<textarea id="card-bounds" rows="2"></textarea></label></p>
@@ -26,7 +27,7 @@ const PLANS = {
       req: () => {
         const get = (id) => $("card-" + id)?.value.trim() || "";
         const req = { op: "card", bounds: get("bounds").split("\n").filter((b) => b.trim()), files: get("files").split(/\s+/).filter(Boolean) };
-        for (const id of ["goal", "done_when", "to", "model", "effort", "on"]) if (get(id)) req[id] = get(id) === OTHER ? get(id + "-own") : get(id);
+        for (const id of ["title", "goal", "done_when", "to", "model", "effort", "on"]) if (get(id)) req[id] = get(id) === OTHER ? get(id + "-own") : get(id);
         localStorage.setItem(preferenceKey(req.on), JSON.stringify({ to: req.to, model: req.model, effort: req.effort }));
         return req;
       },

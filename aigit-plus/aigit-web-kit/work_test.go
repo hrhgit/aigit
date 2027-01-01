@@ -275,7 +275,7 @@ func TestCardsAndTasksAndWait(t *testing.T) {
 	}
 	c.cards = []Object{
 		{"id": "card1", "auto": false, "state": "closed", "reason": "done", "agent": "codex/s1", "dir": "/w/a", "goal": "修模块 A", "start": int64(90), "end": int64(210), "last": int64(210), "files": []string{"src/a/"}, "actual": []string{"src/a/lib.rs"}, "actual_total": int64(1), "landed": []string{"m1"}, "pending": []string{}},
-		{"id": "cardq", "auto": false, "state": "waiting", "agent": nil, "dir": "", "goal": "排队任务", "start": int64(400), "published": int64(400), "last": int64(400), "to": "codex", "wait": Object{"reason": "quota", "check_at": int64(1600), "since": int64(400)}, "files": []string{"docs/"}, "actual": []string{}, "actual_total": int64(0), "landed": []string{}, "pending": []string{}},
+		{"id": "cardq", "auto": false, "state": "waiting", "agent": nil, "dir": "", "title": "排队", "goal": "排队任务", "start": int64(400), "published": int64(400), "last": int64(400), "to": "codex", "wait": Object{"reason": "quota", "check_at": int64(1600), "since": int64(400)}, "files": []string{"docs/"}, "actual": []string{}, "actual_total": int64(0), "landed": []string{}, "pending": []string{}},
 		{"id": "cardauto", "auto": true, "state": "active", "agent": "codex/s2", "dir": "/w/b", "goal": "自动建卡", "start": int64(450), "last": int64(460), "files": []string{"src/b.rs"}, "actual": []string{"src/b.rs"}, "actual_total": int64(1), "landed": []string{}, "pending": []string{}},
 	}
 	tasks := Rows(c.view()["tasks"])
@@ -291,6 +291,9 @@ func TestCardsAndTasksAndWait(t *testing.T) {
 		t.Fatalf("wait not preserved: %v", wait)
 	}
 	if tasks[1]["agent"] != "codex" || len(Rows(tasks[3]["turns"])) != 1 {
+		t.Fatal(tasks)
+	}
+	if _, has := tasks[3]["title"]; has || tasks[1]["title"] != "排队" {
 		t.Fatal(tasks)
 	}
 }
