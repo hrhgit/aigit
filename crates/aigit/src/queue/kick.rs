@@ -1,12 +1,20 @@
 //! Deciding when the queue runner (`aigit queue run`) has work and kicking it
-//! in the background without a separate `.kick` marker file.
+//! in the background.
 use super::checks::{Reasked, has_work_when_wanted, try_runner_lock};
 use crate::center::{Center, MainInfo};
 use crate::follow::{self, WalkNeed};
 use aigit_core::platform;
 use std::path::Path;
 
-/// Background follow does not wait for a repository-wide walk lock.
+pub(super) fn launch(common: &Path, data_dir: &Path) -> std::io::Result<u32> {
+    let exe = std::env::current_exe()?;
+    let common_text = common.to_string_lossy();
+    let args = ["-C", &common_text, "queue", "run", "--background"];
+    platform::spawn_detached(&exe, &args, common, &data_dir.join("queue.log"))
+}
+
+/// Checks have their own selection and entry locks. They may be needed by
+/// a follow callback that is itself waiting for a landing.
 pub(super) fn spawn_runner(common: &Path, data_dir: &Path, checks: bool) -> bool {
     let _dispatch = if checks {
         match try_runner_lock(data_dir) {
@@ -21,13 +29,7 @@ pub(super) fn spawn_runner(common: &Path, data_dir: &Path, checks: bool) -> bool
     } else {
         None
     };
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let common_text = common.to_string_lossy().into_owned();
-    let log = data_dir.join("queue.log");
-    let args = ["-C", &common_text, "queue", "run", "--background"];
-    if let Err(e) = platform::spawn_detached(&exe, &args, common, &log) {
+    if let Err(e) = launch(common, data_dir) {
         complain!("aigit: 没能启动队列处理程序：{e}");
         return false;
     }
@@ -69,7 +71,11 @@ pub(crate) fn kick_with(center: &Center, info: &MainInfo, queue_work: bool) -> b
     if !queue_work && walk == WalkNeed::None && !record {
         return false;
     }
-    let started = spawn_runner(&center.git.common, &center.dir, queue_work && !record);
+    let started = if queue_work {
+        spawn_runner(&center.git.common, &center.dir, !record)
+    } else {
+        super::wake::dispatch(center, &info.main, walk, record)
+    };
     started && info.wanted == 0 && walk == WalkNeed::Spread
 }
 

@@ -1,10 +1,12 @@
+#[path = "runner_wakeup/dispatch.rs"]
+mod dispatch;
 #[path = "runner_wakeup/slow_follow_events.rs"]
 mod slow_follow_events;
 
 use crate::common::{Lab, ReleaseGate, write_exec};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
@@ -13,18 +15,10 @@ fn head(lab: &Lab, dir: &Path) -> String {
 // Note: the lock-release enqueue and workdir-unlock wakeup windows are tested
 // deterministically in unit tests (`crates/aigit/src/queue/mod.rs`).
 
-// A.3-6: 主干未变，接入一个落后的已有工作目录后，后台只需补跟该目录。
-#[test]
-fn connect_existing_behind_main_wakes_the_new_directory() {
-    let lab = Lab::new("connect-wakes-directory");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-
-    // Create a plain git worktree at initial m0 BEFORE main advances.
-    let m0 = lab.main();
+fn plain_worktree(lab: &Lab, base: &str) -> PathBuf {
     let w2 = lab.root.join("w2");
     lab.git(
-        &repo,
+        &lab.repo(),
         &[
             "worktree",
             "add",
@@ -32,9 +26,20 @@ fn connect_existing_behind_main_wakes_the_new_directory() {
             "-b",
             "aigit/w2",
             w2.to_str().unwrap(),
-            &m0,
+            base,
         ],
     );
+    w2
+}
+
+// A.3-6: 主干未变，接入一个落后的已有工作目录后，后台只需补跟该目录。
+#[test]
+fn connect_existing_behind_main_wakes_the_new_directory() {
+    let lab = Lab::new("connect-wakes-directory");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let m0 = lab.main();
+    let w2 = plain_worktree(&lab, &m0);
 
     // Advance main while w2 is still an ordinary Git worktree.
     lab.write(&w1, "ahead.txt", "ahead\n");
