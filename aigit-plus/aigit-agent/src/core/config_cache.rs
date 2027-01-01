@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-const CACHE_FORMAT: u32 = 6;
+const CACHE_FORMAT: u32 = 7;
 const MAX_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

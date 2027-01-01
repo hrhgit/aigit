@@ -113,20 +113,6 @@ pub(super) struct Failure {
     result: Reply,
 }
 
-pub(super) fn direct_command(command: &str) -> &str {
-    let command = command.trim();
-    [
-        "aigit test exec -- ",
-        "aigit test exec --json -- ",
-        "aigit-test exec -- ",
-        "aigit-test exec --json -- ",
-    ]
-    .iter()
-    .find_map(|prefix| command.strip_prefix(prefix))
-    .unwrap_or(command)
-    .trim_start()
-}
-
 impl Failure {
     pub(super) fn capture(
         call: &Call,
@@ -149,7 +135,7 @@ impl Failure {
             let block = format!("block:{}", unit.block);
             (Some(block), unit.cmd.as_str(), unit.system.clone())
         } else {
-            (None, direct_command(command), None)
+            (None, crate::core::check_cmd::without_run(command), None)
         };
         let (block, configured_command, tests) = if call.diagnostics.is_empty() {
             let since = start.report_since?;

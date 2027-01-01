@@ -13,7 +13,7 @@
 - 一个插件，常驻服务（插件可以常驻，见 `AGENTS.md`），不进内核：单机多目录就能直接用；仓库里若已有别处记进来的改动，也会按机器标注出来。**强依赖 `aigit-card` 插件**：在 `release/plugins/web.json` 中声明 `"requires": {"card": "^0.4.0"}`，`install` 与 `start` 会先核对 `aigit-card` 已安装且已在当前仓库启用，否则明确报错 `missing_dependency`。
 - 哪台机器都能跑。几个人共用一个服务器时，跑在服务器上，大家看同一个页面。
 - 只经命令和 JSON 拿数据：`aigit request` 的 `changes` 请求、`aigit dirs`、`aigit queue ls`、`aigit agent status --summary --json`、各插件的 `status --json`（统一的 `alarms`、`held` 字段，见 `../ideas.md` 的“统一的报警出口”），主干和它上面的说明直接读 git。服务后台跑 `aigit events --wait` 监听新事件并推给页面（不登记 `aigit.onEvent`），页面不轮询。
-- 在仓库根目录运行 `aigit test exec -- go build ./aigit-plus/aigit-web`，页面和脚本随程序一起编入。
+- 在仓库根目录运行 `aigit run -- go build ./aigit-plus/aigit-web`，页面和脚本随程序一起编入。
 
 ## 怎么打开
 

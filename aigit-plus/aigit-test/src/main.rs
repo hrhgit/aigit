@@ -1,6 +1,6 @@
 //! CLI entry point for `aigit-test`.
 
-mod exec_args;
+mod compare_args;
 
 use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
@@ -85,12 +85,6 @@ enum Cmd {
     RemoteRun { id: String },
     #[command(name = "_remote-logs", hide = true)]
     RemoteLogs,
-    /// 改用 aigit run jobs，这里原样转过去
-    Jobs {
-        /// 同时列出最近结束的 N 次请求及其排队和执行用时
-        #[arg(long, value_name = "N")]
-        recent: Option<usize>,
-    },
     /// 从影子记录看有多少测试是重复的、复用结果会不会误判
     Repeats {
         /// 看最近几天
@@ -114,10 +108,8 @@ enum Cmd {
         #[arg(long)]
         affected: bool,
     },
-    /// 改用 aigit run，这里原样转过去
-    Exec(exec_args::ExecArgs),
     /// 照原样运行一次测试，和基线文件里的上一次对照，看复用结果会不会误判
-    Compare(exec_args::CompareArgs),
+    Compare(compare_args::CompareArgs),
     /// 由 aigit-run 调用：缩小测试范围，记下跑之前和跑完的文件
     #[command(hide = true)]
     BeforeRun,
@@ -196,7 +188,7 @@ fn main() {
             // `run` 出错就是没测成，和测试失败分开。
             let is_run = matches!(
                 cli.cmd,
-                Cmd::Run { .. } | Cmd::Exec(_) | Cmd::Compare(_) | Cmd::Local { .. }
+                Cmd::Run { .. } | Cmd::Compare(_) | Cmd::Local { .. }
             );
             cli.global
                 .fail("aigit-test", &e, if is_run { EXIT_NOT_TESTED } else { 1 });
@@ -275,8 +267,6 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let data = aigit_test::records::history(&discover()?, commit.as_deref())?;
             (data.to_string(), serde_json::to_string_pretty(&data)?, 0)
         }
-        Cmd::Jobs { recent } => return exec_args::jobs(&start, cli.global.json, *recent),
-        Cmd::Exec(args) => return args.run(&start, cli.global.json),
         Cmd::Compare(args) => return args.run(&start, cli.global.json),
         Cmd::BeforeRun => {
             let notice = before::read(std::io::stdin().lock())?;

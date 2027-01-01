@@ -27,7 +27,7 @@ const KEYWORDS: &[&str] = &[
 
 mod queue;
 mod scope;
-pub(super) use queue::{queued_command, runs_test_exec, with_words_replaced};
+pub(super) use queue::{holds_itself, queued_command, without_run, with_words_replaced};
 pub(super) use scope::{covers, is_local, is_public_check, local_scope};
 
 /// Target scopes proved by a passing check. If the whole command failed,
@@ -55,7 +55,7 @@ pub(super) fn analyze_lazy<'a>(
     for (idx, seg) in segments.iter().enumerate() {
         let words = unwrap_segment(seg, idx + 1 == segments.len())?;
         let wrappers = &seg[..seg.len() - words.len()];
-        let (inner, dir) = scope::exec_command(&words).unwrap_or((&words, None));
+        let (inner, dir) = scope::run_command(&words).unwrap_or((&words, None));
         if let Some(kind) = match_segment(inner, &mut extra_fn, &mut extra_slice) {
             let mut options = context.clone();
             options.extend(wrappers.iter().map(|w| w.text.clone()));

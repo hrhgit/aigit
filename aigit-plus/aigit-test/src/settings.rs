@@ -51,13 +51,13 @@ pub fn all() -> Vec<Setting> {
         repo(
             Kind::Switch,
             "shadow",
-            "记下每次 exec 的输入指纹和结果，用来核对能省多少重复测试",
+            "记下每次 aigit run 的输入指纹和结果，用来核对能省多少重复测试",
         )
         .default("true"),
         repo(
             Kind::Switch,
             "narrow",
-            "exec 要测的范围写大了，就只测改到的包",
+            "用 aigit run 要测的范围写大了，就只测改到的包",
         )
         .default("true"),
         repo(Kind::Switch, "autoBlocks", "自动挑受影响的测试块").default("false"),

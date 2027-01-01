@@ -1,6 +1,6 @@
 # `aigit-run`：耗资源的命令谁先跑
 
-2026-12-31 · 拆成独立插件、用 Go、换命令名由负责人定 · 前两步已实现，用法和登记点见 [`aigit run`](../plus/run.md) · [拆分总览](scheduling-split.md)
+2026-12-31 · 拆成独立插件、用 Go、换命令名由负责人定 · 三步都已实现，用法和登记点见 [`aigit run`](../plus/run.md) · [拆分总览](scheduling-split.md)
 
 **只管一件事：机器忙时，哪条耗资源的命令先跑，跑的时候占好目录、分好 CPU、收拾干净。** 它不知道命令是不是测试，也不判断结果。
 
@@ -9,7 +9,7 @@ aigit run -- cargo test -p api      # 原来的 aigit test exec -- …
 aigit run jobs --recent 10          # 原来的 aigit test jobs
 ```
 
-命令的输出和退出码原样返回。旧命令在第 3 步去掉，不留入口。在那之前只是一行转发，和新命令同一条队列。
+命令的输出和退出码原样返回。旧命令已去掉，不留入口。
 
 ## 搬什么
 
@@ -49,10 +49,10 @@ aigit run --as trunk --needs <名字> -- <命令>
 
 ## 谁来把 `cargo test` 换成 `aigit run`
 
-- **现在：** 旧底座的 `test_queue.rs` 只改命令名。Claude Code 仍由程序直接换好，Codex、`agy`、`dsh` 仍拦下重跑，[负责人定先留着](agent-moments-best.md#现在的程序只剩一处会拦)。
+- **现在：** 旧底座的 `test_queue.rs` 换成 `aigit run`，仓库装了 `aigit-test`、又找得到 `aigit-run` 时才换。Claude Code 仍由程序直接换好，Codex、`agy`、`dsh` 仍拦下重跑，[负责人定先留着](agent-moments-best.md#现在的程序只剩一处会拦)。
 - **新底座好了以后：** 由 `aigit-run` 自己登记这条规则，底座里不再有它的名字。
 
-旧底座有两处要认出占位是 `aigit run` 的（`turn.rs`、`landing/decide.rs`），改共用库里的一处判断即可。
+旧底座认出占位是 `aigit run` 的两处（`turn.rs`、`landing/decide.rs`）共用一处判断。
 
 ## 数据
 
@@ -64,7 +64,13 @@ aigit run --as trunk --needs <名字> -- <命令>
 
 1. 写 `aigit-run`，`scheduling.rs`、`exec_holds.rs`、`owned_commands.rs` 三份测试的断言照搬，只换命令。
 2. `aigit-test` 接上两种接法，删掉搬走的代码。macOS 上 `cargo test` 自动走 `.aigit/warm` 改成登记点里的换命令。已完成，见[第 2 步的取舍](#第-2-步的取舍)。
-3. 一次换掉所有写着旧命令的地方：旧底座、说明、skill、`AGENTS.md`。旧底座现在只在判断命令是否自己占目录时认得 `aigit run`，检查归因和改写命令仍只认旧命令。装上新版时两个插件一起换，避免新旧两条队列互相看不见。已接入的仓库要再跑一次 `aigit test install`，登记上 `aigit-run.before.test`，否则不缩小范围。
+3. 一次换掉所有写着旧命令的地方，删掉转发入口。已完成，见[第 3 步的取舍](#第-3-步的取舍)。
+
+**装新版时要一起做的：**
+
+- `aigit-agent`、`aigit-test` 和 `aigit-run` 一起换。新旧两条队列互相看不见，旧版 `aigit-agent` 写出来的命令新版 `aigit-test` 也不认。
+- 已接入的仓库再跑一次 `aigit test install`，登记上 `aigit-run.before.test`，否则不缩小范围。
+- `AGENTS.md` 里的 `aigit test exec` 和 `aigit test jobs` 这时再改。各工作目录里的会话会马上照着它做，提前改了，机器上还没有 `aigit run`。
 
 ## 怎样算做完
 
@@ -96,6 +102,15 @@ aigit run --as trunk --needs <名字> -- <命令>
 | 新 `aigit-run`，没有登记方 | 64 毫秒 | 61 毫秒 |
 | 新 `aigit-run`，登记了 `aigit-test` | 76 毫秒 | 74 毫秒 |
 | 新 `aigit-test exec`，转一次手 | 86 毫秒 | 80 毫秒 |
+
+## 第 3 步的取舍
+
+2027-01-01，做这一步时定的。
+
+- **旧底座仍看 `aigit-test` 的登记来决定换不换。** 排队已不归它管，只看 `aigit-run` 在不在更顺，但那样没装测试插件的仓库也会开始拦命令。这一步不改拦的范围，留给新底座由 `aigit-run` 自己登记。
+- **旧底座不再认旧命令。** 写旧命令的会话会直接收到“没有这个命令”，照新写法重跑就行。
+- **`aigit test compare` 也算自己占目录。** 它的命令由 `aigit-run` 跑，底座再占一次会让落地白等。
+- **回执仍叫 `aigit-test-exec.json`。** 里面写的是缩小范围的结果，由 `aigit-test` 写、底座读，换名字没有用处。
 
 ## 新旧先后对照
 

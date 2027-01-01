@@ -462,7 +462,7 @@ fn publish_and_land_at_turn_end(
         // Record this turn now. The normal missed-landing rule defers the follow.
         if catch_up
             && error.is_code("busy")
-            && hold::any_timed(&call.aigit, aigit_plugin_kit::aigit::is_exec_hold)
+            && hold::any_timed(&call.aigit, aigit_plugin_kit::aigit::is_run_hold)
         {
             return call.aigit.publish_snapshot(&[], false);
         }

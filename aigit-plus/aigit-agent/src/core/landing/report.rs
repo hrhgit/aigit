@@ -22,7 +22,7 @@ pub(super) struct Start {
 
 pub(super) fn start(root: &Path, command: &str, checks: &[String]) -> Option<Start> {
     let local = check_cmd::is_local(command);
-    let direct = super::inherited::direct_command(command);
+    let direct = check_cmd::without_run(command);
     let compiler = direct.starts_with("cargo ") && direct.contains("--message-format");
     let simple_check = check_cmd::simple_words(command).is_some()
         && check_cmd::analyze_lazy(command, || checks).is_some();

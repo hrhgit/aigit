@@ -1,4 +1,4 @@
-//! With `aigit-test.narrow`, `aigit test exec` may run less than it was told.
+//! With `aigit-test.narrow`, `aigit run` may run less than it was told.
 //! It leaves a receipt of what it ran, and the check is judged by that.
 use super::state::{LandingTrack, insert_bounded};
 use crate::contract::Tool;

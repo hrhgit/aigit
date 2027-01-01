@@ -66,7 +66,7 @@ pub(in crate::core) struct LandingTrack {
     /// directory have no unambiguous result and therefore cannot clear checks.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) local_starts: BTreeMap<String, Option<String>>,
-    /// Last narrowed `aigit test exec` seen before the call.
+    /// Last narrowed `aigit run` seen before the call.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) exec_starts: BTreeMap<String, String>,
     /// Snapshot of `HEAD` captured when a tool entered `BeforeTool`, keyed by

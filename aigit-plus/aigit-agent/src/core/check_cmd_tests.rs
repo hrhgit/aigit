@@ -64,13 +64,13 @@ fn queue_preserves_shell_source_and_existing_scope() {
     ] {
         let original = format!("{prefix}{body}");
         let queued = queued_command(&original).unwrap();
-        assert_eq!(queued, format!("{prefix}aigit test exec -- {body}"));
+        assert_eq!(queued, format!("{prefix}aigit run -- {body}"));
         assert_eq!(queued_command(&queued), None);
         let check = analyze_lazy(&original, || &checks).unwrap();
         assert_eq!(analyze_lazy(&queued, || &checks), Some(check));
     }
-    assert!(analyze_lazy("aigit test exec -- lake build", || &[]).is_none());
-    assert!(analyze_lazy("aigit test exec -- cargo-nextest nextest run", || &[]).is_none());
+    assert!(analyze_lazy("aigit run -- lake build", || &[]).is_none());
+    assert!(analyze_lazy("aigit run -- cargo-nextest nextest run", || &[]).is_none());
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn queue_leaves_other_or_ambiguous_commands_alone() {
         "go testdata",
         "lake env cargo test",
         "aigit test local",
-        "aigit-test exec -- cargo build",
+        "aigit-run -- cargo build",
         "sh -c 'cargo test'",
         "timeout 60 cargo check",
         "time cargo test",
@@ -106,44 +106,48 @@ fn queue_leaves_other_or_ambiguous_commands_alone() {
         "env VAR=$words cargo check",
         "PATH=/other cargo test",
         "TMPDIR=/tmp cargo test",
-        "AIGIT_TEST_PARENT_JOB=x cargo test",
+        "AIGIT_RUN_PARENT=x cargo test",
     ] {
         assert_eq!(queued_command(command), None, "{command}");
     }
 }
 
 #[test]
-fn only_delegate_holds_when_exec_owns_the_work() {
+fn only_delegate_holds_when_aigit_run_owns_the_work() {
     for command in [
-        "aigit test exec -- cargo test",
-        "cd ../work && env FOO=1 aigit-test exec -- cargo test",
-        "cd ../work; aigit test exec -- cargo test 2>&1",
+        "aigit run -- cargo test",
+        "cd ../work && env FOO=1 aigit-run -- cargo test",
+        "cd ../work; aigit run -- cargo test 2>&1",
         "cd ../work && aigit -C sub run --needs one -- cargo build",
         "aigit-run --json -- make",
-        "aigit -C ../work test exec --compare result.json --compare-input src/main.rs -- cargo test",
+        "aigit -C ../work test compare --baseline result.json --input src/main.rs -- cargo test",
     ] {
-        assert!(runs_test_exec(command), "{command}");
+        assert!(holds_itself(command), "{command}");
     }
     for command in [
-        "echo 'aigit test exec -- cargo test'",
-        "cargo build && aigit test exec -- cargo test",
+        "echo 'aigit run -- cargo test'",
+        "cargo build && aigit run -- cargo test",
         "aigit run jobs --recent 10",
-        "cargo build; aigit test exec -- cargo test",
-        "aigit test exec -- cargo test && cargo build",
+        "cargo build; aigit run -- cargo test",
+        "aigit run -- cargo test && cargo build",
     ] {
-        assert!(!runs_test_exec(command), "{command}");
+        assert!(!holds_itself(command), "{command}");
     }
 }
 
 #[test]
-fn check_scopes_respect_args_locations_and_exec() {
+fn check_scopes_respect_args_locations_and_aigit_run() {
     let scopes = |cmd| analyze_lazy(cmd, || &[]).unwrap().scopes;
     let a = scopes("cargo test -p a");
-    assert_eq!(a, scopes("aigit test exec -- cargo test --package a"));
-    assert_eq!(a, scopes("aigit --json test exec -- cargo test -p a"));
+    assert_eq!(a, scopes("aigit run -- cargo test --package a"));
+    assert_eq!(a, scopes("aigit --json run -- cargo test -p a"));
     assert_eq!(
         a,
-        scopes("aigit test exec --full 'why not' -- cargo test -p a")
+        scopes("aigit run --full 'why not' -- cargo test -p a")
+    );
+    assert_eq!(
+        a,
+        scopes("aigit-run --json --full='why not' -- cargo test -p a")
     );
     for cmd in [
         "cargo test -p b",
@@ -151,7 +155,7 @@ fn check_scopes_respect_args_locations_and_exec() {
         "cargo test -p a test_one",
         "cd sub && cargo test -p a",
         "cd sub; cargo test -p a",
-        "aigit -C sub test exec -- cargo test -p a",
+        "aigit -C sub run -- cargo test -p a",
         "cargo test -p a --no-run",
         "env -C sub cargo test -p a",
     ] {
@@ -162,8 +166,8 @@ fn check_scopes_respect_args_locations_and_exec() {
         scopes("cargo test -p a && cargo test -p b")
     );
     assert!(analyze("aigit test local --plan", &[]).is_none());
-    assert!(analyze("aigit test exec -- echo cargo test", &[]).is_none());
-    assert!(analyze("aigit test exec -- sh -c 'cargo test'", &[]).is_none());
+    assert!(analyze("aigit run -- echo cargo test", &[]).is_none());
+    assert!(analyze("aigit run -- sh -c 'cargo test'", &[]).is_none());
 }
 
 #[test]
@@ -442,14 +446,14 @@ fn a_narrowed_command_takes_the_place_of_the_one_asked_for() {
     let ran = words("cargo test -p a -- x*");
     for (command, expected) in [
         (
-            "A=1 aigit test exec -- cargo test --workspace 2>&1",
-            Some("A=1 aigit test exec -- cargo test -p a -- 'x*' 2>&1"),
+            "A=1 aigit run -- cargo test --workspace 2>&1",
+            Some("A=1 aigit run -- cargo test -p a -- 'x*' 2>&1"),
         ),
         (
             "cd . && cargo test '--workspace'; pwd",
             Some("cd . && cargo test -p a -- 'x*'; pwd"),
         ),
-        ("aigit test exec -- cargo test --workspace -q", None),
+        ("aigit run -- cargo test --workspace -q", None),
         ("cargo test --workspace && cargo test --workspace", None),
     ] {
         assert_eq!(
@@ -468,4 +472,26 @@ fn a_run_of_more_packages_answers_for_each_of_them() {
     assert!(both.contains(&one[0]));
     assert!(!scopes("cargo test -p a").contains(&one[0]));
     assert!(!covers("cargo test --workspace", &one[0]));
+}
+
+#[test]
+fn the_command_given_to_aigit_run_keeps_its_own_bytes() {
+    for (command, inner) in [
+        ("aigit run -- cargo  check 'a b' 2>&1", "cargo  check 'a b' 2>&1"),
+        (" aigit-run --json -- sh x.sh ", "sh x.sh"),
+        ("aigit run --full 'a -- b' -- cargo test", "cargo test"),
+        ("aigit run --full='why' --json -- cargo test", "cargo test"),
+    ] {
+        assert_eq!(without_run(command), inner, "{command}");
+    }
+    for command in [
+        "cargo check",
+        "aigit -C sub run -- cargo check",
+        "A=1 aigit run -- cargo check",
+        "aigit run --timeout 5 -- cargo check",
+        "aigit run jobs",
+        "aigit test run",
+    ] {
+        assert_eq!(without_run(command), command);
+    }
 }

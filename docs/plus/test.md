@@ -21,8 +21,6 @@
 
 单次测试不切换版本、不改主干记录、不发通知。直接运行 `cargo test` 等命令仍由原工具管理，aigit 不会事后根据名称或目录猜测哪些进程属于那次测试。
 
-`aigit test exec` 和 `aigit test jobs` 暂时还能用，原样转给 `aigit run` 和 `aigit run jobs`，等各处都换成新命令就去掉。
-
 ## 和别的命令一起排队
 
 本插件要跑的都交给 `aigit-run`，和用户的 `aigit run` 在同一条队列里，用 `aigit run jobs` 看。[谁先跑、怎样分 CPU](run.md#谁先跑)由它定。找不到 `aigit-run` 时报 `no_aigit_run`，不自己跑。
@@ -128,7 +126,6 @@
 |---|---|
 | `aigit test local [--plan] [--json]` | 按工作目录实际基线选块，范围无法缩小时报告原因并停下 |
 | `aigit test compare --baseline <文件> [--json] -- <命令及参数>` | 照原样跑一次，和上一次[对照输入与结果](test-compare.md) |
-| `aigit test exec`、`aigit test jobs` | 转给 [`aigit run`](run.md)、`aigit run jobs`，以后去掉 |
 | `aigit test trim [-n] [--json]` | 清掉本工作目录 `target` 里不会再用到的[旧编译结果](test-trim.md)，`-n` 只说会清什么 |
 | `aigit test install`（运行机选项见上文） | 把 `test` 登记到 `aigit.onEvent`、`aigit.status`、`aigit.daemon.test` 和 `aigit-run.before.test`，只订阅 `landed`、`main_advanced` 和 `reverted`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent`、`aigit.status`、`aigit.daemon.test` 和 `aigit-run.before.test` 撤掉 `test` 和共享测试的事实登记（加 `--json` 输出 `ok`、`installed`、`changed`） |

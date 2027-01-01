@@ -224,7 +224,7 @@ fn skipped_b_is_shared_and_fixed_c_retries_both_exact_changes() {
     s.fail(
         "c",
         "good-edit",
-        "aigit test exec -- cargo check --offline --message-format=json",
+        "aigit run -- cargo check --offline --message-format=json",
         false,
     );
     let old_version = s.scene.status("c")["status"]["version"]["commit"].clone();

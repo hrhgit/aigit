@@ -44,20 +44,20 @@ aigit connect <目录路径> [--name <名字>]
 
 ## 4. 统一安排编译和测试
 
-装有 `aigit-test` 时，把每条耗资源的编译或定向测试单独交给 `aigit test exec --`。它在当前工作目录执行，沿用命令输出和退出码，结束后收回该次进程组和临时目录。主干整套验证由汇合方统一安排。
+装有 `aigit-run` 时，把每条耗资源的编译或定向测试单独交给 `aigit run --`。它在当前工作目录执行，沿用命令输出和退出码，结束后收回该次进程组和临时目录。主干整套验证由汇合方统一安排。
 
 ```sh
-aigit test exec -- cargo check -p api
-aigit test exec -- cargo test -p api --test orders create -- --exact
-RUST_BACKTRACE=1 aigit test exec -- cargo test -p api --lib
-aigit -C backend test exec -- pytest -k 'create or update'
+aigit run -- cargo check -p api
+aigit run -- cargo test -p api --test orders create -- --exact
+RUST_BACKTRACE=1 aigit run -- cargo test -p api --lib
+aigit -C backend run -- pytest -k 'create or update'
 ```
 
 - 第一个 `--` 后写原程序和参数。环境变量放在 `aigit` 前，保留引号、原命令自己的 `--` 和外层输出重定向。`cargo build`、`cargo clippy`、`go test`、`npm test`、`lake build` 等也用同一写法。一次只提交一条，避免在同一个脚本里并发启动多条重任务。
-- 已接入且启用测试插件的仓库默认拦截常见前台命令，包括 `cargo test`、`cargo nextest run`、`cargo-nextest nextest run` 和 `pytest`。Claude Code 的 Bash 自动改写，等这次结果即可。Codex、agy 和 dsh 提示重试时，在原目录运行提示给出的完整命令。普通终端、管道、重定向和多条命令需主动使用 `exec`。仓库可用 `git config aigit-agent.testQueue false` 关闭拦截，设回 `true` 恢复。
-- 先用 `aigit test local --plan` 看该测什么，再用 `aigit test local` 执行。Cargo 工作区默认只测改到的包，其余受影响的包由主干测试，需要时加 `--affected`。只想跑更少时用 `exec` 指定用例，不要自己放大到全仓。写大的范围会自动缩小，以最后一行说的实际范围为准，不要当成全仓通过。负责人要求整套验收或要复现失败时加 `--full "<理由>"`。`local` 和后台快检会自行排队。
+- 已接入且启用测试插件的仓库默认拦截常见前台命令，包括 `cargo test`、`cargo nextest run`、`cargo-nextest nextest run` 和 `pytest`。Claude Code 的 Bash 自动改写，等这次结果即可。Codex、agy 和 dsh 提示重试时，在原目录运行提示给出的完整命令。普通终端、管道、重定向和多条命令需主动使用 `aigit run`。仓库可用 `git config aigit-agent.testQueue false` 关闭拦截，设回 `true` 恢复。
+- 先用 `aigit test local --plan` 看该测什么，再用 `aigit test local` 执行。Cargo 工作区默认只测改到的包，其余受影响的包由主干测试，需要时加 `--affected`。只想跑更少时用 `aigit run` 指定用例，不要自己放大到全仓。写大的范围会自动缩小，以最后一行说的实际范围为准，不要当成全仓通过。负责人要求整套验收或要复现失败时给 `aigit run` 加 `--full "<理由>"`。`local` 和后台快检会自行排队。
 - 调度器自动记录提交时间和实际执行用时。不限制同时跑几个，跑得越久的命令分到的 CPU 越少，所以短测试不会被长测试挡住。只有要用同一个编译目录时才排队。把互相独立的测试分别提交。有先后依赖的步骤要等前一步结束再交下一步。
-- 用 `aigit test jobs` 查看本账号跨仓库的队列、提交人和预计执行用时。用 `aigit test jobs --recent 10` 对照最近 10 次请求的排队、执行和总耗时，程序读取加 `--json`。首次执行后才有该测试的估计。已有相同版本、相同环境的检查能覆盖需求时，等它完成。
+- 用 `aigit run jobs` 查看本账号跨仓库的队列、提交人和预计执行用时。用 `aigit run jobs --recent 10` 对照最近 10 次请求的排队、执行和总耗时，程序读取加 `--json`。首次执行后才有该测试的估计。已有相同版本、相同环境的检查能覆盖需求时，等它完成。
 - 调度器自动识别当前 Agent。脚本已知发起会话时可在 `aigit` 前传 `AIGIT_AGENT=<宿主>/<会话号>`。
 
 ## 5. 常用命令

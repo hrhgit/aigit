@@ -105,7 +105,7 @@ pub fn on_after_tool(
         && !tool
             .command
             .as_deref()
-            .is_some_and(crate::core::check_cmd::runs_test_exec)
+            .is_some_and(crate::core::check_cmd::holds_itself)
     {
         let secs = Config::load_for(place).background_hold;
         acquire_background(

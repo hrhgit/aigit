@@ -241,6 +241,17 @@ impl Lab {
         self.aigit_raw(&self.repo(), &full, &[], None)
     }
 
+    /// `aigit run <options> -- <command>` in the repository. This test may itself
+    /// run under `aigit run`, so say that these are not part of it.
+    pub fn aigit_run(&self, options: &[&str], command: &[&str]) -> RunOut {
+        self.aigit_run_in(&self.repo(), options, command)
+    }
+
+    pub fn aigit_run_in(&self, dir: &Path, options: &[&str], command: &[&str]) -> RunOut {
+        let args = [&["run"], options, &["--"], command].concat();
+        self.aigit_raw(dir, &args, &[("AIGIT_RUN_PARENT", "")], None)
+    }
+
     /// Run `aigit test status --json` and return parsed JSON.
     pub fn test_status(&self) -> Value {
         let r = self.test_cmd(&["status", "--json"]);

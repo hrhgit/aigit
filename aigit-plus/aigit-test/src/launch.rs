@@ -72,8 +72,7 @@ struct Answer {
     message: String,
 }
 
-/// 用户直接用的 `aigit-run`，环境和输入输出都原样给它。
-pub fn aigit_run(dir: &Path) -> Result<Command> {
+fn aigit_run(dir: &Path) -> Result<Command> {
     let plugins = match Git::discover(dir, false) {
         Ok(git) => PluginLocator::load(&git),
         Err(_) => PluginLocator::default(),

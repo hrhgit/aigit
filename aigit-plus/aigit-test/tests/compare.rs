@@ -173,21 +173,21 @@ fn shadow_records_count_repeats_unless_switched_off() {
     fs::create_dir_all(repo.join("docs")).unwrap();
     let outside = lab.root.join("outside");
     let script = format!("test ! -f '{}'", outside.display());
-    let args = ["exec", "--", "sh", "-c", script.as_str()];
+    let args = ["sh", "-c", script.as_str()];
     let report = || lab.test_cmd(&["repeats", "--json"]).json;
 
     // 默认开着，关掉就不记。
     lab.git(&repo, &["config", "aigit-test.shadow", "false"]);
-    assert_eq!(lab.test_cmd(&args).code, 0);
+    assert_eq!(lab.aigit_run(&[], &args).code, 0);
     assert_eq!(report()["runs"], 0);
     lab.git(&repo, &["config", "--unset", "aigit-test.shadow"]);
 
-    assert_eq!(lab.test_cmd(&args).code, 0);
-    assert_eq!(lab.test_cmd(&args).code, 0);
+    assert_eq!(lab.aigit_run(&[], &args).code, 0);
+    assert_eq!(lab.aigit_run(&[], &args).code, 0);
     fs::write(repo.join("docs/new.md"), "text").unwrap();
-    assert_eq!(lab.test_cmd(&args).code, 0);
+    assert_eq!(lab.aigit_run(&[], &args).code, 0);
     fs::write(repo.join("app/src/lib.rs"), "two").unwrap();
-    assert_eq!(lab.test_cmd(&args).code, 0);
+    assert_eq!(lab.aigit_run(&[], &args).code, 0);
     let seen = report();
     assert_eq!(seen["runs"], 4, "{seen}");
     assert_eq!(seen["same"]["runs"], 1, "{seen}");
@@ -196,13 +196,13 @@ fn shadow_records_count_repeats_unless_switched_off() {
 
     // Depends on something the record cannot see.
     fs::write(&outside, "").unwrap();
-    assert_eq!(lab.test_cmd(&args).code, 1);
+    assert_eq!(lab.aigit_run(&[], &args).code, 1);
     let seen = report();
     assert_eq!(seen["same"]["wrong"], 1, "{seen}");
     assert_eq!(seen["mismatches"].as_array().unwrap().len(), 1, "{seen}");
 
     // A command that edits its own input says nothing about either state.
-    let edits = ["exec", "--", "sh", "-c", "echo x >> app/src/lib.rs"];
-    assert_eq!(lab.test_cmd(&edits).code, 0);
+    let edits = ["sh", "-c", "echo x >> app/src/lib.rs"];
+    assert_eq!(lab.aigit_run(&[], &edits).code, 0);
     assert_eq!(report()["moved"], 1);
 }

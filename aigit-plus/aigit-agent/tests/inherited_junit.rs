@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 const CHECK: &str = "sh checks.sh";
-const EXEC: &str = "aigit test exec -- sh checks.sh --all";
+const EXEC: &str = "aigit run -- sh checks.sh --all";
 const LOCAL: &str = "aigit test local";
 const RERUN: &str = "sh checks.sh {class} {name}";
 

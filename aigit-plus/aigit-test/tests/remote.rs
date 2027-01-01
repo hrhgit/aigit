@@ -23,7 +23,7 @@ echo '{"ok":true,"agent":"codex/requester"}'
     lab.config("aigit-multi.fact.test-jobs", "v1:both:test");
     lab.config(
         "aigit-test.cmd",
-        r#"aigit-test jobs --json > "$HOME/queued.json""#,
+        r#"aigit-run jobs --json > "$HOME/queued.json""#,
     );
     let state = lab.root.display().to_string();
     lab.env.push(("XDG_STATE_HOME".into(), state));

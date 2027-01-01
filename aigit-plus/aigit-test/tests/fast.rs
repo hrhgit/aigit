@@ -463,14 +463,9 @@ fn foreground_commands_run_even_with_a_cached_fast_pass_and_busy_worker() {
     let local = lab.aigit_raw(&w, &["test", "local", "--json"], &[], None);
     assert_eq!(local.code, 1, "{local:?}");
     assert!(local.err.contains("broken"));
-    let exec = lab.aigit_raw(
-        &w,
-        &["test", "exec", "--", "sh", "-c", "cat a/file.txt; exit 7"],
-        &[],
-        None,
-    );
-    assert_eq!(exec.code, 7);
-    assert_eq!(exec.out, "broken\n");
+    let run = lab.aigit_run_in(&w, &[], &["sh", "-c", "cat a/file.txt; exit 7"]);
+    assert_eq!(run.code, 7);
+    assert_eq!(run.out, "broken\n");
     lab.write(&w, "broken.rs", "fn main() { let _: u32 = false; }\n");
     let compiler = lab.run_program(
         std::path::Path::new("rustc"),

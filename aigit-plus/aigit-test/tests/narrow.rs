@@ -50,21 +50,17 @@ fn scene(name: &str) -> Scene {
 }
 
 impl Scene {
-    fn exec(&self, options: &[&str], line: &str) -> RunOut {
-        let mut args = vec!["test", "exec"];
-        args.extend(options);
-        args.extend(["--", &self.cargo]);
-        args.extend(line.split(' '));
-        // This test may itself be run by `aigit run`, which decides for all below it.
-        let outermost = [("AIGIT_RUN_PARENT", "")];
-        self.lab.aigit_raw(&self.dir, &args, &outermost, None)
+    fn run(&self, options: &[&str], line: &str) -> RunOut {
+        let mut command = vec![self.cargo.as_str()];
+        command.extend(line.split(' '));
+        self.lab.aigit_run_in(&self.dir, options, &command)
     }
 
     /// What ran, and what the caller was told.
     fn ran(&self, options: &[&str], line: &str) -> (String, Value) {
         let _ = fs::remove_file(&self.log);
         let options = [&["--json"], options].concat();
-        let run = self.exec(&options, line);
+        let run = self.run(&options, line);
         assert_eq!(run.code, 0, "{line}: {run:?}");
         let ran = fs::read_to_string(&self.log).unwrap_or_default();
         // What a plugin changed is told apart from how the command ended.
@@ -99,7 +95,7 @@ fn a_wide_request_runs_the_changed_packages_and_says_what_it_left_out() {
     let receipt = scene.receipt();
     assert_eq!(receipt["asked"][2], "--workspace", "{receipt}");
     assert_eq!(receipt["ran"][3], "one", "{receipt}");
-    let text = scene.exec(&[], "test");
+    let text = scene.run(&[], "test");
     assert!(
         text.err.trim_end().ends_with("--full \"<理由>\"。"),
         "{text:?}"
@@ -132,7 +128,7 @@ fn what_is_smaller_unreadable_explained_or_switched_off_runs_as_asked() {
     same(&[], "nextest run --workspace");
     same(&[], "check --workspace");
     same(&["--full", "复现主干上的失败"], "test --workspace");
-    assert_eq!(scene.exec(&["--full", " "], "test").code, 2);
+    assert_eq!(scene.run(&["--full", " "], "test").code, 2);
     // Affects every package alike.
     scene.lab.write(&scene.dir, "p/one/src/lib.rs", "");
     scene.lab.write(&scene.dir, "Cargo.lock", "version = 4\n");
@@ -180,14 +176,8 @@ fn go_changes_reach_external_cargo_tests_and_go_test_keeps_its_flags() {
 
     let named = "test -p one --test external";
     assert_eq!(scene.ran(&[], named).0, named);
-    let real = scene.lab.aigit_raw(
-        &scene.dir,
-        &[
-            "test", "exec", "--", "cargo", "test", "-p", "one", "--test", "external",
-        ],
-        &[("AIGIT_RUN_PARENT", "")],
-        None,
-    );
+    let command = ["cargo", "test", "-p", "one", "--test", "external"];
+    let real = scene.lab.aigit_run_in(&scene.dir, &[], &command);
     assert_eq!(real.code, 0, "{real:?}");
     assert_eq!(
         fs::read_to_string(scene.dir.join("p/one/ran")).unwrap(),
@@ -202,7 +192,7 @@ fn go_changes_reach_external_cargo_tests_and_go_test_keeps_its_flags() {
         json!(["example.org/demo/tool"])
     );
     assert_eq!(said["narrowed"]["tested"], json!(["one"]));
-    let skipped = scene.exec(&[], "test -p alone");
+    let skipped = scene.run(&[], "test -p alone");
     assert!(
         skipped.out.contains("go test example.org/demo/tool"),
         "{skipped:?}"

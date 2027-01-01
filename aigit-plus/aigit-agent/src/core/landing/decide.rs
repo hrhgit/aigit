@@ -249,7 +249,7 @@ pub(super) fn land(
         return skipped;
     }
     if hold::any_timed(aigit, |key| {
-        !hold::owns_key(key) && !aigit_plugin_kit::aigit::is_exec_hold(key)
+        !hold::owns_key(key) && !aigit_plugin_kit::aigit::is_run_hold(key)
     }) {
         return Landing::Held;
     }

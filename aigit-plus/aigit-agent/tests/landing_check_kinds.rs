@@ -363,7 +363,7 @@ fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
         scene.state("a")["landing"]["check_failed"],
         json!(["cargo test"])
     );
-    scene.checked_bash("a", "s1", "aigit test exec -- cargo test");
+    scene.checked_bash("a", "s1", "aigit run -- cargo test");
     assert!(scene.state("a")["landing"]["check_failed"].is_null());
     assert_eq!(scene.queue().len(), 1);
     scene.settle();
@@ -373,7 +373,7 @@ fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
     );
 }
 
-/// The words say everything, the receipt of `aigit test exec` says one package.
+/// The words say everything, the receipt of `aigit run` says one package.
 #[test]
 fn a_narrowed_run_answers_only_for_what_it_ran() {
     let scene = Scene::new("narrowed-coverage", &["a"]);
@@ -382,7 +382,7 @@ fn a_narrowed_run_answers_only_for_what_it_ran() {
     let dir = scene.dir("a");
     let gitdir = scene.git(&dir, &["rev-parse", "--absolute-git-dir"]);
     let receipt = std::path::Path::new(gitdir.trim()).join("aigit-test-exec.json");
-    let command = "aigit test exec -- cargo test --workspace";
+    let command = "aigit run -- cargo test --workspace";
     let run = |id: &str, passed: bool, ran: Option<&[&str]>| {
         scene.pre_bash("a", "s", id, command);
         if let Some(ran) = ran {
@@ -473,7 +473,7 @@ fn exec_failure_only_clears_with_matching_targets() {
         &scene,
         "a",
         "s",
-        "aigit test exec -- cargo test -p api filtered",
+        "aigit run -- cargo test -p api filtered",
     );
     for command in [
         "cargo test -p ui",

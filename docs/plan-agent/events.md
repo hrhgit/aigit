@@ -39,7 +39,7 @@
   "can": ["text", "deny", "rewrite"],
   "data": {
     "tool": "Bash", "call": "toolu_1", "kind": ["run"],
-    "command": "aigit test exec -- cargo test", "asked": "cargo test",
+    "command": "aigit run -- cargo test", "asked": "cargo test",
     "commands": [["cargo", "test"]],
     "reads": [], "writes": null, "background": false
   }
@@ -99,7 +99,7 @@
 
 条件只做这些简单的比对，在底座里几微秒就能算完，对不上就什么都不启动。更复杂的判断写在脚本里。
 
-**命令按词比对。** `git push` 对得上 `cd x && git push origin main`，对不上 `echo "git push"`。前面的环境变量不影响。`aigit test exec --` 这类包装由提供它的插件登记，底座去掉后再比。它只看得见 agent 写出来的命令，脚本里面又执行了什么看不到。
+**命令按词比对。** `git push` 对得上 `cd x && git push origin main`，对不上 `echo "git push"`。前面的环境变量不影响。`aigit run --` 这类包装由提供它的插件登记，底座去掉后再比。它只看得见 agent 写出来的命令，脚本里面又执行了什么看不到。
 
 ## 留多久
 

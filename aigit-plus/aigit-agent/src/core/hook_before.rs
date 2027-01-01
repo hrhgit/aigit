@@ -55,7 +55,7 @@ pub(super) fn before_tool(
         || tool
             .command
             .as_deref()
-            .is_some_and(super::check_cmd::runs_test_exec);
+            .is_some_and(super::check_cmd::holds_itself);
     let preview = !visitor && input.replies.context && tool.has_write_paths();
     let write_paths = if !visitor && event.subagent.is_none() {
         planned_write_paths(place, tool)

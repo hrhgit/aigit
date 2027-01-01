@@ -1,7 +1,7 @@
 //! Same-tool attribution from the worktree's files and Cargo package identities.
-use super::{cargo_graph, inherited, local};
+use super::{cargo_graph, local};
 use crate::contract::Tool;
-use crate::core::{hook::Call, record::Step, texts};
+use crate::core::{check_cmd, hook::Call, record::Step, texts};
 use aigit_diagnostics_kit::build;
 use aigit_plugin_kit::git;
 use serde_json::json;
@@ -43,7 +43,7 @@ impl CompilerHint {
         };
         let cargo = local_build
             .as_ref()
-            .map_or_else(|| inherited::direct_command(command), |(cmd, _)| cmd);
+            .map_or_else(|| check_cmd::without_run(command), |(cmd, _)| cmd);
         if !simple_cargo(cargo) {
             return None;
         }

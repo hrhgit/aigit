@@ -111,7 +111,7 @@ pub fn settings() -> Vec<Setting> {
             Scope::Repo,
             Kind::Switch,
             "testQueue",
-            "把宿主中直接运行的常见测试和编译命令交给本机测试队列",
+            "把宿主中直接运行的常见测试和编译命令交给本机队列",
         )
         .default("true"),
         of(

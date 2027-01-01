@@ -344,7 +344,7 @@ fn parse_post_tool_use_failure() {
 
 #[test]
 fn failed_queued_command_keeps_escaped_space_without_allowing_a_rewrite() {
-    let command = r"aigit test exec -- cargo test -- foo\ ";
+    let command = r"aigit run -- cargo test -- foo\ ";
     let event = Claude
         .parse(
             None,

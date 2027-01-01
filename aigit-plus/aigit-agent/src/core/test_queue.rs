@@ -1,4 +1,4 @@
-//! Admission for direct shell checks. Cache configuration with the agent's
+//! Hand direct shell checks to `aigit run`. Cache configuration with the agent's
 //! other settings, but check the actual executables only on a matching call.
 
 use super::config::{Config, parse_bool};
@@ -24,8 +24,8 @@ impl TestQueue {
             "aigit.onevent"
                 | "aigit.status"
                 | "aigit.pluginpath"
-                | "aigit.test.program"
-                | "aigit.test.registered"
+                | "aigit.run.program"
+                | "aigit.run.registered"
                 | "aigit-setup.test.enabled"
                 | "aigit-test.mode"
         )
@@ -49,8 +49,8 @@ impl TestQueue {
         }
         Self {
             enabled: true,
-            program: value("aigit.test.program")
-                .or_else(|| value("aigit.test.registered"))
+            program: value("aigit.run.program")
+                .or_else(|| value("aigit.run.registered"))
                 .map(PathBuf::from),
             plugin_paths: pairs
                 .iter()
@@ -67,11 +67,11 @@ impl TestQueue {
         let programs = self
             .program
             .iter()
-            .map(|p| ("test".into(), p.clone()))
+            .map(|p| ("run".into(), p.clone()))
             .collect();
         let locator = PluginLocator::from_parts(parse_plugin_paths(&self.plugin_paths), programs);
         locator
-            .find("test")
+            .find("run")
             .and_then(|path| platform::find_in_dir(path.parent()?, path.file_name()?.to_str()?))
             .is_some()
     }
@@ -81,7 +81,7 @@ pub(super) fn before(place: &Place, replies: ReplyCapabilities, tool: &Tool) -> 
     let action = replies.shell?;
     if tool.background == Some(true)
         || tool.has_write_paths()
-        || std::env::var_os("AIGIT_TEST_PARENT_JOB").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("AIGIT_RUN_PARENT").is_some_and(|v| !v.is_empty())
     {
         return None;
     }
@@ -93,7 +93,7 @@ pub(super) fn before(place: &Place, replies: ReplyCapabilities, tool: &Tool) -> 
     match action {
         ShellAction::Rewrite => Some(Reply::Rewrite { command }),
         ShellAction::Retry if replies.deny => Some(Reply::Deny {
-            reason: format!("请在同一工作目录用本机测试队列重跑这条命令：\n{command}"),
+            reason: format!("请在同一工作目录用本机队列重跑这条命令：\n{command}"),
         }),
         ShellAction::Retry => None,
     }

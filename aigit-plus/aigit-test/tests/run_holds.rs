@@ -1,5 +1,5 @@
-//! The other cases are in `aigit-run`. This one goes through the old command,
-//! which the agent plugin still writes.
+//! The other cases are in `aigit-run`. This one goes through the agent plugin,
+//! which leaves the hold to the command.
 
 use crate::common::{Lab, agent_bin};
 use serde_json::json;
@@ -15,7 +15,7 @@ fn background_exec_keeps_the_running_tree_stable_and_leaves_the_session_free() {
     let peer = lab.connect("peer");
     let adapter = lab.start_session(&session, "claude", "session-a");
     let before = lab.main();
-    let command = r#"cd "$HOME/target-work/a" && aigit test exec -- sh -c 'touch "$HOME/running"; while test -f "$HOME/running"; do sleep 0.05; done; cat file.txt'"#;
+    let command = r#"cd "$HOME/target-work/a" && aigit run -- sh -c 'touch "$HOME/running"; while test -f "$HOME/running"; do sleep 0.05; done; cat file.txt'"#;
     let hook = |name: &str| {
         let mut payload = json!({
             "hook_event_name": name, "session_id": "session-a", "cwd": session,

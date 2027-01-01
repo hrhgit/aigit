@@ -3,9 +3,9 @@
 
 use super::{QUEUED_CHECKS, Scanner, Tok, match_prefix_list};
 
-/// Only delegate the whole tool's hold if exec owns all the work. Shell setup
+/// Only delegate the whole tool's hold if `aigit run` owns all the work. Shell setup
 /// can precede it, but its arguments never tell us which directory to hold.
-pub(in crate::core) fn runs_test_exec(command: &str) -> bool {
+pub(in crate::core) fn holds_itself(command: &str) -> bool {
     if !command.contains("aigit") {
         return false;
     }
@@ -13,7 +13,7 @@ pub(in crate::core) fn runs_test_exec(command: &str) -> bool {
     let parsed = super::scan_statements(command, |statement| {
         for segment in super::parse_and_segments(&statement)? {
             let words = super::unwrap_segment(&segment, true)?;
-            if super::scope::is_exec(&words) {
+            if super::scope::holds_itself(&words) {
                 found = true;
             } else if !super::scope::changes_context(&words) {
                 return None;
@@ -84,7 +84,32 @@ pub(in crate::core) fn queued_command(source: &str) -> Option<String> {
     }
     match_prefix_list(&args, prefixes)?;
     let (prefix, command) = source.split_at(start);
-    Some(format!("{prefix}aigit test exec -- {command}"))
+    Some(format!("{prefix}aigit run -- {command}"))
+}
+
+/// The command that `source` gives to `aigit run` for this same directory, in
+/// its original shell bytes. Anything else is returned as it is.
+pub(in crate::core) fn without_run(source: &str) -> &str {
+    let source = source.trim();
+    let mut scanner = Scanner {
+        src: source,
+        b: source.as_bytes(),
+        i: 0,
+    };
+    let (mut words, mut starts) = (Vec::new(), Vec::new());
+    while scanner.skip_ws(true) {
+        let start = scanner.i;
+        let Some(Tok::Word(word)) = scanner.next_token() else {
+            break;
+        };
+        words.push(word.text);
+        starts.push(start);
+    }
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    match super::scope::run_command(&words) {
+        Some((args, None)) => &source[starts[words.len() - args.len()]..],
+        _ => source,
+    }
 }
 
 /// `source` with the one simple command `from` turned into `to`, or `None` when
@@ -139,7 +164,7 @@ fn quoted(word: &str) -> String {
 }
 
 // Don't change which queue/repository is addressed, or forward assignments
-// that exec would remove or override when preparing its child.
+// that aigit-run would remove or override when preparing its child.
 fn changes_execution(name: &str) -> bool {
     matches!(
         name,

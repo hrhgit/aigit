@@ -20,7 +20,7 @@ git config       aigit-agent.run.guard serve
 git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 ```
 
-[包装命令](events.md#条件)登记在 `aigit-agent.wrap.<名字>`，值就是那几个词，例如 `aigit test exec --`。
+[包装命令](events.md#条件)登记在 `aigit-agent.wrap.<名字>`，值就是那几个词，例如 `aigit run --`。
 
 插件在自己的 `install` 里登记，在 `uninstall` 里撤掉，所以装上就生效，卸掉就没了。已经连着的程序也可以随时加减要听的内容，断开后失效。
 
@@ -38,7 +38,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 ```json
 {"text": "这个文件刚被主干改过第 40–52 行。"}
 {"deny": "改完代码还没跑过测试，先跑 cargo test。"}
-{"rewrite": {"command": "aigit test exec -- cargo test"}}
+{"rewrite": {"command": "aigit run -- cargo test"}}
 {"continue": "还有两个文件没改完。"}
 ```
 

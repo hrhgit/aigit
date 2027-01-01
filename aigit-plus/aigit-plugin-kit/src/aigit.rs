@@ -344,7 +344,7 @@ pub fn set_points_with(
 /// 见 docs/plus/run.md。
 const RUN_HOLD_PREFIX: &str = "aigit-run-";
 
-pub fn is_exec_hold(key: &str) -> bool {
+pub fn is_run_hold(key: &str) -> bool {
     key.strip_prefix(RUN_HOLD_PREFIX)
         .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }

@@ -8,7 +8,7 @@ use std::fs;
 use std::process::Command;
 
 #[test]
-fn exec_trims_only_the_outer_cargo_build_when_enabled() {
+fn aigit_run_trims_only_the_outer_cargo_build_when_enabled() {
     let lab = Lab::new("exec-trim");
     lab.link_bin(crate::common::aigit_bin(), "aigit");
     let root = lab.repo();
@@ -19,9 +19,9 @@ fn exec_trims_only_the_outer_cargo_build_when_enabled() {
     );
     lab.write(&root, "src/lib.rs", "pub fn n() {}\n");
     let cargo = env!("CARGO");
-    let build = ["exec", "--", cargo, "check", "--offline"];
+    let build = [cargo, "check", "--offline"];
     let run = |args: &[&str]| {
-        let result = lab.test_cmd(args);
+        let result = lab.aigit_run(&[], args);
         assert_eq!(result.code, 0, "{args:?} {result:?}");
     };
     run(&build);
@@ -31,8 +31,6 @@ fn exec_trims_only_the_outer_cargo_build_when_enabled() {
     dep.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
         .unwrap();
     let other = [
-        "exec",
-        "--",
         cargo,
         "check",
         "--offline",
@@ -55,21 +53,11 @@ fn exec_trims_only_the_outer_cargo_build_when_enabled() {
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
         .unwrap();
     lab.config("aigit-test.trimBuilds", "false");
-    let feature = ["exec", "--", cargo, "build", "--offline"];
+    let feature = [cargo, "build", "--offline"];
     run(&feature);
     assert!(old.exists());
     lab.config("aigit-test.trimBuilds", "true");
-    run(&[
-        "exec",
-        "--",
-        "aigit",
-        "test",
-        "exec",
-        "--",
-        cargo,
-        "build",
-        "--offline",
-    ]);
+    run(&["aigit", "run", "--", cargo, "build", "--offline"]);
     assert!(old.exists());
     run(&feature);
     assert!(!old.exists());
@@ -122,31 +110,16 @@ fn check_leftover(exit: i32) {
 }
 
 #[test]
-fn local_exec_forwards_args_output_and_status_without_running_trunk_tests() {
-    let lab = Lab::new("local-exec");
+fn aigit_run_forwards_args_output_and_status_without_running_trunk_tests() {
+    let lab = Lab::new("run-output");
     lab.config("aigit-test.cmd", "exit 1");
     let script = r#"printf '%s\n' "$1" "$2"; echo 'from stderr' >&2; exit 23"#;
-    let r = lab.test_cmd(&[
-        "exec",
-        "--",
-        "sh",
-        "-c",
-        script,
-        "script",
-        "arg with spaces",
-        "--json",
-    ]);
+    let command = ["sh", "-c", script, "script", "arg with spaces", "--json"];
+    let r = lab.aigit_run(&[], &command);
     assert_eq!(r.code, 23, "{r:?}");
     assert_eq!(r.out.trim(), "arg with spaces\n--json");
     assert!(r.err.contains("from stderr"));
-    let r = lab.test_cmd(&[
-        "exec",
-        "--json",
-        "--",
-        "sh",
-        "-c",
-        "echo test-output; exit 7",
-    ]);
+    let r = lab.aigit_run(&["--json"], &["sh", "-c", "echo test-output; exit 7"]);
     assert_eq!(r.code, 7, "{r:?}");
     assert_eq!(r.json["exit_code"], 7);
     assert_eq!(r.json["passed"], false);
@@ -155,7 +128,7 @@ fn local_exec_forwards_args_output_and_status_without_running_trunk_tests() {
 }
 
 #[test]
-fn local_exec_and_worker_remove_only_their_own_temp_files() {
+fn aigit_run_and_worker_remove_only_their_own_temp_files() {
     let lab = Lab::new("temp-owner");
     let shared = lab.root.join("shared");
     fs::create_dir(&shared).unwrap();
@@ -176,7 +149,7 @@ fn local_exec_and_worker_remove_only_their_own_temp_files() {
         "#,
         record.display()
     );
-    let local = lab.test_cmd(&["exec", "--", "sh", "-c", &script]);
+    let local = lab.aigit_run(&[], &["sh", "-c", &script]);
     assert_eq!(local.code, 0, "{local:?}");
     let local_tmp = fs::read_to_string(&record).unwrap();
     assert!(!std::path::Path::new(local_tmp.trim()).exists());
@@ -199,8 +172,8 @@ fn cancelled_local_test_reaps_group_and_scratch() {
     let record = lab.root.join("active");
     let script = r#"sleep 60 & echo $! > child; echo "$TMPDIR" > scratch; touch active; wait"#;
     let mut run = lab
-        .command(common::test_bin(), &lab.root)
-        .args(["exec", "--", "sh", "-c", script])
+        .command(common::run_bin(), &lab.root)
+        .args(["--", "sh", "-c", script])
         .spawn()
         .unwrap();
     lab.wait_until("test child ready", || {

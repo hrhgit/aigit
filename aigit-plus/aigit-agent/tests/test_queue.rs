@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use std::process::Stdio;
 
 fn register(scene: &Scene) {
-    let program = scene.root.join("aigit-test");
+    let program = scene.root.join("aigit-run");
     write_exec(&program, "#!/bin/sh\nexit 0\n");
-    scene.config("aigit.test.registered", program.to_str().unwrap());
+    scene.config("aigit.run.program", program.to_str().unwrap());
     scene.config("aigit.onEvent", "test");
     scene.config("aigit.status", "test");
 }
@@ -22,9 +22,9 @@ fn pre(scene: &Scene, host: &str, payload: &Value, nested: bool) -> Value {
     let mut cmd = hook_command(host, hook);
     scene.env(&mut cmd);
     if nested {
-        cmd.env("AIGIT_TEST_PARENT_JOB", "outer");
+        cmd.env("AIGIT_RUN_PARENT", "outer");
     } else {
-        cmd.env_remove("AIGIT_TEST_PARENT_JOB");
+        cmd.env_remove("AIGIT_RUN_PARENT");
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -58,7 +58,7 @@ fn claude_changes_only_the_command_and_tracks_the_same_check() {
     register(&scene);
     let mut event = bash(&scene, "cargo test -p demo");
     let reply = pre(&scene, "claude", &event, false);
-    let queued = "aigit test exec -- cargo test -p demo";
+    let queued = "aigit run -- cargo test -p demo";
     event["tool_input"]["command"] = json!(queued);
     assert_eq!(
         reply,
@@ -66,7 +66,7 @@ fn claude_changes_only_the_command_and_tracks_the_same_check() {
             "hookEventName": "PreToolUse", "updatedInput": event["tool_input"]
         }})
     );
-    // The rewritten command can still be waiting for a slot. Exec takes the hold.
+    // The rewritten command can still be waiting in the queue. `aigit-run` takes the hold.
     assert!(!kernel_holds(&scene, "a"));
     event["hook_event_name"] = json!("PostToolUseFailure");
     event["error"] = json!("exit status 1");
@@ -91,7 +91,7 @@ fn retry_preserves_source_without_leaving_a_hold() {
     let (_, retry) = reason.split_once('\n').unwrap();
     assert_eq!(
         retry,
-        "  FOO='x y' aigit test exec -- cargo test -p demo -- 'a | b' foo\\ "
+        "  FOO='x y' aigit run -- cargo test -p demo -- 'a | b' foo\\ "
     );
     assert!(!kernel_holds(&scene, "a"));
     let mut exec = event.clone();
@@ -138,17 +138,17 @@ fn codex_checks_in_a_different_workdir_still_use_its_queue() {
 }
 
 #[test]
-fn exec_manages_its_own_hold_but_mentioning_it_does_not_opt_out() {
+fn aigit_run_manages_its_own_hold_but_mentioning_it_does_not_opt_out() {
     let scene = Scene::new("queue-holds", &["a"]);
     for command in [
-        "aigit -C ../b test exec -- cargo test",
-        "aigit-test exec --json -- true",
-        "aigit test exec -C ../b -- cargo test",
+        "aigit -C ../b run -- cargo test",
+        "aigit-run --json -- true",
+        "aigit run -C ../b -- cargo test",
     ] {
         assert!(pre(&scene, "codex", &bash(&scene, command), false).is_null());
         assert!(!kernel_holds(&scene, "a"), "{command}");
     }
-    let echo = bash(&scene, "echo 'aigit test exec -- cargo test'");
+    let echo = bash(&scene, "echo 'aigit run -- cargo test'");
     assert!(pre(&scene, "codex", &echo, false).is_null());
     assert!(kernel_holds(&scene, "a"));
 }
@@ -183,6 +183,6 @@ fn unavailable_disabled_nested_and_ambiguous_calls_pass_through() {
         other["tool_input"] = input;
         assert!(pre(&scene, "codex", &other, false).is_null());
     }
-    std::fs::remove_file(scene.root.join("aigit-test")).unwrap();
+    std::fs::remove_file(scene.root.join("aigit-run")).unwrap();
     assert!(call().is_null());
 }

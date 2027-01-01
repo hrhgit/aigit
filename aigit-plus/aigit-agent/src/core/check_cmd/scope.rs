@@ -37,28 +37,35 @@ fn test_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a s
     Some((skip_options(tail, &mut dir), dir))
 }
 
-/// Identifying the runner does not require interpreting its private options
-/// (such as --compare). Attributing a check below requires a known scope.
-pub(super) fn is_exec(words: &[&str]) -> bool {
-    // `aigit run -- ...` holds its directory the same way, see docs/plus/run.md.
-    let options = match (words, test_command(words)) {
-        (_, Some((["exec", rest @ ..], _))) | (["aigit-run", rest @ ..], _) => rest,
-        (["aigit", rest @ ..], _) => match skip_options(rest, &mut None) {
-            ["run", rest @ ..] => rest,
-            _ => return false,
-        },
-        _ => return false,
-    };
-    options.windows(2).any(|pair| pair[0] == "--")
+/// What follows `aigit run` or `aigit-run`.
+fn run_options<'a>(words: &'a [&'a str], dir: &mut Option<&'a str>) -> Option<&'a [&'a str]> {
+    match words {
+        ["aigit", rest @ ..] => skip_options(rest, dir).strip_prefix(&["run"]),
+        ["aigit-run", rest @ ..] => Some(rest),
+        _ => None,
+    }
 }
 
-pub(super) fn exec_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
-    let (tail, mut dir) = test_command(words)?;
-    let options = tail.strip_prefix(&["exec"])?;
-    let mut options = skip_options(options, &mut dir);
-    if let ["--full", _reason, rest @ ..] = options {
-        options = skip_options(rest, &mut dir);
-    }
+/// `aigit-run` holds the directory itself, also for `aigit test compare`.
+/// Telling so does not require interpreting the other options. Attributing a
+/// check below requires a known scope.
+pub(super) fn holds_itself(words: &[&str]) -> bool {
+    let options = match test_command(words) {
+        Some((["compare", rest @ ..], _)) => Some(rest),
+        _ => run_options(words, &mut None),
+    };
+    options.is_some_and(|rest| rest.windows(2).any(|pair| pair[0] == "--"))
+}
+
+/// The command given to `aigit run`, and the directory it was told to use.
+pub(super) fn run_command<'a>(words: &'a [&'a str]) -> Option<(&'a [&'a str], Option<&'a str>)> {
+    let mut dir = None;
+    let mut options = skip_options(run_options(words, &mut dir)?, &mut dir);
+    options = match options {
+        ["--full", _reason, rest @ ..] => skip_options(rest, &mut dir),
+        [full, rest @ ..] if full.starts_with("--full=") => skip_options(rest, &mut dir),
+        _ => options,
+    };
     let args = options.strip_prefix(&["--"])?;
     (!args.is_empty()).then_some((args, dir))
 }

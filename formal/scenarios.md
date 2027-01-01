@@ -40,7 +40,7 @@ Lean 在各模型的前提下证明规则。Rust 测试读取模型给出的动�
 
 ## 复查和更新
 
-在仓库根目录运行 `formal/check.sh` 编译全部证明并核对文件。下面六条命令运行这五项的 8 个 Rust 测试，停放重放使用 Unix 脚本。装有 `aigit-test` 时，按[测试调度说明](../skills/aigit/SKILL.md#4-统一安排编译和测试)在各命令前加 `aigit test exec --`。
+在仓库根目录运行 `formal/check.sh` 编译全部证明并核对文件。下面六条命令运行这五项的 8 个 Rust 测试，停放重放使用 Unix 脚本。装有 `aigit-run` 时，按[调度说明](../skills/aigit/SKILL.md#4-统一安排编译和测试)在各命令前加 `aigit run --`。
 
 ```sh
 cargo test -p aigit-core --test all shared_r3_core::golden::

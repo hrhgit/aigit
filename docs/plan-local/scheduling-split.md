@@ -73,7 +73,7 @@
 
 - **选范围在哪一步发生。** 已定：缩小测试范围属于测试，由 `aigit-test` 登记在 `aigit-run` 排队前的登记点，见[别的插件怎么接](aigit-run.md#别的插件怎么接)。
 
-已定：命令从 `aigit test exec -- …` 换成 `aigit run -- …`，不留旧入口。
+已定：命令从 `aigit test exec -- …` 换成 `aigit run -- …`，旧入口已删。
 
 ## 考虑过、没选的
 
