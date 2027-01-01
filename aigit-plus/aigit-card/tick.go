@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -34,15 +33,22 @@ func (r repository) tick(app *kit.App) error {
 	return nil
 }
 
-func (r repository) failures() ([]object, error) {
+type testFailure struct {
+	Block      string   `json:"block"`
+	State      string   `json:"state"`
+	Since      *string  `json:"since_commit" kit:"nullable"`
+	TimedOut   bool     `json:"timed_out"`
+	Unverified bool     `json:"unverified"`
+	Tests      []string `json:"failed_tests"`
+	Claimed    bool     `json:"claimed"`
+	Keys       []string `json:"keys"`
+}
+
+func (r repository) failures() ([]testFailure, error) {
 	var reply struct {
-		Failures []object `json:"failures"`
+		Failures []testFailure `json:"failures"`
 	}
-	err := kit.Aigit(r.git.CommonDir, &reply, "test", "status", "--json")
-	var missing *kit.MissingField
-	if errors.As(err, &missing) {
-		return nil, kit.Errorf("protocol", "测试状态缺少 failures")
-	}
+	err := kit.Aigit(r.git.CommonDir, &reply, "fix", "status", "--source", "test", "--json")
 	return reply.Failures, err
 }
 
@@ -67,6 +73,25 @@ func (cs *cards) recoverRules(rules []*rule) bool {
 	return len(missing) > 0
 }
 
+func (cs *cards) failureClaims(failures []testFailure) map[string]bool {
+	// 读状态到取得卡锁之间，自动派修或另一条规则可能已经开卡。
+	claimed := map[string]bool{}
+	if len(failures) > 0 {
+		for _, card := range cs.items {
+			if card.machine != nil {
+				continue
+			}
+			if card.Message != nil {
+				claimed[*card.Message] = true
+			}
+			for _, key := range card.Claims {
+				claimed[key] = true
+			}
+		}
+	}
+	return claimed
+}
+
 func (cs *cards) checkRules() ([]string, error) {
 	before, err := cs.rules()
 	if err != nil {
@@ -81,7 +106,7 @@ func (cs *cards) checkRules() ([]string, error) {
 			tests[w.ID] = w
 		}
 	}
-	var failures []object
+	var failures []testFailure
 	var testErr error
 	if len(tests) > 0 {
 		failures, testErr = cs.failures()
@@ -102,6 +127,7 @@ func (cs *cards) checkRules() ([]string, error) {
 	*cs = *fresh
 	at := now()
 	dirty := cs.recoverRules(rules)
+	claimed := cs.failureClaims(failures)
 	var created, problems []string
 	for _, w := range rules {
 		if !w.active() {
@@ -117,7 +143,11 @@ func (cs *cards) checkRules() ([]string, error) {
 		events := w.events(cs, failures, at)
 		dirty = dirty || size != len(w.Seen)
 		for _, e := range events {
+			if slices.ContainsFunc(e.claims, func(k string) bool { return claimed[k] }) {
+				continue
+			}
 			p := w.Plan
+			p.Claims = e.claims
 			p.Watch = &origin{Rule: w.ID, Number: w.Count + 1, Key: e.key, Reason: e.reason, At: at}
 			c, _, err := cs.create(nil, &action{plan: p, by: w.By, appendTo: w.Append}, nil, w.Work)
 			if err != nil {
@@ -125,6 +155,9 @@ func (cs *cards) checkRules() ([]string, error) {
 				break
 			}
 			w.record(c)
+			for _, key := range e.claims {
+				claimed[key] = true
+			}
 			created = append(created, c.ID)
 			dirty = true
 			if w.Once {

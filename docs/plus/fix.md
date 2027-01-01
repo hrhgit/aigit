@@ -16,6 +16,8 @@
 
 `aigit status` 显示交不出去的原因。交出去满 10 分钟还没修好会报 `repair_timeout`，问题标 `overdue: true`。原会话或原卡继续修，修好并通过复验就能落地。
 
+`aigit fix status --source test --json` 的 `failures` 列出各测试块的失败和完整用例名。`claimed` 表示已有跟进安排。未查明来源或交不出去的确定失败可由[派工规则](card-watch.md)开卡。之后查到来源需要派修时，沿用已有的规则卡。
+
 ## 文件提醒
 
 `aigit fix status --source crosscheck --json` 和 `--source bigfile` 可分别查看两类提醒。`held` 列出没交出去的原因，`told_keys` 列出各目录可能已经收到的键。来源的 `status` 也会显示未送达的提醒。交叉检查和大文件只报告当前问题，`fix` 负责送话、重试和撤回。附注和拆分待办都交给文件负责人，不另开修复卡。

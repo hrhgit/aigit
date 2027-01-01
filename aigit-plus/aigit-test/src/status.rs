@@ -222,13 +222,7 @@ fn collect_block_items(
         .into_iter()
         .map(|b| (b.block_key.clone(), b))
         .collect();
-    let mut failures_by_block: BTreeMap<String, Vec<FailureRow>> = BTreeMap::new();
-    for row in db.list_failures()? {
-        failures_by_block
-            .entry(row.block_key.clone())
-            .or_default()
-            .push(row);
-    }
+    let failures_by_block = group_failures(db.list_failures()?);
     let tells = &progress.notifications;
     let unavailable = &progress.held;
 
@@ -292,31 +286,7 @@ fn collect_block_items(
         });
     }
 
-    // Union of configured block keys present in `block_state` or `failures`.
-    let mut all_keys: BTreeSet<String> = BTreeSet::new();
-    for k in blocks.keys() {
-        if config.has_any_unit_key(k) {
-            all_keys.insert(k.clone());
-        }
-    }
-    for k in failures_by_block.keys() {
-        if config.has_any_unit_key(k) {
-            all_keys.insert(k.clone());
-        }
-    }
-
-    let mut ordered_keys: Vec<(String, String)> = all_keys
-        .into_iter()
-        .map(|k| {
-            let name = blocks
-                .get(&k)
-                .map(|b| b.display_name.clone())
-                .unwrap_or_else(|| display_name_for(&k));
-            (name, k)
-        })
-        .collect();
-    ordered_keys.sort();
-
+    let ordered_keys = ordered_blocks(config, &blocks, &failures_by_block);
     for (display_name, block_key) in ordered_keys {
         let block = blocks.get(&block_key);
         let rows = failures_by_block
@@ -333,17 +303,8 @@ fn collect_block_items(
                 dir: derived.culprit_dir.clone(),
                 external: derived.culprit_external,
             });
-            let state = match block {
-                Some(b) if b.is_problem() => b.state.clone(),
-                _ if !rows.is_empty() && rows.iter().all(|r| r.state == "flaky") => {
-                    "flaky".to_string()
-                }
-                _ => "failing".to_string(),
-            };
-            let since_commit = block
-                .and_then(|b| b.first_failed_commit.clone())
-                .or_else(|| derived.culprit_commit.clone())
-                .or_else(|| rows.first().map(|r| r.since_commit.clone()));
+            let (state, since_commit) =
+                failure_start(block, rows, derived.culprit_commit.as_deref());
             let last_good_commit = block
                 .and_then(|b| b.last_good_commit.clone())
                 .or_else(|| rows.iter().find_map(|r| r.last_good_commit.clone()));
@@ -425,7 +386,67 @@ fn collect_block_items(
     Ok(())
 }
 
-fn display_name_for(block_key: &str) -> String {
+pub(crate) fn group_failures(rows: Vec<FailureRow>) -> BTreeMap<String, Vec<FailureRow>> {
+    let mut failures_by_block: BTreeMap<String, Vec<FailureRow>> = BTreeMap::new();
+    for row in rows {
+        failures_by_block
+            .entry(row.block_key.clone())
+            .or_default()
+            .push(row);
+    }
+    failures_by_block
+}
+
+pub(crate) fn ordered_blocks(
+    config: &Config,
+    blocks: &BTreeMap<String, BlockRecord>,
+    failures_by_block: &BTreeMap<String, Vec<FailureRow>>,
+) -> Vec<(String, String)> {
+    // Union of configured block keys present in `block_state` or `failures`.
+    let mut all_keys: BTreeSet<String> = BTreeSet::new();
+    for k in blocks.keys() {
+        if config.has_any_unit_key(k) {
+            all_keys.insert(k.clone());
+        }
+    }
+    for k in failures_by_block.keys() {
+        if config.has_any_unit_key(k) {
+            all_keys.insert(k.clone());
+        }
+    }
+
+    let mut ordered_keys: Vec<(String, String)> = all_keys
+        .into_iter()
+        .map(|k| {
+            let name = blocks
+                .get(&k)
+                .map(|b| b.display_name.clone())
+                .unwrap_or_else(|| display_name_for(&k));
+            (name, k)
+        })
+        .collect();
+    ordered_keys.sort();
+    ordered_keys
+}
+
+pub(crate) fn failure_start(
+    block: Option<&BlockRecord>,
+    rows: &[FailureRow],
+    culprit: Option<&str>,
+) -> (String, Option<String>) {
+    let state = match block {
+        Some(b) if b.is_problem() => b.state.clone(),
+        _ if !rows.is_empty() && rows.iter().all(|r| r.state == "flaky") => "flaky".to_string(),
+        _ => "failing".to_string(),
+    };
+    let since_commit = block
+        .and_then(|b| b.first_failed_commit.clone())
+        .or_else(|| culprit.map(str::to_owned))
+        .or_else(|| rows.first().map(|r| r.since_commit.clone()));
+    (state, since_commit)
+}
+
+pub(crate) fn display_name_for(block_key: &str) -> String {
     block_key
         .strip_prefix("block:")
         .unwrap_or(if block_key == "@all" {

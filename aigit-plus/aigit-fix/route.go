@@ -261,6 +261,9 @@ func (s *service) route(id string, j *job) error {
 	}
 	if j.Card != nil {
 		j.State = "assigned"
+		if j.Watched {
+			return nil
+		}
 		return s.updateCard(j, it)
 	}
 	if j.Address == "" && !it.Flaky && j.Other == "" {
@@ -276,10 +279,10 @@ func (s *service) route(id string, j *job) error {
 		j.stuck("no_dispatch")
 		return nil
 	}
-	return s.assign(j, it)
+	return s.assign(id, j, it)
 }
 
-func (s *service) assign(j *job, it item) error {
+func (s *service) assign(id string, j *job, it item) error {
 	host, _, _ := strings.Cut(j.Target.Agent, "/")
 	if len(s.fixer) > 0 {
 		host = s.fixer[0]
@@ -296,14 +299,24 @@ func (s *service) assign(j *job, it item) error {
 			return nil
 		}
 		var result struct {
-			Card *string `json:"card" kit:"nullable"`
+			Card    *string `json:"card" kit:"nullable"`
+			Watched bool    `json:"watched" kit:"optional"`
 		}
-		err := kit.Aigit(s.git.CommonDir, &result, "card", "follow-up", "--agent", j.Address, "--key", it.Key, "--text", it.Text, "--json")
+		args := []string{"card", "follow-up", "--agent", j.Address, "--key", it.Key, "--text", it.Text}
+		if j.Source == "test" && !it.Flaky {
+			for _, f := range s.state.Failures {
+				if slices.Contains(f.Jobs, id) {
+					args = append(args, "--watch-key", f.key())
+				}
+			}
+		}
+		err := kit.Aigit(s.git.CommonDir, &result, append(args, "--json")...)
 		if err != nil {
 			return err
 		}
 		if result.Card != nil {
 			j.Card = result.Card
+			j.Watched = result.Watched
 			j.State = "assigned"
 			if j.Handed == 0 {
 				j.Handed = now()

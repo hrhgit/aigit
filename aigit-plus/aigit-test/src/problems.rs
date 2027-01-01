@@ -5,7 +5,8 @@ use crate::config::Config;
 use crate::git::Repo;
 use crate::item::Item;
 use crate::notify;
-use crate::state::{BlockRecord, FailureRow, StateDb, WorkerLock};
+use crate::state::{BlockRecord, FailureRow, StateDb, WorkerLock, derive_block_summary};
+use crate::status;
 use aigit_plugin_kit::{aigit, center, fsutil, git};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,8 +96,10 @@ fn next_seq(repo: &Repo) -> Result<u64> {
     Ok(seq)
 }
 
-fn send(repo: &Repo, seq: u64, main: &str, items: Vec<Value>) -> Result<()> {
-    let data = serde_json::to_vec(&json!({"version":1,"seq":seq,"main":main,"items":items}))?;
+fn send(repo: &Repo, seq: u64, main: &str, items: Vec<Value>, failures: Vec<Value>) -> Result<()> {
+    let data = serde_json::to_vec(
+        &json!({"version":1,"seq":seq,"main":main,"items":items,"failures":failures}),
+    )?;
     let out = aigit::run(
         &repo.common_dir,
         &["fix", "sync", "--source", "test", "--json"],
@@ -114,7 +117,7 @@ pub(crate) fn reset(repo: &Repo) -> Result<()> {
     if enabled(repo)?
         && let Some(main) = repo.main_commit()?
     {
-        send(repo, next_seq(repo)?, &main, vec![])?;
+        send(repo, next_seq(repo)?, &main, vec![], vec![])?;
     }
     Ok(())
 }
@@ -180,7 +183,8 @@ fn report(
             "block": g.block_key, "display": g.display_name
         }));
     }
-    for row in &failures {
+    let failures = status::group_failures(failures);
+    for row in failures.values().flatten() {
         if row.state == "flaky" && probe::can_repeat(config, &row.block_key, &row.item) {
             let key = aigit_plugin_kit::hash::sha256_hex(
                 format!(
@@ -205,7 +209,7 @@ fn report(
         }
     }
     let mut grouped: BTreeMap<(String, String), Vec<&FailureRow>> = BTreeMap::new();
-    for row in &failures {
+    for row in failures.values().flatten() {
         if row.state != "failing" {
             continue;
         }
@@ -225,7 +229,7 @@ fn report(
         let block = blocks.get(&block_key);
         let display_name = block
             .map(|b| b.display_name.clone())
-            .unwrap_or_else(|| block_display_name(&block_key));
+            .unwrap_or_else(|| status::display_name_for(&block_key));
         let items: Vec<&Item> = rows.iter().map(|r| &r.item).collect();
         let timed_out = block.is_some_and(|b| b.timed_out);
         let output_tail = block.map(|b| b.output_tail.as_str()).unwrap_or("");
@@ -267,18 +271,34 @@ fn report(
             "anchor": anchor
         }));
     }
-    send(repo, seq, main, issues)
+    let summary = watch_failures(config, &blocks, &failures, unverified, checking);
+    send(repo, seq, main, issues, summary)
 }
 
-fn block_display_name(block_key: &str) -> String {
-    block_key
-        .strip_prefix("block:")
-        .unwrap_or(if block_key == "@all" {
-            "all"
-        } else {
-            block_key
-        })
-        .to_string()
+fn watch_failures(
+    config: &Config,
+    blocks: &BTreeMap<String, BlockRecord>,
+    failures: &BTreeMap<String, Vec<FailureRow>>,
+    unverified: &BTreeSet<String>,
+    checking: bool,
+) -> Vec<Value> {
+    // A confirmed failure may still lack a culprit. Keep it visible to rules.
+    let mut summary = Vec::new();
+    for (name, key) in status::ordered_blocks(config, blocks, failures) {
+        let block = blocks.get(&key);
+        let rows = failures.get(&key).map(Vec::as_slice).unwrap_or_default();
+        if rows.is_empty() && !block.is_some_and(BlockRecord::is_problem) {
+            continue;
+        }
+        let derived = derive_block_summary(None, rows);
+        let (state, since) = status::failure_start(block, rows, derived.culprit_commit.as_deref());
+        summary.push(json!({
+            "block_key":key, "block":name, "state":state, "since_commit":since,
+            "timed_out":block.is_some_and(|b| b.timed_out),
+            "unverified": checking || unverified.contains(&key), "failed_tests":derived.failed_tests
+        }));
+    }
+    summary
 }
 
 fn build_tell_paths(

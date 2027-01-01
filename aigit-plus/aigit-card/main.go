@@ -59,7 +59,7 @@ func (a *action) run(app *kit.App) error {
 		app.Say(cs.dispatchState(a.ids), "")
 		return nil
 	case "follow-up":
-		v, err := r.followUp(*a.agent, a.key, *a.text, a.steer)
+		v, err := r.followUp(*a.agent, a.key, *a.text, a.steer, a.plan.Claims)
 		return sayObject(app, v, err)
 	case "_tick":
 		return r.tick(nil)

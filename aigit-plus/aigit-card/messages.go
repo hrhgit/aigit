@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
@@ -122,7 +123,7 @@ func (cs *cards) say(h *history, id, text string) (object, error) {
 	return object{"ok": true, "card": w.ID, "machine": w.machine, "agent": agent, "delivery": response}, err
 }
 
-func (r repository) followUp(agent string, key *string, text string, steer bool) (object, error) {
+func (r repository) followUp(agent string, key *string, text string, steer bool, claims []string) (object, error) {
 	lock, err := r.lock()
 	if err != nil {
 		return nil, err
@@ -163,6 +164,9 @@ func (r repository) followUp(agent string, key *string, text string, steer bool)
 	}
 	id := ""
 	for _, c := range cs.items {
+		if c.Watch != nil && len(claims) > 0 && slices.ContainsFunc(c.Claims, func(k string) bool { return k == *key || slices.Contains(claims, k) }) {
+			return object{"ok": true, "card": c.ID, "watched": true}, nil
+		}
 		recipient := c.To
 		if resume {
 			recipient = c.Agent
@@ -174,7 +178,7 @@ func (r repository) followUp(agent string, key *string, text string, steer bool)
 	}
 	if id == "" {
 		id = cs.id()
-		p := plan{Goal: &text, To: &agent}
+		p := plan{Goal: &text, To: &agent, Claims: claims}
 		var c *card
 		if resume {
 			for _, prev := range cs.items {

@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -81,8 +82,69 @@ func (s *service) merge(source string, r report) error {
 		j.Items = items
 		j.Checks = checks
 	}
+	if source == "test" {
+		s.state.replaceFailures(r, groups)
+	}
 	s.state.Seq[source] = r.Seq
 	return nil
+}
+
+// 同一块连续失败期间沿用首次报告的序号，查到肇因前后用同一个编号。
+func (s *snapshot) replaceFailures(r report, groups map[string][]item) {
+	byBlock := map[string][]string{}
+	for id, items := range groups {
+		for _, it := range items {
+			if it.Need == "fix" && !it.Flaky {
+				byBlock[it.Block] = append(byBlock[it.Block], id)
+			}
+		}
+	}
+	previous := map[string]uint64{}
+	for _, f := range s.Failures {
+		previous[f.BlockKey] = f.Episode
+	}
+	for i, f := range r.Failures {
+		episode, ok := previous[f.BlockKey]
+		if !ok {
+			episode = r.Seq
+		}
+		r.Failures[i].Episode = episode
+		ids := byBlock[f.BlockKey]
+		slices.Sort(ids)
+		r.Failures[i].Jobs = ids
+	}
+	s.Failures = r.Failures
+}
+
+func (f failure) key() string {
+	return "test:" + strconv.FormatUint(f.Episode, 10) + ":" + f.BlockKey
+}
+
+type watchFailure struct {
+	failure
+	Keys    []string `json:"keys"`
+	Claimed bool     `json:"claimed"`
+}
+
+func (s *snapshot) watchFailures() []watchFailure {
+	failures := make([]watchFailure, len(s.Failures))
+	for i, f := range s.Failures {
+		row := watchFailure{failure: f, Keys: []string{f.key()}}
+		// 只查这份报告关联的修复。下一份报告到达前，复查可能已确认修好。
+		for _, id := range f.Jobs {
+			j := s.Jobs[id]
+			if j == nil || j.Resolved {
+				row.Unverified = true
+				continue
+			}
+			row.Keys = append(row.Keys, "fix:"+id)
+			if j.State != "stuck" || j.Address != "" || j.Card != nil || j.TellDir != nil || j.Handoff != nil || j.Reason == "unverified" {
+				row.Claimed = true
+			}
+		}
+		failures[i] = row
+	}
+	return failures
 }
 
 func (s *service) status(app *kit.App, source string) error {
@@ -149,6 +211,10 @@ func (s *service) status(app *kit.App, source string) error {
 	for _, keys := range told {
 		slices.Sort(keys)
 	}
-	app.Say(reply{"seq": s.state.Seq[source], "told_keys": told, "ok": true, "installed": reg.Complete, "registration": reg, "jobs": jobs, "notifications": notes, "held": held, "alarms": alarms}, strings.Join(lines, "\n"))
+	var failures []watchFailure
+	if source == "test" || source == "" {
+		failures = s.state.watchFailures()
+	}
+	app.Say(reply{"failures": failures, "seq": s.state.Seq[source], "told_keys": told, "ok": true, "installed": reg.Complete, "registration": reg, "jobs": jobs, "notifications": notes, "held": held, "alarms": alarms}, strings.Join(lines, "\n"))
 	return nil
 }

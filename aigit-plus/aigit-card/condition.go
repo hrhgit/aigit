@@ -145,9 +145,12 @@ func (c condition) label() string {
 	}
 }
 
-type trigger struct{ key, reason string }
+type trigger struct {
+	key, reason string
+	claims      []string
+}
 
-func (w *rule) events(cs *cards, failures []object, at int64) []trigger {
+func (w *rule) events(cs *cards, failures []testFailure, at int64) []trigger {
 	c := w.Condition
 	var events []trigger
 	seen := map[string]bool{}
@@ -158,31 +161,25 @@ func (w *rule) events(cs *cards, failures []object, at int64) []trigger {
 	case "clock":
 		key := strconv.FormatInt(*c.At, 10)
 		if at >= *c.At && !seen[key] {
-			events = append(events, trigger{key, "定时任务到点 " + kit.UTCTime(*c.At)})
+			events = append(events, trigger{key: key, reason: "定时任务到点 " + kit.UTCTime(*c.At)})
 		}
 	case "test_failed":
 		name := *c.Name
 		present := map[string]bool{}
 		for _, f := range failures {
-			block, ok := f["block"].(string)
-			if !ok {
-				continue
-			}
-			if f["unverified"] == true || f["timed_out"] == true || f["state"] != "failing" {
+			block := f.Block
+			if f.Unverified || f.TimedOut || f.State != "failing" {
 				present[block] = true
 				continue
 			}
-			cases, _ := f["failed_tests"].([]any)
-			if name != "*" && name != block && !slices.Contains(cases, any(name)) {
+			if name != "*" && name != block && !slices.Contains(f.Tests, name) {
 				continue
 			}
 			present[block] = true
-			if !seen[block] {
-				commit, ok := f["since_commit"].(string)
-				if !ok {
-					commit = "未知"
-				}
-				events = append(events, trigger{block, fmt.Sprintf("主干测试 %s 失败，测试块 %s，起始提交 %s", name, block, commit)})
+			if !seen[block] && !f.Claimed {
+				commit := *first(f.Since, ptr("未知"))
+				reason := fmt.Sprintf("主干测试 %s 失败，测试块 %s，起始提交 %s", name, block, commit)
+				events = append(events, trigger{key: block, reason: reason, claims: f.Keys})
 			}
 		}
 		w.Seen = slices.DeleteFunc(w.Seen, func(k string) bool { return !present[k] })
@@ -198,10 +195,10 @@ func (w *rule) events(cs *cards, failures []object, at int64) []trigger {
 				continue
 			}
 			if c.Kind == "completed" && s.Reason == done {
-				events = append(events, trigger{s.ID, "任务卡 " + s.ID + " 已完成"})
+				events = append(events, trigger{key: s.ID, reason: "任务卡 " + s.ID + " 已完成"})
 			}
 			if c.Kind == "overdue" && s.State == active && s.Result == nil && s.Start <= at-*c.Seconds {
-				events = append(events, trigger{s.ID, fmt.Sprintf("任务卡 %s 仍在执行，已达到预估时长 %s", s.ID, kit.FormatDuration(*c.Seconds))})
+				events = append(events, trigger{key: s.ID, reason: fmt.Sprintf("任务卡 %s 仍在执行，已达到预估时长 %s", s.ID, kit.FormatDuration(*c.Seconds))})
 			}
 		}
 	}

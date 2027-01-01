@@ -154,6 +154,33 @@ fi
         })
     }
 
+    fn watch(&self, name: &str) {
+        self.0.aigit_ok(
+            &self.0.repo(),
+            &[
+                "card",
+                "watch",
+                "new",
+                "--test-failed",
+                name,
+                "--goal",
+                "排查主干测试",
+                "--plan",
+                "复核",
+                "--to",
+                "demo",
+                "--model",
+                "mail",
+                "--effort",
+                "high",
+            ],
+        );
+    }
+
+    fn check_rules(&self) {
+        self.0.aigit_ok(&self.0.repo(), &["card", "watch", "check"]);
+    }
+
     fn pause(&self, pause: bool) {
         let path = self.0.bin_dir.join("aigit-dispatch.pause");
         if pause {
@@ -168,15 +195,21 @@ fi
 #[test]
 fn the_author_fixes_it_before_finishing_the_turn_without_receiving_a_note() {
     let lab = RepairLab::new("repair-own-turn");
+    lab.watch("*");
     let author = lab.0.connect("author");
     assert_eq!(lab.0.test_run(false)["passed"], true);
     lab.turn(Some(&author), "running");
     let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
     assert_eq!(lab.0.test_run(false)["passed"], false);
     assert_eq!(lab.job(&bad)["checked"]["verdict"], "bad");
+    lab.check_rules();
     assert!(lab.show_cards().is_empty());
     assert!(!lab.agent_file("tells").exists());
     lab.land(&author, "demo/author", &[("a/file.txt", "fixed\n")]);
+    // A successful recheck precedes the next test report.
+    assert_eq!(lab.job(&bad)["resolved"], true);
+    lab.check_rules();
+    assert!(lab.show_cards().is_empty());
     assert_eq!(lab.0.test_run(false)["passed"], true);
     lab.turn(Some(&author), "done");
     lab.0
@@ -266,6 +299,8 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
 #[test]
 fn unavailable_author_dispatches_one_card_for_all_checks_from_the_same_landing() {
     let lab = RepairLab::new("repair-one-card");
+    lab.watch("*");
+    lab.watch("a");
     let author = lab.0.connect("author");
     lab.pause(true);
     for block in ["a", "b"] {
@@ -279,15 +314,60 @@ fn unavailable_author_dispatches_one_card_for_all_checks_from_the_same_landing()
     assert_eq!(lab.0.test_run(false)["passed"], true);
     let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
     assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.check_rules();
     let first = lab.only_card();
     assert_eq!(first["to"], "demo");
     assert_eq!(first["message"], format!("fix:{bad}"));
+    let status = lab
+        .0
+        .aigit_ok(&lab.0.repo(), &["fix", "status", "--source", "test"]);
+    let failures = status["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{status}");
+    assert!(failures.iter().all(|f| f["claimed"] == true), "{status}");
     assert_eq!(lab.job(&bad)["checks"].as_array().unwrap().len(), 2);
     let other = lab.0.connect("other");
     lab.land(&other, "demo/other", &[("other.txt", "independent\n")]);
     assert_eq!(lab.0.test_run(false)["passed"], false);
     lab.tick();
+    lab.check_rules();
     assert_eq!(lab.only_card()["id"], first["id"]);
+}
+
+#[test]
+fn rule_claim_survives_late_attribution_and_another_matching_rule() {
+    let lab = RepairLab::new("repair-rule-first");
+    lab.pause(true);
+    lab.watch("*");
+    lab.watch("all");
+    let author = lab.0.connect("author");
+    assert_eq!(lab.0.test_run(false)["passed"], true);
+    let bad = lab.land(&author, "demo/author", &[("a/file.txt", "bad\n")]);
+    // The first report has a confirmed failure, but no culprit yet.
+    let seq_file = lab.0.data_dir().join("test/fix-seq");
+    let seq = fs::read_to_string(&seq_file)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        + 1;
+    fs::write(seq_file, seq.to_string()).unwrap();
+    let data = json!({"version":1, "main":bad, "seq":seq, "items":[], "failures":[{
+        "block_key":"@all", "block":"all", "state":"failing", "since_commit":bad,
+        "timed_out":false, "unverified":false, "failed_tests":[]
+    }]});
+    let out = lab.0.aigit_raw(
+        &lab.0.repo(),
+        &["fix", "sync", "--source", "test", "--json"],
+        &[],
+        Some(&data.to_string()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    lab.check_rules();
+    let first = lab.only_card();
+    assert_eq!(first["watch"]["key"], "all", "{first}");
+    assert_eq!(lab.0.test_run(false)["passed"], false);
+    lab.check_rules();
+    assert_eq!(lab.job(&bad)["card"], first["id"]);
+    assert_eq!(lab.only_card()["goal"], "排查主干测试");
 }
 
 #[test]
@@ -523,6 +603,7 @@ fn stale_snapshot_cannot_clear_newer_todo() {
 #[test]
 fn lost_follow_up_receipt_reuses_the_real_card() {
     let lab = RepairLab::new("lost-follow-up");
+    lab.watch("*");
     lab.pause(true);
     let author = lab.0.connect("author");
     let card = lab.0.bin_dir.join("aigit-card");
@@ -546,6 +627,7 @@ exec "$0-real" "$@"
     assert_eq!(lab.0.test_run(false)["passed"], false);
     let receipt: Value =
         serde_json::from_slice(&fs::read(lab.0.bin_dir.join("aigit-card.lost")).unwrap()).unwrap();
+    lab.check_rules();
     assert_eq!(lab.job(&bad)["card"], receipt["card"]);
     lab.tick();
     let cards = lab.show_cards();

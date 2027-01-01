@@ -100,18 +100,22 @@ fn completed_and_overdue_watchers_ignore_their_own_cards() {
 #[test]
 fn repeated_failure_rearms_only_after_recovery() {
     let lab = lab("watch-tests");
-    let test = lab.repo.bin_dir.join("aigit-test");
+    let test = lab.repo.bin_dir.join("aigit-fix");
     lab.repo.write_exec(
         &test,
         r#"#!/bin/sh
+[ "$*" = "status --source test --json" ] || exit 1
 echo read >> "$0.calls"
 cat "$0.status"
 "#,
     );
-    let status = |failed: bool, unverified: bool| {
+    let mut episode = 1;
+    let mut status = |failed: bool, unverified: bool| {
         let mut row = json!({"ok":true,"failures":[]});
         if failed {
-            row["failures"] = json!([{"block":"api","state":"failing","since_commit":"abc123","unverified":unverified,"failed_tests":["orders::list"]}]);
+            row["failures"] = json!([{"block":"api","state":"failing","since_commit":"abc123","unverified":unverified,"failed_tests":["orders::list"],"timed_out":false,"claimed":false,"keys":[format!("test:{episode}:api")]}]);
+        } else {
+            episode += 1;
         }
         fs::write(test.with_extension("status"), row.to_string()).unwrap();
     };

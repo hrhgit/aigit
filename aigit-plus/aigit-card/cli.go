@@ -236,6 +236,7 @@ func (a *action) flags(b *arguments) {
 		if a.name == "follow-up" {
 			b.require(&a.agent, "agent", "会话")
 			b.str(&a.key, "key", "消息编号")
+			b.Flags.StringArrayVar(&a.plan.Claims, "watch-key", nil, "同一次规则触发的编号")
 			f.BoolVar(&a.steer, "steer", false, "立即补话")
 		}
 		b.require(&a.text, "text", "要补的话")

@@ -2,18 +2,32 @@ package main
 
 import "encoding/json/jsontext"
 
+type failure struct {
+	BlockKey   string   `json:"block_key"`
+	Block      string   `json:"block"`
+	State      string   `json:"state"`
+	Since      *string  `json:"since_commit" kit:"nullable"`
+	TimedOut   bool     `json:"timed_out"`
+	Unverified bool     `json:"unverified"`
+	Tests      []string `json:"failed_tests"`
+	Jobs       []string `json:"jobs" kit:"optional"`
+	Episode    uint64   `json:"episode" kit:"optional"`
+}
+
 type snapshot struct {
-	Version int               `json:"version"`
-	Seq     map[string]uint64 `json:"seq"`
-	Jobs    map[string]*job   `json:"jobs"`
+	Failures []failure         `json:"failures" kit:"optional"`
+	Version  int               `json:"version"`
+	Seq      map[string]uint64 `json:"seq"`
+	Jobs     map[string]*job   `json:"jobs"`
 }
 
 type report struct {
-	Recovery string `json:"recovery" kit:"optional"`
-	Version  int    `json:"version"`
-	Seq      uint64 `json:"seq"`
-	Main     string `json:"main"`
-	Items    []item `json:"items"`
+	Failures []failure `json:"failures" kit:"optional"`
+	Recovery string    `json:"recovery" kit:"optional"`
+	Version  int       `json:"version"`
+	Seq      uint64    `json:"seq"`
+	Main     string    `json:"main"`
+	Items    []item    `json:"items"`
 }
 
 type about struct {
@@ -42,6 +56,7 @@ type item struct {
 }
 
 type job struct {
+	Watched      bool             `json:"watched,omitzero" kit:"optional"`
 	SentLevel    int              `json:"sent_level" kit:"optional"`
 	ReplayClear  bool             `json:"replay_clear" kit:"optional"`
 	Source       string           `json:"source"`
