@@ -38,6 +38,8 @@ type Reply struct {
 	// 这两项只在送话之前问它时有用：照送，或者不送了和为什么。
 	Keep bool   `json:"keep,omitzero"`
 	Drop string `json:"drop,omitzero"`
+	// OrDeny 是此刻改写不了时，改成拦下并说明该换成什么。
+	OrDeny bool `json:"or_deny,omitzero"`
 }
 
 // Empty 表示没意见。
@@ -49,6 +51,7 @@ func (r Reply) Empty() bool {
 type Answer struct {
 	Seq    uint64 `json:"seq"`
 	By     string `json:"by"`
+	Where  string `json:"where,omitzero" doc:"是哪个规则文件的第几行"`
 	TookMS int64  `json:"took_ms"`
 	Reply  Reply  `json:"reply"`
 	Error  string `json:"error,omitzero" doc:"超时、出错或格式不对的原因，当作没意见"`

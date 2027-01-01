@@ -77,6 +77,7 @@ type Event struct {
 	Repo    string  `json:"repo" doc:"仓库的公共 git 目录"`
 	Dir     string  `json:"dir" doc:"工作目录的根，路径都相对它"`
 	Cwd     string  `json:"cwd" doc:"宿主当时所在的目录"`
+	Cause   *string `json:"cause" doc:"由哪条规则或哪个插件引起，别的是 null"`
 	// Late 是迟到的，只作记录。Inferred 是底座补上的，宿主没有报。
 	Late     bool     `json:"late,omitzero" doc:"迟到的，只作记录"`
 	Inferred bool     `json:"inferred,omitzero" doc:"底座推断补上的，宿主没有报"`
