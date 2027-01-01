@@ -33,6 +33,8 @@
 
 先证后改，卡 `a06f031f`。Mac 混合样本中，`du` 枚举 192 个测试目录的次数从 528 降到 192，预演和自动清理从 336 降到 192。手动实删在锁前锁后分别观察。单层大缓存预演的峰值内存从 13.04 降到 6.44 MiB，自动清理仍需计算树指纹。[分步对照、限制与复现](cleanup-scan.md)
 
+[按原顺序同时核对](../../formal/AigitFormal/Cleanup/Ordered.lean) 把同一时刻的文件名、目录项和读取失败作为输入。规则匹配成功、每个目录都可能单独藏有私密文件时，要报告没有命中，必须看遍这些目录（`clear_requires_all`）。按原顺序读一遍就能同时完成计量、目录树核对和首个私密文件的选择（`once`）。两个路径都命中时，颠倒顺序会改变报告的例子。若读漏一项且其余路径都没命中，只能报告无法核实（`order_matters`）。这个结论只在同一次观察中使用，删除前的复核仍需新数据。
+
 ## 换清理顺序，差别出在哪里
 
 假设项目预算 80 GiB，源码、历史和其余固定内容共 72 GiB。另有两份都能清的结果，旧的 Rust 占 8 GiB、重编需 300 CPU 秒，新的 Go 占 6 GiB、重编需 20 CPU 秒。先清一轮，随后先用 Rust 再用 Go，每批结束再检查预算。假定每次检查时两份都已过保护期，命中只读，重编写入新结果。
@@ -163,7 +165,7 @@ aigit test exec -- python3 -B docs/plan-native/trials/warm_cleanup_check.py "$V"
 
 ## Lean 验证
 
-在 `formal/` 下用 Lean 4.36.0 定向检查。51 条公开定理全部列入[公理检查](../../formal/Axioms.lean)，仅用 Lean 标准公理。普通重放逐模块核对，`--fresh` 从空环境重放入口和依赖。
+在 `formal/` 下用 Lean 4.36.0 定向检查。54 条公开定理全部列入[公理检查](../../formal/Axioms.lean)，仅用 Lean 标准公理。普通重放逐模块核对，`--fresh` 从空环境重放入口和依赖。
 
 ```sh
 aigit run -- lake build AigitFormal.Cleanup

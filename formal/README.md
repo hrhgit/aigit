@@ -28,6 +28,8 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 [SinglePass](AigitFormal/Cleanup/SinglePass.lean) 证明同一份数据下，合并发现缓存、项目计量和中心文件统计可以做到每个目录只读一次。项目与中心分开去重，目录占用只进项目账。观察成本固定时，任何给出精确项目用量的算法至少要付出这一遍的读取成本。[证明的条件](../docs/plan-native/cleanup.md#一轮里能省几遍)
 
+[Statistics](AigitFormal/Cleanup/Statistics.lean) 验证按批累计、免排序的条件。[Ordered](AigitFormal/Cleanup/Ordered.lean) 验证保留原遍历顺序时，一次取数也能同时得到首个私密文件与依赖顺序的核对结果。需要确认无私密文件时，所有可能含有它的目录都要查。
+
 ## 测试怎么排（`AigitFormal/TestSchedule.lean`）
 
 还没实现的方案，先证道理。证了固定槽位一定挡得住短任务，不设槽位时等待的上限，长任务什么条件下一定跑完，以及合并相同测试、缩小范围各要什么前提才不出错。只证模型，没有对照文件。指标和实测见[测试怎么排](../docs/plan-native/test-scheduling.md)。

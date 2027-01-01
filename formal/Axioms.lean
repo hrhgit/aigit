@@ -581,6 +581,9 @@ import AigitFormal
 #print axioms Cleanup.Statistics.unordered
 #print axioms Cleanup.Statistics.batches
 #print axioms Cleanup.Statistics.unstable_link
+#print axioms Cleanup.Ordered.once
+#print axioms Cleanup.Ordered.clear_requires_all
+#print axioms Cleanup.Ordered.order_matters
 #print axioms Cleanup.Offline.choices_spec
 #print axioms Cleanup.Offline.attainable
 #print axioms Cleanup.Offline.least
