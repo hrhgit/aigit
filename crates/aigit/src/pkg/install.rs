@@ -221,7 +221,7 @@ pub(super) fn find_default_release(start: &Path, ids: &[String]) -> Result<PathB
                     .to_str()
                     .and_then(|n| semver::Version::parse(n).ok())
                 {
-                    let ext = if std::env::consts::EXE_SUFFIX == ".exe" {
+                    let ext = if aigit_core::platform::WINDOWS {
                         "zip"
                     } else {
                         "tar.gz"

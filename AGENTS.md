@@ -7,6 +7,7 @@
 ## 结构
 
 - `crates/aigit-core`：内核库。操作一个数据目录（`.git/aigit/`），不知道工作目录里的文件；库级集成测试在 `crates/aigit-core/tests`。
+- `crates/aigit-git` 和 `crates/aigit-fs` 供内核、命令行和 Rust 插件共用。前者处理 Git 命令环境、读取和暂存区核对，后者处理文件信息、同卷遍历与变化提醒。Mac 文件变化历史单列在 `crates/aigit-fs/history`，用到它的程序才链接系统框架。这些库都独立于内核和插件。落地、清理和调度规则归调用方。
 - `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干），经固定边界和请求与内核来往（见 `docs/core/kernel-line.md`）。测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
 - `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（工作区里现在有 `aigit-agent`、`aigit-bigfile`、`aigit-card`、`aigit-crosscheck`、`aigit-daemon`、`aigit-disk`、`aigit-dispatch`、`aigit-files`、`aigit-fix`、`aigit-graph`、`aigit-issue`、`aigit-keep`、`aigit-line`、`aigit-logs`、`aigit-mergedriver`、`aigit-parallel`、`aigit-platform`、`aigit-readfs`、`aigit-run`、`aigit-setup`、`aigit-test`、`aigit-web`；另有 `aigit-upstream`，已停用，不在工作区里，代码和文档留作材料）。`aigit-agent-next` 是正在写的新底座，用 Go，[换过去](docs/plan-agent/move.md)之前不进安装包。`aigit-card`、`aigit-daemon`、`aigit-dispatch`、`aigit-files`、`aigit-fix`、`aigit-issue`、`aigit-keep`、`aigit-line`、`aigit-logs`、`aigit-platform`、`aigit-run`、`aigit-web` 用 Go 写，其余用 Rust。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`），各自测试在自己的 `tests/` 下，Go 单元测试在同目录的 `*_test.go`，迁移前的 Rust 黑盒测试仍在各自的 `tests/` 下，由 `aigit-test-kit` 运行；加一个插件就在这里加一个目录，Rust 的加进工作区成员，Go 的在 `release/plugins/` 的清单里写明。各家宿主的插件包和安装说明放在 `aigit-agent/hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、内核请求客户端与流式封装、登记各插件点、跨平台原语、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
 - `aigit-plus/aigit-go-kit`：Go 插件共用的库和测试夹具，作用同 `aigit-plugin-kit`，两边共同的格式用同一批样例核对。整个仓库一个 `go.mod`，在根上。
@@ -78,7 +79,7 @@
 - 内核里只有接在本机中心上的工作目录。多机是中心之间的事，由内核外面的服务调各台机器的接口来做，各台机器照常在本机落地；内核不为多机另开路径，多机同步归 `aigit-pro/aigit-multi`（见 `docs/multi/`）。
 - 主干的内容和历史永远是真的 git 提交；为了比 git 好用另建的索引和缓存放在接口后面，都能从 git 重算。主干的 git 历史和版本提交是事实的依据。落地记录能从主干核对和补全，恢复只走“核对主干”这一条路，不为每种中断各写一套。Native store 中其余尚未落盘的写入可能在断电时丢失（和 git 一样不等每次落盘），丢了要能被认出来、重新算或重新记，不能被当成别的东西；交到外面的东西（比如事件序号）交出去之前先落盘。
 - 主干只往前加：内核不改写主干的历史，`main` 分支上的退回和改写不带着主干走；要退就在主干上加撤回提交（`aigit revert`）。
-- 内核和命令行不直接用只有某个操作系统才有的接口（`std::os::unix`、`std::os::windows`、`libc`、`cfg(unix)` 等），这类调用集中在 `crates/aigit-core/src/platform.rs`。
+- 内核和命令行不直接用只有某个操作系统才有的接口（`std::os::unix`、`std::os::windows`、`libc`、`cfg(unix)` 等），这类调用集中在 `crates/aigit-core/src/platform.rs`。共用文件库自己的系统调用集中在 `crates/aigit-fs/src/platform/`，同卷遍历等通用逻辑放在外面。见[平台边界](docs/core/platforms.md)。
 - **做好的插件默认装上，做好的功能默认打开。** 例外只有明确冻结或停用的，冻结的在 `release/plugins/` 清单里写 `"frozen": true`。加了插件就进默认组合和 `aigit setup`，加了开关就默认开，不留“做完了但没人知道要打开”的功能。确实要默认关的，把开关和原因写进[设置文档](docs/plus/settings.md#默认关着的开关)，测试核对名单。某个环境装不上时说明原因、跳过它、其余照装。这条管的是装不装和开不开，要人填内容的项仍等人填。
 - 不写任何配置也能用：每个配置项都有默认值，配置存在 git 的配置里（`aigit.*`）。
 - 给程序用的命令输出固定的 JSON，字段只加不改；给人看的文字输出可以随时调整。

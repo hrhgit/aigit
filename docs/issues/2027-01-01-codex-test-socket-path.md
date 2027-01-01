@@ -2,6 +2,7 @@
 status: open
 area: aigit-agent-next
 seen: 2027-01-01 192.168.0.14 fdaf4ac763ca0442e5803a61bba899e072e65406
+seen: 2027-01-02 ruihuas-MacBook-Air.local 17c6c032
 ---
 
 # Mac 上临时目录过长时 Codex 中断测试无法监听本地套接字

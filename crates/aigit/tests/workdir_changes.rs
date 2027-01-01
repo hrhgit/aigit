@@ -483,13 +483,21 @@ fn unknown_commands_run_outside_programs() {
     );
 }
 
-// 和系统有关的代码只在 platform.rs 一处，换系统只改那里。
+// 系统调用只放在各库的平台模块里。命令行、通用遍历和 Git 库也要检查。
 #[test]
 fn platform_code_lives_in_one_file() {
     let crates = aigit_test_kit::manifest_dir()
         .parent()
         .unwrap()
         .to_path_buf();
+    let platform_files = [
+        crates.join("aigit-core/src/platform.rs"),
+        crates.join("aigit-store/src/journal/platform.rs"),
+        crates.join("aigit-fs/src/platform/disk_entries.rs"),
+        crates.join("aigit-fs/src/platform/disk_entries/macos.rs"),
+        crates.join("aigit-fs/src/platform/space.rs"),
+        crates.join("aigit-fs/src/platform/watch.rs"),
+    ];
     let mut dirs = vec![];
     for krate in fs::read_dir(&crates).unwrap().flatten() {
         let src = krate.path().join("src");
@@ -505,9 +513,7 @@ fn platform_code_lives_in_one_file() {
                 dirs.push(path);
                 continue;
             }
-            if path.file_name().unwrap() == "platform.rs"
-                || path.extension().is_none_or(|e| e != "rs")
-            {
+            if platform_files.contains(&path) || path.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
             let text = fs::read_to_string(&path).unwrap();

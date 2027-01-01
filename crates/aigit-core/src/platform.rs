@@ -270,8 +270,11 @@ pub fn is_executable(meta: &std::fs::Metadata) -> bool {
     imp::is_executable(meta)
 }
 
+/// Windows packages use ZIP archives and install entrypoints as copies.
+pub const WINDOWS: bool = cfg!(windows);
+
 /// Default value of git's `core.fileMode` on this operating system.
-pub const DEFAULT_FILE_MODE: bool = !cfg!(windows);
+pub const DEFAULT_FILE_MODE: bool = !WINDOWS;
 
 /// A path as git prints it.
 pub(crate) fn printed_path(path: &Path) -> Option<String> {

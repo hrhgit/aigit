@@ -1,7 +1,7 @@
 # 能在各种系统上用
 
 - 一个程序 `aigit`，用 Rust 写，程序编入内核的 Native store、命令行状态库用的 SQLite 和 Git 库 gitoxide。运行时仍然要装 git（2.45 以上）：合并、主干推进、特殊索引和文件转换等仍需 Git。普通目录跟进可以在进程内完成，见下面“少启动 git”。要求 2.45 是因为从这一版起 `merge-tree` 可以直接接树，见 [最低 git 版本](merge-check.md#最低-git-版本)。Ubuntu 24.04 自带的是 2.43，要先从 git 官方的 `ppa:git-core/ppa` 升级。
-- 内核不直接用只有某个系统才有的接口。这类调用（后台拉起进程、结束检查程序和插件的进程）集中在 `platform.rs` 一个文件里，有测试检查别处没有。
+- 内核和命令行需要的系统接口集中在[内核的平台文件](../../crates/aigit-core/src/platform.rs)，包括后台拉起进程、结束检查程序和插件的进程。存储日志有自己的[平台文件](../../crates/aigit-store/src/journal/platform.rs)。内核与插件共用的文件信息、空间和事件提醒集中在[文件库的平台模块](../../crates/aigit-fs/src/platform/mod.rs)。[回归检查](../../crates/aigit/tests/workdir_changes.rs)逐个核对允许调用系统接口的文件。
 - 文件锁用 Rust 标准库的，Linux、macOS、Windows 都有。
 - `hooks/` 下的文件名：Linux、macOS 上是 `pre-land`；Windows 上依次找 `pre-land.exe`、`pre-land.cmd`、`pre-land.bat`、`pre-land`，不带扩展名的当脚本，用 git 自带的 sh 运行。
 - 少启动 git。Windows 上启动一个进程比 Linux 慢得多（约 30 毫秒）。所以：

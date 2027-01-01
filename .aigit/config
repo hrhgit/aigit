@@ -65,6 +65,8 @@ tree.write(\"target/go/junit.xml\", encoding=\"utf-8\", xml_declaration=True)'; 
 	paths = .cargo/config.toml
 	paths = crates/aigit/
 	paths = crates/aigit-core/
+	paths = crates/aigit-fs/
+	paths = crates/aigit-git/
 	paths = crates/aigit-store/
 	paths = aigit-plus/aigit-plugin-kit/
 	paths = aigit-pro/aigit-multi/

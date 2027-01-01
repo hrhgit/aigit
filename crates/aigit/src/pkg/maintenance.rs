@@ -29,7 +29,7 @@ pub(super) fn matches_entry(link: &Path, target: &Path) -> Result<bool> {
             .canonicalize()
             .is_ok_and(|actual| target.canonicalize().ok() == Some(actual)));
     }
-    Ok(std::env::consts::EXE_SUFFIX == ".exe"
+    Ok(aigit_core::platform::WINDOWS
         && link.is_file()
         && digest(&mut fs::File::open(link)?)? == digest(&mut fs::File::open(target)?)?)
 }

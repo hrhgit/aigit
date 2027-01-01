@@ -1,5 +1,5 @@
 //! One directory's names and disk usage, without following symbolic links.
-use super::{EntryType, FileDiskInfo, file_disk_info};
+use crate::{EntryType, FileDiskInfo, file_disk_info};
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;

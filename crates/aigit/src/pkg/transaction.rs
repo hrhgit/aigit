@@ -57,8 +57,7 @@ pub(super) fn recover(root: &Path) -> Result<()> {
             Previous::Missing => platform::remove_entrypoint(&path)?,
             Previous::Link(target) => platform::install_entrypoint(&target, &path)?,
             Previous::File
-                if path.parent() == Some(root.join("bin").as_path())
-                    && std::env::consts::EXE_SUFFIX == ".exe" =>
+                if path.parent() == Some(root.join("bin").as_path()) && platform::WINDOWS =>
             {
                 platform::install_entrypoint(&saved, &path)?;
             }
@@ -204,11 +203,14 @@ impl<'a> Transaction<'a> {
 }
 
 // 与 FAIL_SWITCH 不同，直接退出进程，完全绕过错误处理和析构。
+#[cfg(debug_assertions)]
 fn interrupt_after(path: &Path) {
-    if cfg!(debug_assertions)
-        && std::env::var_os("AIGIT_PKG_EXIT_AFTER")
-            .is_some_and(|name| Some(name.as_os_str()) == path.file_name())
+    if std::env::var_os("AIGIT_PKG_EXIT_AFTER")
+        .is_some_and(|name| Some(name.as_os_str()) == path.file_name())
     {
         std::process::exit(86);
     }
 }
+
+#[cfg(not(debug_assertions))]
+fn interrupt_after(_: &Path) {}

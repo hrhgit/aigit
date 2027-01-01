@@ -162,6 +162,9 @@ fn due_record_check_does_not_replace_a_live_follow_wait() {
         status(&lab, &writer)["record_dirs"][0]["reason"],
         "command_busy"
     );
+    // Match LockGuard: another test can fork just before close, briefly
+    // keeping the lock alive during the only command that can request follow.
+    lock.unlock().unwrap();
     drop(lock);
     lab.ok(&lab.repo(), &["ls"]);
     lab.wait_followed(&busy, &lab.main());
@@ -188,6 +191,7 @@ fn occupied_writer_does_not_stop_other_directories_and_removed_rows_are_pruned()
     let other = status(&lab, &ready);
     assert_eq!(other["record"]["state"], "clean", "{other}");
     assert_eq!(other["record_dirs"][0]["reason"], "command_busy", "{other}");
+    lock.unlock().unwrap();
     drop(lock);
     assert_eq!(status(&lab, &busy)["record"]["state"], "gap");
     lab.git(
