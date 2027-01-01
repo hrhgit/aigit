@@ -15,7 +15,7 @@
 | 48e2f129 | add307531 | [让路定位](multi-yield-measurements.md)，逐笔对照、人工和已共享提交 |
 | 223fcd90 | 45600e6c4 → 3c3b929bf | [合批推送](multi-push.md)，部分成功、回信丢失和清旧 |
 
-按主干第一父历史复查右侧提交，同一行的箭头连接初次记录和复核时的编号。两次汇合点的 aigit-pro、aigit-plus、crates 和 formal 内容相同。本次初见落地 3776fb0f3，重新核实为 cda5d352e。实测的修订版是汇合快照加上该提交的两处 Rust 文件。每台都在临时目录从源码构建，Git 2.56.1，Rust dev、Go 默认。归档构建自报 unknown。按执行路径核对 aigit-multi 的 SHA-256 前缀，依次为改前、汇合、修订和最终版。最终版在修订版上加入下文慢接收修复。
+按主干第一父历史复查右侧提交，同一行的箭头连接初次记录和复核时的编号。两次汇合点的 aigit-pro、aigit-plus、crates 和 formal 内容相同。本次初见落地 3776fb0f3，重新核实为 cda5d352e。实测的修订版是汇合快照加上该提交的两处 Rust 文件。每台都在临时目录从源码构建，Git 2.56.1，Rust dev、Go 默认。归档构建自报 unknown。按执行路径核对 aigit-multi 的 SHA-256 前缀，依次为改前、汇合、修订和最终版。最终版在修订版上加入 d3ad81b22 的慢接收修复。已从 refs/aigit/main 逐项核对这两次落地，实测源码只叠加本卡的修改。
 
 - Mac arm64 为 67714c69a157、dc4d806dd6f1、e35b0186746d、627880186bb7。
 - claude-code-dev Linux x86_64 为 595c3cb8db0b、422d97be6320、fe7d3c9a0f94、9cb8177a0b49。
@@ -86,7 +86,7 @@
 
 ## 复现与验收
 
-分别从改前、汇合和修订点导出源码。修订点也可在汇合快照取出 cda5d352e 的 receive.rs 和 sources.rs。两台分别在各自临时目录构建。Mac 每份独立 target，Linux 复用临时 target，逐次确认 Cargo 重新编译对应路径并立即另存程序。令 B 为该次的绝对输出目录，OLD 与 JOIN 为前两份。运行实验脚本时用本次文档旁的版本。Mac 的 tools 取 /opt/homebrew/bin:/Users/herh/.local/bin:/usr/bin:/bin，Linux 取 /usr/local/bin:/usr/bin:/bin。被测双中心使用临时 HOME、独立配置，清掉外层 GIT_CONFIG_COUNT。SSH 端把 PEER_BIN 换成已构建的对应版本绝对路径。
+分别导出改前和汇合点源码。复现修订版时，在汇合快照取出 cda5d352e 的 receive.rs 和 sources.rs。复现最终版时再取出 d3ad81b22 的 notify.rs、notify/ 和 aigit-multi-kit/src/manifest.rs。证明使用这两次提交改动的 formal 文件。两台分别在各自临时目录构建。Mac 每份独立 target，Linux 复用临时 target，逐次确认 Cargo 重新编译对应路径并立即另存程序。令 B 为该次的绝对输出目录，OLD 与 JOIN 为前两份。运行实验脚本时用本次文档旁的版本。Mac 的 tools 取 /opt/homebrew/bin:/Users/herh/.local/bin:/usr/bin:/bin，Linux 取 /usr/local/bin:/usr/bin:/bin。被测双中心使用临时 HOME、独立配置，清掉外层 GIT_CONFIG_COUNT。SSH 端把 PEER_BIN 换成已构建的对应版本绝对路径。
 
 ```sh
 mkdir -p "$B"
