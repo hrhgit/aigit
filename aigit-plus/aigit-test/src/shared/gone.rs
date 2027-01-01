@@ -87,7 +87,7 @@ pub(super) fn changes(
                 "用例变化缺少消失或跳过的用例，或归因提交不属于该主干",
             );
         }
-        let plan = regression::plan_gone(repo, config, unit, fact.culprit, diff, fact.created_at);
+        let plan = regression::plan_gone(repo, unit, fact.culprit, diff, fact.created_at);
         added.push((fact.key, plan));
     }
     Ok(Received {

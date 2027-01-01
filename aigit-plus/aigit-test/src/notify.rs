@@ -1,10 +1,9 @@
-//! Interactions with `aigit` CLI (`aigit agent tell`) and commit note formatting.
+//! Format test failures and commit notes.
 
 use crate::engine::UnitSummary;
-use crate::git::{Repo, short_id};
+use crate::git::short_id;
 use crate::item::Item;
 use crate::state::{BlockRecord, FailureRow, NotRunRecord};
-use aigit_plugin_kit::aigit::{self, TellAction, TellReport, TellReq, TellTarget};
 use aigit_plugin_kit::notes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -198,164 +197,10 @@ fn preview_names(tests: &[String]) -> String {
     }
 }
 
-/// Lookup failure for a change's local working directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirMiss {
-    pub reason: &'static str,
-    /// The landing can arrive on main before the corresponding draft (or without one).
-    pub unseen: bool,
-    /// Known path reported by the local center, if any.
-    pub path: Option<String>,
-}
-
-impl DirMiss {
-    pub(crate) fn belongs_elsewhere(&self, config: &crate::config::Config) -> bool {
-        config.runner.is_some() && (self.reason == "dir_remote" || self.unseen)
-    }
-}
-
-/// Local working directory of a change from the center.
-/// Returns `Err(DirMiss)` for `dir_gone`, `dir_remote`, or `dir_unknown`.
-pub fn dir_of(repo: &Repo, change: &str) -> Result<String, DirMiss> {
-    let response =
-        aigit_plugin_kit::center::changes(&repo.common_dir, &[change], false).unwrap_or_default();
-    parse_dir(&response["changes"][0])
-}
-
-pub(crate) fn parse_dir(entry: &serde_json::Value) -> Result<String, DirMiss> {
-    let dir = &entry["dir"];
-    match aigit::parse_change_dir(dir) {
-        Ok(path) => Ok(path),
-        Err(reason) => Err(DirMiss {
-            reason,
-            unseen: entry["error"] == "not_found",
-            path: dir["path"].as_str().map(str::to_string),
-        }),
-    }
-}
-
-fn dispatch(repo: &Repo, dir: &str, key: &str, action: TellAction<'_>) -> TellReport {
-    aigit::send_tell(
-        &repo.common_dir,
-        &TellReq {
-            target: TellTarget::LocalDir(dir),
-            key,
-            action,
-        },
-    )
-}
-
-/// Attempt to tell the agent in `dir` about the failure via `aigit agent tell`.
-/// `main`: the main commit the failure was seen on; the words hold only while
-/// main is there (`--main`, see `docs/plus/agent/`).
-pub fn send_tell(
-    repo: &Repo,
-    dir: &str,
-    key: &str,
-    text: &str,
-    paths: &[String],
-    main: &str,
-) -> Result<(), &'static str> {
-    let report = dispatch(
-        repo,
-        dir,
-        key,
-        TellAction::Say {
-            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
-            text,
-            todo: true,
-            paths,
-            version: None,
-            main: Some(main),
-        },
-    );
-    match report.outcome.held_reason() {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
-}
-
-/// Key under which `tests_gone` non-todo notes are stored for `block_name`.
 pub fn gone_key(block_name: &str) -> String {
     format!("{GONE_TELL_PREFIX}:{block_name}")
 }
 
-/// Send a non-todo note (`aigit agent tell` without `--todo`) to `dir` when
-/// previously passing tests disappeared or were skipped.
-pub fn send_gone_note(
-    repo: &Repo,
-    dir: &str,
-    block_name: &str,
-    text: &str,
-    paths: &[String],
-) -> Result<(), &'static str> {
-    send_gone_note_key(repo, dir, &gone_key(block_name), text, paths)
-}
-
-/// Send a non-todo `tests_gone` note under an explicit `key`.
-pub fn send_gone_note_key(
-    repo: &Repo,
-    dir: &str,
-    key: &str,
-    text: &str,
-    paths: &[String],
-) -> Result<(), &'static str> {
-    let report = dispatch(
-        repo,
-        dir,
-        key,
-        TellAction::Say {
-            to: aigit_plugin_kit::tell::TellRecipient::Responsible,
-            text,
-            todo: false,
-            paths,
-            version: None,
-            main: None,
-        },
-    );
-    match report.outcome.held_reason() {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
-}
-
-/// Clear any previously delivered `aigit-agent` message under `key` on `dir`.
-/// Returns `Err(reason)` when the external command fails so callers keep the
-/// record and retry on the next round or periodic tick.
-pub fn clear_key(repo: &Repo, dir: &str, key: &str) -> Result<(), &'static str> {
-    let report = dispatch(repo, dir, key, TellAction::Clear);
-    match report.outcome.held_reason() {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
-}
-
-/// Hold the matching problem while its next result is being checked.
-pub fn mark_checking(repo: &Repo, dir: &str, key: &str) -> Result<(), &'static str> {
-    let report = dispatch(repo, dir, key, TellAction::Checking);
-    match report.outcome.held_reason() {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
-}
-
-/// The failures told to `dir` still hold on `main` (`tell --main` with no
-/// text: the words stay as they were). Returns `true` when confirmed.
-pub fn confirm_tell(repo: &Repo, dir: &str, key: &str, main: &str) -> bool {
-    let report = dispatch(
-        repo,
-        dir,
-        key,
-        TellAction::Confirm {
-            version: None,
-            main: Some(main),
-        },
-    );
-    report.outcome.confirmed()
-}
-
-/// How a failing or flaky block reads in a note or `status`:
-/// `<block>：失败（超时），源自 <commit>`.
 pub fn describe_problem(
     block: &str,
     state: &str,

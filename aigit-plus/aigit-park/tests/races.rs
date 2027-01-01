@@ -230,14 +230,14 @@ fn broken_stream_preserves_unconfirmed_stop_and_checks_the_real_main_after_accep
 fn restart_reconciles_each_interrupted_step_using_trunk_and_the_hold_journal() {
     for stage in [
         "hold",
-        "repair-open",
+        "fix-take",
         "stop-before-advance",
         "stop-after-advance",
         "return-before-advance",
         "return-after-advance",
         "release",
         "catch-up",
-        "repair-close",
+        "fix-release",
     ] {
         let lab = Lab::new(stage);
         let a = lab.connect("a");
@@ -248,7 +248,7 @@ fn restart_reconciles_each_interrupted_step_using_trunk_and_the_hold_journal() {
         lab.fast();
         lab.enable();
         let releasing =
-            stage.starts_with("return") || ["release", "catch-up", "repair-close"].contains(&stage);
+            stage.starts_with("return") || ["release", "catch-up", "fix-release"].contains(&stage);
         if releasing {
             let stopped = lab.reconcile();
             assert!(stopped["stopped"].is_string(), "{stopped}");

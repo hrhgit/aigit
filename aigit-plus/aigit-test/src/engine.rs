@@ -8,11 +8,11 @@ use crate::auto;
 use crate::bisect::{EvalCtx, EvalResult, ReadsOutcome};
 use crate::config::{Config, TestUnit};
 use crate::coverage;
-use crate::deliver;
 use crate::evidence::Evidence;
 use crate::failed;
 use crate::git::Repo;
 pub use crate::notify::describe_problem;
+use crate::problems;
 use crate::regression;
 use crate::round_commit::{
     ReadUpdate, RoundPlan, commit_round, finalize_round, flush_pending_note, mark_passed_record,
@@ -102,7 +102,7 @@ pub(crate) struct RoundBase {
 }
 
 /// Evaluate `main_commit` according to `config` (or full suite when `force_all`),
-/// commit state and pending notifications atomically, deliver agent tells,
+/// commit test evidence atomically, report the current failures,
 /// check block coverage, and append a git note.
 pub fn test_commit(
     repo: &Repo,
@@ -113,7 +113,6 @@ pub fn test_commit(
 ) -> Result<RunReport> {
     crate::shared::publish(repo, db)?;
     flush_pending_note(repo, db)?;
-    deliver::flush_pending_tells(repo, db, config)?;
     let last_tested = db.get_meta("last_tested")?;
     let existing: BTreeMap<String, BlockRecord> = db
         .list_blocks()?
@@ -172,13 +171,15 @@ pub fn test_commit(
     }
     ctx.sequence = crate::shared::begin(repo, db, config, main_commit)?;
     if base.is_new_commit {
-        deliver::mark_checking(repo, db)?;
+        problems::checking(repo, db, config)?;
     }
     let mut round = match run_units(&mut ctx, &mut ev, &base, &mut units, cold_start) {
         Ok(res) => res,
         Err(e) => {
             if base.is_new_commit {
-                let _ = deliver::release_checking_on_error(repo, db, config);
+                // 回到上次完整的判断，不能把这轮中断当作确认仍在失败。
+                let previous = db.list_blocks()?.into_iter().map(|b| b.block_key).collect();
+                let _ = problems::sync(repo, db, config, main_commit, &previous);
             }
             crate::shared::finish_interrupted(repo, db, config)?;
             crate::shared::publish(repo, db)?;
@@ -216,8 +217,7 @@ pub fn test_commit(
     }
     crate::shared::publish(repo, db)?;
     let note = flush_pending_note(repo, db)?;
-    deliver::flush_pending_tells(repo, db, config)?;
-    deliver::reconcile_tells(repo, db, config, main_commit, &round.unverified)?;
+    problems::sync(repo, db, config, main_commit, &round.unverified)?;
 
     finish_report(
         &mut ctx,

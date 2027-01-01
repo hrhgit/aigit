@@ -2,10 +2,10 @@
 //! and foreground `run [--all]` entrypoint.
 
 use crate::config::{Config, Mode};
-use crate::deliver;
 use crate::engine::{self, RunOpts, RunReport};
 use crate::evidence;
 use crate::git::Repo;
+use crate::problems;
 use crate::round_commit;
 use crate::state::{StateDb, WorkerLock, is_worker_locked};
 use crate::{Result, err, platform};
@@ -40,9 +40,6 @@ fn wake(repo: &Repo, refresh: bool) -> Result<()> {
     match Config::load(repo) {
         Err(e) => aigit_plugin_kit::warn!(code = e.code, "aigit-test: {}", e.message),
         Ok(config) => {
-            if refresh {
-                crate::repair::wake(repo, &config)?;
-            }
             if let Err(err) = crate::fast::wake(repo, &config, refresh) {
                 aigit_plugin_kit::warn!(code = err.code, "aigit-test：快速检查未启动：{err}");
             }
@@ -195,9 +192,6 @@ fn untested_commit_readonly(repo: &Repo, retry: bool) -> Result<Option<String>> 
                 || db.get_running()?.is_some()
                 || round_commit::has_pending_note(&db)?
                 || due_round(&db, &config, &main, retry)?.is_some()
-                || (retry
-                    && (deliver::has_pending_tells(&db)?
-                        || deliver::has_tells_work(&db, &config, &main, true)?))
         }
         None => true,
     };
@@ -236,9 +230,6 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
                 crate::shared::finish_interrupted(repo, &db, &config)?;
                 crate::shared::publish(repo, &db)?;
                 round_commit::flush_pending_note(repo, &db)?;
-                if let Ok(config) = Config::load(repo) {
-                    deliver::flush_pending_tells(repo, &db, &config)?;
-                }
             }
             while let Some((config, main, db, opts)) = untested(repo, retry)? {
                 retry = false;
@@ -249,10 +240,9 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
                 let config = Config::load(repo)?;
                 if config.is_active() && !config.receives() {
                     let db = StateDb::open(&repo.state_dir)?;
-                    deliver::flush_pending_tells(repo, &db, &config)?;
-                    if let Some(main) = db.get_meta("last_tested")?.or(repo.main_commit()?) {
+                    if let Some(main) = db.get_meta("last_tested")? {
                         let unverified = evidence::unverified(&db)?;
-                        deliver::reconcile_tells(repo, &db, &config, &main, &unverified)?;
+                        problems::sync(repo, &db, &config, &main, &unverified)?;
                     }
                 }
             }

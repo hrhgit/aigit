@@ -1,6 +1,6 @@
 # 把调度从各插件里拆出来
 
-2027-01-02 · 拆成四个插件、都用 Go、命令改名，负责人已定。先后和其余细节是建议 · `aigit-run` 已实现，[落地时机](aigit-autoland.md)已接新底座试跑 · [调度方案](scheduling.md) · [问题跟进](aigit-fix.md) · [新底座](../plan-agent/README.md)
+2027-01-02 · 拆成四个插件、都用 Go、命令改名，负责人已定。先后和其余细节是建议 · `aigit-run` 和 `aigit-fix` 第 1 步已实现，[落地时机](aigit-autoland.md)已接新底座试跑 · [调度方案](scheduling.md) · [问题跟进](aigit-fix.md) · [新底座](../plan-agent/README.md)
 
 负责人要把分散在各插件里的调度拆出来，让 `aigit-test` 只做测试，并问新的部分用不用 Go 写。
 
@@ -13,7 +13,7 @@
 | 调度的事 | 现在在哪 | 约多少行 |
 |---|---|---:|
 | 编译测试谁先跑 | `aigit-test` 的 `schedule`，底座的 `test_queue.rs` | 1,540 |
-| 出了问题找谁、换人、撤回 | `aigit-test` 的 `repair`、`deliver`、`notify`，以及 `park`、`crosscheck`、`bigfile` 里各一份 | 4,200 |
+| 出了问题找谁、换人、撤回 | 拆分前 `aigit-test` 的 `repair`、`deliver`、`notify`，以及 `park`、`crosscheck`、`bigfile` 里各一份 | 4,200 |
 | 什么时候记版本、占目录、落地 | 旧底座的 `landing`、`hold`、`record`、`turn` | 6,660 |
 | 该对 AI 说什么事实 | 旧底座的冲突、文件更新、来源、同伴提醒 | 2,810 |
 | 开工前切、排、派 | `aigit-card`、`aigit-dispatch` | 已是 Go，不搬 |
@@ -61,15 +61,15 @@
 | 步 | 做什么 | 为什么排在这里 |
 |---|---|---|
 | 1 | `aigit-run`，已做完 | 不依赖新底座，`aigit-test` 马上变专注 |
-| 2 | `aigit-fix` | 设计已写好，它等的 `aigit-card` 迁移已经完成 |
+| 2 | `aigit-fix`，已实现主干测试和停放交接 | 两者共用修复记录，同一步切换。交叉检查、大文件提醒和任务卡规则留到后两步 |
 | 3 | `aigit-autoland`、`aigit-notice` | 落地时机已在临时中心跑过真实 DSH 会话和中断恢复，[速度及旧行为对照](aigit-autoland.md) |
 | 4 | 删掉旧底座 | 上面都有去处之后 |
 
-**卡和依赖。** 2027-01-01 开卡时先暂停，按各卡进度更新。
+**卡和依赖。** 2027-01-01 开卡时先暂停，按各卡进度更新。第 1 步的黑盒验证和耗时见[问题跟进验收](aigit-fix.md#第-1-步验证)。
 
 | 卡 | 做什么 | 要等 |
 |---|---|---|
-| `edf91703` | `aigit-fix` 第 1 步，主干测试失败 | `aigit-run` 第 3 步（`e5e9904d`） |
+| `edf91703` | `aigit-fix` 第 1 步，主干测试失败，已实现 | `aigit-run` 第 3 步（`e5e9904d`） |
 | `7d1afb0c` | `aigit-fix` 第 2、3 步 | `edf91703` |
 | `1a905830` | 新底座第 5 步，启动、续开、停下、查询 | 新底座第 4 步（`5ec3689e`） |
 | `ef65e806` | 新底座第 6 步，流程和定时 | `1a905830` |

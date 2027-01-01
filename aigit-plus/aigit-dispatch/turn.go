@@ -102,7 +102,7 @@ type outcome struct {
 	offset  int64
 }
 
-func (w *worker) execute(a *assignment, session, why string, r *repair) (*outcome, error) {
+func (w *worker) execute(a *assignment, session, why string, r *guardReply) (*outcome, error) {
 	started := time.Now().Unix()
 	before, err := w.turns(a.Dir, a.To, started, session)
 	if err != nil {

@@ -9,7 +9,6 @@ use crate::bisect::{
     BisectOpts, BisectResult, EvalCtx, MAX_ITEMS_PER_ROUND, UnitProbe, bisect_item,
 };
 use crate::config::TestUnit;
-use crate::deliver;
 use crate::engine::{RoundBase, UnitSummary};
 use crate::item::{Item, extract_items};
 use crate::round_commit::maybe_set_alarm;
@@ -224,7 +223,7 @@ pub(crate) fn eval_failed_unit(
         new_rows.push(row);
     }
 
-    let owners = deliver::Owners::assign(ctx.repo, &mut new_rows)?;
+    let owners = crate::attribution::Owners::assign(ctx.repo, &mut new_rows)?;
     let derived = derive_block_summary(Some(ctx.repo), &new_rows);
     let all_flaky = !new_rows.is_empty() && new_rows.iter().all(|r| r.state == "flaky");
 
@@ -425,7 +424,7 @@ fn push_confirmed_compile_checks(
     unit: &TestUnit,
     outcome: &RunOutcome,
     rows: &[FailureRow],
-    owners: &deliver::Owners,
+    owners: &crate::attribution::Owners,
 ) {
     if outcome.diagnostics.is_empty() {
         return;

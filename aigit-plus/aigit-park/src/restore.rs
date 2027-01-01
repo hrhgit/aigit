@@ -32,7 +32,7 @@ pub fn reconcile(
             journal
         }
     };
-    upgrade::notify(git, store, park, &mut journal)?;
+    upgrade::notify(git, park, &journal)?;
     if journal.incoming {
         crate::multi::settle(probes, client, store, park, main, &mut journal)?;
     }

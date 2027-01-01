@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-test
 seen: 2026-12-29 ruihuas-MacBook-Air.local 7488d6af
 ---
@@ -18,3 +18,5 @@ cargo test -p aigit-test --test all repair::a_repair_times_out_and_is_reported_b
 **影响：** 当派工启动前的准备耗时较长时，测试无法验证运行中的派工超时，可能使整轮检查报失败。
 
 **已知原因：** `aigit-plus/aigit-test/tests/repair.rs` 在解除派工暂停前把期限改成 `now() + 5`。`aigit-plus/aigit-dispatch/repair.go` 在启动前也检查期限。准备超过五秒时派工先到期，测试仍等待模拟 agent 写启动标记。
+
+**处理：** 派工已去掉启动、执行和落地时的期限判断。repair::an_overdue_repair_still_starts_and_lands 将交出时间前移 601 秒，核对总状态报警后原卡仍可启动并通过候选检查落地。

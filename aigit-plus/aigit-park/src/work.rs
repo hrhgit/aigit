@@ -225,7 +225,7 @@ pub fn release(git: &Git, id: &str, journal: &Journal, catch_up: bool) -> Result
         None
     };
     let closed = handoff::close(git, id, adopted.is_none());
-    crate::upgrade::clear(git, id, &journal.notified)?;
+    crate::upgrade::sync(git, id, vec![])?;
     release_dirs(id, journal, catch_up, adopted)?;
     closed
 }

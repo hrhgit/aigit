@@ -44,7 +44,7 @@ type assignment struct {
 	Follows *string `json:"follows"`
 }
 
-func (a *assignment) prompt(session, why string, verified *repair) string {
+func (a *assignment) prompt(session, why string, verified *guardReply) string {
 	goal := value(a.Goal)
 	var follow string
 	if verified != nil && verified.Handoff != nil {

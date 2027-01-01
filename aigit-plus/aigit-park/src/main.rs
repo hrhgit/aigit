@@ -47,6 +47,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    FixRecheck,
     /// 登记自动停下与放回
     Install,
     /// 撤掉登记、占位和停放待办
@@ -102,6 +104,24 @@ fn run(cli: &Cli) -> Result<Value> {
     let store = Store::new(&git);
     let client = Client::new(&git.common_dir);
     match &cli.command {
+        Command::FixRecheck => {
+            let req: Value = serde_json::from_reader(std::io::stdin().lock())?;
+            let Some(id) = req["key"].as_str().and_then(|v| v.strip_prefix("park:")) else {
+                return err("protocol", "缺少停放编号");
+            };
+            let Some(main) = req["main"].as_str() else {
+                return err("protocol", "缺少主干提交");
+            };
+            if req["version"] != 1 || !history::valid_id(id) {
+                return err("protocol", "停放复查需要版本 1 和完整编号");
+            }
+            let state = if store.history(&git, main, false)?.parks.contains_key(id) {
+                "present"
+            } else {
+                "gone"
+            };
+            Ok(json!({"ok":true,"state":state}))
+        }
         Command::Install => install(&git, &client, &store, true),
         Command::Uninstall => install(&git, &client, &store, false),
         Command::BeforeAdvance => multi::prepare(
@@ -123,6 +143,10 @@ fn run(cli: &Cli) -> Result<Value> {
                     plugin: NAME,
                     items: &[
                         RegistrationItem::Point(Point::OnEvent),
+                        RegistrationItem::ConfigEquals {
+                            key: "aigit-fix.recheck.park",
+                            value: "v1",
+                        },
                         RegistrationItem::Point(Point::Status),
                         RegistrationItem::ConfigEquals {
                             key: "aigit.daemon.park",
@@ -230,6 +254,13 @@ fn install(git: &Git, client: &Client, store: &Store, enabled: bool) -> Result<V
         aigit::set_registered_points_with_events(&git.common_dir, NAME, POINTS, EVENTS, enabled)?;
     let mut changed = daemon::register(git, NAME, enabled)?;
     changed |= multi::register(git, store, enabled)?;
+    let point = "aigit-fix.recheck.park";
+    if !enabled {
+        changed |= git.unset_local_config(point)?;
+    } else if git.config_local(point)?.as_deref() != Some("v1") {
+        git.set_local_config(point, "v1")?;
+        changed = true;
+    }
     if enabled {
         if git.config_local(CHANGED)?.as_deref() != Some("v1") {
             git.set_local_config(CHANGED, "v1")?;
@@ -453,14 +484,6 @@ fn render(answer: &Value) -> String {
                 {
                     if let Some(path) = path.as_str() {
                         lines.push(format!("  未找到最近落地的目录 {path}"));
-                    }
-                }
-                if let Some(errors) = park["tell_errors"].as_object() {
-                    for (dir, reason) in errors {
-                        lines.push(format!(
-                            "  待办未送达 {dir}（{}）",
-                            reason.as_str().unwrap_or_default()
-                        ));
                     }
                 }
             }

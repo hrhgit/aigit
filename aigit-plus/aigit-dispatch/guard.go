@@ -5,17 +5,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-type repair struct {
-	State    string  `json:"state"`
-	Deadline *int64  `json:"deadline"`
-	Model    *string `json:"model"`
-	Effort   *string `json:"effort"`
-	Handoff  *struct {
+type guardReply struct {
+	State   string  `json:"state"`
+	Model   *string `json:"model"`
+	Effort  *string `json:"effort"`
+	Handoff *struct {
 		Text    string            `json:"text"`
 		Joined  []string          `json:"joined"`
 		Waiting []string          `json:"waiting"`
@@ -23,20 +23,14 @@ type repair struct {
 	} `json:"handoff"`
 }
 
-func checkDeadline(deadline *int64) error {
-	if deadline != nil && time.Now().Unix() >= *deadline {
-		return kit.Errorf("repair_timeout", "自动修复超过 10 分钟")
-	}
-	return nil
-}
-
-func (d *dispatch) verify(id string, args ...string) (*repair, error) {
-	var answer repair
-	err := command(d.git.CommonDir, &answer, append([]string{"test", "repair-check", id}, args...)...)
+func (d *dispatch) verify(id string, args ...string) (*guardReply, error) {
+	var answer guardReply
+	name, key, _ := strings.Cut(id, ":")
+	err := command(d.git.CommonDir, &answer, append([]string{name, "guard", key}, args...)...)
 	return &answer, err
 }
 
-func (d *dispatch) startRepair(id string) (*repair, error) {
+func (d *dispatch) startGuard(id string) (*guardReply, error) {
 	r, err := d.verify(id)
 	if err != nil {
 		return nil, err
@@ -50,15 +44,7 @@ func (d *dispatch) startRepair(id string) (*repair, error) {
 		return nil, kit.Errorf("busy", "修复版本正在复验")
 	case "moved":
 		return nil, kit.Errorf("busy", "等待新主干的修复检查")
-	case "expired":
-		return nil, kit.Errorf("repair_timeout", "自动修复超过 10 分钟")
 	case "broken":
-		if r.Deadline == nil {
-			return nil, kit.Errorf("json", "缺少字段 deadline")
-		}
-		if err := checkDeadline(r.Deadline); err != nil {
-			return nil, err
-		}
 		// 普通派工无需拦截落地，第一次修复启动前才登记。
 		plugins, err := d.git.ConfigAll(string(kit.PreLand), true)
 		if err != nil {
@@ -79,7 +65,7 @@ type guard struct {
 }
 
 func (d *dispatch) marker(dir string) string {
-	return filepath.Join(d.root, "repairs", filepath.Base(dir))
+	return filepath.Join(d.root, "guards", filepath.Base(dir))
 }
 
 func (d *dispatch) mark(dir, id string) error {
@@ -91,7 +77,7 @@ func (d *dispatch) mark(dir, id string) error {
 }
 
 func (d *dispatch) guards() ([]guard, error) {
-	root := filepath.Join(d.root, "repairs")
+	root := filepath.Join(d.root, "guards")
 	entries, err := os.ReadDir(root)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -185,12 +171,10 @@ func (d *dispatch) checkCandidate(entry candidate) (string, error) {
 			return "", nil
 		case "fixed":
 			return "主干已经修好，结束这项修复", nil
-		case "expired":
-			return "自动修复超过 10 分钟", nil
 		case "moved":
 			return "主干已经前进，须核对当前候选", nil
 		case "handed_off":
-			return "修复已经交接。运行 aigit test repair-check 查看如何交回修复", nil
+			return "修复已经交接。请按接手说明交回修复", nil
 		default:
 			return "候选还未通过原失败的复验", nil
 		}
@@ -199,7 +183,7 @@ func (d *dispatch) checkCandidate(entry candidate) (string, error) {
 }
 
 // 只等本轮实际交出的版本。版本事件可能在 agent 退出后才送到复验方。
-func (w *worker) finishRepair() (bool, error) {
+func (w *worker) finishGuard() (bool, error) {
 	var submitted struct {
 		Version *string `json:"carried_version"`
 	}
@@ -207,7 +191,7 @@ func (w *worker) finishRepair() (bool, error) {
 		if err := w.checkStop(); err != nil {
 			return false, err
 		}
-		r, err := w.verify(w.repairID)
+		r, err := w.verify(w.guardKey)
 		if err != nil {
 			return false, err
 		}

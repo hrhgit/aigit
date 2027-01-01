@@ -12,7 +12,7 @@ use crate::config::{Config, Mode, TestUnit};
 use crate::git::{Repo, trailers};
 use crate::item::{Item, Verdict};
 use crate::state::{FailureRow, StateDb};
-use crate::{Result, deliver, notify, records, worker};
+use crate::{Result, problems, records, worker};
 use aigit_diagnostics_kit::{
     Check, Diagnostic,
     review::{Origin, Reply, Request, Retry},
@@ -183,7 +183,7 @@ fn owner(repo: &Repo, commit: &str) -> Result<Option<String>> {
     let msg = repo.commit_message(commit)?;
     Ok(trailers(&msg, "Aigit-Change")
         .pop()
-        .and_then(|change| notify::dir_of(repo, &change).ok()))
+        .and_then(|change| crate::attribution::dir_of(repo, &change).ok()))
 }
 
 fn compatible<'a>(seen: &'a super::Observation, request: &Request) -> Option<&'a Check> {
@@ -339,11 +339,11 @@ fn record_and_reconcile_owner(
         });
     }
     if !rows.is_empty() {
-        deliver::Owners::assign(repo, &mut rows)?;
+        crate::attribution::Owners::assign(repo, &mut rows)?;
         main_db.replace_source_failures(repo, "fast", &unit.key, &rows)?;
     }
     let unverified = crate::evidence::unverified(&main_db)?;
-    deliver::reconcile_tells(repo, &main_db, config, main, &unverified)?;
+    problems::sync(repo, &main_db, config, main, &unverified)?;
     Ok(())
 }
 

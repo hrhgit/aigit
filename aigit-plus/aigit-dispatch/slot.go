@@ -53,15 +53,12 @@ func (d *dispatch) hold(dir string) (*slot, error) {
 }
 
 // 新卡只能复用没有别的卡认领、改动也已落地的目录。
-func (d *dispatch) take(b *batch, deadline *int64) (*slot, error) {
+func (d *dispatch) take(b *batch) (*slot, error) {
 	root, err := d.slotRoot()
 	if err != nil {
 		return nil, err
 	}
 	for n := 1; ; n++ {
-		if err := checkDeadline(deadline); err != nil {
-			return nil, err
-		}
 		number := strconv.Itoa(n)
 		lock, err := kit.TryLock(d.file("slot-"+number, "lock"))
 		if err != nil {
@@ -78,7 +75,7 @@ func (d *dispatch) take(b *batch, deadline *int64) (*slot, error) {
 		reuse := exists(dir)
 		var reason string
 		if reuse {
-			reason, err = unlanded(dir, deadline)
+			reason, err = unlanded(dir)
 		} else {
 			err = command(d.cwd, nil, "connect", dir, "--name", "dispatch-"+number)
 		}
@@ -102,11 +99,8 @@ type changeStatus struct {
 	} `json:"conflicts"`
 }
 
-func unlanded(dir string, deadline *int64) (string, error) {
+func unlanded(dir string) (string, error) {
 	for {
-		if err := checkDeadline(deadline); err != nil {
-			return "", err
-		}
 		var answer struct {
 			Status *changeStatus `json:"status" kit:"nullable"`
 		}

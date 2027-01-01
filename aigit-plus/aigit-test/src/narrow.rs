@@ -141,7 +141,7 @@ pub fn plan(dir: &Path, argv: &[OsString], full: Option<&str>) -> Result<Plan> {
 fn narrow(dir: &Path, argv: &[OsString], tests: &Tests) -> Result<Plan> {
     let repo = Repo::discover(dir)?;
     if let Ok(card) = std::env::var("AIGIT_CARD_ID")
-        && crate::repair::works_on(&repo, &card)?
+        && crate::problems::works_on(&repo, &card)?
     {
         note!("narrow_repair", "任务卡 {card} 在修主干的失败，照原样跑");
         return Ok(Plan::AsAsked);

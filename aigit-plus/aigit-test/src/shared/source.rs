@@ -2,14 +2,13 @@
 
 use super::{PENDING_FACT, REF};
 use crate::config::Config;
-use crate::deliver;
 use crate::git::Repo;
+use crate::problems;
 use crate::state::{StateDb, WorkerLock};
-use crate::{Result, err, notify};
+use crate::{Result, err};
 use aigit_plugin_kit::{center, fsutil, settings};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const RECEIVE: &str = "v1:receive";
@@ -163,9 +162,9 @@ fn switch(repo: &Repo, wanted: &Source) -> Result<bool> {
         }
     } else if wanted.capability() == Some(RECEIVE)
         && !was_receiver
-        && let Some(db) = StateDb::open_if_exists(&repo.state_dir)?
+        && StateDb::open_if_exists(&repo.state_dir)?.is_some()
     {
-        clear_notifications(repo, &db)?;
+        problems::reset(repo)?;
     }
     // 一份还没有状态库的目录里没有要撤的。
     if changed_source && StateDb::open_if_exists(&repo.state_dir)?.is_some() {
@@ -187,36 +186,14 @@ fn switch(repo: &Repo, wanted: &Source) -> Result<bool> {
     Ok(changed)
 }
 
-fn clear_notifications(repo: &Repo, db: &StateDb) -> Result<()> {
-    let mut keys = BTreeSet::new();
-    for tell in db.list_tells()? {
-        keys.insert((tell.target_dir, tell.tell_key));
-    }
-    for alarm in db.list_gone_alarms(0)? {
-        if let Some(dir) = alarm.told_dir {
-            keys.insert((dir, notify::gone_key(&alarm.display_name)));
-        }
-    }
-    for pending in deliver::list_pending_tells(db)? {
-        keys.insert((pending.target_dir, pending.tell_key));
-    }
-    for (dir, key) in keys {
-        let _ = notify::clear_key(repo, &dir, &key);
-    }
-    Ok(())
-}
-
 /// 仅在接收库上撤下旧快照。下次接入即使还是同一提交，也由最新的归属机单子重新结算。
 pub(super) fn discard_received(repo: &Repo, db: &StateDb) -> Result<()> {
-    clear_notifications(repo, db)?;
+    problems::reset(repo)?;
     let tx = db.immediate_tx()?;
     tx.execute_batch(
         "DELETE FROM block_state;
          DELETE FROM failures;
-         DELETE FROM tells;
-         DELETE FROM held_tells;
          DELETE FROM gone_alarms;
-         DELETE FROM pending_tells;
          DELETE FROM meta WHERE key <> 'format' AND key NOT LIKE 'history/%' AND key NOT LIKE 'sequence/%';",
     )?;
     tx.commit()?;

@@ -161,10 +161,6 @@ pub struct Journal {
     pub waiting: BTreeSet<String>,
     #[serde(default)]
     pub waiting_paths: Paths,
-    #[serde(default)]
-    pub notified: BTreeSet<String>,
-    #[serde(default)]
-    pub tell_errors: BTreeMap<String, String>,
     pub paths: Paths,
     pub attempt: Option<Attempt>,
     pub tests: BTreeSet<Check>,
@@ -226,7 +222,7 @@ pub fn status(git: &Git, store: &Store, client: &Client) -> Result<Value> {
             "id":id, "commit":park.commit, "parked":park.parked, "paths":journal.paths,
             "dirs":journal.dirs, "author":journal.author, "joined":journal.joined, "attempt":attempt,
             "resolution":journal.resolution, "upgrade":park.upgrade, "waiting":journal.waiting,
-            "waiting_paths":journal.waiting_paths, "tell_errors":journal.tell_errors,
+            "waiting_paths":journal.waiting_paths,
             "tests":journal.tests, "tell_reason":Value::Null,
         }));
     }

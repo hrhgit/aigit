@@ -1,5 +1,5 @@
 //! Build `aigit test status [--json]` from `state.db` (`block_state`, `failures`,
-//! `tells`, `held_tells`, `gone_alarms`, `uncovered`).
+//! `gone_alarms`, `uncovered`) and current progress from aigit-fix.
 
 mod render;
 mod types;
@@ -13,10 +13,11 @@ use crate::Result;
 use crate::config::Config;
 use crate::coverage;
 use crate::git::Repo;
-use crate::notify::{GONE_TELL_PREFIX, failure_key};
+use crate::notify::failure_key;
+use crate::problems::{HeldTellRow, Progress, TellRow};
 use crate::state::{
-    BlockRecord, FailureRow, HeldTellRow, RunningInfo, StateDb, TellRow, derive_block_summary,
-    is_worker_locked, worker_idle_lock,
+    BlockRecord, FailureRow, RunningInfo, StateDb, derive_block_summary, is_worker_locked,
+    worker_idle_lock,
 };
 use aigit_plugin_kit::{git::MAIN_REF, snapshot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +39,7 @@ pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
         "received/state.db",
         "received/state.db-wal",
         "fast/results.json",
-        "repair/repairs.json",
+        "../fix/state.json",
     ];
     let inputs = snapshot::Inputs {
         refs: &[MAIN_REF],
@@ -162,7 +163,9 @@ fn collect_state_items(
     let Some(db) = db else {
         return Ok((failures, held, alarms));
     };
+    let progress = crate::problems::status(repo)?;
     collect_block_items(
+        &progress,
         repo,
         db,
         config,
@@ -196,15 +199,13 @@ fn collect_state_items(
         });
     }
     alarms.extend(uncovered_alarms(db, config)?);
-    if crate::repair::enabled(repo, config)? {
-        alarms.extend(crate::repair::alarms(repo)?);
-    }
-    collect_gone_items(db, config, &mut held, &mut alarms)?;
+    collect_gone_items(db, config, &progress, &mut alarms)?;
     Ok((failures, held, alarms))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_block_items(
+    progress: &Progress,
     repo: &Repo,
     db: &StateDb,
     config: &Config,
@@ -228,17 +229,20 @@ fn collect_block_items(
             .or_default()
             .push(row);
     }
-    let tells = db.list_tells()?;
-    let held_tells = db.list_held_tells()?;
+    let tells = &progress.notifications;
+    let unavailable = &progress.held;
 
     let tell_by_key: BTreeMap<String, &TellRow> =
         tells.iter().map(|t| (t.tell_key.clone(), t)).collect();
-    let held_by_key: BTreeMap<String, &HeldTellRow> =
-        held_tells.iter().map(|h| (h.tell_key.clone(), h)).collect();
+    let held_by_key: BTreeMap<String, &HeldTellRow> = unavailable
+        .iter()
+        .map(|h| (h.tell_key.clone(), h))
+        .collect();
 
-    // Emit confirmed notifications from `tells`.
-    for tell in &tells {
-        if !config.has_any_unit_key(&tell.block_key)
+    // Show notifications confirmed for the tested revision.
+    for tell in tells {
+        if tell.confirmed_main.is_empty()
+            || !config.has_any_unit_key(&tell.block_key)
             || unverified.contains(&tell.block_key)
             || !std::path::Path::new(&tell.target_dir).is_dir()
         {
@@ -269,15 +273,15 @@ fn collect_block_items(
         });
     }
 
-    // Emit held failure todos from `held_tells`.
-    for h in &held_tells {
+    // Include problems still waiting for delivery.
+    for h in unavailable {
         if !config.has_any_unit_key(&h.block_key) {
             continue;
         }
         held.push(HeldInfo {
             dir: h.dir.clone(),
             key: h.tell_key.clone(),
-            todo: true,
+            todo: h.todo,
             paths: h.paths.clone(),
             text: h.text.clone(),
             reason: h.reason.clone(),
@@ -445,7 +449,7 @@ fn alarm_dir(target: Option<String>, held: Option<String>, reason: Option<&str>)
 fn collect_gone_items(
     db: &StateDb,
     config: &Config,
-    held: &mut Vec<HeldInfo>,
+    progress: &Progress,
     alarms: &mut Vec<AlarmInfo>,
 ) -> Result<()> {
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
@@ -453,25 +457,15 @@ fn collect_gone_items(
         if !config.has_unit_key(&g.block_key) {
             continue;
         }
-        if let Some(text) = g.held_text {
-            held.push(HeldInfo {
-                dir: g.held_dir.clone(),
-                key: format!("{GONE_TELL_PREFIX}:{}", g.display_name),
-                todo: false,
-                paths: g.held_paths,
-                text,
-                reason: g
-                    .held_reason
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string()),
-                since: g.created_at,
-                block: g.display_name.clone(),
-                commit: Some(g.commit_sha.clone()),
-                change: g.held_change,
-            });
-        }
+        let key = crate::notify::gone_key(&g.display_name);
+        let sent = progress.notifications.iter().find(|n| n.tell_key == key);
+        let held = progress.held.iter().find(|h| h.tell_key == key);
         alarms.push(AlarmInfo {
-            dir: alarm_dir(g.told_dir, g.held_dir, g.held_reason.as_deref()),
+            dir: alarm_dir(
+                sent.map(|n| n.target_dir.clone()),
+                held.and_then(|h| h.dir.clone()),
+                held.map(|h| h.reason.as_str()),
+            ),
             kind: "tests_gone".to_string(),
             text: g.text,
             since: g.created_at,

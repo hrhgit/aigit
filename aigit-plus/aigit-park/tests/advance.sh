@@ -18,8 +18,8 @@ case " $* " in
     *" request "*) ;;
     *" hold --release "*) "$real" "$@"; [ "$stage" != release ] || crash; exit 0 ;;
     *" hold park-"*) "$real" "$@"; [ "$stage" != hold ] || crash; exit 0 ;;
-    *" test repair-close "*) "$real" "$@"; [ "$stage" != repair-close ] || crash; exit 0 ;;
-    *" test repair-open "*) "$real" "$@"; [ "$stage" != repair-open ] || crash; exit 0 ;;
+    *" fix release "*) "$real" "$@"; [ "$stage" != fix-release ] || crash; exit 0 ;;
+    *" fix take "*) "$real" "$@"; [ "$stage" != fix-take ] || crash; exit 0 ;;
     *" publish --catch-up "*) "$real" "$@"; [ "$stage" != catch-up ] || crash; exit 0 ;;
     *) exec "$real" "$@" ;;
 esac

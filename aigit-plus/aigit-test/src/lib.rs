@@ -2,6 +2,7 @@
 //!
 //! Communicates with aigit strictly via `aigit` / `git` commands and JSON.
 
+mod attribution;
 pub mod auto;
 pub mod before;
 pub mod bisect;
@@ -10,7 +11,6 @@ mod changed;
 pub mod compare;
 pub mod config;
 pub mod coverage;
-pub mod deliver;
 pub mod engine;
 pub mod evidence;
 mod failed;
@@ -30,11 +30,11 @@ pub mod narrow;
 pub mod notify;
 mod packages;
 pub mod platform;
+pub mod problems;
 pub mod readset;
 pub mod records;
 pub mod regression;
 pub mod remote;
-pub mod repair;
 pub mod rerun;
 pub mod round_commit;
 pub mod runner;
@@ -68,6 +68,10 @@ pub fn registration(
         .collect();
     items.push(RegistrationItem::ConfigEquals {
         key: before::POINT,
+        value: "v1",
+    });
+    items.push(RegistrationItem::ConfigEquals {
+        key: problems::POINT,
         value: "v1",
     });
     check_registration(

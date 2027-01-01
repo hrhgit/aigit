@@ -8,8 +8,7 @@
 //!   nothing changed).
 
 use crate::Result;
-use crate::gone_store::list_block_gone_targets_tx;
-pub use crate::gone_store::{GoneAlarm, GoneHeld, GoneTarget};
+pub use crate::gone_store::GoneAlarm;
 use crate::junit::{CaseStatus, TestCase};
 use crate::state::StateDb;
 use rusqlite::{Transaction, params};
@@ -159,8 +158,7 @@ pub(crate) fn set_block_cases_commit_tx(
 
 /// Delete all rows for `block_key` and return every previously told
 /// `tests_gone` target whose agent note must now be `--clear`ed.
-pub(crate) fn delete_block_tx(tx: &Transaction<'_>, block_key: &str) -> Result<Vec<GoneTarget>> {
-    let targets = list_block_gone_targets_tx(tx, block_key)?;
+pub(crate) fn delete_block_tx(tx: &Transaction<'_>, block_key: &str) -> Result<()> {
     for table in [
         "block_state",
         "failures",
@@ -174,7 +172,7 @@ pub(crate) fn delete_block_tx(tx: &Transaction<'_>, block_key: &str) -> Result<V
             [block_key],
         )?;
     }
-    Ok(targets)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -264,7 +262,7 @@ mod tests {
             &["s::t1".to_string()],
             &[],
             &[],
-            None,
+            &[],
             now - 14 * 86400,
         )
         .unwrap();

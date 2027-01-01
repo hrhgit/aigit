@@ -15,6 +15,11 @@ fn check_batched_lookups(lab: &Lab, changes: usize) {
     lab.write_exec(
         &wrapper,
         r#"#!/bin/sh
+# Keep AIGIT_EXE pointing at this recorder across the plugin boundary.
+if test "$1" = fix; then
+    shift
+    exec aigit-fix "$@"
+fi
 if test "$1" = request; then
     while IFS= read -r request || [ -n "$request" ]; do
         printf '%s\n' "$request" >> "$HOME/lookups.jsonl"
@@ -240,26 +245,19 @@ echo '{{"ok":true}}'
     let _c2 = lab.land_file(&wa, "a/file.txt", "fixed\n");
     assert_eq!(lab.test_run(false)["passed"], true);
 
-    // Verify `tells` still retains the un-cleared row in `state.db`!
-    let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
-    let remaining: i64 = conn
-        .query_row("SELECT COUNT(*) FROM tells", [], |r| r.get(0))
-        .unwrap();
-    drop(conn);
+    let outstanding = || {
+        lab.aigit_ok(&lab.repo(), &["fix", "status"])["notifications"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
     assert_eq!(
-        remaining, 1,
-        "failed --clear must retain the row in `tells` for retry"
+        outstanding(),
+        1,
+        "failed --clear must retain the row for retry"
     );
-
-    // Trigger `_tick` (next round / periodic retry): retries `--clear` and removes the row!
-    assert_eq!(lab.test_cmd(&["_tick"]).code, 0);
-    lab.wait_until("failed clear retried and removed from tells", || {
-        let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM tells", [], |r| r.get(0))
-            .unwrap();
-        n == 0
-    });
+    lab.aigit_ok(&lab.repo(), &["fix", "_tick"]);
+    lab.wait_until("failed clear retried and removed", || outstanding() == 0);
 
     let recorded = fs::read_to_string(&log).unwrap();
     assert!(

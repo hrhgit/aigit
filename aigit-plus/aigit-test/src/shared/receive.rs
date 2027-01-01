@@ -1,10 +1,9 @@
 //! Receiver-side planning: validates received `Problem` items and builds
 //! `RoundPlan` (`block_state` + `failures`) so the receiver reconciles local
-//! agent todos using the exact same `deliver::reconcile_tells` path.
+//! agent todos using the exact same `problems::sync` path.
 
 use super::{Conclusion, Problem, binding, gone, validate_id};
 use crate::config::Config;
-use crate::deliver;
 use crate::git::Repo;
 use crate::item::Item as FailureItem;
 use crate::round_commit::{self, RoundPlan};
@@ -65,7 +64,7 @@ pub(super) fn plan_result(
         plan.received_failures.insert(p.key.clone(), rows);
         plan.upserts.insert(p.key, rec);
     }
-    deliver::Owners::assign(repo, plan.received_failures.values_mut().flatten())?;
+    crate::attribution::Owners::assign(repo, plan.received_failures.values_mut().flatten())?;
     plan.pruned_keys = old
         .into_iter()
         .map(|b| b.block_key)

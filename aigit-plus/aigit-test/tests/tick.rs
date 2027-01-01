@@ -62,7 +62,7 @@ fn refresh_retries_delivery_while_the_author_is_absent_without_retesting() {
     let initial_records = run_records();
 
     for _ in 0..3 {
-        assert_eq!(lab.test_cmd(&["_tick"]).code, 0);
+        lab.aigit_ok(&lab.repo(), &["fix", "_tick"]);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(count(), initial_count);
         assert_eq!(run_records(), initial_records);
@@ -70,7 +70,7 @@ fn refresh_retries_delivery_while_the_author_is_absent_without_retesting() {
     assert_eq!(lab.test_status()["held"][0]["reason"], "no_agent");
 
     lab.install_mock_agent();
-    assert_eq!(lab.test_cmd(&["_tick"]).code, 0);
+    lab.aigit_ok(&lab.repo(), &["fix", "_tick"]);
     lab.wait_until("the stored failure is delivered", || {
         lab.test_status()["notifications"][0]["main"] == main
     });

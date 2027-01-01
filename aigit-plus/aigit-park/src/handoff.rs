@@ -60,7 +60,7 @@ pub fn update(
     }
     let response = call(
         git,
-        "repair-open",
+        "take",
         json!({
             "version":1, "key":format!("park:{id}"), "origin":origin, "after":park.commit,
             "text":text, "paths":journal.paths, "verifying": verifying,
@@ -74,17 +74,23 @@ pub fn update(
 pub fn close(git: &Git, id: &str, abandoned: bool) -> Result<()> {
     call(
         git,
-        "repair-close",
+        "release",
         json!({"version":1,"key":format!("park:{id}"),"abandoned":abandoned}),
     )?;
     Ok(())
 }
 
-fn call(git: &Git, operation: &str, request: Value) -> Result<Value> {
-    let command = ["test", operation, "--json"];
+pub fn call(git: &Git, operation: &str, request: Value) -> Result<Value> {
+    if git.config_local("aigit-dispatch.guard.fix")?.as_deref() != Some("v1") {
+        return Ok(json!({"dirs":[]}));
+    }
+    let command = ["fix", operation, "--by", "park", "--json"];
     let data = request.to_string();
     let out = aigit::run(&git.common_dir, &command, Some(data.as_bytes()))
-        .ok_or_else(|| Error::new("aigit", format!("没能运行 aigit test {operation}")))?;
+        .ok_or_else(|| Error::new("aigit", format!("没能运行 aigit fix {operation}")))?;
     let response = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    center::checked(response, &format!("aigit test {operation}"), &out.stderr)
+    if response["error"] == "plugin_not_found" {
+        return Ok(json!({"dirs":[]}));
+    }
+    center::checked(response, &format!("aigit fix {operation}"), &out.stderr)
 }

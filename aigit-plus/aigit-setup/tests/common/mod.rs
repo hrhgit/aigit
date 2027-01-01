@@ -17,7 +17,7 @@ pub fn setup_bin() -> &'static str {
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 20] = [
+const REAL_PLUGINS: [(&str, &str); 21] = [
     ("aigit-host-agy", "aigit-agent-agy"),
     ("aigit-host-claude", "aigit-agent-claude"),
     ("aigit-host-codex", "aigit-agent-codex"),
@@ -31,6 +31,7 @@ const REAL_PLUGINS: [(&str, &str); 20] = [
     ("aigit-run", "aigit-run"),
     ("aigit-issue", "aigit-issue"),
     ("aigit-dispatch", "aigit-dispatch"),
+    ("aigit-fix", "aigit-fix"),
     ("aigit-line", "aigit-line"),
     ("aigit-files", "aigit-files"),
     ("aigit-keep", "aigit-keep"),

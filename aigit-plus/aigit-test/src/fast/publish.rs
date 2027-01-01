@@ -2,7 +2,7 @@
 //!
 //! Each block is inspected and saved independently (to `fast/results.json` and
 //! `test/state.db`'s `failures` table with `source = "fast"`), then reconciled
-//! through the unified `deliver::reconcile_tells` under `tells.lock`. When
+//! through the unified `problems::sync` with aigit-fix. When
 //! trunk advances during a round, findings and culprits are saved and anchored
 //! on the observed main before immediately looping onto the newer main.
 
@@ -13,10 +13,9 @@ use super::{
 use crate::Result;
 use crate::bisect::{BisectOpts, BisectResult, EvalCtx, MAX_ITEMS_PER_ROUND, bisect_item};
 use crate::config::{Config, TestUnit};
-use crate::deliver;
 use crate::git::Repo;
 use crate::item::{Item, extract_items};
-use crate::notify;
+use crate::problems;
 use crate::state::{FailureRow, StateDb, earliest_culprit};
 use aigit_diagnostics_kit::{Check, Results, definition};
 use aigit_plugin_kit::fsutil::write_private_atomic;
@@ -98,7 +97,7 @@ pub(super) fn publish_latest(
         let main_changed = old.main != current_main || !same_def || !same_env;
         if main_changed && outer_repo.state_dir.join("state.db").is_file() {
             let main_db = StateDb::open(&outer_repo.state_dir)?;
-            deliver::mark_checking(&outer_repo, &main_db)?;
+            problems::checking(&outer_repo, &main_db, &current_config)?;
         }
 
         let mut ctx = EvalCtx::new(repo, db, &fast_cfg, &current_main);
@@ -114,11 +113,7 @@ pub(super) fn publish_latest(
                 .map(|mdb| mdb.has_pending_failures(&unit.key))
                 .transpose()?
                 .unwrap_or(false);
-            if !main_changed
-                && !has_pending
-                && before_main == current_main
-                && before.is_some_and(|c| c.notified || c.culprit.is_none())
-            {
+            if !main_changed && !has_pending && before_main == current_main && before.is_some() {
                 continue;
             }
             let existing_rows = load_existing_fast_rows(&outer_repo, &unit.key)?;
@@ -142,11 +137,11 @@ pub(super) fn publish_latest(
                     continue;
                 }
             };
-            let mut check = inspected.check;
+            let check = inspected.check;
             let rows = inspected.rows;
 
             // Persist `results.json` for this block immediately, then write `failures`
-            // and reconcile tells under `tells.lock` without holding any SQLite tx.
+            // and reconcile tells with aigit-fix without holding any SQLite tx.
             upsert_check(&mut saved.results.checks, check.clone());
             saved.results.main = current_main.clone();
             write_private_atomic(&path, &serde_json::to_vec(&saved)?, false, false)?;
@@ -158,20 +153,13 @@ pub(super) fn publish_latest(
                 let main_db = StateDb::open(&outer_repo.state_dir)?;
                 main_db.replace_source_failures(&outer_repo, "fast", &unit.key, &rows)?;
                 let unverified = crate::evidence::unverified(&main_db)?;
-                deliver::reconcile_tells(
+                problems::sync(
                     &outer_repo,
                     &main_db,
                     &current_config,
                     &current_main,
                     &unverified,
                 )?;
-                let notified = crate::repair::enabled(&outer_repo, &current_config)?
-                    || is_notified_for(&main_db, &unit.key, check.culprit.as_deref())?;
-                if check.notified != notified {
-                    check.notified = notified;
-                    upsert_check(&mut saved.results.checks, check);
-                    write_private_atomic(&path, &serde_json::to_vec(&saved)?, false, false)?;
-                }
             }
         }
 
@@ -221,24 +209,15 @@ fn clear_removed_fast_failures(
         .filter(|r| r.source == "fast" && !active_keys.contains(&r.block_key))
         .map(|r| r.block_key)
         .collect();
-    let stale_tells = deliver::has_tells_work(&main_db, config, main, false)?;
-    if stale_blocks.is_empty() && !stale_tells {
+    if stale_blocks.is_empty() {
         return Ok(());
     }
     for key in &stale_blocks {
         main_db.replace_source_failures(outer_repo, "fast", key, &[])?;
     }
     let unverified = crate::evidence::unverified(&main_db)?;
-    deliver::reconcile_tells(outer_repo, &main_db, config, main, &unverified)?;
+    problems::sync(outer_repo, &main_db, config, main, &unverified)?;
     Ok(())
-}
-
-fn is_notified_for(db: &StateDb, block_key: &str, culprit: Option<&str>) -> Result<bool> {
-    let Some(culprit) = culprit else {
-        return Ok(false);
-    };
-    let key = notify::failure_key(block_key, culprit);
-    Ok(db.list_tells()?.iter().any(|t| t.tell_key == key))
 }
 
 fn advance_if_moved(
@@ -495,7 +474,7 @@ fn inspect_one_unit(
         rows.push(row);
     }
 
-    deliver::Owners::assign(repo, &mut rows)?;
+    crate::attribution::Owners::assign(repo, &mut rows)?;
     if let Some(first) = earliest_culprit(Some(repo), &rows) {
         check.culprit = first.culprit_commit.clone();
         check.dir = first.culprit_dir.clone();

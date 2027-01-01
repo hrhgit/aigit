@@ -1,6 +1,6 @@
 # 停下和放回的具体设计：`aigit-park`
 
-2026-12-29，本机编译错误和稳定测试失败的停放、修复交接和声明过的接口升级已实现。跨机停放由共享测试运行机决定，来源作者机负责放回。[使用说明](../plus/park.md) · [排期](failure-coverage.md#排期) · [每个文件各有版本](trunk-lines.md) · [出错时谁来修](failure-check-ai.md)
+2027-01-02，修复交接改由 `aigit-fix` 跟进。2026-12-29，本机编译错误和稳定测试失败的停放、修复交接和声明过的接口升级已实现。跨机停放由共享测试运行机决定，来源作者机负责放回。[使用说明](../plus/park.md) · [排期](failure-coverage.md#排期) · [每个文件各有版本](trunk-lines.md) · [出错时谁来修](failure-check-ai.md)
 
 **做成新插件 `aigit-plus/aigit-park`，内核不改。** 失败条目和来源由 `aigit-test` 给，插件只管停、占住、放回。停不停由下面的固定规则定，没有让人或 AI 指定停哪次的命令。占位要后台底座 `aigit-daemon` 每分钟来续，没装底座时 `install` 直接说明并停下。
 
@@ -29,14 +29,14 @@ Aigit-Park-Upgrade: <任务卡、约定和适配目录的 JSON>  仅声明过的
 
 编号取来源提交的前 12 位。放回的那次带 `Aigit-Unpark: 3f9c21ab1234`。有前者没后者，就是还停着。`drop` 用 `refs/aigit/park/dropped/<编号>` 指向停下提交，记住放弃的决定。`<公共 git 目录>/aigit/park/<编号>.json` 记占着和接手的目录、上次试过的版本和差在哪。处理停下或放回中断时用它核对主干。接手目录用 `park-<编号>-joined` 占位，状态丢失时可从主干、目录占位和已记版本重建。
 
-## `aigit-test` 的接口
+## 测试和跟进的接口
 
-别的插件也能用，不提 `park`。
+前两项由 `aigit-test` 提供，后两项由 `aigit-fix` 提供。
 
 1. **比较三个提交。** `aigit test judge --json`，标准输入 `{"version":1,"commit":"<候选>","seen":"<原错误出现时的提交>","base":"<对照提交>","block":"@all","keys":["compile:…"]}`。三个提交都用本地完整提交号。回答 `{"ok":true,"complete":true,"reproduced":["compile:…"],"verdicts":{"compile:…":"good"},"new":[]}`。`reproduced` 是在 `seen` 重现的请求键，`new` 是候选上有而 `base` 上没有的失败。任一提交运行超时或没跑起来，`complete` 为假。判编译需要相应块的 `fastCmd`。判测试时把 `status --json` 的 `items[].test` 原样放进 `tests` 数组，和 `keys` 里的测试键一一对应。每条带原始 `class`、`name` 和可选的 `file`，随 `Aigit-Park-Check` 记在主干上。[停下和放回分别怎么比较](#判定只比提交)
 2. **失败条目变了就叫一声。** 配置 `aigit-test.changed.<名字>=v1`，运行 `aigit-<名字> failures-changed`，不带输入。漏了由后台底座每分钟补一次。
-3. **接续一次修复。** `aigit test repair-open --json`，标准输入 `{"version":1,"key":"<交接编号>","origin":"<来源提交>","text":"…","paths":["…"]}`，回答 `{"ok":true,"dirs":["…"]}`。同一来源沿用已有的修复、收件人和卡号。返回的目录包含作者和已认领的派修目录。交接方负责核对修复结果，主干原检查通过后仍保留交接。可带 `after` 指定本地完整提交号，该提交进主干后才发交接说明。等待期间先保留原修复，派工入口等主干确认。未登记派工时只给作者目录发待办。`joined` 列已接手的目录，`waiting` 列待适配文件，`checked` 记录上次未通过的各目录版本，`verifying` 表示正在复验。
-4. **结束交接。** `aigit test repair-close --json`，标准输入 `{"version":1,"key":"<交接编号>"}`。已经生效的交接结清待办。带 `abandoned: true` 时记为放弃。若 `after` 尚未进主干，则撤销本次交接，原派修继续按主干检查处理。
+3. **接续一次修复。** `aigit fix take --by park --json`，标准输入 `{"version":1,"key":"<交接编号>","origin":"<来源提交>","text":"…","paths":["…"]}`，回答 `{"ok":true,"dirs":["…"]}`。同一来源沿用已有的修复、收件人和卡号。返回的目录包含作者和已认领的派修目录。交接方负责核对修复结果，主干原检查通过后仍保留交接。可带 `after` 指定本地完整提交号，该提交进主干后才发交接说明。等待期间先保留原修复，派工入口等主干确认。未登记派工时只给作者目录发待办。`joined` 列已接手的目录，`waiting` 列待适配文件，`checked` 记录上次未通过的各目录版本，`verifying` 表示正在复验。
+4. **结束交接。** `aigit fix release --by park --json`，标准输入 `{"version":1,"key":"<交接编号>"}`。已经生效的交接结清待办。带 `abandoned: true` 时记为放弃。若 `after` 尚未进主干，则撤销本次交接，原派修继续按主干检查处理。
 
 ## 停哪些
 
@@ -63,9 +63,9 @@ Aigit-Park-Upgrade: <任务卡、约定和适配目录的 JSON>  仅声明过的
 ## 停的步骤
 
 1. 判过以后重读主干。前进了就重算集合，内容变了就重判。
-2. 来源作者在本机时，用 `repair-open` 登记交接，`after` 指向判过的停下提交。一并取得已有派修目录。跨机时交接由来源作者机在接收后登记。
+2. 来源作者在本机时，用 `aigit fix take --by park` 登记交接，`after` 指向判过的停下提交。一并取得已有派修目录。跨机时交接由来源作者机在接收后登记。
 3. 占住这些修复目录、集合里各次落地的作者目录，以及已记改动碰到集合里文件的目录。命令是 `aigit -C <目录> hold park-<编号> --for 900`，每分钟续一次。其余有未落地改动的目录，把最新版本合到候选上各判一次。有新错误或合入冲突就一起占住。
-4. 用内核的 `advance` 落下先前由 `git commit-tree` 造出的候选，只传 `commit`。候选的父提交是判的时候的主干，说明的最后一段放尾注。停下提交生效后，`aigit-test` 沿用原会话或原卡交代停了哪次、怎样接手和放回。其他被占住的目录可以在 `status` 查到。
+4. 用内核的 `advance` 落下先前由 `git commit-tree` 造出的候选，只传 `commit`。候选的父提交是判的时候的主干，说明的最后一段放尾注。停下提交生效后，`aigit-fix` 沿用原会话或原卡交代停了哪次、怎样接手和放回。其他被占住的目录可以在 `status` 查到。
 5. 回答 `not_fast_forward`，说明判的时候有人先落了地。结束这次尚未生效的交接，放开占位，再按新主干重算重判。连着 5 次都被抢先就等下次叫醒。
 
 占位挡自动落地。已有派修卡的候选检查在交接生效后提示改走交回流程。其他目录手动运行 `aigit land` 时，仍由各自的候选检查决定。
@@ -83,7 +83,7 @@ Aigit-Park-Upgrade: <任务卡、约定和适配目录的 JSON>  仅声明过的
 1. 从停下提交 P 的父提交开始，先按实际基线合作者的修复，再按路径顺序合接手目录的修复。接手时先把停下内容合到目录基线上，再合目录自己已有的改动，用 `git apply` 写文件。放回时用同一份接手基线提取修复。
 2. 以 P 为共同祖先，把修好后的内容合到最新主干。双方修改一致可直接合入。遇到冲突，在独立目录用 `aigit park join <编号> --resolve <完整主干提交号>` 取出本次合并结果。交回时核对参与的版本、基线和冲突文件。参与版本变化要重新解决，主干前进要重新合并。
 3. 原来那条是 `good`，`new` 为空，就用同样的方式落地。主干动过就重算重判。
-4. 用 `repair-close` 结清交接，释放各目录占位并运行 `aigit publish --catch-up`。目录仍在放回已采用的版本上、只因同文件修改暂缓且无其他占位时，经 `aigit sync` 合进该文件里别人的修改。
+4. 用 `aigit fix release --by park` 结清交接，释放各目录占位并运行 `aigit publish --catch-up`。目录仍在放回已采用的版本上、只因同文件修改暂缓且无其他占位时，经 `aigit sync` 合进该文件里别人的修改。
 
 有冲突或没通过就继续停着，把差在哪写进 `status` 和原修复的交接说明。停满 24 小时还没放回，在 `aigit status` 报警。
 
@@ -167,7 +167,7 @@ Aigit-Park-Upgrade: <任务卡、约定和适配目录的 JSON>  仅声明过的
 
 - `aigit-park` 仅从编译报错取适配文件。原目录用于联系作者，交回看来源作者机各个版本合起来实际改到了哪些文件。[测试文件](../issues/2026-12-29-park-test-file-adapter.md) · [换目录](../issues/2026-12-29-park-adapter-replaced.md) · [跨机升级](../issues/2026-12-29-park-cross-machine-upgrade.md)
 - 离线期间已记的修复按基线和差异核对。自动放回和手动解冲突共用同一份修复合并结果。[离线修复](../issues/2026-12-29-park-offline-repair.md) · [同一行冲突](../issues/2026-12-29-park-restore-same-line.md)
-- `aigit-test` 向派工返回复验进度。派工等原修复有结论，确认放回提交已进主干才结清，主动放弃时原卡记为 `dropped`。[慢复验](../issues/2026-12-29-dispatch-park-verification.md)
+- `aigit-fix` 向派工返回复验进度。派工等原修复有结论，确认放回提交已进主干才结清，主动放弃时原卡记为 `dropped`。[慢复验](../issues/2026-12-29-dispatch-park-verification.md)
 - 停下提交写入涉及的机器号和操作编号，多机同步扫描新接入的提交，缺登记就等本机恢复。同一批已有对应放回时解除要求。[离线卸载](../issues/2026-12-29-park-offline-uninstall.md) · [推进前接口](../multi/protocol.md#本机主干推进前)
 - Nextest 复用全仓快编，Windows 检查先核对目标库，磁盘交接测试通过完成记录观察清理。在 Mac 的隔离 Rust 仓库里用 Nextest 0.9.154 验证了快编只执行一次、测试失败停放和放回、目标库缺失时报告未运行。[Nextest](../issues/2026-12-29-park-nextest-fast-config.md) · [Windows](../issues/2026-12-29-test-windows-target-missing.md) · [磁盘测试](../issues/2026-12-29-disk-handoff-probe-lock.md)
 

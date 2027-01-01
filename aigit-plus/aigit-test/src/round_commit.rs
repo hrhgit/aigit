@@ -1,22 +1,21 @@
 //! Staging (`RoundPlan`) and atomic SQLite commit for a completed test round.
 //!
 //! All `block_state`, `failures`, `read_sets`, `test_cases`, `gone_alarms`,
-//! `pending_tells` (for `tests_gone`), `unit_defs` and `meta` changes for one
+//! `unit_defs` and `meta` changes for one
 //! round commit inside a single `BEGIN IMMEDIATE` transaction once `run_units`
 //! succeeds.
 
 use crate::Result;
 use crate::auto::{META_REFRESHED_AT, META_RUNS_SINCE_REFRESH, RefreshUpdate};
-use crate::case_store::{self, GoneTarget};
+use crate::case_store::{self};
 use crate::config::{Config, TestUnit};
-use crate::deliver::{self, PendingGoneSend, PendingTell};
 use crate::engine::{RoundBase, UnitSummary};
 use crate::evidence::{self, Evidence};
 use crate::git::{Repo, short_id};
 use crate::gone_store::{self, NewGoneAlarm};
 use crate::notify;
 use crate::readset::{self, Touched};
-use crate::regression::{self, GoneDelivery, PassingReportPlan};
+use crate::regression::{self, PassingReportPlan};
 use crate::state::{self, BlockRecord, FailureRow, NotRunRecord, StateDb};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
@@ -261,7 +260,7 @@ fn update_unrun_failing_blocks(
     }
 }
 
-/// Persist all state changes and `tests_gone` pending tells for one completed
+/// Persist all state changes and `tests_gone` alarms for one completed
 /// round inside a single `BEGIN IMMEDIATE` transaction.
 pub(crate) fn commit_round(
     repo: &Repo,
@@ -274,22 +273,6 @@ pub(crate) fn commit_round(
     let subscribers = crate::changed::subscribers(repo)?;
     let tx = db.immediate_tx()?;
     let watch = crate::changed::Watch::start(subscribers, &tx)?;
-    let enqueue_gone_clear = |targets: Vec<GoneTarget>| -> Result<()> {
-        for t in targets {
-            deliver::upsert_pending_tell_tx(
-                &tx,
-                &PendingTell {
-                    target_dir: t.told_dir,
-                    tell_key: notify::gone_key(&t.display_name),
-                    action: "gone_clear".to_string(),
-                    main_commit: String::new(),
-                    payload: None,
-                },
-            )?;
-        }
-        Ok(())
-    };
-
     if let Some(result) = &round.received {
         for key in &round.pruned_keys {
             tx.execute("DELETE FROM block_state WHERE block_key=?1", [key])?;
@@ -309,14 +292,13 @@ pub(crate) fn commit_round(
                 state::replace_source_failures_tx(&tx, src, key, &src_rows)?;
             }
         }
-        let cleared = gone_store::remove_gone_alarms_tx(&tx, &result.removed)?;
-        enqueue_gone_clear(cleared)?;
+        gone_store::remove_gone_alarms_tx(&tx, &result.removed)?;
         for (key, alarm) in &result.added {
-            commit_gone_plan(&tx, key, alarm, main_commit)?;
+            commit_gone_plan(&tx, key, alarm)?;
         }
     } else {
         for key in &round.pruned_keys {
-            enqueue_gone_clear(case_store::delete_block_tx(&tx, key)?)?;
+            case_store::delete_block_tx(&tx, key)?;
         }
         for key in &round.clear_fast_failures {
             state::clear_source_failures_tx(&tx, "fast", key)?;
@@ -336,16 +318,14 @@ pub(crate) fn commit_round(
         }
     }
     for rp in &round.passing_reports {
-        let restored = gone_store::resolve_restored_gone_alarms_tx(&tx, &rp.block_key, &rp.curr)?;
-        enqueue_gone_clear(restored)?;
+        gone_store::resolve_restored_gone_alarms_tx(&tx, &rp.block_key, &rp.curr)?;
         if let Some(g) = &rp.gone {
-            commit_gone_plan(&tx, &rp.block_key, g, main_commit)?;
+            commit_gone_plan(&tx, &rp.block_key, g)?;
         }
         case_store::sync_test_cases_tx(&tx, &rp.block_key, &rp.prev, &rp.curr)?;
         case_store::set_block_cases_commit_tx(&tx, &rp.block_key, main_commit)?;
     }
-    let expired = gone_store::prune_expired_gone_alarms_tx(&tx, gone_cutoff)?;
-    enqueue_gone_clear(expired)?;
+    gone_store::prune_expired_gone_alarms_tx(&tx, gone_cutoff)?;
     evidence::commit_tx(
         &tx,
         &round.defs,
@@ -446,14 +426,8 @@ fn commit_gone_plan(
     tx: &rusqlite::Transaction<'_>,
     block_key: &str,
     g: &regression::GonePlan,
-    main_commit: &str,
 ) -> Result<()> {
-    let (held, told_dir) = match &g.delivery {
-        GoneDelivery::Hold(held) => (Some(held), None),
-        GoneDelivery::Send { dir, .. } => (None, Some(dir.as_str())),
-        GoneDelivery::Remote => (None, None),
-    };
-    let alarm_id = gone_store::add_gone_alarm_tx(
+    gone_store::add_gone_alarm_tx(
         tx,
         &NewGoneAlarm {
             created_at: g.created_at,
@@ -464,34 +438,8 @@ fn commit_gone_plan(
             gone_tests: &g.gone,
             skipped_tests: &g.skipped,
             added_tests: &g.added,
-            held,
-            told_dir,
+            paths: &g.paths,
         },
     )?;
-    if let GoneDelivery::Send {
-        dir,
-        change,
-        text,
-        paths,
-    } = &g.delivery
-    {
-        let payload = serde_json::to_string(&PendingGoneSend {
-            alarm_id,
-            text: text.clone(),
-            paths: paths.clone(),
-            dir: dir.clone(),
-            change: change.clone(),
-        })?;
-        deliver::upsert_pending_tell_tx(
-            tx,
-            &PendingTell {
-                target_dir: dir.clone(),
-                tell_key: notify::gone_key(&g.display_name),
-                action: "gone_send".to_string(),
-                main_commit: main_commit.to_string(),
-                payload: Some(payload),
-            },
-        )?;
-    }
     Ok(())
 }

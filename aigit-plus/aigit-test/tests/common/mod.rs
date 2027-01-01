@@ -65,6 +65,13 @@ impl Lab {
         inner.append_gitconfig("[aigit]\n\thookTimeout = 120\n");
         // Put ONLY these into `<root>/bin` so `aigit-agent` is absent unless installed explicitly.
         inner.link_bin(test_bin(), "aigit-test");
+        static FIX: OnceLock<PathBuf> = OnceLock::new();
+        inner.link_bin(
+            FIX.get_or_init(|| {
+                aigit_test_kit::build_bin(Path::new(test_bin()), "aigit-fix", "aigit-fix")
+            }),
+            "aigit-fix",
+        );
         inner.link_bin(run_bin(), "aigit-run");
         let worker_lock = inner.data_dir().join("test").join("worker.lock");
         inner.add_extra_lock(worker_lock);
@@ -78,6 +85,8 @@ impl Lab {
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
         lab.init_aigit();
+        lab.config("aigit-fix.recheck.test", "v1");
+        lab.aigit_ok(&repo, &["fix", "install"]);
         lab.config("aigit-run.before.test", "v1");
         lab
     }
@@ -418,6 +427,12 @@ case "$*" in
         printf '{{"ok":true,"agent":"mock/session"}}\n'
         exit 0
         ;;
+    'status --summary --json')
+        printf '{{"ok":true,"dirs":[{{"dir":"%s","agent":"mock","session":"session","idle":1}}]}}\n' "$PWD"
+        exit 0 ;;
+    turns*)
+        printf '{{"ok":true,"turns":[{{"dir":"%s","agent":"mock","session":"session","state":"done"}}]}}\n' "$PWD"
+        exit 0 ;;
 esac
 stdin_data=$(cat | tr '\n' ',')
 printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin_data" >> '{}'

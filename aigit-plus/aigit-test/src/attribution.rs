@@ -1,12 +1,10 @@
 //! Resolve the immutable commit trailers and the current worktree locations
 //! once per group of failures. Delivery takes a fresh view of the locations.
 
-use super::TellTarget;
 use crate::Result;
-use crate::config::Config;
 use crate::git::{Repo, trailers};
-use crate::notify::{self, DirMiss};
 use crate::state::FailureRow;
+use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::{center, git};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,12 +37,7 @@ impl Owners {
         let dirs = ids
             .into_iter()
             .enumerate()
-            .map(|(index, id)| {
-                (
-                    id.to_owned(),
-                    notify::parse_dir(&response["changes"][index]),
-                )
-            })
+            .map(|(index, id)| (id.to_owned(), parse_dir(&response["changes"][index])))
             .collect();
         Ok(Self { changes, dirs })
     }
@@ -79,34 +72,27 @@ impl Owners {
         let change = self.changes.get(commit)?;
         self.dirs[change].as_deref().ok()
     }
+}
+/// Lookup failure for a change's local working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirMiss {
+    /// Known path reported by the local center, if any.
+    pub path: Option<String>,
+}
 
-    pub(crate) fn is_remote(&self, config: &Config, commit: &str) -> bool {
-        self.changes.get(commit).is_some_and(|change| {
-            self.dirs[change]
-                .as_ref()
-                .is_err_and(|miss| miss.belongs_elsewhere(config))
-        })
-    }
+/// Local working directory of a change from the center.
+pub fn dir_of(repo: &Repo, change: &str) -> std::result::Result<String, DirMiss> {
+    let response =
+        aigit_plugin_kit::center::changes(&repo.common_dir, &[change], false).unwrap_or_default();
+    parse_dir(&response["changes"][0])
+}
 
-    pub(super) fn target(&self, config: &Config, commit: &str) -> TellTarget {
-        let Some(change) = self.changes.get(commit) else {
-            return TellTarget::Held {
-                reason: "external_commit",
-                dir: None,
-                change: None,
-            };
-        };
-        match &self.dirs[change] {
-            Ok(dir) => TellTarget::Local {
-                dir: dir.clone(),
-                change: change.clone(),
-            },
-            Err(miss) if miss.belongs_elsewhere(config) => TellTarget::Remote,
-            Err(miss) => TellTarget::Held {
-                reason: miss.reason,
-                dir: miss.path.clone(),
-                change: Some(change.clone()),
-            },
-        }
+pub(crate) fn parse_dir(entry: &serde_json::Value) -> std::result::Result<String, DirMiss> {
+    let dir = &entry["dir"];
+    match aigit::parse_change_dir(dir) {
+        Ok(path) => Ok(path),
+        Err(_) => Err(DirMiss {
+            path: dir["path"].as_str().map(str::to_string),
+        }),
     }
 }

@@ -53,7 +53,7 @@ impl Probes {
         if let Some(obs) = &job.checked
             && obs.main == main
             && obs.definition == self.config.fingerprint
-            && (obs.verdict != Verdict::Unknown || job.flaky && job.address.is_none())
+            && (obs.verdict != Verdict::Unknown || job.flaky && !job.assigned)
         {
             return Ok(obs.verdict);
         }
@@ -72,13 +72,13 @@ impl Probes {
             let repeats = if job.flaky { REPEATS } else { 1 };
             let (mut passed, mut failed) = (0, 0);
             for _ in 0..repeats {
-                match self.run(check, commit, job.flaky, job.deadline)? {
+                match self.run(check, commit, job.flaky)? {
                     Verdict::Good => passed += 1,
                     Verdict::Bad => failed += 1,
                     Verdict::Unknown => {}
                 }
             }
-            if failed > 0 && (!job.flaky || passed > 0 || candidate || job.address.is_some()) {
+            if failed > 0 && (!job.flaky || passed > 0 || candidate || job.assigned) {
                 return Ok(Verdict::Bad);
             }
             if passed != repeats {
@@ -88,21 +88,8 @@ impl Probes {
         Ok(consensus)
     }
 
-    fn run(
-        &self,
-        check: &Check,
-        commit: &str,
-        repeat: bool,
-        deadline: Option<i64>,
-    ) -> Result<Verdict> {
-        let mut config = self.config.clone();
-        if let Some(end) = deadline {
-            let left = end - crate::now();
-            if left <= 0 {
-                return Ok(Verdict::Unknown);
-            }
-            config.timeout_secs = config.timeout_secs.min(left as u64);
-        }
+    fn run(&self, check: &Check, commit: &str, repeat: bool) -> Result<Verdict> {
+        let config = self.config.clone();
         if repeat && !can_repeat(&config, &check.block, &check.item) {
             return Ok(Verdict::Unknown);
         }
@@ -171,10 +158,10 @@ impl Probes {
                 continue;
             };
             for check in &job.checks {
-                if self.run(check, &late_alone, false, None)? == Verdict::Good
-                    && self.run(check, &early, false, None)? == Verdict::Good
-                    && self.run(check, &base, false, None)? == Verdict::Good
-                    && self.run(check, &together, false, None)? == Verdict::Bad
+                if self.run(check, &late_alone, false)? == Verdict::Good
+                    && self.run(check, &early, false)? == Verdict::Good
+                    && self.run(check, &base, false)? == Verdict::Good
+                    && self.run(check, &together, false)? == Verdict::Bad
                 {
                     return Ok(Some(early));
                 }

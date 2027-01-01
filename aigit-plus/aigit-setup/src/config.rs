@@ -73,6 +73,7 @@ pub enum Plugin {
     Test,
     Issue,
     Dispatch,
+    Fix,
     Line,
     Files,
     Keep,
@@ -93,7 +94,7 @@ pub enum Plugin {
 
 impl Plugin {
     /// 按安装先后排：派工和网页要用任务卡，停放要用测试和底座，各排在后面。
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Agent,
         Self::Crosscheck,
         Self::Bigfile,
@@ -102,6 +103,7 @@ impl Plugin {
         Self::Test,
         Self::Issue,
         Self::Dispatch,
+        Self::Fix,
         Self::Line,
         Self::Files,
         Self::Keep,
@@ -121,6 +123,7 @@ impl Plugin {
             Self::Test => "test",
             Self::Issue => "issue",
             Self::Dispatch => "dispatch",
+            Self::Fix => "fix",
             Self::Line => "line",
             Self::Files => "files",
             Self::Keep => "keep",
@@ -142,6 +145,7 @@ impl Plugin {
             Self::Test => "aigit-test",
             Self::Issue => "aigit-issue",
             Self::Dispatch => "aigit-dispatch",
+            Self::Fix => "aigit-fix",
             Self::Line => "aigit-line",
             Self::Files => "aigit-files",
             Self::Keep => "aigit-keep",

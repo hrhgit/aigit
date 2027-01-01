@@ -250,8 +250,7 @@ fn cycle(offline: bool, different_compiler: bool) {
     );
     beta.wait("author receives the repair handoff", || {
         beta.tells().lines().any(|line| {
-            line.starts_with(author.to_str().unwrap())
-                && line.contains(&format!("aigit-test:repair:{bad}"))
+            line.starts_with(author.to_str().unwrap()) && line.contains(&format!("fix:{bad}"))
         })
     });
     if different_compiler {

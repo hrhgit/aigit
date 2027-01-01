@@ -15,8 +15,7 @@ type worker struct {
 	lock       *kit.FileLock
 	quota      *quotaWait
 	dir        string
-	repairID   string
-	deadline   *int64
+	guardKey   string
 	revision   string
 	resumeOnly bool
 }
@@ -25,11 +24,19 @@ type worker struct {
 func (w *worker) run(b *batch, c *card) error {
 	for c.Wanted {
 		w.revision, w.resumeOnly = c.Revision, c.ResumeOnly
-		w.repairID = ""
-		if id, ok := strings.CutPrefix(value(c.Message), "aigit-test:repair:"); ok {
-			w.repairID = id
+		w.guardKey = ""
+		if name, key, ok := strings.Cut(value(c.Message), ":"); ok && name != "" && key != "" && !strings.ContainsAny(name, " .\n\t/") {
+			protocol, err := w.git.Config("aigit-dispatch.guard." + name)
+			if err != nil {
+				return err
+			}
+			if protocol != nil {
+				if *protocol != "v1" {
+					return kit.Errorf("protocol", "不支持 %s 的 guard 版本 %s", name, *protocol)
+				}
+				w.guardKey = value(c.Message)
+			}
 		}
-		w.deadline = nil
 		err := w.work(b, c)
 		if err != nil {
 			switch kit.AsError(err).Code {
@@ -84,19 +91,18 @@ func (w *worker) work(b *batch, c *card) error {
 	if c.AppendError != nil {
 		return kit.Errorf("launch_blocked", "%s", c.AppendError.Message)
 	}
-	if w.repairID != "" {
-		r, err := w.startRepair(w.repairID)
+	if w.guardKey != "" {
+		r, err := w.startGuard(w.guardKey)
 		if err != nil || r == nil {
 			return err
 		}
-		w.deadline = r.Deadline
 	}
 	var s *slot
 	var err error
 	if c.State == "active" || c.Dir != "" {
 		s, err = w.hold(c.Dir)
 	} else {
-		s, err = w.take(b, w.deadline)
+		s, err = w.take(b)
 	}
 	if err != nil {
 		return err
@@ -114,7 +120,7 @@ func (w *worker) work(b *batch, c *card) error {
 			if b.claimed(w.dir) {
 				return kit.Errorf("busy", "原目录正在执行另一张任务卡")
 			}
-			reason, err := unlanded(w.dir, w.deadline)
+			reason, err := unlanded(w.dir)
 			if err != nil {
 				return err
 			}
@@ -139,12 +145,12 @@ func (w *worker) resumeReason(c *card) (string, error) {
 		}
 		return "上一轮停下了，现在继续。发卡的补充：" + *c.Order.Say, nil
 	}
-	if w.repairID != "" {
-		if done, err := w.finishRepair(); err != nil || done {
+	if w.guardKey != "" {
+		if done, err := w.finishGuard(); err != nil || done {
 			return "", err
 		}
 	}
-	return unlanded(w.dir, w.deadline)
+	return unlanded(w.dir)
 }
 
 func (w *worker) claim(newDir, syncDir, fresh bool) (*assignment, error) {
@@ -181,9 +187,9 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 	delays := strings.Split(pauses, ",")
 	newDir, fresh := c.Dir == "", false
 	for {
-		var verified *repair
-		if w.repairID != "" {
-			verified, err = w.startRepair(w.repairID)
+		var verified *guardReply
+		if w.guardKey != "" {
+			verified, err = w.startGuard(w.guardKey)
 			if err != nil || verified == nil {
 				return err
 			}
@@ -204,7 +210,7 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 		}
 		newDir = false
 		if verified != nil {
-			err = w.mark(w.dir, w.repairID)
+			err = w.mark(w.dir, w.guardKey)
 		} else if c.Dir == "" {
 			err = remove(w.marker(w.dir))
 		}
@@ -229,7 +235,7 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 			}
 			// 恢复原会话失败，且没有新请求、没有改动的修复卡可以另开会话。
 			if verified != nil && !a.ResumeOnly && !fresh && c.Agent != nil && session != "" && out.turn == nil {
-				reason, err := unlanded(w.dir, w.deadline)
+				reason, err := unlanded(w.dir)
 				if err != nil {
 					return err
 				}
@@ -266,18 +272,18 @@ func (w *worker) retryReason(c *card, out *outcome) (string, error) {
 	if !out.status.Success() {
 		return fmt.Sprintf("%s %s：%s", *c.To, kit.ExitStatus(out.status), out.lastSaid(log)), nil
 	}
-	if w.repairID != "" {
-		if done, err := w.finishRepair(); err != nil || done {
+	if w.guardKey != "" {
+		if done, err := w.finishGuard(); err != nil || done {
 			return "", err
 		}
 	} else if !out.current.hasResult() {
 		return "", kit.Errorf("no_result", "agent 正常退出但没有写结果：%s", out.lastSaid(log))
 	}
-	reason, err := unlanded(w.dir, w.deadline)
-	if err != nil || reason != "" || w.repairID == "" {
+	reason, err := unlanded(w.dir)
+	if err != nil || reason != "" || w.guardKey == "" {
 		return reason, err
 	}
-	r, err := w.startRepair(w.repairID)
+	r, err := w.startGuard(w.guardKey)
 	if err != nil {
 		return "", err
 	}
@@ -303,7 +309,7 @@ func (w *worker) pause(delay string) error {
 	}
 	w.revision, w.resumeOnly = reply.Card.Revision, reply.Card.ResumeOnly
 	for start := time.Now(); uint64(time.Since(start)/time.Second) < seconds; {
-		if err := w.check(w.deadline); err != nil {
+		if err := w.checkStop(); err != nil {
 			return err
 		}
 		time.Sleep(poll)

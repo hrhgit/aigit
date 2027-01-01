@@ -5,9 +5,9 @@ mod gone;
 mod receive;
 mod source;
 use crate::config::Config;
-use crate::deliver;
 use crate::engine::{RunOpts, RunReport, UnitSummary};
 use crate::git::Repo;
+use crate::problems;
 use crate::round_commit::{self, RoundPlan};
 use crate::state::{StateDb, WorkerLock, derive_block_summary};
 use crate::status::FailureItemInfo;
@@ -212,9 +212,7 @@ pub(crate) fn delivery_due(repo: &Repo, config: &Config, main: &str) -> Result<b
     };
     Ok(matches(&db, config)?
         && db.get_meta("last_tested")?.as_deref() == Some(main)
-        && (round_commit::has_pending_note(&db)?
-            || deliver::has_pending_tells(&db)?
-            || deliver::has_tells_work(&db, config, main, true)?))
+        && round_commit::has_pending_note(&db)?)
 }
 
 /// Called under the same worker lock as importing a new shared test fact.
@@ -225,9 +223,8 @@ pub(crate) fn resume_delivery(repo: &Repo, config: &Config) -> Result<()> {
     {
         let db = StateDb::open(&db_dir(repo, config))?;
         round_commit::flush_pending_note(repo, &db)?;
-        deliver::flush_pending_tells(repo, &db, config)?;
         let unverified = evidence::unverified(&db)?;
-        deliver::reconcile_tells(repo, &db, config, &main, &unverified)?;
+        problems::sync(repo, &db, config, &main, &unverified)?;
     }
     Ok(())
 }
@@ -273,7 +270,6 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
         discard_received(repo, &db)?;
     }
     round_commit::flush_pending_note(repo, &db)?;
-    deliver::flush_pending_tells(repo, &db, config)?;
     let Some(blob) = request["sources"][runner].as_str() else {
         return waiting(repo, &db, &main, "waiting");
     };
@@ -340,7 +336,7 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
         && db.get_meta("received_status")?.as_deref() == Some("settled")
     {
         let unverified = evidence::unverified(&db)?;
-        deliver::reconcile_tells(repo, &db, config, &main, &unverified)?;
+        problems::sync(repo, &db, config, &main, &unverified)?;
         return Ok("unchanged");
     }
     let entries = match result.snapshots(runner) {
@@ -356,7 +352,7 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
         crate::state::set_meta_tx(&tx, "received_status", "unverified")?;
         crate::state::set_meta_tx(&tx, "received_for", &main)?;
         tx.commit()?;
-        deliver::mark_checking(repo, &db)?;
+        problems::checking(repo, &db, config)?;
         return Ok("unverified");
     }
     let mut plan = receive::plan_result(repo, &db, config, result, blob)?;
@@ -366,8 +362,7 @@ fn apply(repo: &Repo, config: &Config, request: &Value) -> Result<&'static str> 
     }
     round_commit::commit_round(repo, &db, config, &plan, &main, 0)?;
     round_commit::flush_pending_note(repo, &db)?;
-    deliver::flush_pending_tells(repo, &db, config)?;
-    deliver::reconcile_tells(repo, &db, config, &main, &plan.unverified)?;
+    problems::sync(repo, &db, config, &main, &plan.unverified)?;
     Ok("settled")
 }
 
@@ -396,7 +391,7 @@ fn waiting(repo: &Repo, db: &StateDb, main: &str, why: &'static str) -> Result<&
     if db.get_meta("received_status")?.as_deref() != Some(why)
         || db.get_meta("received_for")?.as_deref() != Some(main)
     {
-        deliver::mark_checking(repo, db)?;
+        problems::checking(repo, db, &Config::load(repo)?)?;
         let tx = db.immediate_tx()?;
         crate::state::set_meta_tx(&tx, "received_status", why)?;
         crate::state::set_meta_tx(&tx, "received_for", main)?;

@@ -63,14 +63,7 @@ func (w *worker) checkStop() error {
 	return nil
 }
 
-func (w *worker) check(deadline *int64) error {
-	if err := w.checkStop(); err != nil {
-		return err
-	}
-	return checkDeadline(deadline)
-}
-
-func (w *worker) wait(p *kit.ProcessGroup, deadline *int64) (*os.ProcessState, error) {
+func (w *worker) wait(p *kit.ProcessGroup) (*os.ProcessState, error) {
 	defer p.Close()
 	path := w.file(w.id, "group")
 	row := fmt.Sprintf("%d %d", p.PID(), time.Now().Unix())
@@ -87,7 +80,7 @@ func (w *worker) wait(p *kit.ProcessGroup, deadline *int64) (*os.ProcessState, e
 			return status, remove(path)
 		default:
 		}
-		if stopped := w.check(deadline); stopped != nil {
+		if stopped := w.checkStop(); stopped != nil {
 			if err := p.Finish(grace); err != nil {
 				return nil, err
 			}
@@ -100,20 +93,15 @@ func (w *worker) wait(p *kit.ProcessGroup, deadline *int64) (*os.ProcessState, e
 	}
 }
 
-func (w *worker) launch(a *assignment, session, why string, verified *repair, log *os.File) (*os.ProcessState, error) {
+func (w *worker) launch(a *assignment, session, why string, verified *guardReply, log *os.File) (*os.ProcessState, error) {
 	model, effort := a.Model, a.Effort
-	var deadline *int64
 	if verified != nil {
-		deadline = verified.Deadline
 		if model == nil {
 			model = verified.Model
 		}
 		if effort == nil {
 			effort = verified.Effort
 		}
-	}
-	if err := checkDeadline(deadline); err != nil {
-		return nil, err
 	}
 	args := []string{"start", a.To, "--unattended", "--prompt", a.prompt(session, why, verified)}
 	if model != nil {
@@ -139,7 +127,7 @@ func (w *worker) launch(a *assignment, session, why string, verified *repair, lo
 	if err != nil {
 		return nil, err
 	}
-	return w.wait(p, deadline)
+	return w.wait(p)
 }
 
 func (c *card) launchError(code string) error {

@@ -7,10 +7,9 @@
 
 use crate::Result;
 use crate::bisect::EvalCtx;
-use crate::case_store::{GoneHeld, StoredTestCase};
-use crate::config::{Config, TestUnit};
+use crate::case_store::StoredTestCase;
+use crate::config::TestUnit;
 use crate::git::Repo;
-use crate::git::trailers;
 use crate::junit::{CaseStatus, TestCase};
 use crate::notify;
 use crate::state::StateDb;
@@ -134,18 +133,6 @@ pub fn failed_tests_for_run(
     Ok((diff.failed_for_report().to_vec(), diff.failed_files))
 }
 
-/// How a newly detected `tests_gone` note should be delivered after round commit.
-pub enum GoneDelivery {
-    Send {
-        dir: String,
-        change: String,
-        text: String,
-        paths: Vec<String>,
-    },
-    Hold(GoneHeld),
-    Remote,
-}
-
 /// Staged `tests_gone` alarm to persist inside the atomic round transaction.
 pub struct GonePlan {
     pub created_at: i64,
@@ -155,7 +142,7 @@ pub struct GonePlan {
     pub gone: Vec<String>,
     pub skipped: Vec<String>,
     pub added: Vec<String>,
-    pub delivery: GoneDelivery,
+    pub paths: Vec<String>,
 }
 
 /// Staged JUnit updates for a passing unit, committed atomically at round end.
@@ -191,14 +178,7 @@ pub fn plan_passing_report(
             &diff.gone,
             &diff.skipped,
         )?;
-        Some(plan_gone(
-            ctx.repo,
-            ctx.config,
-            unit,
-            culprit,
-            diff,
-            crate::now(),
-        ))
+        Some(plan_gone(ctx.repo, unit, culprit, diff, crate::now()))
     } else {
         None
     };
@@ -212,14 +192,11 @@ pub fn plan_passing_report(
 
 pub(crate) fn plan_gone(
     repo: &Repo,
-    config: &Config,
     unit: &TestUnit,
     culprit: String,
     diff: CaseDiff,
     created_at: i64,
 ) -> GonePlan {
-    let note_text =
-        notify::format_gone_text(&unit.name, &culprit, &diff.gone, &diff.skipped, &diff.added);
     let alarm_text = notify::format_gone_alarm_text(
         &unit.name,
         &culprit,
@@ -227,7 +204,7 @@ pub(crate) fn plan_gone(
         &diff.skipped,
         &diff.added,
     );
-    let delivery = plan_gone_delivery(repo, config, unit, &culprit, note_text, &diff.gone_files);
+    let paths = gone_paths(repo, unit, &culprit, &diff.gone_files);
     GonePlan {
         created_at,
         display_name: unit.name.clone(),
@@ -236,18 +213,11 @@ pub(crate) fn plan_gone(
         gone: diff.gone,
         skipped: diff.skipped,
         added: diff.added,
-        delivery,
+        paths,
     }
 }
 
-fn plan_gone_delivery(
-    repo: &Repo,
-    config: &Config,
-    unit: &TestUnit,
-    culprit: &str,
-    text: String,
-    junit_files: &[String],
-) -> GoneDelivery {
+fn gone_paths(repo: &Repo, unit: &TestUnit, culprit: &str, junit_files: &[String]) -> Vec<String> {
     let mut paths: BTreeSet<String> = repo
         .commit_paths(culprit)
         .unwrap_or_default()
@@ -257,46 +227,7 @@ fn plan_gone_delivery(
     if paths.is_empty() {
         paths.extend(fallback_unit_paths(&unit.paths));
     }
-    let paths: Vec<String> = paths.into_iter().collect();
-
-    let msg = repo.commit_message(culprit).unwrap_or_default();
-    let Some(change) = trailers(&msg, "Aigit-Change").pop() else {
-        return GoneDelivery::Hold(GoneHeld {
-            dir: None,
-            change: None,
-            paths,
-            text,
-            reason: "external_commit".to_string(),
-        });
-    };
-    let dir = match notify::dir_of(repo, &change) {
-        Ok(dir) => dir,
-        Err(miss) if miss.belongs_elsewhere(config) => return GoneDelivery::Remote,
-        Err(miss) => {
-            return GoneDelivery::Hold(GoneHeld {
-                dir: miss.path,
-                change: Some(change),
-                paths,
-                text,
-                reason: miss.reason.to_string(),
-            });
-        }
-    };
-    if paths.is_empty() {
-        return GoneDelivery::Hold(GoneHeld {
-            dir: Some(dir),
-            change: Some(change),
-            paths,
-            text,
-            reason: "no_paths".to_string(),
-        });
-    }
-    GoneDelivery::Send {
-        dir,
-        change,
-        text,
-        paths,
-    }
+    paths.into_iter().collect()
 }
 
 /// Concrete fallback paths / directory prefixes from a block's `paths` globs

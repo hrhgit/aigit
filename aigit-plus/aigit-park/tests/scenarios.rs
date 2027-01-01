@@ -37,7 +37,7 @@ fn whole_landings_are_parked_and_restored_with_the_fix_and_the_draft() {
     assert!(lab.hold(&a) && lab.hold(&b));
     assert!(!lab.hold(&c));
     lab.aigit(&a, &["hold", "--release", "author-still-on-own-landing"]);
-    let key = format!("aigit-test:repair:{first}");
+    let key = format!("fix:{first}");
     lab.wait("test plugin hands the repair to the author", || {
         lab.tells().lines().any(|line| line.contains(&key))
     });
@@ -134,7 +134,7 @@ fn bad_removal_is_read_only_and_preserves_the_normal_notice() {
     assert_eq!(lab.count("Aigit-Park"), 0);
     assert!(!lab.hold(&a));
     assert!(lab.tells().contains(&bad));
-    assert!(!lab.tells().contains("aigit-test:repair:"));
+    assert!(!lab.tells().contains("fix:"));
 }
 
 #[test]
@@ -173,7 +173,7 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
         },
     );
     lab.wait("repair notice", || {
-        lab.tells().contains(&format!("aigit-test:repair:{origin}"))
+        lab.tells().contains(&format!("fix:{origin}"))
     });
     lab.settle();
     assert_eq!(lab.main_commit(), main);
@@ -307,7 +307,7 @@ fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
     lab.install();
     lab.fast();
     lab.wait("park commit", || lab.count("Aigit-Park") == 1);
-    let key = format!("aigit-test:repair:{origin}");
+    let key = format!("fix:{origin}");
     lab.wait("repair notice", || lab.tells().contains(&key));
     lab.settle();
     let main = lab.main_commit();
@@ -336,7 +336,7 @@ fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
             .lines()
             .any(|line| line.contains(&key) && line.contains("--clear"))
     );
-    let repair = lab.aigit(&lab.repo, &["test", "repair-check", &origin]);
+    let repair = lab.aigit(&lab.repo, &["fix", "guard", &origin]);
     assert_eq!(repair["state"], "abandoned", "{repair}");
     assert_eq!(lab.park(&["uninstall"])["installed"], false);
     assert!(
@@ -427,5 +427,5 @@ fn stops_neither_the_local_landing_nor_the_remote_landing_it_touches() {
     assert_eq!(result["problem"]["data"], remote);
     assert_eq!(lab.main_commit(), merged);
     assert!(!lab.hold(&a));
-    assert!(!lab.tells().contains("aigit-test:repair:"));
+    assert!(!lab.tells().contains("fix:"));
 }

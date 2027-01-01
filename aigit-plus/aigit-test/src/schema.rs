@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// `state.db` format version stored in `meta['format']`.
 /// Existing databases must also match the schema fingerprint exactly.
-pub const FORMAT: &str = "4";
+pub const FORMAT: &str = "5";
 
 /// Max time to retry `SQLITE_BUSY` / `SQLITE_LOCKED` during concurrent WAL switch or init.
 const INIT_BUSY_WAIT: Duration = Duration::from_secs(30);
@@ -85,27 +85,6 @@ CREATE TABLE IF NOT EXISTS failures (
     PRIMARY KEY (source, block_key, item_key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS failures_block ON failures(block_key);
-CREATE TABLE IF NOT EXISTS tells (
-    target_dir TEXT NOT NULL,
-    tell_key TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    confirmed_main TEXT NOT NULL,
-    block_key TEXT NOT NULL,
-    culprit_commit TEXT NOT NULL,
-    PRIMARY KEY (target_dir, tell_key)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS held_tells (
-    tell_key TEXT PRIMARY KEY,
-    block_key TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    culprit_commit TEXT NOT NULL,
-    culprit_change TEXT,
-    dir TEXT,
-    paths TEXT NOT NULL DEFAULT '[]',
-    text TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    since INTEGER NOT NULL
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
     block_key TEXT NOT NULL,
@@ -136,12 +115,7 @@ CREATE TABLE IF NOT EXISTS gone_alarms (
     skipped_tests TEXT NOT NULL DEFAULT '[]',
     added_tests TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
-    held_text TEXT,
-    held_reason TEXT,
-    held_paths TEXT NOT NULL DEFAULT '[]',
-    held_dir TEXT,
-    held_change TEXT,
-    told_dir TEXT
+    paths TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gone_alarms_time ON gone_alarms(created_at);
 CREATE TABLE IF NOT EXISTS read_sets (
@@ -161,15 +135,6 @@ CREATE TABLE IF NOT EXISTS uncovered (
 CREATE TABLE IF NOT EXISTS unit_defs (
     block_key TEXT PRIMARY KEY,
     def TEXT NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS pending_tells (
-    target_dir TEXT NOT NULL,
-    tell_key TEXT NOT NULL,
-    action TEXT NOT NULL,
-    main_commit TEXT NOT NULL,
-    new_blocks TEXT NOT NULL DEFAULT '[]',
-    payload TEXT,
-    PRIMARY KEY (target_dir, tell_key)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS run_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

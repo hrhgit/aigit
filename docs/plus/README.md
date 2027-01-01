@@ -32,6 +32,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
 | `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
 | `aigit-run` | 机器忙时决定哪条耗资源的命令先跑，占好目录、分好 CPU、收拾干净 | 不用装：命令直接能用 | [run.md](run.md) |
+| `aigit-fix` | 主干检查失败后找人修，跟进到解决，维护停放交接和待办 | 装 | [fix.md](fix.md) |
 | `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 装，和后台底座一起 | [park.md](park.md) |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
@@ -81,7 +82,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 `plugins` 里，默认文字分别展示本目录、主干和中心消息，其他目录警报合计一行。`--all` 展开全部警报（见[状态与查看](../plugins/status.md)）。插件找不到、超时或输出非 JSON 时显式报错。落地后测试结果写成主干上的 git notes，
 在 `aigit status` 的 `main_note` 里看得到。
 
-主干编译失败时，`aigit-test` 按条目查找来源并通知作者。有 `aigit-park` 时，本机上由整次落地引入的编译错误若能通过停放解决，插件先让主干恢复编译，作者修好后自动放回。[失败归因](test-failures.md) · [停下和放回](park.md)
+主干编译失败时，`aigit-test` 按条目查找来源，[`aigit-fix`](fix.md) 等作者做完这一轮再交待办。有 `aigit-park` 时，本机上由整次落地引入的编译错误若能通过停放解决，插件先让主干恢复编译，作者修好后自动放回。[失败归因](test-failures.md) · [停下和放回](park.md)
 
 ## 不做的
 

@@ -1,6 +1,6 @@
 # `aigit-test`：落地之后测试，主干坏了往前修
 
-在本目录可[按改动选块或指定测试命令](test-local.md)。落地后，测试插件用独立检出验证主干，失败按条目分别查找来源并统一对账待办（详见[按失败条目归因与待办对账](test-failures.md)）。仓库也可以另配[快速编译](test-fast.md)，在慢测试完成前给出可核对的诊断。
+在本目录可[按改动选块或指定测试命令](test-local.md)。落地后，测试插件用独立检出验证主干，失败按条目分别查找来源并报给 [`aigit-fix`](fix.md)（详见[按失败条目归因与待办对账](test-failures.md)）。仓库也可以另配[快速编译](test-fast.md)，在慢测试完成前给出可核对的诊断。
 
 ## 工作目录里的单次测试
 
@@ -29,7 +29,7 @@
 |---|---|---|
 | 主干测试 | 整轮是 `run` 或后台的 `_worker`，里面每条命令是 `trunk` | 仓库的主干测试目录 |
 | 快速编译、复核 | 整轮是 `fast`、`_fast`、`_review` 或 `judge`，里面每条命令是 `fast` | 仓库的快速编译目录 |
-| 失败来源的后台补查 | `_repair`、`repair-check` | 无，里面的命令各自占 |
+| 失败来源的后台补查 | `fix-recheck` | 无，里面的命令各自占 |
 | `aigit test local` | 每条命令是 `local` | 无 |
 | 对照 | `compare` | 无 |
 | 别的机器交来的 | `remote` | 仓库的主干测试目录 |
@@ -118,7 +118,7 @@
 
 - **认得单个测试。** 每块可配 `aigit-test.block.<名字>.report`，整套可配 `aigit-test.report`（相对测试检出目录的路径通配，可多值，默认不配）。块命令跑前先清掉匹配旧文件，跑完后读匹配到的 JUnit XML 报告（认 `testsuites`、`testsuite`、`testcase` 及 `failure`、`error`、`skipped`；测试名拼成 `<classname>::<name>`，无 `classname` 时只用 `<name>`）。没配报告的块照旧只看退出码。报告缺失或解析失败时按“只看退出码”处理，不覆盖已存测试基线，在 `aigit test status` 的 `alarms` 里记 `report_error` 说明原因（下次解析正常后撤掉）。
 - **和这块上一次比。** 上次通过、这次失败：走上面的“请修”，话里和 `status` 的 `failures` 都列出失败的测试名。上次通过、这次没了或被跳过：归只进不退管（块曾失败后再被删掉或跳过也照样抓出）。这次没跑的块不比，沿用上次的结果。
-- **不挡落地，只让人知道。** 找到让测试消失或被跳过的那次落地（攒了多次落地或经合并提交并入时，按第一父提交线的步并深入合并提交的侧边提交复用缓存二分），给作者经 `aigit agent tell` 送一条附注（不加 `--todo`，键名 `aigit-test-gone:<块名>`，挂在那次落地改过的文件和 JUnit `file` 属性上；都没有时退回块配置里的路径/目录前缀；仍无具体路径或送不出去时留在 `aigit test status` 的 `held` 里，随警报恢复或到期一并撤掉），列出不再存在或被跳过的测试，写明“是有意删的就不用管，不是就补回来”；改名会显成一删一加，两边一起列。同时在 `aigit test status` 的 `alarms` 里记一条 `tests_gone` 警报，由 `aigit status` 汇总到总览里；保留 `aigit-test.goneDays` 天（默认 14 天）后自动不再列，测试补回通过、警报过期或块从配置移除且该目录同块已无其余未结 `tests_gone` 警报时，也会自动经 `--clear` 撤掉送出的附注，不用人确认。改动有意放松测试的照常落地，只是看得见（见上面“怎么分块”）。
+- **不挡落地，只让人知道。** 找到让测试消失或被跳过的那次落地（攒了多次落地或经合并提交并入时，按第一父提交线的步并深入合并提交的侧边提交复用缓存二分），由 `aigit-fix` 经 `aigit agent tell` 给作者送一条附注（不加 `--todo`，键名 `aigit-test-gone:<块名>`，挂在那次落地改过的文件和 JUnit `file` 属性上；都没有时退回块配置里的路径/目录前缀；仍无具体路径或送不出去时留在 `aigit test status` 的 `held` 里，随警报恢复或到期一并撤掉），列出不再存在或被跳过的测试，写明“是有意删的就不用管，不是就补回来”；改名会显成一删一加，两边一起列。同时在 `aigit test status` 的 `alarms` 里记一条 `tests_gone` 警报，由 `aigit status` 汇总到总览里；保留 `aigit-test.goneDays` 天（默认 14 天）后自动不再列，测试补回通过、警报过期或块从配置移除且该目录同块已无其余未结 `tests_gone` 警报时，也会自动经 `--clear` 撤掉送出的附注，不用人确认。改动有意放松测试的照常落地，只是看得见（见上面“怎么分块”）。
 
 ## 命令
 
@@ -193,10 +193,10 @@
 
 ## 状态与后台进程
 
-- **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"4"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
+- **格式校验。** `<AIGIT_DIR>/test/state.db` 使用 SQLite WAL。只有空库可以初始化。已有库必须同时匹配 `meta['format']`（当前为 `"5"`）和 `PRAGMA user_version` 里的表结构指纹。`status` 和写入入口共用这项检查，任一不符都报 `format` 并保留原库，不补表、不迁移旧数据。`status` 只在拿到 `worker.lock` 并在锁内复核后才初始化空库或把损坏库移作 `state.db.bad`，避免干扰正在运行的 worker。
 - **显式修复。** `aigit setup --repair` 按警报调用 `aigit test install --repair`。插件取得现有测试锁后同时核对本机 `test/state.db` 和接收库 `test/received/state.db`，将不兼容的库及其配套文件移到同目录的 `incompatible/`，建立新库。正在运行测试时返回 `busy`。
 
-- **测试记录。** `state.db` 存块状态（`block_state`）、逐条失败（`failures`）、已送达与暂留待办（`tells`、`held_tells`）、单个测试基线（`test_cases`）、`tests_gone` 警报及待发队列（`gone_alarms`、`pending_tells`）、读集（`read_sets`）、未覆盖文件（`uncovered`）、运行历史（`run_history`，保留 90 天）与块定义指纹（`unit_defs`）。每轮状态改动、定义指纹、`tests_gone` 队列与待写主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘；失败待办对账在事务外持 `test/tells.lock` 进行。
+- **测试记录。** `state.db` 存块状态（`block_state`）、逐条失败（`failures`）、单个测试基线（`test_cases`）、`tests_gone` 警报和相关路径（`gone_alarms`）、读集（`read_sets`）、未覆盖文件（`uncovered`）、运行历史（`run_history`，保留 90 天）与块定义指纹（`unit_defs`）。每轮状态改动、定义指纹、`tests_gone` 警报与待写主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘。提交后经 `aigit fix sync --source test` 报告现有问题。
 - **结果缓存。** 整套、`mode=all`、历史改写和自动分块退回全跑时用整树 OID。手动分块用 `paths` 与全局文件的模式、对象号和路径。自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配。临时报告解析失败不进缓存。缓存键还含跑测试的方式号、aigit-test 版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v6/<版本>`）和块的定义指纹。跑法或键结构改了，新程序不用旧结果。
 - 每个仓库的普通测试同一时间只运行一轮，使用 `test/worker.lock`。快速编译另用 `test/fast/worker.lock`；前台 `aigit test run` 抢到 `worker.lock` 后会重新加载 git 配置再执行（避免排队等待期间配置变化时沿用旧配置、误删新块或覆写失败），释锁后若持锁期间有新落地或配置变化也会按需唤醒后台进程；进程异常退出时操作系统立即释放锁，新进程拿到锁后先按 `running` 里的记录完成上次收尾，再使用共享测试目录。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。

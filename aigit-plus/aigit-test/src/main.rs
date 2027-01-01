@@ -157,20 +157,8 @@ enum Cmd {
     Worker,
     #[command(name = "_fast", hide = true)]
     Fast,
-    #[command(name = "_repair", hide = true)]
-    Repair,
-    /// 交接一个来源的修复，读取版本化 JSON 请求
-    RepairOpen,
-    /// 结束已交接的修复，读取版本化 JSON 请求
-    RepairClose,
-    /// 核对自动修复的原失败是否仍在主干
-    RepairCheck {
-        id: String,
-        #[arg(long, requires = "candidate", hide = true)]
-        main: Option<String>,
-        #[arg(long, requires = "main", hide = true)]
-        candidate: Option<String>,
-    },
+    /// 在独立目录里复查主干和候选
+    FixRecheck,
 }
 
 fn main() {
@@ -210,8 +198,7 @@ fn round(cmd: &Cmd) -> Option<Round> {
         Cmd::Fast => ("_fast", fast, false),
         Cmd::Review => ("_review", fast, false),
         Cmd::Judge => ("judge", fast, false),
-        Cmd::Repair => ("_repair", nothing, false),
-        Cmd::RepairCheck { .. } => ("repair-check", nothing, false),
+        Cmd::FixRecheck => ("fix-recheck", nothing, false),
         _ => return None,
     })
 }
@@ -228,7 +215,7 @@ fn enqueue(cli: &Cli, start: &Path, (source, needs, asked): Round) -> Result<i32
     // 不看工作目录，就不占住谁的，几个目录的用时也能共用。
     let dir = &repo.common_dir;
     let args = std::env::args_os().skip(1);
-    if !matches!(cli.cmd, Cmd::Review | Cmd::Judge) {
+    if !matches!(cli.cmd, Cmd::Review | Cmd::Judge | Cmd::FixRecheck) {
         return request.replace(&launch::itself(dir, args)?);
     }
     // 写的一方可能是正占着位置的测试，先读完再排队，它才能跑完。
@@ -308,27 +295,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             json["dry_run"] = (*dry_run).into();
             (json.to_string(), done.to_string(), 0)
         }
-        Cmd::Repair => {
-            aigit_test::repair::run(&discover()?)?;
-            return Ok(0);
-        }
-        Cmd::RepairOpen | Cmd::RepairClose => {
-            let request = serde_json::from_reader(std::io::stdin().lock())?;
-            let repo = discover()?;
-            let reply = if matches!(cli.cmd, Cmd::RepairOpen) {
-                aigit_test::repair::open(&repo, request)?
-            } else {
-                aigit_test::repair::close(&repo, request)?
-            };
-            (reply.to_string(), reply.to_string(), 0)
-        }
-        Cmd::RepairCheck {
-            id,
-            main,
-            candidate,
-        } => {
-            let result =
-                aigit_test::repair::check(&discover()?, id, main.as_deref(), candidate.as_deref())?;
+        Cmd::FixRecheck => {
+            let result = aigit_test::problems::recheck(&discover()?, request()?)?;
             (result.to_string(), result.to_string(), 0)
         }
         Cmd::MultiFacts => {
@@ -373,7 +341,9 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             if aigit_plugin_kit::daemon::register(&repo, aigit_test::NAME, install)? {
                 said["changed"] = serde_json::json!(true);
             }
-            if before::register(&repo, install)? {
+            let before_changed = before::register(&repo, install)?;
+            let recheck_changed = aigit_test::problems::register(&repo, install)?;
+            if before_changed || recheck_changed {
                 said["changed"] = serde_json::json!(true);
             }
             if remote::register(&repo, install)? {

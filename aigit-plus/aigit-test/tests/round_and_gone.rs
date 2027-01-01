@@ -2,7 +2,7 @@
 //! held retries, `@all` deduplication reporting, and `tests_gone` `--clear`:
 //! - review #20: pruned blocks and partial failures before `run_units` error
 //! - review #21: `part` mode retrying `held` on both rerun and unrun blocks
-//! - arch #18: durable `pending_tells` crash recovery and `@all` summary state
+//! - arch #18: durable notification recovery and `@all` summary state
 //! - arch #20: `tests_gone` notes cleared on restore, expiry, and block delete
 
 use crate::common::{Lab, agent_bin};
@@ -264,7 +264,7 @@ fn pending_clear_survives_crash_and_flushes_on_same_commit() {
     assert_eq!(agent_words(&lab, &w1, "aigit-test").len(), 1);
 
     // Simulate a crash right after `commit_round` committed `block:a = ok` and
-    // cleared `failures`, before `reconcile_tells` could send `--clear` for `tells`.
+    // cleared `failures`, before sync could withdraw the old todo.
     let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
     conn.execute(
         "UPDATE block_state SET state='ok' WHERE block_key='block:a'",
@@ -276,7 +276,7 @@ fn pending_clear_survives_crash_and_flushes_on_same_commit() {
     drop(conn);
     let _ = m1;
 
-    // Running on the exact same commit reconciles `tells` vs `failures` and flushes `--clear`!
+    // Running on the exact same commit reconciles outstanding todos with failures and flushes `--clear`!
     assert_eq!(lab.test_run(false)["passed"], true);
     assert!(
         agent_words(&lab, &w1, "aigit-test").is_empty(),

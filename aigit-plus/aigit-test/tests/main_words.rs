@@ -221,6 +221,10 @@ fn two_authors_in_one_landing_receive_only_their_own_block() {
     }
     let main = lab.land_keep_change(&dir, "src/b", "changed");
     assert_eq!(lab.test_run(false)["passed"], false);
+    // Even with dispatch disabled, wait for the author to finish the turn.
+    assert!(told(&lab, &dir).is_empty());
+    turn_end(&lab, &dir);
+    lab.aigit_ok(&dir, &["fix", "_tick"]);
     let words = told(&lab, &dir);
     assert_eq!(words.len(), 2, "{words:?}");
     for block in ["a", "b"] {

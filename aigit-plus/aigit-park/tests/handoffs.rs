@@ -63,7 +63,7 @@ impl HandoffLab {
         lab.link_bin(plugin("aigit-card"), "aigit-card");
         lab.link_bin(plugin("aigit-dispatch"), "aigit-dispatch");
         lab.write_exec(lab.bin_dir.join("aigit-agent"), HOST);
-        lab.config("aigit-test.fixer", "demo");
+        lab.config("aigit-fix.fixer", "demo");
         lab.config(
             "aigit-dispatch.root",
             lab.root.join("cards").to_str().unwrap(),
@@ -117,7 +117,7 @@ impl HandoffLab {
     }
 
     fn jobs(&self) -> Value {
-        let path = self.data_dir().join("test/repair/repairs.json");
+        let path = self.data_dir().join("fix/state.json");
         serde_json::from_slice(&fs::read(path).unwrap_or_default()).unwrap_or_default()
     }
 
@@ -129,7 +129,7 @@ impl HandoffLab {
     }
 
     fn repair_cards(&self, origin: &str) -> Vec<Value> {
-        let key = format!("aigit-test:repair:{origin}");
+        let key = format!("fix:{origin}");
         self.cards()
             .into_iter()
             .filter(|card| card["message"] == key)
@@ -137,7 +137,7 @@ impl HandoffLab {
     }
 
     fn tick(&self) {
-        self.aigit(&self.repo, &["test", "_repair"]);
+        self.aigit(&self.repo, &["fix", "_tick"]);
     }
 
     fn stop(&self, origin: &str) -> String {
@@ -146,7 +146,7 @@ impl HandoffLab {
         self.fast();
         self.settle();
         assert_eq!(self.on_main("api.txt"), OLD.trim_end());
-        let check = self.aigit(&self.repo, &["test", "repair-check", origin]);
+        let check = self.aigit(&self.repo, &["fix", "guard", origin]);
         assert_eq!(check["state"], "broken", "{check}");
         assert!(check["handoff"].is_object(), "{check}");
         self.id()
@@ -175,13 +175,13 @@ impl HandoffLab {
         );
         assert_eq!(self.read(dir, "api.txt"), fixed);
         assert!(!self.hold(dir));
-        assert_eq!(self.jobs()[origin]["resolved"], true);
+        assert_eq!(self.jobs()["jobs"][origin]["resolved"], true);
         fs::write(self.file("finish"), "").unwrap();
         self.wait("original dispatch card ends", || {
             let cards = self.repair_cards(origin);
             cards.len() == 1 && cards[0]["state"] == "closed" && cards[0]["reason"] == "done"
         });
-        assert_eq!(self.jobs().as_object().unwrap().len(), 1);
+        assert_eq!(self.jobs()["jobs"].as_object().unwrap().len(), 1);
         assert_eq!(
             fs::read_to_string(self.file("starts"))
                 .unwrap()
@@ -204,10 +204,10 @@ fn parking_keeps_the_authors_turn_and_reuses_the_authors_task_card() {
     let origin = lab.break_main(&author);
     lab.wait(
         "test observes the failure while the author is working",
-        || lab.jobs()[&origin]["checked"]["verdict"] == "bad",
+        || lab.jobs()["jobs"][&origin]["checked"]["verdict"] == "bad",
     );
     let id = lab.stop(&origin);
-    let key = format!("aigit-test:repair:{origin}");
+    let key = format!("fix:{origin}");
     assert!(!lab.tells().contains(&key));
     assert_eq!(lab.cards().len(), 1);
     assert_eq!(lab.cards()[0]["id"], card_id);
@@ -230,8 +230,8 @@ fn parking_keeps_the_authors_turn_and_reuses_the_authors_task_card() {
         || lab.count("Aigit-Unpark") == 1,
     );
     lab.settle();
-    assert_eq!(lab.jobs().as_object().unwrap().len(), 1);
-    assert_eq!(lab.jobs()[&origin]["resolved"], true);
+    assert_eq!(lab.jobs()["jobs"].as_object().unwrap().len(), 1);
+    assert_eq!(lab.jobs()["jobs"][&origin]["resolved"], true);
     assert_eq!(lab.cards().len(), 1);
     assert_eq!(lab.cards()[0]["id"], card_id);
     assert!(!lab.hold(&author));
@@ -390,7 +390,7 @@ fi"#,
     fs::write(lab.file("go"), id).unwrap();
     lab.wait("verifying", || lab.root.join("verifying").exists());
     lab.wait("worker done", || lab.file("done").exists());
-    let check = lab.aigit(&lab.repo, &["test", "repair-check", &origin]);
+    let check = lab.aigit(&lab.repo, &["fix", "guard", &origin]);
     assert_eq!(lab.repair_cards(&origin)[0]["state"], "active");
     fs::write(lab.root.join("verified"), "").unwrap();
     assert_eq!(check["state"], "verifying", "{check}");
