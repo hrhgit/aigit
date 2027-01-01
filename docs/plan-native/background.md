@@ -103,11 +103,15 @@ Apple M2，8 核，安装版 `26142507`，Git 2.56.1。以下都在临时仓库�
 
 安装清理插件 `0702ddcd` 后，保持跟进、设置刷新、自动清理和网页开启，多机暂停。另取 75.01 秒，每 250 毫秒采样一次。后台服务本身用 0.064 CPU 秒，已回收子进程合计 0.970 CPU 秒，网页本身用 0.037 CPU 秒。三者合计约占一核的 1.43%。该时段观察到一次由服务启动的跟进，一次定时检查用时 0.509 秒。未采到清理进程或模型采集。单独运行的清理、其余前台命令以及可能错过的短进程另计。
 
+## 一次跟进里还能省多少
+
+2027-01-01，dev.681 复测 26 个目录跟进共启动 286 次 Git，同时最多 4 个。26 份版本差异逐字节相同。按同轮输入共享后可降到 261 次。如果六项读取都能等价内置，五个写入步骤各自调用 Git，则每目录至少五次。见[读取下限与暂存区反例](follow-cost.md)。
+
 ## 复核证明
 
 在仓库根目录运行以下命令。第二条列出每个主要结果用到的公理，`Background.` 开头的是这组证明。
 
 ```sh
-aigit test exec -C formal -- lake build AigitFormal
-aigit test exec -C formal -- lake env lean Axioms.lean
+aigit run -C formal -- lake build AigitFormal
+aigit run -C formal -- lake env lean Axioms.lean
 ```
