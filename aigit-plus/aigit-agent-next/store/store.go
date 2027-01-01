@@ -29,12 +29,15 @@ const (
 	reserve     = 1000     // 一次预留的编号数
 )
 
-// Reply 是一个回答。四项都空表示没意见。
+// Reply 是一个回答。全空表示没意见。
 type Reply struct {
 	Text     string         `json:"text,omitzero"`
 	Deny     string         `json:"deny,omitzero"`
 	Rewrite  map[string]any `json:"rewrite,omitzero"`
 	Continue string         `json:"continue,omitzero"`
+	// 这两项只在送话之前问它时有用：照送，或者不送了和为什么。
+	Keep bool   `json:"keep,omitzero"`
+	Drop string `json:"drop,omitzero"`
 }
 
 // Empty 表示没意见。

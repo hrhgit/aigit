@@ -72,7 +72,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 
 ## 能做什么
 
-第 1 步已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay` 和 `schema`，其余按[先后](move.md#先后)加。
+已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay`、`schema`，第 3 步加了 `say`、`messages`、`recall` 和 `hosts`，其余按[先后](move.md#先后)加。
 
 操作只有一套。命令行写作 `aigit agent <操作>`，脚本里是同名函数，程序里发 `{"op":"start",…}`。
 
@@ -83,7 +83,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 | `sessions` | 列出会话和状态，可用条件筛选 |
 | `start` | 启动新会话，或给 `session` 续开原来的。可指定目录、模型、强度、首条消息、标签，要不要人看着 |
 | `stop` | 停下当前这一轮，`--end` 结束会话 |
-| `say` | [送话](messages.md) |
+| `say`、`recall` | [送话](messages.md)、撤回 |
 | `tag` | 给会话贴标签或撕掉 |
 | `whoami` | 这条命令是哪个会话跑的 |
 

@@ -11,6 +11,7 @@
 | `session.limit` | 因额度、限流或欠费停下，知道时带恢复时间 | |
 | `session.end` | 会话结束 | |
 | `turn.start` | 用户发来一次请求，或会话被叫醒 | 等 |
+| `turn.add` | 话插进了正在做的这一轮，没有另开一轮 | 等 |
 | `turn.step` | 模型即将再被调用一次 | 等 |
 | `turn.end` | 这一轮要停下 | 等 |
 | `tool.ask` | 工具要执行，还没决定放不放行 | 等 |
@@ -19,7 +20,8 @@
 | `task.start`、`task.end` | 一个工具转到后台，后台任务结束 | |
 | `actor.start`、`actor.end` | 子 agent 开始、结束 | 结束时等 |
 | `user.wait` | 会话停在那里等人批准或回答 | |
-| `message.sent`、`message.delivered`、`message.unsure`、`message.dropped` | [一句话](messages.md)走到了哪一步 | |
+| `message.sent`、`message.waiting`、`message.delivered`、`message.unsure`、`message.dropped` | [一句话](messages.md)走到了哪一步。不带正文，`waiting` 是没送成、接着等 | |
+| `message.check` | 马上要送，还要不要。[只问说话的那一家](messages.md#会过时的话)，不进事件记录 | |
 | `timer.fired` | 定的时间到了 | |
 
 “等”表示 agent 会停在那里等回答，这时才能附话、拦下或改写。其余的只能听。
@@ -59,6 +61,8 @@
 | `can` | 这家宿主此刻接得住的回答 |
 | `data.commands` | 拆开并去掉包装后的各条命令，拆不开为 `null` |
 | `data.writes` | 要写或写了的文件。`null` 表示不知道，`[]` 表示确定没写 |
+
+`turn.start` 的 `by` 说明这一轮由谁开的：`user` 用户，`task` 后台任务的结果，`say` 底座送的话，`unknown` 不知道。底座送的话不会当成用户原话给插件。
 
 各类事件的 `data` 各有字段，写在 `event/event.go` 一处，JSON Schema 由它生成，用 `aigit agent schema` 看。脚本里的补全提示以后也从这里来。
 

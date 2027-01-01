@@ -21,6 +21,7 @@ import (
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/dsh"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/message"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
@@ -47,6 +48,7 @@ type Service struct {
 	conns sync.WaitGroup
 
 	table *store.Table // 会话状态
+	mail  *message.Book
 
 	mu       sync.Mutex
 	active   time.Time
@@ -54,6 +56,8 @@ type Service struct {
 	badRepos map[string]time.Time
 	sessions map[string]*entry
 	flights  map[string]*flight
+	places   map[string]session.Place // 各会话此刻在哪，发消息的事件用
+	pumps    map[string]*pump
 }
 
 // entry 是一个会话。处理它的事件时拿着 mu，问插件时不拿。
@@ -64,8 +68,8 @@ type entry struct {
 
 // flight 是正在处理的一次 hook。
 type flight struct {
-	done   chan struct{} // 办完时关掉
-	out    string        // 办完后写给宿主的
+	done   chan struct{}  // 办完时关掉
+	out    wire.HookReply // 办完后写给宿主的
 	mu     sync.Mutex
 	asking bool
 	since  time.Time
@@ -91,6 +95,7 @@ func Run(home wire.Home, idle time.Duration) error {
 	s := &Service{
 		home: home, book: crash.Open(home), idle: idle, active: time.Now(),
 		repos: map[string]*repo{}, badRepos: map[string]time.Time{}, sessions: map[string]*entry{}, flights: map[string]*flight{},
+		places: map[string]session.Place{}, pumps: map[string]*pump{},
 	}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	if last := crash.Running(home); last != nil {
@@ -103,6 +108,9 @@ func Run(home wire.Home, idle time.Duration) error {
 	if err := s.loadSessions(); err != nil {
 		return err
 	}
+	if err := s.openMail(); err != nil {
+		return err
+	}
 	_ = os.Remove(home.Socket())
 	listener, err := net.Listen("unix", home.Socket())
 	if err != nil {
@@ -113,6 +121,7 @@ func Run(home wire.Home, idle time.Duration) error {
 		s.wake(dir)
 	}
 	s.recoverMissed()
+	s.sweepMail()
 	go s.watch(listener)
 	for {
 		c, err := listener.Accept()
@@ -125,6 +134,7 @@ func Run(home wire.Home, idle time.Duration) error {
 		s.conns.Go(func() { s.serve(wire.Wrap(c)) })
 	}
 	s.closeRepos()
+	s.mail.Close()
 	s.table.Close()
 	return os.Remove(home.Path("run.json"))
 }
@@ -138,9 +148,9 @@ func fileSize(path string) int64 {
 
 // watch 管自己什么时候该退出，顺带看会话的进程还在不在。
 func (s *Service) watch(listener net.Listener) {
-	exe := kit.WatchExe()
-	// 现在就记住入口。程序换掉以后，系统说的自身路径会跟着旧文件走。
+	// 先记住入口再算摘要。程序换掉以后，系统说的自身路径会跟着旧文件走，算摘要又要一会儿。
 	path, _ := kit.InvokedExe()
+	exe := kit.WatchExe()
 	refused := false
 	tick := time.NewTicker(min(10*time.Second, s.idle/3))
 	defer tick.Stop()
@@ -153,6 +163,7 @@ func (s *Service) watch(listener net.Listener) {
 		}
 		s.guard("watch", func() {
 			s.sweep()
+			s.sweepMail()
 			if !refused && exe.Changed() {
 				if refused = !s.selfCheck(path); !refused {
 					s.stop()
@@ -183,6 +194,9 @@ func Check(home wire.Home) error {
 	if err != nil {
 		return err
 	}
+	if _, err := checkMail(home); err != nil {
+		return err
+	}
 	s := &Service{}
 	if s.sessions, err = decodeSessions(rows); err != nil {
 		return err
@@ -197,10 +211,11 @@ func Check(home wire.Home) error {
 
 func (s *Service) quiet() bool {
 	s.mu.Lock()
+	sending := func(m message.Message) bool { return m.State == message.Sending }
 	busy := len(s.flights) > 0 || time.Since(s.active) < s.idle
 	s.mu.Unlock()
 	// 先拿会话的锁再拿服务的锁，别处都是这个顺序，所以这里不能反着来。
-	return !busy && !slices.ContainsFunc(s.entries(), (*entry).live)
+	return !busy && len(s.mail.List(sending)) == 0 && !slices.ContainsFunc(s.entries(), (*entry).live)
 }
 
 func (s *Service) dirs() []string {
@@ -272,6 +287,8 @@ func (s *Service) do(c *wire.Conn, req *wire.Request, raw []byte) (any, error) {
 			return nil, err
 		}
 		return s.hook(req, h, raw)
+	case "ack":
+		return s.ack(req)
 	case "ping":
 		return s.ping(req.ID), nil
 	}
@@ -311,6 +328,9 @@ func (s *Service) loadSessions() error {
 	}
 	s.table = table
 	s.sessions, err = decodeSessions(table.Rows())
+	for name, e := range s.sessions {
+		s.places[name] = e.st.Place
+	}
 	return err
 }
 
@@ -326,7 +346,12 @@ func decodeSessions(rows map[string]jsontext.Value) (map[string]*entry, error) {
 	return all, nil
 }
 
-func (s *Service) saveSession(st *session.State) error { return s.table.Put(st.Session, st) }
+func (s *Service) saveSession(st *session.State) error {
+	s.mu.Lock()
+	s.places[st.Session] = st.Place
+	s.mu.Unlock()
+	return s.table.Put(st.Session, st)
+}
 
 func (s *Service) session(name string) *entry {
 	s.mu.Lock()
@@ -385,6 +410,8 @@ func (s *Service) sweepOne(e *entry) {
 	case st.Phase == session.Ended && time.Since(time.UnixMilli(st.Last)) > forgetEnded:
 		s.mu.Lock()
 		delete(s.sessions, st.Session)
+		delete(s.places, st.Session)
+		delete(s.pumps, st.Session)
 		s.mu.Unlock()
 		_ = s.table.Put(st.Session, nil)
 	}

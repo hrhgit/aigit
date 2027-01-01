@@ -61,6 +61,7 @@ const (
 	Declined    = "declined"     // 送之前问发送者，它说不用了
 	Refused     = "refused"      // 宿主明确没收下
 	NoInterrupt = "no_interrupt" // 没能停下手上的一轮，又没给别的时机
+	Halted      = "halted"       // 它是被人或额度停下的，留到用户下次发话
 	Streak      = "streak"       // 已经连着让它接着做了几次，留到用户下次发话
 )
 
@@ -149,6 +150,29 @@ type Message struct {
 	Told  int `json:"told"`
 }
 
+// Usual 是要它动手、又没写时机时的做法。子 agent 停下就结束了，没有闲着的时候。
+func Usual(actor bool) []When {
+	if actor {
+		return []When{word(stop)}
+	}
+	return []When{word(stop), word(idle)}
+}
+
+// Outside 是只有从外面才找得到的时机。
+func (w When) Outside() bool { return w.Word == now || w.Word == idle }
+
+// Urgent 是要停下手上的一轮。
+func (m *Message) Urgent() bool { return m.wants(now) }
+
+// Patient 去掉停下手上这一轮的要求，留下别的时机。没有别的就给 false。
+func (m *Message) Patient() bool {
+	m.When = slices.DeleteFunc(slices.Clone(m.When), func(w When) bool { return w.Word == now })
+	return len(m.When) > 0
+}
+
+// Drop 是不送了。
+func (m *Message) Drop(reason string) { m.State, m.Reason = Dropped, &reason }
+
 func sameActor(a, b *string) bool { return a == b || a != nil && b != nil && *a == *b }
 
 func (m *Message) wants(name string) bool {
@@ -199,13 +223,13 @@ func (m *Message) fits(s Slot) bool {
 	switch s.Way {
 	case Text:
 		// 会话没在干活时附话，它看不到，也不会动手。
-		return !m.wants(now) && (m.Need == Read || s.Busy)
+		return !m.Urgent() && (m.Need == Read || s.Busy)
 	case Continue:
-		return !m.wants(now) && m.Need == Act
+		return !m.Urgent() && m.Need == Act
 	case Wake:
 		return m.Wake
 	case Interrupt:
-		return m.wants(now)
+		return m.Urgent()
 	}
 	return false
 }

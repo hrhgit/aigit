@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json/v2"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,10 +35,13 @@ func main() {
 	if op != nil {
 		params(app, op)
 	}
-	check := app.Flags.Bool("check", false, "只读一遍现有数据，不启动")
-	idle := app.Flags.Duration("idle", 30*time.Minute, "闲多久后退出")
-	for _, hidden := range []string{"check", "idle"} {
-		_ = app.Flags.MarkHidden(hidden)
+	check, idle := false, 30*time.Minute
+	if op == nil {
+		app.Flags.BoolVar(&check, "check", check, "只读一遍现有数据，不启动")
+		app.Flags.DurationVar(&idle, "idle", idle, "闲多久后退出")
+		for _, hidden := range []string{"check", "idle"} {
+			_ = app.Flags.MarkHidden(hidden)
+		}
 	}
 	rest := app.Parse()
 	home, err := wire.FindHome()
@@ -47,10 +51,10 @@ func main() {
 	switch {
 	case len(rest) == 0:
 		app.Misused("要写明做什么")
-	case rest[0] == "serve" && *check:
+	case rest[0] == "serve" && check:
 		err = serve.Check(home)
 	case rest[0] == "serve":
-		err = serve.Run(home, *idle)
+		err = serve.Run(home, idle)
 	case op == nil || rest[0] != op.Name:
 		app.Misused("没有操作 %s", rest[0])
 	default:
@@ -59,7 +63,7 @@ func main() {
 		}
 	}
 	if err != nil {
-		app.Fail(err, "usage", "not_found", "no_repo", "differs")
+		app.Fail(err, "usage", "not_found", "no_repo", "differs", "when", "match", "unsupported", "no_session", "session_ended", "no_actor")
 	}
 }
 
@@ -93,9 +97,8 @@ func collect(app *kit.App, op *serve.Op, rest []string, args map[string]any) err
 		}
 		flag := app.Flags.Lookup(p.Name)
 		text := flag.Value.String()
-		// 只有一个编号的操作可以直接写编号。
-		if !flag.Changed && p.Type == "int" && len(rest) == 1 && op.Params[0].Name == p.Name {
-			text, rest = rest[0], nil
+		if !flag.Changed && slices.Contains(op.Args, p.Name) && len(rest) > 0 {
+			text, rest = rest[0], rest[1:]
 		} else if !flag.Changed {
 			continue
 		}
@@ -114,6 +117,14 @@ func collect(app *kit.App, op *serve.Op, rest []string, args map[string]any) err
 				return kit.Errorf("usage", "%s 不是 JSON：%v", p.Name, err)
 			}
 			args[p.Name] = value
+		case "any":
+			if args[p.Name] = any(text); strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+				var value any
+				if err := json.Unmarshal([]byte(text), &value); err != nil {
+					return kit.Errorf("usage", "%s 不是 JSON：%v", p.Name, err)
+				}
+				args[p.Name] = value
+			}
 		default:
 			args[p.Name] = text
 		}

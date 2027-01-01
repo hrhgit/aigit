@@ -115,10 +115,6 @@ func (b *Book) change(ids []string, edit func(*Message)) error {
 	return nil
 }
 
-func drop(reason string) func(*Message) {
-	return func(m *Message) { m.State, m.Reason = Dropped, &reason }
-}
-
 // Accept 收下几句话，落盘以后才返回。同一次请求重发时给出上次的结果。
 // 同一个发送者、同一个键、同一个收件人的，替换掉还没送出的旧话。
 func (b *Book) Accept(fresh []*Message) ([]Message, error) {
@@ -162,7 +158,7 @@ func (b *Book) Accept(fresh []*Message) ([]Message, error) {
 func (b *Book) withdraw(ids []string, reason string) error {
 	return b.change(ids, func(m *Message) {
 		if m.State == Waiting && !b.held[m.ID] {
-			drop(reason)(m)
+			m.Drop(reason)
 		} else if !m.State.Over() {
 			m.Gone = &reason
 		}
@@ -248,7 +244,7 @@ func (b *Book) Release(all []*Message) {
 			gone = append(gone, m.ID)
 		}
 	}
-	_ = b.change(gone, func(m *Message) { drop(*m.Gone)(m) })
+	_ = b.change(gone, func(m *Message) { m.Drop(*m.Gone) })
 }
 
 // Decline 是送之前发送者说不用了。
@@ -257,7 +253,7 @@ func (b *Book) Decline(m *Message, why string) {
 	defer b.mu.Unlock()
 	delete(b.held, m.ID)
 	_ = b.change([]string{m.ID}, func(m *Message) {
-		drop(Declined)(m)
+		m.Drop(Declined)
 		m.Detail = why
 	})
 }
@@ -278,7 +274,7 @@ func (b *Book) Send(all []*Message, way Way, try string) ([]*Message, error) {
 	for _, m := range all {
 		delete(b.held, m.ID)
 		if now := b.all[m.ID]; now.Gone != nil && now.State == Waiting {
-			_ = b.change([]string{m.ID}, func(m *Message) { drop(*m.Gone)(m) })
+			_ = b.change([]string{m.ID}, func(m *Message) { m.Drop(*m.Gone) })
 		}
 	}
 	return kept, err
@@ -318,7 +314,7 @@ func (b *Book) Ack(try string, ok bool) error {
 // back 退回去接着等。等的时候已经到了，一有机会就再送。
 func back(m *Message, reason, detail string) {
 	if m.Gone != nil {
-		drop(*m.Gone)(m)
+		m.Drop(*m.Gone)
 		return
 	}
 	m.State, m.Reason, m.Detail = Waiting, &reason, detail
@@ -334,9 +330,8 @@ func (b *Book) Refuse(ids []string, detail string) error {
 			return
 		}
 		// 没能停下手上的一轮。写了别的时机的接着等，没写的不悄悄改成排队。
-		m.When = slices.DeleteFunc(slices.Clone(m.When), func(w When) bool { return w.Word == now })
-		if len(m.When) == 0 {
-			drop(NoInterrupt)(m)
+		if !m.Patient() {
+			m.Drop(NoInterrupt)
 			m.Detail = detail
 			return
 		}
@@ -364,9 +359,10 @@ func (b *Book) Calm(session string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.change(b.ids(func(m *Message) bool {
-		return m.To == session && m.State == Waiting && !m.Wake && m.wants(now)
+		return m.To == session && m.State == Waiting && !m.Wake && m.Urgent()
 	}), func(m *Message) {
-		m.When = append(slices.DeleteFunc(slices.Clone(m.When), func(w When) bool { return w.Word == now }), word(next))
+		m.Patient()
+		m.When = append(m.When, word(next))
 	})
 }
 
@@ -388,7 +384,7 @@ func (b *Book) End(session string, gone func(Message) bool) error {
 	}), Ended)
 }
 
-// Tidy 丢掉过期的，忘掉早就送完的。
+// Tidy 丢掉过期的，忘掉早就送完的和一直查不清的。
 func (b *Book) Tidy() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -396,7 +392,7 @@ func (b *Book) Tidy() error {
 		return err
 	}
 	old := millis(time.Now().Add(-keepOver))
-	for _, id := range b.ids(func(m *Message) bool { return m.State.Over() && m.Since < old }) {
+	for _, id := range b.ids(func(m *Message) bool { return (m.State.Over() || m.State == Unsure) && m.Since < old }) {
 		if err := b.table.Put(id, nil); err != nil {
 			return err
 		}

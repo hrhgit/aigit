@@ -1,6 +1,6 @@
 # `aigit-agent` 底座方案
 
-2026-12-31 · `aigit-plus/aigit-agent-next/` 已接入 Claude Code、Codex、`agy` 和 `dsh`。各家实测见[宿主对照](hosts.md#四家现在能做到什么)，下一步做[送话](move.md#先后)。
+2027-01-01 · `aigit-plus/aigit-agent-next/` 已接入 Claude Code、Codex、`agy` 和 `dsh`，[送话](messages.md)也已做完。各家实测见[宿主对照](hosts.md#四家现在能做到什么)，下一步做[脚本规则和长开的插件](move.md#先后)。
 
 **负责人已定：**
 

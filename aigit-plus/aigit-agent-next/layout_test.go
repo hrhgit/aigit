@@ -19,7 +19,7 @@ func TestWhoDependsOnWhom(t *testing.T) {
 	const own = "github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/"
 	packages := map[string][]string{
 		"event": {}, "match": {"event"}, "host": {"event"}, "store": {"event"}, "wire": {},
-		"session": {"event", "host"}, "crash": {"wire"}, "hook": {"wire"},
+		"session": {"event", "host"}, "crash": {"wire"}, "message": {"event", "match", "store"}, "hook": {"wire"},
 	}
 	for name := range serve.Hosts {
 		packages[name] = []string{"event", "host"}

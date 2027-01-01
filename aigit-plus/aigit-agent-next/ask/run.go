@@ -90,6 +90,25 @@ func (a *Asker) one(ctx context.Context, r *Registry, p *Plugin, e *event.Event,
 	return answer
 }
 
+// Program 找一个插件的程序，找不到是空的。
+func (r *Registry) Program(name string) string { return r.locate.Find(name) }
+
+// Question 单独问一个插件一件事，不记进回答里。没问成时 problem 说明原因。
+func (r *Registry) Question(ctx context.Context, name string, e *event.Event, limit time.Duration) (reply store.Reply, problem string) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	program := r.Program(name)
+	if program == "" {
+		return reply, "找不到程序 aigit-" + name
+	}
+	input, err := e.Encode()
+	if err != nil {
+		return reply, err.Error()
+	}
+	reply, problem, _ = run(ctx, program, e, input, limit)
+	return reply, problem
+}
+
 func run(ctx context.Context, program string, e *event.Event, input []byte, limit time.Duration) (reply store.Reply, problem string, crashed bool) {
 	cmd := kit.Command(e.Dir, program, "agent-event")
 	var stdout, stderr bytes.Buffer

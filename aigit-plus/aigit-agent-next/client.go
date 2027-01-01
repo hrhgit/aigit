@@ -206,18 +206,11 @@ func runOp(app *kit.App, home wire.Home, op *serve.Op, args map[string]any) erro
 	if req.Args, err = json.Marshal(args); err != nil {
 		return err
 	}
-	c, err := connect(home, 5*time.Second)
+	c, reply, err := request(home, req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = c.Close() }()
-	if err := c.Send(req, nil); err != nil {
-		return err
-	}
-	var reply wire.Reply
-	if err := c.Receive(&reply); err != nil {
-		return kit.Errorf("lost", "底座没答完就断了：%v", err)
-	}
 	if !reply.OK {
 		return &kit.Error{Code: reply.Error, Message: reply.Message}
 	}
@@ -231,6 +224,23 @@ func runOp(app *kit.App, home wire.Home, op *serve.Op, args map[string]any) erro
 		}
 		kit.Line(strings.TrimSpace(string(line)))
 	}
+}
+
+// request 问一次。底座中途没了就用同一个编号再问，已经办过的它认得出来。
+func request(home wire.Home, req wire.Request) (c *wire.Conn, reply wire.Reply, err error) {
+	for range 3 {
+		if c, err = connect(home, 5*time.Second); err != nil {
+			return nil, reply, err
+		}
+		if err = c.Send(req, nil); err == nil {
+			err = c.Receive(&reply)
+		}
+		if err == nil {
+			return c, reply, nil
+		}
+		_ = c.Close()
+	}
+	return nil, reply, kit.Errorf("lost", "底座没答完就断了：%v", err)
 }
 
 func say(app *kit.App, op *serve.Op, data jsontext.Value) error {

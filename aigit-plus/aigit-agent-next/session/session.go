@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
@@ -87,6 +88,18 @@ const keepDone = 16
 
 // MaxPushes 是因为有话要办，最多连着让它接着做几次。再有就留到用户下次发话。
 const MaxPushes = 3
+
+// restful 是歇了这么久以后再收到的话算新的一串。
+const restful = time.Minute
+
+// Rested 看会话是不是已经歇够了，歇够了就重新数。一直没人管的会话也要能接着收话。
+func (st *State) Rested(at int64) bool {
+	if st.Phase != Idle || st.Pushed == 0 || at-st.IdleAt < restful.Milliseconds() {
+		return false
+	}
+	st.Pushed = 0
+	return true
+}
 
 // follows 是问完以后状态还要接着走的事件。
 func follows(t event.Type) bool {
@@ -223,6 +236,8 @@ func (s *step) arrive(e *event.Event, r *host.Report) {
 	case event.Asked:
 		if d.By == event.ByUser {
 			s.Pushed = 0
+		} else if d.By == event.BySay {
+			s.Pushed++
 		}
 		s.Halted = false
 		if s.Turn != nil && r.Turn != nil && *s.Turn == *r.Turn {

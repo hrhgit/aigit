@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/match"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/message"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/sample"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
@@ -33,7 +35,10 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 	}
 	place, ok := locate(req.Cwd)
 	if !ok {
-		return wire.HookReply{}, nil
+		// 已经在管的会话临时换到别处，仍算它原来那里的，不然等着的话就送不到了。
+		if place, ok = s.before(adapter, raw, h.Env); !ok {
+			return wire.HookReply{}, nil
+		}
 	}
 	f := &flight{since: time.Now(), done: make(chan struct{})}
 	s.mu.Lock()
@@ -45,7 +50,7 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 	if first != nil {
 		// 连接断过，但前一次还在办。等它的结果，不另办一遍。
 		<-first.done
-		return wire.HookReply{Out: first.out}, nil
+		return first.out, nil
 	}
 	defer func() {
 		s.mu.Lock()
@@ -68,6 +73,7 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 		late:  h.Tries >= maxTries,
 	}
 	reply, err := t.run()
+	defer s.nudge(t.name)
 	if h.Tries > 0 {
 		s.book.Touch(s.born, crash.Hook{
 			ID: req.ID, Name: r.Hook, Session: t.name, LostMS: h.LostMS, Passed: t.late, Skipped: t.skipped,
@@ -84,8 +90,23 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 		return nil, err
 	}
 	s.record(adapter, r.Session, raw, h.Env)
-	f.out = string(out)
-	return wire.HookReply{Out: f.out}, nil
+	f.out = wire.HookReply{Out: string(out), Ack: t.ack}
+	die("hook.answered")
+	return f.out, nil
+}
+
+// before 是一个在管的会话上次所在的地方。
+func (s *Service) before(adapter host.Host, raw []byte, env map[string]string) (place session.Place, ok bool) {
+	r, err := adapter.Read(raw, env)
+	if err != nil || r == nil {
+		return place, false
+	}
+	e := s.known(adapter.Name() + "/" + r.Session)
+	if e == nil {
+		return place, false
+	}
+	v := e.look()
+	return v.place, v.seen && v.phase != session.Ended
 }
 
 // turn 是处理一次 hook 要用到的东西。
@@ -99,6 +120,8 @@ type turn struct {
 	place   session.Place
 	late    bool
 	skipped []string // 因为是补记的，没问到的插件
+	again   bool     // 断开前已经问完，状态也往前走过了
+	ack     bool     // 回答里带了要确认送到的话
 }
 
 // run 先存盘，再去问，问完按结果接着走。
@@ -121,11 +144,22 @@ func (t *turn) run() (host.Answer, error) {
 			t.skipped = append(t.skipped, registry.Waited(e)...)
 		}
 	}
+	heard := t.heard()
 	asks, err := t.arrive()
 	if err != nil {
 		return none, err
 	}
+	if err := t.s.mail.Confirm(t.name, heard); err != nil {
+		return none, err
+	}
+	if t.late {
+		// 这次不会带话了。上次挑中的没有说出去。
+		if err := t.s.mail.Ack(t.id, false); err != nil {
+			return none, err
+		}
+	}
 	var all host.Answer
+	speaks := false
 	for _, e := range asks {
 		result := t.ask(repo, registry, e)
 		var tool *event.Tool
@@ -134,45 +168,82 @@ func (t *turn) run() (host.Answer, error) {
 			t.fill(&changed, registry.Wraps, true)
 			tool, all.Rewrite = &changed, input
 		}
-		all.Deny, all.Continue = result.Deny, result.Continue
+		all.Deny, all.Continue = result.Deny, clip(result.Continue, e)
+		if slices.Contains(e.Can, event.CanContinue) {
+			text, err := t.offer(message.Continue, all.Continue)
+			if err != nil {
+				return none, err
+			}
+			all.Continue = join(all.Continue, text)
+		}
 		next, err := t.after(repo, e, session.Verdict{
-			Denied: result.Deny != "", Continue: result.Continue != "", Tool: tool,
+			Denied: result.Deny != "", Continue: all.Continue != "", Tool: tool,
 		})
 		if err != nil {
 			return none, err
 		}
-		texts := []string{all.Text, result.Text}
+		all.Text = join(all.Text, result.Text)
 		if next != nil {
-			texts = append(texts, t.ask(repo, registry, next).Text)
+			all.Text, e = join(all.Text, t.ask(repo, registry, next).Text), next
 		}
-		all.Text = strings.Join(slices.DeleteFunc(texts, func(x string) bool { return x == "" }), "\n\n")
+		all.Text = clip(all.Text, e)
+		speaks = result.Deny == "" && slices.Contains(e.Can, event.CanText)
+	}
+	if speaks {
+		text, err := t.offer(message.Text, all.Text)
+		if err != nil {
+			return none, err
+		}
+		all.Text = join(all.Text, text)
 	}
 	return all, nil
 }
 
-// arrive 把这次 hook 记进会话和事件，给出接下来要问的。重试的不重算。
+// clip 让一次附的话不超过宿主的上限。
+func clip(text string, e *event.Event) string {
+	return message.Clip(text, message.MaxText, fmt.Sprintf("aigit agent why %d", e.Seq))
+}
+
+func join(texts ...string) string {
+	return strings.Join(slices.DeleteFunc(texts, func(x string) bool { return x == "" }), "\n\n")
+}
+
+// arrive 把这次 hook 记下，看哪些话到了时候，给出接下来要问的。
 func (t *turn) arrive() ([]*event.Event, error) {
+	made, asks, err := t.record()
+	if err != nil {
+		return nil, err
+	}
+	return asks, t.ripen(made)
+}
+
+// record 把这次 hook 记进会话和事件。重试的不重算，照记下的给。
+func (t *turn) record() (made, asks []*event.Event, err error) {
 	entry := t.s.session(t.name)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.st.Seen(t.id) == nil {
 		if err := t.s.save(entry.st, entry.st.Hook(t.id, t.at, t.place, t.r, t.late)); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	var asks []*event.Event
-	for _, ref := range entry.st.Seen(t.id).Asks {
+	done := entry.st.Seen(t.id)
+	t.again = done.Finished && len(done.Asks) > 0
+	for _, ref := range done.Made {
 		repo, err := t.s.open(session.Place{Repo: ref.Repo, Dir: t.place.Dir})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if e := repo.log.Find(ref.ID); e != nil {
 			whole := *e
 			whole.Big = t.r.Big
-			asks = append(asks, &whole)
+			made = append(made, &whole)
+			if slices.Contains(done.Asks, ref) {
+				asks = append(asks, &whole)
+			}
 		}
 	}
-	return asks, nil
+	return made, asks, nil
 }
 
 func (t *turn) ask(repo *repo, registry *ask.Registry, e *event.Event) store.Reply {
@@ -186,23 +257,31 @@ func (t *turn) ask(repo *repo, registry *ask.Registry, e *event.Event) store.Rep
 
 // after 按问完的结果往前走。工具放行了就给出 tool.start，还要再问一次。
 func (t *turn) after(repo *repo, asked *event.Event, v session.Verdict) (*event.Event, error) {
-	entry := t.s.session(t.name)
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if done := entry.st.Seen(t.id); done == nil || done.Finished {
-		if started := repo.log.Find(t.id + ".after.0"); started != nil && started.Type == event.ToolStart {
-			return started, nil
-		}
-		return nil, nil
+	events, err := t.settle(repo, asked, v)
+	if err != nil {
+		return nil, err
 	}
-	events := entry.st.After(t.id, time.Now().UnixMilli(), asked, v)
-	if err := t.s.save(entry.st, events); err != nil {
+	if err := t.ripen(events); err != nil {
 		return nil, err
 	}
 	if len(events) > 0 && events[0].Type == event.ToolStart {
 		return events[0], nil
 	}
 	return nil, nil
+}
+
+func (t *turn) settle(repo *repo, asked *event.Event, v session.Verdict) (events []*event.Event, err error) {
+	entry := t.s.session(t.name)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if done := entry.st.Seen(t.id); done == nil || done.Finished {
+		for e := repo.log.Find(t.id + ".after.0"); e != nil; e = repo.log.Find(fmt.Sprintf("%s.after.%d", t.id, len(events))) {
+			events = append(events, e)
+		}
+		return events, nil
+	}
+	events = entry.st.After(t.id, time.Now().UnixMilli(), asked, v)
+	return events, t.s.save(entry.st, events)
 }
 
 // save 先存事件，再存会话。反过来的话，中间崩了会丢事件。

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/message"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
 )
 
@@ -103,7 +104,65 @@ func statusText(data jsontext.Value) string {
 	for _, p := range st.Problems {
 		text += "\n登记写错了：" + p
 	}
+	for _, h := range st.Messages {
+		text += "\n" + h.text()
+	}
 	return text
+}
+
+func decodeMessages(data jsontext.Value) (all []message.Message) {
+	var got struct {
+		Messages []message.Message `json:"messages"`
+	}
+	_ = json.Unmarshal(data, &got)
+	return got.Messages
+}
+
+func saidText(data jsontext.Value) string {
+	all := decodeMessages(data)
+	if len(all) == 0 {
+		return "没有对得上的会话或消息"
+	}
+	var lines []string
+	for _, m := range all {
+		lines = append(lines, messageLine(m))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func messageLine(m message.Message) string {
+	line := fmt.Sprintf("%s  %s  给 %s", m.ID, m.State, m.To)
+	if m.Reason != nil {
+		line += "  " + *m.Reason
+	}
+	if m.Detail != "" {
+		line += "  " + m.Detail
+	}
+	return line
+}
+
+func messagesText(data jsontext.Value) string {
+	all := decodeMessages(data)
+	if len(all) == 0 {
+		return "没有没送完的话"
+	}
+	var b strings.Builder
+	for _, m := range all {
+		fmt.Fprintf(&b, "%s  %s 说的  %s\n%s\n\n", messageLine(m), m.From, clock(m.At), m.Text)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func hostsText(data jsontext.Value) string {
+	var got struct {
+		Hosts []HostView `json:"hosts"`
+	}
+	_ = json.Unmarshal(data, &got)
+	var b strings.Builder
+	for _, h := range got.Hosts {
+		fmt.Fprintf(&b, "%s  %s\n", h.Name, strings.Join(h.Can, "、"))
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func crashesText(data jsontext.Value) string {

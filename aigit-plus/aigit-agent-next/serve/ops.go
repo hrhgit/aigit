@@ -23,7 +23,7 @@ import (
 // Param 是一个操作的一项参数。
 type Param struct {
 	Name  string `json:"name"`
-	Type  string `json:"type"` // string、int、bool、json 或 list（命令行上是位置参数）
+	Type  string `json:"type"` // string、int、bool、json、any（JSON 或直接写一个词）、list（命令行上是其余的位置参数）
 	About string `json:"about"`
 }
 
@@ -32,6 +32,8 @@ type Op struct {
 	Name   string  `json:"name"`
 	About  string  `json:"about"`
 	Params []Param `json:"params"`
+	// Args 是命令行上可以不写选项名、按位置写的参数。
+	Args []string `json:"args,omitzero"`
 	// Run 在服务里做。Local 在命令行这边做，服务没在跑也能用。
 	Run   func(*Call) (any, error)                                           `json:"-"`
 	Local func(home wire.Home, dir string, args map[string]any) (any, error) `json:"-"`
@@ -100,8 +102,40 @@ func table() []Op {
 		{
 			Name: "why", About: "一条事件谁听到了、各自回了什么、怎样合并", Run: why, Text: whyText,
 			Params: []Param{{"seq", "int", "事件编号"}, {"last", "int", "最近几条有人插手的，默认 10"}},
+			Args:   []string{"seq"},
 		},
-		{Name: "status", About: "服务在不在、登记对不对、最近一天的崩溃", Local: status, Text: statusText},
+		{
+			Name: "say", About: "给会话送话：插话、排队、挂在文件上、轮末交待、叫醒", Run: say, Text: saidText,
+			Args: []string{"to", "text"},
+			Params: []Param{
+				{"to", "any", "会话地址，几个写成数组，或条件 {host,session,dir,state}"},
+				{"text", "string", "要说的话"},
+				{"when", "any", "什么时候送：interrupt、next、turn.end、idle 或一个条件，几个写成数组"},
+				{"need", "string", "要它动手写 act（默认），看看就行写 read"},
+				{"wake", "bool", "会话闲着时为这句话开一轮，act 默认要"},
+				{"actor", "string", "送给它的哪个子 agent"},
+				{"from", "string", "谁说的，插件写自己的名字，默认 cli"},
+				{"key", "string", "同一个发送者、同一个键的话，后来的替换先来的"},
+				{"until", "any", "过了就不送：多长时间（30m）或 Unix 毫秒"},
+				{"check", "bool", "送之前先问发送者还要不要送"},
+				{"revive", "bool", "会话结束了也留着，等它续开时送"},
+				{"cause", "string", "起因：会话地址或事件编号。收件会话自己引起的不送"},
+				{"id", "string", "这次请求的编号，用同一个编号重发不会多送"},
+			},
+		},
+		{
+			Name: "messages", About: "查送出的话走到了哪一步，默认只列没送完的", Run: messages, Text: messagesText,
+			Params: []Param{{"ids", "list", "只看这几句，给出全文"}, {"to", "string", "只看送给这个会话的"}, {"all", "bool", "送完和丢弃的也列出来"}},
+		},
+		{
+			Name: "recall", About: "撤回还没送出的话", Run: recall, Text: saidText,
+			Params: []Param{
+				{"ids", "list", "话的编号"}, {"from", "string", "谁说的，和 key 一起用"},
+				{"key", "string", "按键撤回"}, {"to", "string", "只撤回送给这个会话的"},
+			},
+		},
+		{Name: "hosts", About: "各家宿主从外面能做什么", Local: hosts, Text: hostsText},
+		{Name: "status", About: "服务在不在、登记对不对、哪些话没送完、最近一天的崩溃", Local: status, Text: statusText},
 		{
 			Name: "crashes", About: "每次崩溃的完整记录", Local: crashes, Text: crashesText,
 			Params: []Param{{"days", "int", "最近几天，默认 7"}},
@@ -303,6 +337,7 @@ type Status struct {
 	Crashes  []Group  `json:"crashes"`  // 最近一天，同一个位置的合成一条
 	Plugins  []string `json:"plugins"`  // 这个仓库里登记了的
 	Problems []string `json:"problems"` // 写错的登记
+	Messages []Held   `json:"messages"` // 还没送完的话
 }
 
 // Group 是同一个位置的几次崩溃。
@@ -335,6 +370,11 @@ func status(home wire.Home, dir string, _ map[string]any) (any, error) {
 		}
 		st.Problems = append(st.Problems, registry.Problems...)
 	}
+	mail, err := checkMail(home)
+	if err != nil {
+		return nil, err
+	}
+	st.Messages = held(mail)
 	all, err := crash.Recent(home, time.Now().Add(-24*time.Hour).UnixMilli())
 	if err != nil {
 		return nil, err

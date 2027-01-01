@@ -12,6 +12,7 @@ import (
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/match"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/message"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
@@ -168,8 +169,10 @@ func Merge(e *event.Event, answers []store.Answer) store.Result {
 		return given
 	}
 	for _, a := range answers {
+		can(a, event.CanKeep, a.Reply.Keep)
+		can(a, event.CanDrop, a.Reply.Drop != "")
 		if can(a, event.CanText, a.Reply.Text != "") {
-			texts = append(texts, "["+a.By+"] "+a.Reply.Text)
+			texts = append(texts, "["+a.By+"] "+message.Clip(a.Reply.Text, message.MaxNote, fmt.Sprintf("aigit agent why %d", e.Seq)))
 		}
 		if can(a, event.CanDeny, a.Reply.Deny != "") {
 			denies = append(denies, "["+a.By+"] "+a.Reply.Deny)

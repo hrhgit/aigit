@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 
 // 测试程序自己也当插件用：名字是 aigit-<名> 时，按 PLUG_<名> 里写的做。
 func TestMain(m *testing.M) {
+	if strings.HasPrefix(filepath.Base(os.Args[0]), "codex") {
+		os.Exit(fakeCodex())
+	}
 	name, isPlugin := strings.CutPrefix(strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe"), "aigit-")
 	if !isPlugin || len(os.Args) != 2 || os.Args[1] != "agent-event" {
 		code := m.Run()
@@ -75,7 +79,10 @@ type scene struct {
 	n               int
 }
 
-var built = struct{ path string }{}
+var built struct {
+	once sync.Once
+	path string
+}
 
 func newScene(t *testing.T) *scene {
 	t.Helper()
@@ -94,29 +101,32 @@ func newScene(t *testing.T) *scene {
 			t.Fatal(err)
 		}
 	}
-	if built.path == "" {
+	built.once.Do(func() {
 		// 只编一次，全部跑完再删。
 		dir, err := os.MkdirTemp("", "aa-build")
 		if err != nil {
 			t.Fatal(err)
 		}
+		built.path = dir
 		for path, pkg := range map[string]string{name: ".", "aigit-agent-hook": "./hook"} {
 			if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, exeName(path)), pkg).CombinedOutput(); err != nil {
 				t.Fatalf("编不过：%s", out)
 			}
 		}
-		built.path = dir
-	}
+	})
 	s.copy(filepath.Join(built.path, filepath.Base(s.exe)), s.exe)
 	s.copy(filepath.Join(built.path, filepath.Base(s.hookExe)), s.hookExe)
 	s.env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
-		return strings.HasPrefix(pair, "CLAUDE") || strings.HasPrefix(pair, "AIGIT") || strings.HasPrefix(pair, "GIT_")
+		return strings.HasPrefix(pair, "CLAUDE") || strings.HasPrefix(pair, "CODEX") || strings.HasPrefix(pair, "AIGIT") || strings.HasPrefix(pair, "GIT_")
 	}), "AIGIT_AGENT_HOME="+string(s.home), "HOME="+base, "GIT_CONFIG_NOSYSTEM=1", "XDG_CONFIG_HOME="+base)
 	s.git("init", "-q", s.dir)
 	t.Cleanup(func() {
 		s.kill()
+		log, _ := os.ReadFile(s.home.Log())
+		if bytes.Contains(log, []byte("DATA RACE")) { // GOFLAGS=-race 时服务把它写在自己的日志里
+			t.Error("服务里有竞态")
+		}
 		if t.Failed() {
-			log, _ := os.ReadFile(s.home.Log())
 			t.Logf("底座的输出：%s", log)
 		}
 		time.Sleep(50 * time.Millisecond)
