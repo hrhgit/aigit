@@ -50,6 +50,8 @@ type Service struct {
 	table *store.Table // 会话状态
 	mail  *message.Book
 
+	scripts *scripts
+
 	mu       sync.Mutex
 	active   time.Time
 	repos    map[string]*repo
@@ -105,6 +107,7 @@ func Run(home wire.Home, idle time.Duration) error {
 	if err := crash.SaveRun(home, s.run); err != nil {
 		return err
 	}
+	s.scripts = s.newScripts()
 	if err := s.loadSessions(); err != nil {
 		return err
 	}
@@ -133,6 +136,7 @@ func Run(home wire.Home, idle time.Duration) error {
 		}
 		s.conns.Go(func() { s.serve(wire.Wrap(c)) })
 	}
+	s.closeLinks()
 	s.closeRepos()
 	s.mail.Close()
 	s.table.Close()

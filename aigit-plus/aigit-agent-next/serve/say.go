@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"cmp"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
@@ -101,6 +102,7 @@ func say(c *Call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.From = cmp.Or(a.From, c.who, "cli")
 	if err := a.complete(); err != nil {
 		return nil, err
 	}
@@ -167,9 +169,6 @@ func (a *sayArgs) complete() error {
 	usage := func(format string, args ...any) error { return kit.Errorf("usage", format, args...) }
 	if len(a.To) == 0 || strings.TrimSpace(a.Text) == "" {
 		return usage("要写明送给谁和说什么")
-	}
-	if a.From == "" {
-		a.From = "cli"
 	}
 	if a.Need == "" {
 		a.Need = message.Act
@@ -315,6 +314,7 @@ func recall(c *Call) (any, error) {
 	if err := c.decode(&a); err != nil {
 		return nil, err
 	}
+	a.From = cmp.Or(a.From, c.who)
 	if (len(a.IDs) == 0) == (a.Key == "") || a.Key != "" && a.From == "" {
 		return nil, kit.Errorf("usage", "写明撤回哪几句的编号，或用 --from 和 --key")
 	}

@@ -20,6 +20,8 @@ func TestWhoDependsOnWhom(t *testing.T) {
 	packages := map[string][]string{
 		"event": {}, "match": {"event"}, "host": {"event"}, "store": {"event"}, "wire": {},
 		"session": {"event", "host"}, "crash": {"wire"}, "message": {"event", "match", "store"}, "hook": {"wire"},
+		// 脚本进程碰不到底座的任何状态，要什么都经 pipe 说。
+		"pipe": {}, "script": {"match", "pipe"}, "ask": {"event", "match", "message", "pipe", "store"},
 	}
 	for name := range serve.Hosts {
 		packages[name] = []string{"event", "host"}
@@ -39,6 +41,11 @@ func TestWhoDependsOnWhom(t *testing.T) {
 	out, err := exec.Command("go", "list", "-deps", "./hook").Output()
 	if err != nil || strings.Contains(string(out), "aigit-go-kit") {
 		t.Errorf("hook 程序带上了共用库：%v", err)
+	}
+	// 脚本引擎又大又慢起，底座和命令行不带它。
+	out, err = exec.Command("go", "list", "-deps", ".").Output()
+	if err != nil || strings.Contains(string(out), "goja") {
+		t.Errorf("主程序带上了脚本引擎：%v", err)
 	}
 	for host := range serve.Hosts {
 		if _, ok := wire.Env[host]; !ok {

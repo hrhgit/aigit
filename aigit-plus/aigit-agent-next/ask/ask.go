@@ -199,6 +199,15 @@ func (p *Plugin) picks(e *event.Event, answer bool) (c call, ok bool) {
 	return c, ok
 }
 
+// Hears 看它听不听这条事件，agent 等不等它回答。给试跑用。
+func (p *Plugin) Hears(e *event.Event) (heard, waits bool) {
+	if _, ok := p.picks(e, true); ok {
+		return true, true
+	}
+	_, heard = p.picks(e, false)
+	return heard, false
+}
+
 // Waited 给出要等谁回答这条事件。
 func (r *Registry) Waited(e *event.Event) (names []string) {
 	for i := range r.Plugins {
@@ -207,6 +216,20 @@ func (r *Registry) Waited(e *event.Event) (names []string) {
 		}
 	}
 	return names
+}
+
+// Ordered 是要回答这条事件、又一直开着的那些组。问它们之前，先让它们听完前面的事件。
+func (r *Registry) Ordered(e *event.Event) (groups []string) {
+	for i := range r.Plugins {
+		p := &r.Plugins[i]
+		if p.Rule == nil && !p.Serve || slices.Contains(groups, p.Group) {
+			continue
+		}
+		if _, ok := p.picks(e, true); ok {
+			groups = append(groups, p.Group)
+		}
+	}
+	return groups
 }
 
 // Groups 是全部的组，按名字排。

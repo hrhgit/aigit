@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"maps"
@@ -21,17 +22,26 @@ import (
 // dataName 是各仓库数据目录里属于底座的那一个。
 const dataName = "agent-next"
 
-// repo 是一个仓库的事件记录、登记和只听的插件。
+// repo 是一个仓库的事件记录、登记、规则和只听的各家。
 type repo struct {
-	log   *store.Log
-	asker *ask.Asker
+	common string
+	log    *store.Log
+	asker  *ask.Asker
+	rules  *rules
 
 	mu       sync.Mutex
-	registry *ask.Registry
-	cursors  map[string]uint64 // 各插件听到哪了
+	base     *ask.Registry                   // 配置里登记的
+	extra    map[string]map[string]ask.Entry // 长开的插件临时要听的
+	registry *ask.Registry                   // 上面两样加上规则
+	serving  map[string]*serving
+	cursors  map[string]uint64 // 各组听到哪了
+	began    map[string]time.Time
+	moved    chan struct{} // 有哪组往前走了就关掉换新的
+	follows  map[string]bool
+
+	saving   sync.Mutex // 写游标文件时拿着，不挡上面那些
 	cursorAt string
 	saved    map[string]uint64 // 其中已经写进文件的
-	follows  map[string]bool
 }
 
 var errBadRepo = kit.Errorf("repo", "这个仓库的数据打不开")
@@ -55,9 +65,22 @@ func (s *Service) open(place session.Place) (*repo, error) {
 		return nil, errors.Join(errBadRepo, err)
 	}
 	delete(s.badRepos, place.Repo)
-	r.asker = &ask.Asker{Log: r.log, Failed: func(e *event.Event, plugin, reason string) {
-		s.book.Add(crash.Crash{Kind: crash.Plugin, Plugin: plugin, Event: e.Seq, Error: reason, Dirs: []string{e.Dir}})
-	}}
+	r.rules = newRules(s.scripts, r.common)
+	r.asker = &ask.Asker{
+		Log:  r.log,
+		Link: func(p *ask.Plugin) *ask.Link { return s.link(r, p) },
+		Failed: func(e *event.Event, plugin, reason string) {
+			s.book.Add(crash.Crash{Kind: crash.Plugin, Plugin: plugin, Event: e.Seq, Error: reason, Dirs: []string{e.Dir}})
+		},
+		Done: func(p *ask.Plugin, a store.Answer) {
+			if p.Rule != nil && r.rules.done(p, a) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.rebuild()
+				s.followAll(r)
+			}
+		},
+	}
 	s.repos[place.Repo] = r
 	if !slices.Contains(s.run.Dirs, place.Dir) {
 		s.run.Dirs = append(s.run.Dirs, place.Dir)
@@ -90,7 +113,11 @@ func openRepo(place session.Place) (*repo, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &repo{log: log, cursors: map[string]uint64{}, saved: map[string]uint64{}, cursorAt: filepath.Join(dir, "cursors.json"), follows: map[string]bool{}}
+	r := &repo{
+		common: place.Repo, log: log, extra: map[string]map[string]ask.Entry{}, serving: map[string]*serving{},
+		cursors: map[string]uint64{}, began: map[string]time.Time{}, moved: make(chan struct{}), follows: map[string]bool{},
+		cursorAt: filepath.Join(dir, "cursors.json"), saved: map[string]uint64{},
+	}
 	if data, err := os.ReadFile(r.cursorAt); err == nil {
 		if err := json.Unmarshal(data, &r.cursors); err != nil {
 			log.Close()
@@ -112,6 +139,7 @@ func (s *Service) closeRepos() {
 	defer s.mu.Unlock()
 	for _, r := range s.repos {
 		r.log.Close()
+		r.rules.close()
 	}
 }
 
@@ -137,42 +165,69 @@ func (s *Service) wake(place session.Place) {
 	}
 }
 
-// registry 重读登记。新来的插件从现在开始听。
+// registry 重读登记和规则，都没变过就还是原来的。
 func (s *Service) registry(r *repo, place session.Place) (*ask.Registry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g := &kit.Git{CommonDir: place.Repo, GitDir: place.Repo, WorkTree: place.Dir}
-	fresh, err := ask.Load(g, r.registry)
-	if err != nil || fresh == r.registry {
-		return fresh, err
+	base, err := ask.Load(g, r.base)
+	if err != nil {
+		return r.registry, err
 	}
-	r.registry = fresh
-	for _, p := range fresh.Plugins {
-		if r.follows[p.Name] {
+	if changed := r.rules.refresh(g, base); changed || base != r.base {
+		r.base = base
+		r.rebuild()
+		s.followAll(r)
+	}
+	return r.registry, nil
+}
+
+// rebuild 把几处来的合成一份。拿着 mu 时调。
+func (r *repo) rebuild() {
+	extra := map[string][]ask.Entry{}
+	for name, entries := range r.extra {
+		for _, id := range slices.Sorted(maps.Keys(entries)) {
+			extra[name] = append(extra[name], entries[id])
+		}
+	}
+	r.registry = r.base.With(r.rules.plugins(r.base), extra)
+}
+
+// followAll 让还没有在听的各组听起来，新来的从现在开始。拿着 mu 时调。
+func (s *Service) followAll(r *repo) {
+	for _, group := range r.registry.Groups() {
+		if r.follows[group] {
 			continue
 		}
-		if _, ok := r.cursors[p.Name]; !ok {
-			r.cursors[p.Name] = r.log.Last()
-			r.saveCursors()
+		if _, ok := r.cursors[group]; !ok {
+			r.cursors[group] = r.log.Last()
 		}
-		r.follows[p.Name] = true
-		go s.follow(r, p.Name)
+		r.follows[group] = true
+		go s.follow(r, group)
 	}
-	return fresh, nil
 }
 
+// saveCursors 把各组听到哪了写进文件。不能拿着 mu 调。
 func (r *repo) saveCursors() {
-	if data, err := json.Marshal(r.cursors, json.Deterministic(true)); err == nil {
+	r.saving.Lock()
+	defer r.saving.Unlock()
+	r.mu.Lock()
+	now := maps.Clone(r.cursors)
+	r.mu.Unlock()
+	if data, err := json.Marshal(now, json.Deterministic(true)); err == nil {
 		_ = kit.WriteAtomic(r.cursorAt, data)
-		maps.Copy(r.saved, r.cursors)
 	}
+	r.mu.Lock()
+	r.saved = now
+	r.mu.Unlock()
 }
 
-// follow 把事件一条条告诉一个插件，听完一条才记下，所以重启后不漏。撤掉登记就停。
-func (s *Service) follow(r *repo, name string) {
+// follow 把事件一条条告诉一组，听完一条才记下，所以重启后不漏。这一组没了就停。
+func (s *Service) follow(r *repo, group string) {
 	r.mu.Lock()
-	at := r.cursors[name]
+	at := r.cursors[group]
 	r.mu.Unlock()
+	r.saveCursors()
 	for s.ctx.Err() == nil {
 		events, changed, err := r.log.Since(at, 100)
 		if err != nil {
@@ -180,19 +235,24 @@ func (s *Service) follow(r *repo, name string) {
 			return
 		}
 		for _, e := range events {
-			p, registry := r.plugin(name)
-			if p == nil {
+			registry := r.group(group)
+			if registry == nil {
 				return
 			}
-			heard := p.Listens(e)
-			if heard {
+			heard := registry.Listeners(group, e)
+			if len(heard) > 0 {
+				r.mu.Lock()
+				r.began[group] = time.Now()
+				r.mu.Unlock()
+			}
+			for _, p := range heard {
 				s.guard("follow", func() { r.asker.Tell(s.ctx, registry, p, e) })
 				if s.ctx.Err() != nil {
 					return
 				}
 			}
 			at = e.Seq
-			r.advance(name, at, heard)
+			r.advance(group, at, len(heard) > 0)
 		}
 		if len(events) == 0 {
 			select {
@@ -203,27 +263,68 @@ func (s *Service) follow(r *repo, name string) {
 	}
 }
 
-// plugin 找这个插件现在的登记。没有了就把它忘掉。
-func (r *repo) plugin(name string) (*ask.Plugin, *ask.Registry) {
+// group 看这一组还在不在，在就给出现在的登记。没有了就把它忘掉。
+func (r *repo) group(name string) *ask.Registry {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	for i := range r.registry.Plugins {
-		if p := &r.registry.Plugins[i]; p.Name == name {
-			return p, r.registry
-		}
+	registry := r.registry
+	gone := !slices.Contains(registry.Groups(), name)
+	if gone {
+		delete(r.follows, name)
+		delete(r.cursors, name)
+		r.step()
 	}
-	delete(r.follows, name)
-	delete(r.cursors, name)
-	r.saveCursors()
-	return nil, nil
+	r.mu.Unlock()
+	if gone {
+		r.saveCursors()
+		return nil
+	}
+	return registry
+}
+
+// step 叫醒等着哪组往前走的。拿着 mu 时调。
+func (r *repo) step() {
+	close(r.moved)
+	r.moved = make(chan struct{})
 }
 
 // advance 记下听到哪了。和它无关的事件攒够一批再写。
-func (r *repo) advance(name string, at uint64, heard bool) {
+func (r *repo) advance(group string, at uint64, heard bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.cursors[name] = at
-	if heard || at-r.saved[name] >= 100 {
+	r.cursors[group] = at
+	delete(r.began, group)
+	save := heard || at-r.saved[group] >= 100
+	r.step()
+	r.mu.Unlock()
+	if save {
 		r.saveCursors()
+	}
+}
+
+// behindWait 是问之前最多等多久，让它先听完前面的。
+const behindWait = time.Second
+
+// behind 等要问的各组听完 e 之前的事件，规则才看得到刚刚发生的。哪组听一件事就听了很久，不等它。
+func (r *repo) behind(ctx context.Context, registry *ask.Registry, e *event.Event) {
+	started := time.Now()
+	for _, group := range registry.Ordered(e) {
+		for {
+			r.mu.Lock()
+			at, here := r.cursors[group]
+			since, moved := started, r.moved
+			if began, ok := r.began[group]; ok && began.Before(since) {
+				since = began
+			}
+			r.mu.Unlock()
+			left := behindWait - time.Since(since)
+			if !here || at+1 >= e.Seq || left <= 0 {
+				break
+			}
+			select {
+			case <-moved:
+			case <-time.After(left):
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }

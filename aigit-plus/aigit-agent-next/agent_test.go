@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/pipe"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/serve"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
@@ -29,6 +30,16 @@ func TestMain(m *testing.M) {
 		os.Exit(fakeCodex())
 	}
 	name, isPlugin := strings.CutPrefix(strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe"), "aigit-")
+	if isPlugin && len(os.Args) == 2 && os.Args[1] == "agent-serve" {
+		// 一直开着的：每条都说“在”。
+		_ = pipe.Lines(os.Stdin, func(line []byte) {
+			var d struct{ N uint64 }
+			if json.Unmarshal(line, &d, json.MatchCaseInsensitiveNames(true)) == nil && d.N != 0 {
+				fmt.Printf(`{"n":%d,"reply":{"text":"在"}}`+"\n", d.N)
+			}
+		})
+		os.Exit(0)
+	}
 	if !isPlugin || len(os.Args) != 2 || os.Args[1] != "agent-event" {
 		code := m.Run()
 		if built.path != "" {
@@ -71,8 +82,9 @@ func plugin(name string) int {
 }
 
 type scene struct {
-	t               *testing.T
+	t               testing.TB
 	exe, hookExe    string
+	scriptsExe      string
 	dir, plug, base string
 	home            wire.Home
 	env             []string
@@ -84,7 +96,7 @@ var built struct {
 	path string
 }
 
-func newScene(t *testing.T) *scene {
+func newScene(t testing.TB) *scene {
 	t.Helper()
 	// Unix socket 的路径不能太长，不用 t.TempDir。
 	base, err := os.MkdirTemp("", "aa")
@@ -108,7 +120,7 @@ func newScene(t *testing.T) *scene {
 			t.Fatal(err)
 		}
 		built.path = dir
-		for path, pkg := range map[string]string{name: ".", "aigit-agent-hook": "./hook"} {
+		for path, pkg := range map[string]string{name: ".", "aigit-agent-hook": "./hook", "aigit-agent-scripts": "./scripts"} {
 			if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, exeName(path)), pkg).CombinedOutput(); err != nil {
 				t.Fatalf("编不过：%s", out)
 			}
@@ -116,6 +128,8 @@ func newScene(t *testing.T) *scene {
 	})
 	s.copy(filepath.Join(built.path, filepath.Base(s.exe)), s.exe)
 	s.copy(filepath.Join(built.path, filepath.Base(s.hookExe)), s.hookExe)
+	s.scriptsExe = filepath.Join(filepath.Dir(s.exe), exeName("aigit-agent-scripts"))
+	s.copy(filepath.Join(built.path, filepath.Base(s.scriptsExe)), s.scriptsExe)
 	s.env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
 		return strings.HasPrefix(pair, "CLAUDE") || strings.HasPrefix(pair, "CODEX") || strings.HasPrefix(pair, "AIGIT") || strings.HasPrefix(pair, "GIT_")
 	}), "AIGIT_AGENT_HOME="+string(s.home), "HOME="+base, "GIT_CONFIG_NOSYSTEM=1", "XDG_CONFIG_HOME="+base)

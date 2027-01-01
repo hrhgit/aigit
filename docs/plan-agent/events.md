@@ -54,7 +54,7 @@
 | `session` | `宿主/会话号`，全机唯一的地址 |
 | `actor` | 子 agent 的编号，主 agent 为 `null` |
 | `tags` | 贴在会话上的[标签](interface.md#会话)，例如它在做哪张任务卡。第 5 步加 |
-| `cause` | 这件事由谁引起，例如某条规则或某个会话的一次操作。用来防止自己触发自己。第 4 步加 |
+| `cause` | 由谁引起：规则文件、插件的名字或 `cli`，不是谁引起的为 `null`。写在 `message.*` 和它送的话引起的 `turn.start`、`turn.add` 上，用来[防止自己触发自己](scripts.md#失控时) |
 | `inferred` | 宿主没有报，底座推断补上的 |
 | `late` | 迟到的，只作记录 |
 | `with` | [登记时要的](interface.md#登记)大块内容，拿不到的写 `null` |

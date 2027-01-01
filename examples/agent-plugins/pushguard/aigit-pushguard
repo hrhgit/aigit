@@ -1,0 +1,37 @@
+#!/bin/sh
+# aigit-pushguard 是每次一启的插件样板：拦下强推；提交之后，到这一轮结束时提醒补更新说明。
+# 收到的事件在标准输入，回答写到标准输出，格式见 docs/plan-agent/interface.md。
+set -eu
+name=pushguard
+
+case "${1:-}" in
+install)
+	"$0" uninstall
+	git config "aigit.$name.program" "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+	git config --add "aigit-agent.on.$name" '{"v":1,"match":{"type":"tool.ask","command":["git push --force","git push -f"]},"answer":true}'
+	git config --add "aigit-agent.on.$name" '{"v":1,"match":{"type":"tool.end","command":"git commit","ok":true}}'
+	;;
+uninstall)
+	git config --unset-all "aigit-agent.on.$name" || true
+	git config --unset-all "aigit.$name.program" || true
+	;;
+agent-event)
+	event=$(cat)
+	# 会话地址和事件名里没有引号，用 sed 取得出来。
+	session=$(printf '%s' "$event" | sed -n 's/.*"session":"\([^"]*\)".*/\1/p')
+	case "$event" in
+	*'"type":"tool.ask"'*)
+		echo '{"deny":"不要强推。别人可能已经拿走了旧的提交，先和他们说好。"}'
+		;;
+	*'"type":"tool.end"'*)
+		# 底座的程序在这个变量里。同一个 key 的话只留最后一句，提交几次也只提醒一遍。
+		"$AIGIT_AGENT_PROGRAM" say "$session" "这一轮有提交，结束前看看更新说明要不要补。" \
+			--when turn.end --key changelog --from "$name" >/dev/null
+		;;
+	esac
+	;;
+*)
+	echo "用法：aigit-$name install|uninstall|agent-event" >&2
+	exit 1
+	;;
+esac

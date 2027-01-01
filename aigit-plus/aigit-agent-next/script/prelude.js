@@ -24,7 +24,7 @@
   const all = {
     ...answers, state, log, console: { log },
     config: key => $.config(String(key)),
-    say: (to, text, options) => op('say', { from: $.name, ...options, to, text }),
+    say: (to, text, options) => op('say', { ...options, to, text }),
     run: (program, ...args) => {
       const options = args.length && typeof args.at(-1) === 'object' ? args.pop() : {}
       return $.run(JSON.stringify({ ...options, command: [program, ...args].map(String) })).then(JSON.parse)

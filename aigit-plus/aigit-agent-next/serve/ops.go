@@ -13,6 +13,7 @@ import (
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/match"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/message"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/sample"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
@@ -38,12 +39,16 @@ type Op struct {
 	Run   func(*Call) (any, error)                                           `json:"-"`
 	Local func(home wire.Home, dir string, args map[string]any) (any, error) `json:"-"`
 	Text  func(data jsontext.Value) string                                   `json:"-"`
+	// Inside 是脚本和长开的插件里也能用，同一个名字。Writes 是会改变什么，试跑规则时只记下不做。
+	Inside bool `json:"inside"`
+	Writes bool `json:"writes"`
 }
 
 // Call 是一次操作。
 type Call struct {
 	Args map[string]any
 	s    *Service
+	who  string // 脚本或长开的插件要做的，写着它的名字
 	conn *wire.Conn
 	req  *wire.Request
 }
@@ -88,11 +93,11 @@ func init() { Ops = table() }
 func table() []Op {
 	return []Op{
 		{
-			Name: "sessions", About: "列出会话和它们此刻的状态", Run: sessions, Text: sessionsText,
+			Name: "sessions", About: "列出会话和它们此刻的状态", Run: sessions, Text: sessionsText, Inside: true,
 			Params: []Param{{"all", "bool", "已经结束的也列出来"}, {"everywhere", "bool", "所有仓库的，默认只列这个仓库的"}},
 		},
 		{
-			Name: "events", About: "查这个仓库的事件", Run: events,
+			Name: "events", About: "查这个仓库的事件", Run: events, Inside: true,
 			Params: []Param{matchParam, {"since", "int", "从这个编号之后查起"}, {"last", "int", "最近几条，默认 20"}},
 		},
 		{
@@ -100,12 +105,12 @@ func table() []Op {
 			Params: []Param{matchParam, {"since", "int", "从这个编号之后听起，默认从现在"}},
 		},
 		{
-			Name: "why", About: "一条事件谁听到了、各自回了什么、怎样合并", Run: why, Text: whyText,
+			Name: "why", About: "一条事件谁听到了、各自回了什么、怎样合并", Run: why, Text: whyText, Inside: true,
 			Params: []Param{{"seq", "int", "事件编号"}, {"last", "int", "最近几条有人插手的，默认 10"}},
 			Args:   []string{"seq"},
 		},
 		{
-			Name: "say", About: "给会话送话：插话、排队、挂在文件上、轮末交待、叫醒", Run: say, Text: saidText,
+			Name: "say", About: "给会话送话：插话、排队、挂在文件上、轮末交待、叫醒", Run: say, Text: saidText, Inside: true, Writes: true,
 			Args: []string{"to", "text"},
 			Params: []Param{
 				{"to", "any", "会话地址，几个写成数组，或条件 {host,session,dir,state}"},
@@ -114,7 +119,7 @@ func table() []Op {
 				{"need", "string", "要它动手写 act（默认），看看就行写 read"},
 				{"wake", "bool", "会话闲着时为这句话开一轮，act 默认要"},
 				{"actor", "string", "送给它的哪个子 agent"},
-				{"from", "string", "谁说的，插件写自己的名字，默认 cli"},
+				{"from", "string", "谁说的。规则和长开的插件默认是自己，别的默认 cli"},
 				{"key", "string", "同一个发送者、同一个键的话，后来的替换先来的"},
 				{"until", "any", "过了就不送：多长时间（30m）或 Unix 毫秒"},
 				{"check", "bool", "送之前先问发送者还要不要送"},
@@ -124,20 +129,29 @@ func table() []Op {
 			},
 		},
 		{
-			Name: "messages", About: "查送出的话走到了哪一步，默认只列没送完的", Run: messages, Text: messagesText,
+			Name: "messages", About: "查送出的话走到了哪一步，默认只列没送完的", Run: messages, Text: messagesText, Inside: true,
 			Params: []Param{{"ids", "list", "只看这几句，给出全文"}, {"to", "string", "只看送给这个会话的"}, {"all", "bool", "送完和丢弃的也列出来"}},
 		},
 		{
-			Name: "recall", About: "撤回还没送出的话", Run: recall, Text: saidText,
+			Name: "recall", About: "撤回还没送出的话", Run: recall, Text: saidText, Inside: true, Writes: true,
 			Params: []Param{
 				{"ids", "list", "话的编号"}, {"from", "string", "谁说的，和 key 一起用"},
 				{"key", "string", "按键撤回"}, {"to", "string", "只撤回送给这个会话的"},
 			},
 		},
-		{Name: "hosts", About: "各家宿主从外面能做什么", Local: hosts, Text: hostsText},
-		{Name: "status", About: "服务在不在、登记对不对、哪些话没送完、最近一天的崩溃", Local: status, Text: statusText},
 		{
-			Name: "crashes", About: "每次崩溃的完整记录", Local: crashes, Text: crashesText,
+			Name: "rules", About: "有哪些规则，试一个，停用和恢复", Run: listRules, Text: rulesText, Inside: true, Writes: true,
+			Params: []Param{
+				{"do", "string", "不写是列出来。try 拿最近的真实事件试一遍，只说会做什么；off 在这台机器上停用，on 恢复"},
+				{"what", "string", "规则的名字，或规则文件"},
+				{"from", "string", "try 时改用这份样例里的事件，一行一条"},
+			},
+			Args: []string{"do", "what"},
+		},
+		{Name: "hosts", About: "各家宿主从外面能做什么", Local: hosts, Text: hostsText, Inside: true},
+		{Name: "status", About: "服务在不在、登记和规则对不对、哪些话没送完、最近一天的崩溃", Local: status, Text: statusText, Inside: true},
+		{
+			Name: "crashes", About: "每次崩溃的完整记录", Local: crashes, Text: crashesText, Inside: true,
 			Params: []Param{{"days", "int", "最近几天，默认 7"}},
 		},
 		{
@@ -306,17 +320,34 @@ func why(c *Call) (any, error) {
 		if w == nil {
 			return nil, kit.Errorf("not_found", "没有编号 %d 的事件，可能已经过期", seq)
 		}
-		return map[string]any{"events": []*store.Why{w}}, nil
+		return map[string]any{"events": c.s.traced([]*store.Why{w})}, nil
 	}
 	last, ok := number(c.Args, "last")
 	if !ok {
 		last = 10
 	}
 	all, err := r.log.Touched(int(max(0, last)))
-	if all == nil {
-		all = []*store.Why{}
+	return map[string]any{"events": c.s.traced(all)}, err
+}
+
+// Traced 是一条事件的来由，加上那次 hook 顺带送出去的话。
+type Traced struct {
+	*store.Why
+	Said []message.Message `json:"said"`
+}
+
+func (s *Service) traced(all []*store.Why) []Traced {
+	traced := make([]Traced, len(all))
+	for i, w := range all {
+		hook, _, _ := strings.Cut(w.Event.ID, ".")
+		traced[i] = Traced{w, []message.Message{}}
+		if len(w.Event.Can) > 0 {
+			traced[i].Said = append(traced[i].Said, s.mail.List(func(m message.Message) bool {
+				return m.Try != nil && m.Try.ID == hook
+			})...)
+		}
 	}
-	return map[string]any{"events": all}, err
+	return traced
 }
 
 func crashes(home wire.Home, _ string, args map[string]any) (any, error) {
@@ -337,6 +368,7 @@ type Status struct {
 	Crashes  []Group  `json:"crashes"`  // 最近一天，同一个位置的合成一条
 	Plugins  []string `json:"plugins"`  // 这个仓库里登记了的
 	Problems []string `json:"problems"` // 写错的登记
+	Rules    []string `json:"rules"`    // 写错的规则文件和停用的规则
 	Messages []Held   `json:"messages"` // 还没送完的话
 }
 
@@ -352,7 +384,7 @@ type Group struct {
 }
 
 func status(home wire.Home, dir string, _ map[string]any) (any, error) {
-	st := Status{Crashes: []Group{}, Plugins: []string{}, Problems: []string{}}
+	st := Status{Crashes: []Group{}, Plugins: []string{}, Problems: []string{}, Rules: []string{}}
 	busy, err := kit.LockBusy(home.Lock())
 	if err != nil {
 		return nil, err
@@ -369,6 +401,7 @@ func status(home wire.Home, dir string, _ map[string]any) (any, error) {
 			st.Plugins = append(st.Plugins, p.Name)
 		}
 		st.Problems = append(st.Problems, registry.Problems...)
+		st.Rules = append(st.Rules, ruleProblems(g.CommonDir)...)
 	}
 	mail, err := checkMail(home)
 	if err != nil {

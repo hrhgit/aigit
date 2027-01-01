@@ -252,6 +252,7 @@ func (t *turn) ask(repo *repo, registry *ask.Registry, e *event.Event) store.Rep
 	}
 	t.f.set(true)
 	defer t.f.set(false)
+	repo.behind(t.s.ctx, registry, e)
 	return repo.asker.All(t.s.ctx, registry, e).Reply
 }
 

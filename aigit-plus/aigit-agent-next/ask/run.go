@@ -30,7 +30,7 @@ type Asker struct {
 	// Failed 在一个每次一启的插件异常退出时调用，重试后好了也算。
 	Failed func(e *event.Event, plugin, reason string)
 	// Done 在问完一次后调用。
-	Done func(p *Plugin, e *event.Event, a store.Answer)
+	Done func(p *Plugin, a store.Answer)
 }
 
 // All 同时问要回答这条事件的各家，等它们都答完或到时限。已经答过的不再问。
@@ -80,7 +80,7 @@ func (a *Asker) one(ctx context.Context, r *Registry, p *Plugin, e *event.Event,
 	if !errors.Is(ctx.Err(), context.Canceled) {
 		_ = a.Log.SaveAnswer(answer)
 		if a.Done != nil {
-			a.Done(p, e, answer)
+			a.Done(p, answer)
 		}
 	}
 	return answer
@@ -94,17 +94,14 @@ func (a *Asker) put(ctx context.Context, r *Registry, p *Plugin, e *event.Event,
 	}
 	if link := a.Link(p); link != nil {
 		d := pipe.Down{Event: input, Answer: c.answer, Rule: p.Rule}
-		up, how, problem := link.call(ctx, d)
-		if how == lost {
-			up, how, problem = link.call(ctx, d)
-		}
-		if how != answered && ctx.Err() == context.DeadlineExceeded {
-			problem = fmt.Sprintf("超过 %s 没回答", c.timeout)
-		}
+		up, problem := link.Call(ctx, d)
 		if problem != "" {
+			if up.N == 0 && ctx.Err() == context.DeadlineExceeded {
+				problem = fmt.Sprintf("超过 %s 没回答", c.timeout)
+			}
 			return reply, problem
 		}
-		return read(up.Reply, p, c.answer)
+		return Read(up.Reply, p, c.answer)
 	}
 	program := r.Program(p.Name)
 	if program == "" {
@@ -121,8 +118,8 @@ func (a *Asker) put(ctx context.Context, r *Registry, p *Plugin, e *event.Event,
 	return reply, problem
 }
 
-// read 读一条回答。规则常写成一行箭头函数，没人等的时候返回了什么都不要紧，除非它真想回答。
-func read(data []byte, p *Plugin, waits bool) (reply store.Reply, problem string) {
+// Read 读一条回答。规则常写成一行箭头函数，没人等的时候返回了什么都不要紧，除非它真想回答。
+func Read(data []byte, p *Plugin, waits bool) (reply store.Reply, problem string) {
 	if len(data) == 0 {
 		return reply, ""
 	}

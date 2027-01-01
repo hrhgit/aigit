@@ -24,6 +24,7 @@ const (
 	Down    Kind = "down"    // 底座起不来
 	Handler Kind = "handler" // 处理一次请求时出错，底座还在跑
 	Plugin  Kind = "plugin"  // 插件异常退出
+	Scripts Kind = "scripts" // 运行规则的脚本进程异常退出
 	Data    Kind = "data"    // 一个仓库的数据读不出来或写不进去
 	Upgrade Kind = "upgrade" // 新版本自查没通过，没有换
 )
@@ -106,7 +107,7 @@ func (b Book) Touch(of string, h Hook) { b.append(line{Of: of, Hook: &h}) }
 func (c Crash) Text() string {
 	what := map[Kind]string{
 		Service: "底座没有正常退出", Hang: "底座卡住，已结束", Down: "底座起不来", Handler: "底座处理一次请求时出错",
-		Plugin: "插件 " + c.Plugin + " 异常退出", Data: "仓库数据出错", Upgrade: "新版本自查没通过，继续用旧的",
+		Plugin: "插件 " + c.Plugin + " 异常退出", Scripts: "脚本进程异常退出", Data: "仓库数据出错", Upgrade: "新版本自查没通过，继续用旧的",
 	}[c.Kind]
 	for _, more := range []string{c.Error, c.Where} {
 		if more != "" {

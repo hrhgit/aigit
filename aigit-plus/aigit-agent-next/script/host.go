@@ -16,8 +16,12 @@ import (
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-// maxMemory 是整个脚本进程最多用多少内存，超了就退出，由底座重起。
-const maxMemory = 512 << 20
+const (
+	// maxHeld 是规则一直占着不放的内存最多多少，超了就退出，由底座重起。
+	maxHeld = 384 << 20
+	// softLimit 是用到多少就多收垃圾。比上面大一截，不然快到上限时光顾着收垃圾，什么都算不动。
+	softLimit = 640 << 20
+)
 
 // Host 是脚本进程：收底座的行，交给各个引擎。
 type Host struct {
@@ -40,7 +44,7 @@ func Run(in io.Reader, out io.Writer) error {
 		_, _ = fmt.Fprintln(os.Stderr, why)
 		os.Exit(3)
 	}}
-	debug.SetMemoryLimit(maxMemory * 3 / 4) // 快到上限时先多收几次垃圾
+	debug.SetMemoryLimit(softLimit)
 	go h.watch.loop()
 	return pipe.Lines(in, func(line []byte) {
 		d := &pipe.Down{}
@@ -66,6 +70,9 @@ func (h *Host) send(up pipe.Up) {
 
 func (h *Host) take(d *pipe.Down) {
 	switch {
+	case d.Hello != nil && d.Hello.V != pipe.Version:
+		_, _ = fmt.Fprintf(os.Stderr, "底座说的是第 %d 版，这里只懂第 %d 版，两个程序要一起更新\n", d.Hello.V, pipe.Version)
+		os.Exit(1)
 	case d.OK != nil:
 		h.mu.Lock()
 		answer := h.calls[d.ID]
@@ -165,7 +172,7 @@ func (w *watch) enter(file string, n uint64, stop func()) (leave func()) {
 }
 
 func (w *watch) loop() {
-	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
 	for {
 		w.mu.Lock()
 		if len(w.now) == 0 {
@@ -190,8 +197,8 @@ func (w *watch) loop() {
 		stuck := time.Since(oldest.began) > 2*slice
 		w.mu.Unlock()
 		metrics.Read(sample)
-		if used := sample[0].Value.Uint64(); used > maxMemory {
-			w.fatal(oldest, fmt.Sprintf("脚本用了 %d MB 内存，超过 %d MB", used>>20, maxMemory>>20))
+		if used := sample[0].Value.Uint64(); used > maxHeld {
+			w.fatal(oldest, fmt.Sprintf("全部规则一共占着 %d MB 内存，超过 %d MB", used>>20, maxHeld>>20))
 		}
 		if stuck {
 			w.fatal(oldest, fmt.Sprintf("一口气算了超过 %s，打断不了，多半是正则表达式回溯太多", slice))

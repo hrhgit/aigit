@@ -1,12 +1,12 @@
 package serve
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"hash/fnv"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/ask"
-	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/pipe"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/store"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -29,6 +28,7 @@ const (
 	// keepState 是会话多久没动静，就忘掉规则替它记着的值。
 	keepState = 30 * 24 * time.Hour
 	loadWait  = 5 * time.Second
+	retryLoad = 10 * time.Second
 	// 底座自己在这么久里崩了几次，就怀疑刚装上的规则。
 	waryFor   = 10 * time.Minute
 	waryTimes = 3
@@ -71,7 +71,9 @@ type source struct {
 // rules 是一个仓库的规则。
 type rules struct {
 	scripts *scripts
-	repo    session2
+	common  string
+	dir     string
+	retry   time.Time // 有和内容无关的原因没装上，到这时再试
 	shelves map[string]*shelf
 	files   map[string]*source
 	wrong   []string
@@ -82,24 +84,24 @@ type rules struct {
 	state *memory
 }
 
-// session2 是仓库在哪。
-type session2 struct{ common, dir string }
-
 func newRules(s *scripts, common string) *rules {
 	return &rules{
-		scripts: s, repo: session2{common: common}, shelves: map[string]*shelf{}, files: map[string]*source{}, rows: map[string]*ruleRow{},
+		scripts: s, common: common, dir: home(common),
+		shelves: map[string]*shelf{}, files: map[string]*source{}, rows: map[string]*ruleRow{},
 	}
 }
+
+func (r *rules) path(name string) string { return filepath.Join(dataDir(r.common), name) }
 
 func (r *rules) open() error {
 	if r.table != nil {
 		return nil
 	}
-	table, _, err := store.OpenTable(filepath.Join(dataDir(r.repo.common), rulesName))
+	table, _, err := store.OpenTable(r.path(rulesName))
 	if err != nil {
 		return err
 	}
-	memory, err := openMemory(filepath.Join(dataDir(r.repo.common), stateName))
+	memory, err := openMemory(r.path(stateName))
 	if err != nil {
 		table.Close()
 		return err
@@ -127,9 +129,8 @@ func (r *rules) close() {
 
 // refresh 看三处有没有改过，改过的重新装。给出有没有变。
 func (r *rules) refresh(g *kit.Git, registry *ask.Registry) bool {
-	r.repo.dir = g.WorkTree
 	fresh := map[string]*shelf{
-		mine:   look(mine, filepath.Join(r.repo.common, "aigit", "rules"), ".git/aigit/rules/", r.shelves[mine]),
+		mine:   look(mine, filepath.Join(r.common, "aigit", "rules"), ".git/aigit/rules/", r.shelves[mine]),
 		shared: trunk(g, r.shelves[shared]),
 	}
 	for name, dir := range registry.Rules {
@@ -137,10 +138,11 @@ func (r *rules) refresh(g *kit.Git, registry *ask.Registry) bool {
 			fresh[name] = look(name, dir, dir+"/", r.shelves[name])
 		}
 	}
-	if maps.Equal(fresh, r.shelves) {
+	again := !r.retry.IsZero() && time.Now().After(r.retry)
+	if maps.Equal(fresh, r.shelves) && !again {
 		return false
 	}
-	r.wrong = nil
+	r.wrong, r.retry = nil, time.Time{}
 	kept := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(fresh)) {
 		shelf := fresh[name]
@@ -157,14 +159,29 @@ func (r *rules) refresh(g *kit.Git, registry *ask.Registry) bool {
 			r.install(file, main, shelf)
 		}
 	}
-	for name, src := range r.files {
-		if !kept[name] {
-			delete(r.files, name)
-			r.scripts.drop(src.id)
-			r.forget(name)
+	r.shelves = fresh
+	if r.table == nil {
+		if _, err := os.Stat(r.path(rulesName)); err != nil {
+			return true // 从来没有过规则
+		}
+		if err := r.open(); err != nil {
+			r.wrong = append(r.wrong, err.Error())
+			return true
 		}
 	}
-	r.shelves = fresh
+	// 底座没在跑时删掉的也算。
+	for key := range r.table.Rows() {
+		name, ok := strings.CutPrefix(key, "file/")
+		from, _, _ := strings.Cut(name, "/")
+		if s := fresh[from]; !ok || kept[name] || s != nil && s.wrong != "" {
+			continue
+		}
+		if src := r.files[name]; src != nil {
+			delete(r.files, name)
+			r.scripts.drop(src.id)
+		}
+		r.forget(name)
+	}
 	return true
 }
 
@@ -181,7 +198,11 @@ func (r *rules) forget(name string) {
 	}
 }
 
+// digest 认出这几个文件变没变。used 是 nil 时看全部。
 func digest(files map[string]string, used []string) string {
+	if used == nil {
+		used = slices.Sorted(maps.Keys(files))
+	}
 	sum := fnv.New64a()
 	for _, name := range used {
 		_, _ = fmt.Fprintf(sum, "%s %d\n%s\n", name, len(files[name]), files[name])
@@ -193,7 +214,7 @@ func digest(files map[string]string, used []string) string {
 func (r *rules) install(name, main string, from *shelf) {
 	src := r.files[name]
 	if src == nil {
-		src = &source{name: name, id: r.repo.common + " " + name}
+		src = &source{name: name, id: r.common + " " + name}
 		r.files[name] = src
 		if data, ok := r.table.Rows()["file/"+name]; ok {
 			_ = json.Unmarshal(data, &src.row)
@@ -201,32 +222,33 @@ func (r *rules) install(name, main string, from *shelf) {
 	} else if digest(from.files, src.used) == src.tried {
 		return
 	}
-	load := &pipe.Load{
-		File: src.id, Name: name, Main: main, Files: from.files, Repo: r.repo.common, Dir: r.repo.dir, Config: configOf(name), Ops: insideOps(),
+	load := func(files map[string]string, main string) (pipe.Loaded, string) {
+		return r.scripts.load(r, r.request(src.id, name, main, files))
 	}
 	now := time.Now().UnixMilli()
-	got := r.scripts.load(r, load)
-	src.used = got.Used
-	if len(src.used) == 0 {
-		src.used = []string{main}
+	got, problem := load(from.files, main)
+	if problem != "" {
+		r.retry = time.Now().Add(retryLoad)
+		r.wrong = append(r.wrong, fmt.Sprintf("规则文件 %s 这会儿装不上：%s", name, problem))
+		return
 	}
-	src.tried = digest(from.files, src.used)
 	if got.Error == "" {
+		src.used, src.tried, src.rules = got.Used, digest(from.files, got.Used), got.Rules
 		good := map[string]string{}
 		for _, file := range got.Used {
 			good[file] = from.files[file]
 		}
-		if src.row.Hash != src.tried || src.row.Loaded == 0 {
-			src.row.Loaded = now
+		if src.row.Hash == src.tried {
+			now = src.row.Loaded
 		}
-		src.row = fileRow{Where: from.show + main, Main: main, Hash: src.tried, Files: good, Loaded: src.row.Loaded}
-		src.take(got.Rules)
+		src.row = fileRow{Where: from.show + main, Main: main, Hash: src.tried, Files: good, Loaded: now}
 	} else {
+		// 可能是缺了哪个文件，所以旁边的变了也要再试。
+		src.used, src.tried = nil, digest(from.files, nil)
 		if src.rules == nil && src.row.Files != nil {
 			// 底座重起过，把存下的那一版装回来。
-			load.Files, load.Main = src.row.Files, src.row.Main
-			if again := r.scripts.load(r, load); again.Error == "" {
-				src.take(again.Rules)
+			if old, problem := load(src.row.Files, src.row.Main); problem == "" && old.Error == "" {
+				src.rules = old.Rules
 			}
 		}
 		src.row.Where, src.row.Main, src.row.Problem, src.row.At = from.show+main, main, got.Error, now
@@ -235,8 +257,11 @@ func (r *rules) install(name, main string, from *shelf) {
 	r.settle(src)
 }
 
-// take 收下装好的几条规则。
-func (src *source) take(all []pipe.Listen) { src.rules = all }
+func (r *rules) request(id, name, main string, files map[string]string) *pipe.Load {
+	return &pipe.Load{
+		File: id, Name: name, Main: main, Files: files, Repo: r.common, Dir: r.dir, Config: configOf(name), Ops: insideOps(),
+	}
+}
 
 // settle 给每条规则起名，文件改过的重新算出错次数。
 func (r *rules) settle(src *source) {
@@ -245,13 +270,7 @@ func (r *rules) settle(src *source) {
 	defer r.mu.Unlock()
 	kept := map[string]bool{}
 	for i, l := range src.rules {
-		name := src.name
-		switch {
-		case l.Name != "":
-			name += "#" + l.Name
-		case len(src.rules) > 1:
-			name += fmt.Sprintf("#%d", i+1)
-		}
+		name := ruleName(src.name, src.rules, i)
 		where := fmt.Sprintf("%s:%d", src.row.Where, l.Line)
 		kept[name] = true
 		p, err := ask.Listening(name, src.name, where, pipe.Rule{File: src.id, At: i}, l)
@@ -264,7 +283,8 @@ func (r *rules) settle(src *source) {
 		if err != nil {
 			row.Stopped = kit.AsError(err).Message
 		}
-		if r.scripts.wary && row.Stopped == "" && time.Since(time.UnixMilli(src.row.Loaded)) < waryFor {
+		fresh := src.row.Loaded < r.scripts.began && src.row.Loaded > r.scripts.began-waryFor.Milliseconds()
+		if r.scripts.wary && row.Stopped == "" && fresh {
 			row.Stopped = fmt.Sprintf("底座 %d 分钟内崩了 %d 次，先停用刚装上的规则", int(waryFor.Minutes()), waryTimes)
 		}
 		_ = r.table.Put("rule/"+name, row)
@@ -276,6 +296,17 @@ func (r *rules) settle(src *source) {
 			_ = r.table.Put("rule/"+name, nil)
 		}
 	}
+}
+
+// ruleName 是一个文件里第 i 条规则的名字。
+func ruleName(file string, all []pipe.Listen, i int) string {
+	switch {
+	case all[i].Name != "":
+		return file + "#" + all[i].Name
+	case len(all) > 1:
+		return fmt.Sprintf("%s#%d", file, i+1)
+	}
+	return file
 }
 
 // configOf 是一个规则文件的设置写在 git 配置的哪里。插件带来的就是插件自己的设置。
@@ -322,7 +353,19 @@ func (r *rules) done(p *ask.Plugin, a store.Answer) (stopped bool) {
 	return stopped
 }
 
-// problems 给状态看：写错的文件和停用的规则。不需要服务在跑。
+// revive 恢复因为出错停用的。
+func (r *rules) revive(what string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name, row := range r.rows {
+		if under(name, what) && row.Stopped != "" {
+			row.Stopped, row.Streak = "", 0
+			_ = r.table.Put("rule/"+name, row)
+		}
+	}
+}
+
+// ruleProblems 给状态看：写错的文件和停用的规则。不需要服务在跑。
 func ruleProblems(common string) (all []string) {
 	rows, _, err := store.ReadTable(filepath.Join(dataDir(common), rulesName))
 	if err != nil {
@@ -343,7 +386,7 @@ func ruleProblems(common string) (all []string) {
 		}
 		var row ruleRow
 		if json.Unmarshal(rows[key], &row) == nil && row.Stopped != "" {
-			text := fmt.Sprintf("规则 %s 停用了：%s。改过 %s 后自动恢复", name, row.Stopped, row.Where)
+			text := fmt.Sprintf("规则 %s 停用了：%s。改过 %s 后自动恢复，也可以用 aigit agent rules on %s", name, row.Stopped, row.Where, name)
 			if row.Error != "" {
 				text += "。最近一次的错：" + row.Error
 			}
@@ -373,7 +416,7 @@ func openMemory(path string) (*memory, error) {
 	old := time.Now().Add(-keepState).UnixMilli()
 	for key, data := range table.Rows() {
 		row := &remembered{}
-		_, of, _ := strings.Cut(key, " ")
+		_, of, _ := strings.Cut(key, "\x00")
 		if json.Unmarshal(data, row) != nil || of != "" && row.At < old {
 			_ = table.Put(key, nil)
 			continue
@@ -386,7 +429,7 @@ func openMemory(path string) (*memory, error) {
 func (r *rules) recall(file, of string) map[string]jsontext.Value {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if row := r.state.rows[file+" "+of]; row != nil {
+	if row := r.state.rows[file+"\x00"+of]; row != nil {
 		return maps.Clone(row.Values)
 	}
 	return map[string]jsontext.Value{}
@@ -397,7 +440,7 @@ func (r *rules) remember(file string, sets []pipe.Set) error {
 	defer r.mu.Unlock()
 	changed := map[string]bool{}
 	for _, set := range sets {
-		key := file + " " + set.Of
+		key := file + "\x00" + set.Of
 		row := r.state.rows[key]
 		if row == nil {
 			row = &remembered{Values: map[string]jsontext.Value{}}
@@ -459,27 +502,4 @@ func (r *rules) views(registry *ask.Registry) []RuleView {
 		}
 	}
 	return views
-}
-
-// behind 等一组听完 e 之前的事件，再问它。等不到也照问，不让 agent 久等。
-func (r *repo) behind(ctx context.Context, registry *ask.Registry, e *event.Event) {
-	late := time.NewTimer(time.Second)
-	defer late.Stop()
-	for _, group := range registry.Ordered(e) {
-		for {
-			r.mu.Lock()
-			at, moved := r.cursors[group], r.moved
-			r.mu.Unlock()
-			if at+1 >= e.Seq {
-				break
-			}
-			select {
-			case <-moved:
-			case <-late.C:
-				return
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
 }

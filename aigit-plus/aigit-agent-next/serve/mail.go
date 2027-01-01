@@ -133,7 +133,7 @@ func (s *Service) tell(m message.Message) {
 		}
 		err = r.log.Append(&event.Event{
 			V: event.Version, ID: fmt.Sprintf("%s.%d", m.ID, m.Steps), Type: kind, At: m.Since, Session: m.To, Actor: m.Actor,
-			Repo: place.Repo, Dir: place.Dir, Cwd: place.Cwd, Can: []string{},
+			Repo: place.Repo, Dir: place.Dir, Cwd: place.Cwd, Cause: &m.From, Can: []string{},
 			Data: event.Said{
 				Message: m.ID, From: m.From, Key: m.Key, Need: string(m.Need), State: string(m.State), Via: via, Reason: m.Reason,
 			},
@@ -171,8 +171,8 @@ func (s *Service) canAsk(from string, origin message.Place) error {
 	if err != nil {
 		return err
 	}
-	if registry.Program(from) == "" {
-		return kit.Errorf("usage", "送之前要问 %s，可是找不到程序 aigit-%s", from, from)
+	if !registry.CanAsk(from) {
+		return kit.Errorf("usage", "送之前要问 %s，可是它没有听 message.check 的规则，也找不到程序 aigit-%s", from, from)
 	}
 	return nil
 }
@@ -212,12 +212,12 @@ func (s *Service) check(all []message.Message) []*message.Message {
 
 func (s *Service) checkOne(m *message.Message) (drop string) {
 	const unchecked = "\n（发送时没能核对）"
-	_, registry, err := s.at(m.Origin)
+	r, registry, err := s.at(m.Origin)
 	if err != nil {
 		m.Text += unchecked
 		return ""
 	}
-	reply, problem := registry.Question(s.ctx, m.From, &event.Event{
+	reply, problem := r.asker.Question(s.ctx, registry, m.From, &event.Event{
 		V: event.Version, ID: m.ID + ".check", Type: event.MessageCheck, At: time.Now().UnixMilli(), Session: m.To, Actor: m.Actor,
 		Repo: m.Origin.Repo, Dir: m.Origin.Dir, Cwd: m.Origin.Dir,
 		Can:  []string{event.CanKeep, event.CanDrop, event.CanText},
@@ -275,6 +275,7 @@ func (t *turn) heard() []string {
 			continue
 		}
 		e.Data, t.r.Big.Prompt = event.Asked{By: event.BySay}, nil
+		e.Cause = &ours[0].From
 	}
 	return ids
 }

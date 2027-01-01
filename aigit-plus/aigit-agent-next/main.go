@@ -63,7 +63,7 @@ func main() {
 		}
 	}
 	if err != nil {
-		app.Fail(err, "usage", "not_found", "no_repo", "differs", "when", "match", "unsupported", "no_session", "session_ended", "no_actor")
+		app.Fail(err, "usage", "not_found", "no_repo", "differs", "when", "match", "unsupported", "no_session", "session_ended", "no_actor", "rule")
 	}
 }
 

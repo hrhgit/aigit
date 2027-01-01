@@ -96,6 +96,25 @@ func (l *Link) call(ctx context.Context, d pipe.Down) (up pipe.Up, how fate, pro
 	return p.call(ctx, d)
 }
 
+// Call 问一次，它中途没了就重起再问一次。是这一次害它退出的，回来的 Fatal 里写着原因。
+func (l *Link) Call(ctx context.Context, d pipe.Down) (up pipe.Up, problem string) {
+	up, how, problem := l.call(ctx, d)
+	if how == lost {
+		up, _, problem = l.call(ctx, d)
+	}
+	return up, problem
+}
+
+// Tell 告诉在跑的那个一句话，不用回。没在跑就不用说。
+func (l *Link) Tell(d pipe.Down) {
+	l.mu.Lock()
+	p := l.now
+	l.mu.Unlock()
+	if p != nil {
+		p.queue(context.Background(), d)
+	}
+}
+
 func (l *Link) get() (*process, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -197,7 +216,7 @@ func (p *process) call(ctx context.Context, d pipe.Down) (up pipe.Up, how fate, 
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.fatal != nil && p.fatal.N == d.N {
-			return up, failed, p.fatal.Fatal
+			return *p.fatal, failed, p.fatal.Fatal
 		}
 		return up, lost, "问到一半退出了"
 	default:

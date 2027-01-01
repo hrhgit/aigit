@@ -5,6 +5,7 @@ go 1.27
 ignore ./target
 
 require (
+	github.com/dop251/goja v0.0.0-20261230221936-7d7fc5d13c9e
 	github.com/spf13/pflag v1.1.0
 	golang.org/x/sys v0.51.0
 	mvdan.cc/sh/v3 v3.15.0
@@ -14,7 +15,6 @@ require (
 	github.com/bitfield/gotestdox v0.2.2 // indirect
 	github.com/dlclark/regexp2/v2 v2.19.0 // indirect
 	github.com/dnephin/pflag v1.0.7 // indirect
-	github.com/dop251/goja v0.0.0-20261230221936-7d7fc5d13c9e // indirect
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.3+incompatible // indirect

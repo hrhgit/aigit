@@ -71,7 +71,7 @@ func look(name, dir, show string, old *shelf) *shelf {
 		}
 		size += info.Size()
 		found = append(found, at)
-		_, _ = fmt.Fprintf(stamp, "%s %d %d\n", at, info.Size(), info.ModTime().UnixNano())
+		_, _ = fmt.Fprintf(stamp, "%s %d %d %s\n", at, info.Size(), info.ModTime().UnixNano(), info.Mode())
 		return nil
 	})
 	s := &shelf{name: name, show: show, files: map[string]string{}, stamp: fmt.Sprintf("%s %x %v", dir, stamp.Sum64(), err)}
@@ -92,7 +92,11 @@ func look(name, dir, show string, old *shelf) *shelf {
 		}
 	}
 	if err != nil {
+		// 读不出来不等于删掉了，接着用原来的。
 		s.files, s.wrong = map[string]string{}, fmt.Sprintf("%s 读不出来：%v", show, err)
+		if old != nil {
+			s.files = old.files
+		}
 	}
 	return s
 }

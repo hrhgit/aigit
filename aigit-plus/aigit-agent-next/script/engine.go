@@ -391,6 +391,9 @@ func (e *engine) explain(err error) string {
 	}
 	if wrong, ok := errors.AsType[*goja.CompilerSyntaxError](err); ok {
 		p := wrong.File.Position(wrong.Offset)
+		if last := strings.Count(strings.TrimSpace(e.load.Files[p.Filename]), "\n") + 1; p.Line > last {
+			return fmt.Sprintf("%s:%d 到文件末尾还没写完，多半少了括号", p.Filename, last)
+		}
 		return fmt.Sprintf("%s:%d %s", p.Filename, p.Line, wrong.Message)
 	}
 	if value == nil {

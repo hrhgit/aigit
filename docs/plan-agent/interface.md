@@ -9,7 +9,9 @@
 | 每次一启 | 最省事，写个 shell 脚本就行 | 每个事件运行一次 `aigit-<名字> agent-event`，标准输入给事件，标准输出收回答 |
 | 自己连上来 | 网页、常驻服务 | `aigit agent listen --json`，或用共用库直接连 |
 
-Go 和 Rust 的共用库各有一份客户端，连接、重连和格式检查都写好了。
+仓库里有两个能直接装的样板：[`overlap`](../../examples/agent-plugins/overlap/main.go) 是长开的 Go 程序，只用标准库；[`pushguard`](../../examples/agent-plugins/pushguard/aigit-pushguard) 是每次一启的 shell 脚本。Go 和 Rust 共用库里的客户端还没写，等第一个正式插件搬过来时一起做。
+
+底座启动插件时，环境变量 `AIGIT_AGENT_PROGRAM` 是底座主程序的路径。shell 脚本用它做任何操作，例如 `"$AIGIT_AGENT_PROGRAM" say …`。
 
 ## 登记
 
@@ -22,7 +24,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 
 [包装命令](events.md#条件)登记在 `aigit-agent.wrap.<名字>`，值就是那几个词，例如 `aigit run --`。
 
-插件在自己的 `install` 里登记，在 `uninstall` 里撤掉，所以装上就生效，卸掉就没了。已经连着的程序也可以随时加减要听的内容，断开后失效。
+插件在自己的 `install` 里登记，在 `uninstall` 里撤掉，所以装上就生效，卸掉就没了。长开的程序也可以[随时加减](#长开的程序怎样说话)要听的内容，退出后失效。
 
 | 字段 | 说明 |
 |---|---|
@@ -32,6 +34,33 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 | `want` | 要带上的大块内容：`output` 命令输出、`input` 工具的全部参数、`prompt` 用户原话、`reply` 最后一段话 |
 
 只听的，断线或底座重启后从上次的编号接着给，不漏。要回答的不补，过了那一刻就没有意义了。
+
+## 长开的程序怎样说话
+
+每个仓库每个插件一个进程，当前目录是主检出。标准输入输出都是一行一个 JSON。
+
+底座写来的：
+
+```json
+{"hello":{"v":1,"repo":"/w/a/.git","dir":"/w/a"}}
+{"n":7,"event":{"type":"tool.ask","…":"…"},"answer":true}
+{"id":"1","ok":true,"data":{"messages":[]}}
+```
+
+写回去的：
+
+```json
+{"n":7,"reply":{"text":"这个文件刚被别人改过。"}}
+{"op":"say","id":"1","cwd":"/w/a","args":{"to":"claude/01a2","text":"看一眼"}}
+{"op":"on","id":"2","args":{"id":"x","v":1,"match":{"type":"turn.end"}}}
+{"log":"写进 aigit logs agent 的一句"}
+```
+
+- **每条事件都要用同一个 `n` 回一行**，没意见就只写 `n`，没处理成写 `error`。可以不按先后回。
+- **操作**的 `id` 自己编，结果用它认。`cwd` 决定是哪个仓库，不写是启动它的那个。能用的是[操作](#能做什么)里除了 `listen` 的那些，另有 `on`、`off` 临时加减要听的。
+- **标准输入到头就退出。** 底座停下、闲 10 分钟或装了新版本时会关掉它，2 秒不走就强行结束。报错写到标准错误，崩溃记录里会带上末尾。
+
+它中途没了，底座重起它并把这一条再问一次。连着 3 次没有回音当作卡死，结束掉重起。一起来就退出的，连着 3 次以后歇 10 秒再试。
 
 ## 能回答什么
 
@@ -46,7 +75,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 |---|---|---|
 | `text` | 等回答的事件，`turn.end` 除外 | 当场附一段话 |
 | `deny` | `tool.ask` | 拦下，给出理由 |
-| `rewrite` | `tool.ask` | 只改工具参数里写到的那几项，其余不动 |
+| `rewrite` | `tool.ask` | 只改工具参数里写到的那几项，其余不动。同时写 `"or_deny": true`，宿主改写不了时就拦下，并告诉它该换成什么 |
 | `continue` | `turn.end`、子 agent 的 `actor.end` | 让它接着做 |
 | 什么都不写 | 都行 | 没意见 |
 
@@ -72,7 +101,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 
 ## 能做什么
 
-已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay`、`schema`，第 3 步加了 `say`、`messages`、`recall` 和 `hosts`，其余按[先后](move.md#先后)加。
+已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay`、`schema`，第 3 步加了 `say`、`messages`、`recall` 和 `hosts`，第 4 步加了 `rules`，其余按[先后](move.md#先后)加。
 
 操作只有一套。命令行写作 `aigit agent <操作>`，脚本里是同名函数，程序里发 `{"op":"start",…}`。
 
@@ -136,5 +165,7 @@ aigit agent why <事件编号>     # 谁听到了，各自回了什么、花了�
 aigit agent why --last 20      # 最近 20 次有人插手的事件
 aigit agent status             # 会话、待送的话、出错的规则、登记写错的地方
 ```
+
+`why` 写明规则在哪个文件第几行、没答成的原因、没采纳谁的哪一项、这次还顺带送了谁的话。没人听、迟到没问的也照实写。事件是由规则或插件引起的，写出是谁。
 
 拦下和附上的话都带规则名，agent 和人当场就知道是哪条规则。
