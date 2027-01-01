@@ -216,44 +216,52 @@ fn run_manual(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
 
 fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
     let disk = DiskWorkspace::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
+    let source = std::env::var("AIGIT_DISK_SWEEP_TRIGGER").ok();
+    // 只有直接调用 sweep 才带来新请求。事件进程和接续轮都在领已有的待办。
+    let mut direct = !matches!(source.as_deref(), Some("event" | "pending"));
     let mut previous = None;
     loop {
         crate::testhook::pause("before_sweep_lock");
         let lock = match disk.try_lock().map_err(remove::map_error)? {
             Some(lock) => lock,
             None => {
-                pending::mark(repo)?;
+                if direct {
+                    pending::mark(repo)?;
+                    direct = false;
+                }
                 let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
                     return previous.unwrap_or(Ok(SweepOutcome::Busy));
                 };
                 lock
             }
         };
-        aigit_plugin_kit::git::clear_queries();
-        // Consume the marker before taking any measurements, so the resulting
-        // plan starts after every event covered by the marker.
-        let pending = pending::begin(repo)?;
-        let started_at = now();
-        let clock = Instant::now();
-        let trigger = if previous.is_some()
-            || pending && std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() != Ok("event")
-        {
-            "pending"
-        } else if std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() == Ok("event") {
-            "event"
-        } else {
-            "sweep"
-        };
-        let result = execute_locked(repo, opts, &disk, prepare(repo, opts), started_at);
-        write_log(repo, started_at, trigger, clock, &result);
-        pending::finish(repo)?;
+        // 从决定启动到拿到锁，另一圈可能已接手。持锁复核，仍要接续中断留下的 sweeping。
+        if direct || pending::due(repo) {
+            aigit_plugin_kit::git::clear_queries();
+            // 先取走待办再开始采样，保证本轮覆盖已接手的所有事件。
+            let pending = pending::begin(repo)?;
+            let started_at = now();
+            let clock = Instant::now();
+            let trigger = if previous.is_none() && source.as_deref() == Some("event") {
+                "event"
+            } else if pending || previous.is_some() {
+                "pending"
+            } else {
+                "sweep"
+            };
+            let result = execute_locked(repo, opts, &disk, prepare(repo, opts), started_at);
+            write_log(repo, started_at, trigger, clock, &result);
+            pending::finish(repo)?;
+            previous = Some(result);
+        }
+        // 即使旧任务已由别处处理，持锁检查期间也可能收到下一份待办。
         crate::testhook::pause("before_sweep_unlock");
         drop(lock);
         crate::testhook::pause("after_sweep_unlock");
         if !pending::exists(repo) {
-            return result;
+            return previous.unwrap_or(Ok(SweepOutcome::Busy));
         }
-        previous = Some(result);
+        direct = false;
     }
 }
 
