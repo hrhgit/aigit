@@ -1,4 +1,4 @@
-# 问题跟进收到一处（设计稿）
+# `aigit-fix`：找人修，盯到修好（设计稿）
 
 2026-12-31 · 未实现 · [返回总览](README.md) · [插件之间的接口](extensions.md) · [出错时谁来修](../plan-native/failure-check-ai.md)
 
@@ -6,7 +6,7 @@
 
 它只管出错之后的跟进，要服务的总目标见[调度的四条目标](agent-scheduling.md#目标)。
 
-下文的插件名（暂叫 `aigit-followup`）、接口和步骤是拟定，还没确认。
+插件名 `aigit-fix` 由负责人 2027-01-01 定。它自己不动手修，只找人修，并盯到修好。接口和步骤是拟定，还没确认。
 
 ## 现在散在哪
 
@@ -27,7 +27,7 @@
 | 谁 | 回答什么 | 不再管 |
 |---|---|---|
 | 发现问题的插件（`test`、`crosscheck`、`bigfile`） | 哪里有问题，哪次改动引起的，怎样复查 | 找谁、说过没有、撤回、换人、超时 |
-| `aigit-followup`（新，Go） | 这件事该谁处理，进行到哪了，解决了没有 | 判断问题真假，挑说话的时机，启动 agent |
+| `aigit-fix`（新，Go） | 这件事该谁处理，进行到哪了，解决了没有 | 判断问题真假，挑说话的时机，启动 agent |
 | `aigit-agent` | 什么时候说，说到了没有，要不要叫醒 | 不变 |
 | `aigit-card`、`aigit-dispatch` | 开卡，启动 agent，看着它做完 | 认识具体的问题来源 |
 
@@ -43,10 +43,10 @@
 ### 一、来源报上当前的全部问题
 
 ```sh
-aigit followup sync --source test --json
+aigit fix sync --source test --json
 ```
 
-标准输入是这个来源**眼下还成立的全部问题**。上次有、这次没有的，就是解决了，由 `followup` 撤掉待办并结束。来源不用再记说过什么。
+标准输入是这个来源**眼下还成立的全部问题**。上次有、这次没有的，就是解决了，由 `aigit-fix` 撤掉待办并结束。来源不用再记说过什么。
 
 ```json
 {"version":1,"seq":41,"main":"<判断时的主干提交>","items":[
@@ -60,7 +60,7 @@ aigit followup sync --source test --json
 | 字段 | 含义 |
 |---|---|
 | `seq` | 来源自己递增的序号。比已收到的小就拒绝并回答 `stale`，避免慢的一轮盖掉新的 |
-| `about` | 问题跟着什么走：一次落地、一个改动或一个目录。`followup` 由它找人 |
+| `about` | 问题跟着什么走：一次落地、一个改动或一个目录。`aigit-fix` 由它找人 |
 | `also` | 可选，合起来才出错时的另一次落地 |
 | `need` | `know` 只需知道，`act` 本目录顺手处理，`fix` 要跟到解决 |
 | `recheck` | 能不能复查。`fix` 且能复查的才会换人派修 |
@@ -72,10 +72,10 @@ aigit followup sync --source test --json
 
 ### 二、来源回答修好没有
 
-来源登记 `aigit-followup.recheck.<名字> = v1`，`followup` 需要时调用：
+来源登记 `aigit-fix.recheck.<名字> = v1`，`aigit-fix` 需要时调用：
 
 ```sh
-aigit-<名字> followup-recheck --json
+aigit-<名字> fix-recheck --json
 ```
 
 标准输入给问题的 `key`、主干提交，落地前核对时再给候选提交。回答 `state`：`present` 还在，`gone` 没了，`unknown` 判不了。超时、出错都按 `unknown`，不当成修好。
@@ -85,15 +85,15 @@ aigit-<名字> followup-recheck --json
 `aigit-park` 停下出错的落地后，“怎么交回”和“修好没有”由它说了算：
 
 ```sh
-aigit followup take --by park --json      # 按来源落地接过一个问题，给出新的说明和文件
-aigit followup release --by park --json   # 放回了、放弃了，或停下没有生效
+aigit fix take --by park --json      # 按来源落地接过一个问题，给出新的说明和文件
+aigit fix release --by park --json   # 放回了、放弃了，或停下没有生效
 ```
 
 沿用现在 `repair-open`、`repair-close` 的含义，包括停下提交进了主干才生效、正在复验时派工等待。接手期间复查改问 `park`。回答里照旧给出已经参与的目录，供停放占住。
 
 ### 四、派工不再认名字
 
-`aigit-dispatch` 声明 `aigit-dispatch.guard.<名字> = v1`。卡的来源键写着 `<名字>:<编号>`，开工前和落地前就问这一家还要不要做、候选行不行。`followup` 登记并实现它。其他插件要同样的核对，照样登记。
+`aigit-dispatch` 声明 `aigit-dispatch.guard.<名字> = v1`。卡的来源键写着 `<名字>:<编号>`，开工前和落地前就问这一家还要不要做、候选行不行。`aigit-fix` 登记并实现它。其他插件要同样的核对，照样登记。
 
 ## 一个问题怎么走
 
@@ -121,7 +121,7 @@ stateDiagram-v2
 - 每次动手前重读主干，变了就重来。
 - `stuck` 在 `aigit status` 报警，写明是超时、没有可用宿主还是没装派工。
 
-`aigit followup status --json` 列出每个问题的状态、交给了谁、卡号、从什么时候开始和卡在哪。
+`aigit fix status --json` 列出每个问题的状态、交给了谁、卡号、从什么时候开始和卡在哪。
 
 ## 麻烦的情况
 
@@ -130,10 +130,10 @@ stateDiagram-v2
 | 作者会话没了 | 派工会话先试续开，不行再开新卡。没启用派工就报警 |
 | 两次落地合起来才坏 | 不找任何一方，直接派，卡上带两次落地。由来源在 `also` 写明 |
 | 时好时坏 | 没有可靠的作者，直接派 |
-| 问题来自别的机器 | 由落地所在的机器跟进。测试事实照现在的办法同步过去，那台的 `aigit-test` 报给它本机的 `followup`。本机只标 `elsewhere` |
+| 问题来自别的机器 | 由落地所在的机器跟进。测试事实照现在的办法同步过去，那台的 `aigit-test` 报给它本机的 `aigit-fix`。本机只标 `elsewhere` |
 | 目录已删除、没装 agent | 记原因并保留，条件恢复后重试 |
-| 没装 `followup` | 来源照常检查和记录，问题仍在各自的 `status` 里报警，不影响落地 |
-| `followup` 中途被杀 | 状态先落盘。底座下一次 `_tick` 从现状接着做 |
+| 没装 `aigit-fix` | 来源照常检查和记录，问题仍在各自的 `status` 里报警，不影响落地 |
+| `aigit-fix` 中途被杀 | 状态先落盘。底座下一次 `_tick` 从现状接着做 |
 | 来源的状态坏了 | 不发空列表。空列表等于全部解决，会误撤待办 |
 
 ## 搬走和删掉
@@ -147,27 +147,37 @@ stateDiagram-v2
 | `aigit-bigfile` 的 `remind.rs`、`live.rs` 里送话和撤回的部分 | 未细分 | 删 |
 | `aigit-park` 的 `handoff.rs`，`upgrade.rs` 里的通知 | 未细分 | 换成 `take`、`release` 和 `sync` |
 
-同时去掉 `aigit test repair-open`、`repair-close`、`repair-check`，以及测试库里的 `tells`、`held_tells`、`pending_tells` 三张表。`aigit-test.fixer` 改为 `aigit-followup.fixer`。不留旧入口，不迁移旧状态。行数是整个文件的，不等于净减少，新插件自己也要写代码。
+同时去掉 `aigit test repair-open`、`repair-close`、`repair-check`，以及测试库里的 `tells`、`held_tells`、`pending_tells` 三张表。`aigit-test.fixer` 改为 `aigit-fix.fixer`。不留旧入口，不迁移旧状态。行数是整个文件的，不等于净减少，新插件自己也要写代码。
 
 ## 怎么分步
 
 每一步都能单独落地，步骤之间没有两套同时在跟同一个问题。
 
-1. **主干测试失败。** 写 `followup` 和派工的 `guard`，`test` 和 `park` 的交接一起换过去。两者共用同一份修复状态，拆开换会有一段时间两边各管一半。
+1. **主干测试失败。** 写 `aigit-fix` 和派工的 `guard`，`test` 和 `park` 的交接一起换过去。两者共用同一份修复状态，拆开换会有一段时间两边各管一半。
 2. **`crosscheck` 和 `bigfile`。** 只用到 `know` 和 `act`。
-3. **`card watch --test-failed`** 改读 `followup status`，避免同一个失败既自动派修又被规则再开一张卡。
+3. **`card watch --test-failed`** 改读 `aigit fix status`，避免同一个失败既自动派修又被规则再开一张卡。
 
 等 `aigit-card` 迁完 Go 再开始第一步。`aigit-card` 已迁完。本机排队那半从 `aigit-test` 拆出去是另一件事，建议放在前面，见[拆分的先后](scheduling-split.md#先后)。
 
 ## 怎样算做对
 
 - 现有黑盒测试的行为断言照旧通过，只改调用方式：`aigit-test/tests/repair.rs` 的 10 条、`per_item_deliver.rs`，`aigit-park/tests/handoffs.rs`、`upgrades.rs`、`cross_machine.rs`，以及 `crosscheck`、`bigfile` 的送话测试。
-- 新增：旧的一轮晚到不覆盖新的，发卡后回执丢失只开一张，来源状态坏了不误撤，拿掉 `followup` 后测试和落地照常。
+- 新增：旧的一轮晚到不覆盖新的，发卡后回执丢失只开一张，来源状态坏了不误撤，拿掉 `aigit-fix` 后测试和落地照常。
 - 用真实 agent 各走一遍：作者自己修好、原会话接着修、换人修、停下再放回。
 - 量主干变坏到交出去的时间、`aigit status` 的用时，和换之前比。
 
 ## 还要定的
 
 1. **没启用派工时也等作者这一轮做完吗。** 现在是立刻放进收件箱。建议统一成等，好处是只剩一条路，也少说已经修好的事。
-2. **名字。** `aigit-followup` 只是暂用。
-3. **时限。** 现在自动修复一律 10 分钟。先照搬，要不要按来源分开以后再看。
+2. **时限。** 现在自动修复一律 10 分钟。先照搬，要不要按来源分开以后再看。
+
+## 名字为什么这样定
+
+原来暂叫 `aigit-followup`，没说清跟进什么，也容易和任务卡的 `--follows` 混。没选的：
+
+| 名字 | 为什么没选 |
+|---|---|
+| `aigit-repair` | 现有的 `--repair` 是修 aigit 自己的数据 |
+| `aigit-triage` | 只有分派的意思，没有盯到修好 |
+| `aigit-assign` | 和 `aigit-dispatch` 分不清 |
+| `aigit-issue` | 已经有了，管的是这次不修、先记下的问题 |

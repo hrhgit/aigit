@@ -248,7 +248,7 @@ pub(super) fn enter(
     }
     let idle = locked.state.session.idle;
     touch_hook(&mut locked.state, at);
-    if event.session_source() == Some("compact") {
+    if input.session_source.as_deref() == Some("compact") {
         // 压缩不开新回合，之后不会有 Stop 来标回空闲。
         locked.state.session.idle = idle;
     }
