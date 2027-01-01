@@ -23,6 +23,8 @@ type payload struct {
 	ID         string  `json:"conversationId"`
 	Root       string  `json:"rootConversationId"`
 	Cwd        string  `json:"cwd"`
+	Transcript *string `json:"transcriptPath"`
+	Artifacts  *string `json:"artifactDirectoryPath"`
 	Model      *string `json:"modelName"`
 	Prompt     *string `json:"lastUserInput"`
 	Invocation *int    `json:"invocationNum"`
@@ -40,7 +42,7 @@ type call struct {
 	Args map[string]any `json:"args"`
 }
 
-func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
+func (Host) Read(raw []byte, env map[string]string) (*host.Report, error) {
 	var p payload
 	if err := kit.Decode(raw, &p); err != nil {
 		return nil, err
@@ -51,6 +53,8 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 	r := &host.Report{Hook: p.Hook, Session: p.Root, Cwd: p.Cwd, Model: p.Model}
 	if p.ID != p.Root {
 		r.Actor = &p.ID
+	} else {
+		r.Address = address(&p, env)
 	}
 	e := &event.Event{Actor: r.Actor, Can: []string{}}
 	r.Events = []*event.Event{e}
@@ -102,7 +106,8 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 			e.Type, e.Data = event.ToolEnd, tool
 		}
 	case "Stop":
-		if p.Idle != nil && !*p.Idle {
+		// 主会话停下了，后台还在跑，也算停下。子 agent 的要等它全部做完。
+		if r.Actor != nil && p.Idle != nil && !*p.Idle {
 			return nil, nil
 		}
 		outcome := event.Unknown

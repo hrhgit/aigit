@@ -33,6 +33,12 @@ type Report struct {
 	Settled []string
 	// Running 是还在后台跑的任务，nil 表示宿主没说。
 	Running []string
+	// Address 是从外面找到这个会话要用的，没有新的就不写。只在主 agent 的 hook 里给。
+	Address Address
+	// Halted 是这一轮被人或额度停下的，不该马上从外面叫醒它。
+	Halted bool
+	// Heard 是从底座自己的路送进去、这次又被宿主报回来的话。宿主把它混在用户原话里时不写。
+	Heard string
 	// Retool 换掉几项参数，给出重算的工具内容和整份新参数。只在 tool.ask 时有。
 	Retool func(changes map[string]any) (event.Tool, map[string]any)
 }

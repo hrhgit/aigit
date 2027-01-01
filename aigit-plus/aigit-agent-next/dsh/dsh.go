@@ -21,11 +21,15 @@ func (Host) Hooks() []string {
 }
 
 type payload struct {
-	Hook     string         `json:"hook"`
-	Session  string         `json:"session"`
-	Root     string         `json:"root"`
-	Cwd      string         `json:"cwd"`
-	PID      int            `json:"pid" kit:"optional"`
+	Hook    string `json:"hook"`
+	Session string `json:"session"`
+	Root    string `json:"root"`
+	Cwd     string `json:"cwd"`
+	PID     int    `json:"pid" kit:"optional"`
+	Wake    *struct {
+		Port  int    `json:"port"`
+		Token string `json:"token"`
+	} `json:"wake"`
 	Source   string         `json:"source" kit:"optional"`
 	Turn     *int           `json:"turn"`
 	Step     *int           `json:"step"`
@@ -56,7 +60,7 @@ type message struct {
 	} `json:"content"`
 }
 
-func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
+func (Host) Read(raw []byte, env map[string]string) (*host.Report, error) {
 	var p payload
 	if err := kit.Decode(raw, &p); err != nil {
 		return nil, err
@@ -67,6 +71,8 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 	r := &host.Report{Hook: p.Hook, Session: p.Root, Cwd: p.Cwd, PID: p.PID}
 	if p.Root != p.Session {
 		r.Actor = &p.Session
+	} else {
+		r.Address = address(&p, env)
 	}
 	if p.Turn != nil && r.Actor == nil {
 		r.Turn = event.Ptr(strconv.Itoa(*p.Turn))
@@ -91,7 +97,10 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 		}
 		if *p.Step == 1 && r.Actor == nil {
 			by := "unknown"
-			r.Big.Prompt = prompt(p.Messages)
+			r.Big.Prompt = said(p.Messages, "user")
+			if heard := said(p.Messages, bridge); heard != nil {
+				r.Heard = *heard
+			}
 			if r.Big.Prompt != nil {
 				by = "user"
 			}
@@ -132,7 +141,7 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 				r.Turn = event.Ptr(strconv.Itoa(*p.Data.Turn))
 			}
 			if *reason != "completed" {
-				outcome = event.Failed
+				outcome, r.Halted = event.Failed, *reason == "aborted"
 			}
 		}
 		if r.Actor != nil {
@@ -148,10 +157,11 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 	return r, nil
 }
 
-func prompt(messages []message) *string {
+// said 取出一种来源的话。
+func said(messages []message, kind string) *string {
 	var text []string
 	for _, m := range messages {
-		if m.Source == nil || m.Source.Kind != "user" {
+		if m.Source == nil || m.Source.Kind != kind {
 			continue
 		}
 		for _, part := range m.Content {

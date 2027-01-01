@@ -127,7 +127,10 @@ func slowHook(host string) {
 		if why == "" {
 			var hook wire.HookReply
 			if reply.OK && json.Unmarshal(reply.Data, &hook) == nil {
-				_, _ = os.Stdout.WriteString(hook.Out)
+				_, err := os.Stdout.WriteString(hook.Out)
+				if hook.Ack {
+					home.Ack(req.ID, err == nil)
+				}
 			} else if !reply.OK {
 				kit.LogIn(cwd, kit.LevelError, reply.Error, reply.Message)
 			}

@@ -50,10 +50,13 @@ type Hook struct {
 
 // Env 是读各家的 hook 要用的环境变量，由 hook 程序带过来。
 var Env = map[string][]string{
-	"agy":    {},
-	"claude": {"CLAUDE_PID"}, // 用来发现会话被强行关掉
-	"codex":  {},
-	"dsh":    {},
+	"agy": {"ANTIGRAVITY_SERVER_CSRF_TOKEN"}, // 从外面发话要用的口令
+	"claude": {
+		"CLAUDE_PID", // 用来发现会话被强行关掉
+		"CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CONFIG_DIR",
+	},
+	"codex": {},
+	"dsh":   {"DSH_HOME"},
 }
 
 // 快路没办成时，用这两个环境变量告诉主程序：这次 hook 的编号，和为什么没办成。
@@ -95,6 +98,40 @@ type Reply struct {
 // HookReply 是 op 为 hook 时的 Data，Out 原样写给宿主。
 type HookReply struct {
 	Out string `json:"out"`
+	// Ack 表示 Out 里有要保证送到的话，写给宿主以后要回一声。
+	Ack bool `json:"ack,omitzero"`
+}
+
+// Ack 是 op 为 ack 时的 Args，请求的 ID 就是那次 hook 的编号。
+type Ack struct {
+	OK bool `json:"ok"` // 写给宿主了没有
+}
+
+// ackWait 是回一声最多花多久。宿主在等 hook 程序退出，不能久。
+const ackWait = time.Second
+
+// Ack 告诉底座话写给宿主了没有。底座不在时留个文件，它起来后会读。
+func (h Home) Ack(id string, ok bool) {
+	args, err := json.Marshal(Ack{ok})
+	if err != nil {
+		return
+	}
+	if c, err := h.Dial(ackWait); err == nil {
+		defer func() { _ = c.Close() }()
+		_ = c.SetDeadline(time.Now().Add(ackWait))
+		var reply Reply
+		if c.Send(Request{V: Version, Op: "ack", ID: id, Args: args}, nil) == nil && c.Receive(&reply) == nil && reply.OK {
+			return
+		}
+	}
+	// 文件名就是全部内容，写一半也读得对。
+	name := id + ".no"
+	if ok {
+		name = id + ".ok"
+	}
+	if os.MkdirAll(h.Acks(), 0o700) == nil {
+		_ = os.WriteFile(filepath.Join(h.Acks(), name), nil, 0o600)
+	}
 }
 
 // Conn 是一条连接。
@@ -171,6 +208,9 @@ func (h Home) Log() string { return h.Path("serve.log") }
 
 // Missed 放没连上服务时的 hook 原文。
 func (h Home) Missed() string { return h.Path("missed") }
+
+// Acks 放没能当面告诉服务的“写给宿主了没有”。
+func (h Home) Acks() string { return h.Path("acks") }
 
 // Socket 是连接用的地址。Unix socket 的路径最长约 104 字节，放不下就换到临时目录。
 func (h Home) Socket() string {

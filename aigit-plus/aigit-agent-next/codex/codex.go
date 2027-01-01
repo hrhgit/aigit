@@ -23,6 +23,7 @@ func (Host) Hooks() []string {
 type payload struct {
 	RequestKind string         `json:"kind" kit:"optional"`
 	Hook        string         `json:"hook_event_name"`
+	Transcript  *string        `json:"transcript_path"`
 	Session     string         `json:"session_id"`
 	Cwd         string         `json:"cwd"`
 	Turn        *string        `json:"turn_id"`
@@ -49,6 +50,9 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 		return nil, kit.Errorf("payload", "Codex 没给会话号或 hook 名")
 	}
 	r := &host.Report{Hook: p.Hook, Session: p.Session, Cwd: p.Cwd, Turn: p.Turn, Actor: p.Actor, Model: p.Model}
+	if p.Actor == nil && p.Transcript != nil {
+		r.Address = address(*p.Transcript)
+	}
 	e := &event.Event{Actor: p.Actor, Can: []string{}}
 	r.Events = []*event.Event{e}
 	switch p.Hook {
@@ -102,6 +106,7 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 		r.Big.Reply = p.Reply
 		e.Type, e.Data, e.Can = event.TurnEnd, event.Turned{Outcome: event.Normal, Again: p.Again}, []string{event.CanContinue}
 	case "Interrupt":
+		r.Halted = true
 		e.Type, e.Data = event.TurnEnd, event.Turned{Outcome: event.Failed, Reason: event.Ptr("interrupt")}
 	case "SessionEnd":
 		e.Type, e.Data = event.SessionEnd, event.Ended{Outcome: event.Normal, Reason: p.Reason}

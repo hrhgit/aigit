@@ -29,12 +29,17 @@ func main() {
 		return
 	}
 	id := wire.NewID()
-	out, why := ask(id, cwd, raw)
+	hook, why := ask(id, cwd, raw)
 	if why != "" {
 		handOver(id, why, raw)
 		return
 	}
-	_, _ = os.Stdout.WriteString(out)
+	_, err = os.Stdout.WriteString(hook.Out)
+	if hook.Ack {
+		if home, lost := wire.FindHome(); lost == nil {
+			home.Ack(id, err == nil)
+		}
+	}
 }
 
 // insideGit 粗看一眼，不在任何 git 仓库里时不必连底座。接没接入 aigit 由底座看。
@@ -52,25 +57,24 @@ func insideGit(dir string) bool {
 }
 
 // ask 问一次。没办成时 why 说明原因。
-func ask(id, cwd string, raw []byte) (out, why string) {
+func ask(id, cwd string, raw []byte) (hook wire.HookReply, why string) {
 	home, err := wire.FindHome()
 	h := wire.NewHook(os.Args[1])
 	if err != nil || h == nil {
-		return "", wire.WhyDown
+		return hook, wire.WhyDown
 	}
 	c, err := home.Dial(wire.Silence)
 	if err != nil {
-		return "", wire.WhyDown
+		return hook, wire.WhyDown
 	}
 	reply, why := home.Ask(c, wire.Request{V: wire.Version, Op: "hook", ID: id, Cwd: cwd, Size: len(raw)}, *h, raw)
 	if why != "" {
-		return "", why
+		return hook, why
 	}
-	var hook wire.HookReply
 	if !reply.OK || json.Unmarshal(reply.Data, &hook) != nil {
-		return "", wire.WhyDown // 底座拒绝了，由主程序重问一次并记下原因
+		return hook, wire.WhyDown // 底座拒绝了，由主程序重问一次并记下原因
 	}
-	return hook.Out, ""
+	return hook, ""
 }
 
 // handOver 让主程序接着办。它也不成时，什么都不写就是放行。

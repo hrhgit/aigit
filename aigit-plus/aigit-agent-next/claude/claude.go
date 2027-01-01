@@ -36,6 +36,7 @@ type payload struct {
 	Hook        string         `json:"hook_event_name"`
 	Session     string         `json:"session_id"`
 	Cwd         string         `json:"cwd"`
+	Transcript  string         `json:"transcript_path"`
 	Prompt      string         `json:"prompt"`
 	PromptID    *string        `json:"prompt_id"`
 	Model       *string        `json:"model"`
@@ -74,6 +75,9 @@ func (Host) Read(raw []byte, env map[string]string) (*host.Report, error) {
 	pid, _ := strconv.Atoi(env["CLAUDE_PID"])
 	r := &host.Report{
 		Hook: p.Hook, Session: p.Session, PID: pid, Cwd: p.Cwd, Model: p.Model, Turn: p.PromptID, Actor: p.AgentID,
+	}
+	if p.AgentID == nil {
+		r.Address = address(&p, env)
 	}
 	switch p.Hook {
 	case "SessionStart":
@@ -125,6 +129,7 @@ func (Host) Read(raw []byte, env map[string]string) (*host.Report, error) {
 		r.Big.Reply = p.LastMessage
 		add(r, event.TurnEnd, event.Turned{Outcome: event.Failed, Reason: &p.Error})
 		if kind := limits[p.Error]; kind != "" {
+			r.Halted = true
 			add(r, event.SessionLimit, event.Limited{Kind: kind})
 		}
 	default:

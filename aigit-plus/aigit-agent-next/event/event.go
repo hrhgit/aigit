@@ -23,6 +23,7 @@ const (
 	SessionLimit Type = "session.limit"
 	SessionEnd   Type = "session.end"
 	TurnStart    Type = "turn.start"
+	TurnAdd      Type = "turn.add"
 	TurnStep     Type = "turn.step"
 	TurnEnd      Type = "turn.end"
 	ToolAsk      Type = "tool.ask"
@@ -33,6 +34,13 @@ const (
 	ActorStart   Type = "actor.start"
 	ActorEnd     Type = "actor.end"
 	UserWait     Type = "user.wait"
+
+	MessageSent      Type = "message.sent"
+	MessageWaiting   Type = "message.waiting"
+	MessageDelivered Type = "message.delivered"
+	MessageUnsure    Type = "message.unsure"
+	MessageDropped   Type = "message.dropped"
+	MessageCheck     Type = "message.check"
 )
 
 // 当场能给的回答，也是 Event.Can 里的值。
@@ -41,6 +49,9 @@ const (
 	CanDeny     = "deny"
 	CanRewrite  = "rewrite"
 	CanContinue = "continue"
+	// 下面两个只用在 message.check。
+	CanKeep = "keep"
+	CanDrop = "drop"
 )
 
 // Outcome 是一件事怎样结束的。
@@ -105,7 +116,7 @@ type (
 // 回合。
 type (
 	Asked struct {
-		By string `json:"by" doc:"user 用户发话，task 后台任务结束引起，unknown 看不出"`
+		By string `json:"by" doc:"user 用户发话，say 底座送来的话，task 后台任务结束引起，unknown 看不出"`
 	}
 	Step   struct{}
 	Turned struct {
@@ -184,6 +195,32 @@ type (
 	}
 )
 
+// By 的几种。
+const (
+	ByUser    = "user"
+	BySay     = "say"
+	ByTask    = "task"
+	ByUnknown = "unknown"
+)
+
+// Said 是一句话走到了哪一步。内容不在里面，用 messages 查。
+type Said struct {
+	Message string  `json:"message" doc:"这句话的编号"`
+	From    string  `json:"from" doc:"谁送的"`
+	Key     *string `json:"key"`
+	Need    string  `json:"need" doc:"read 或 act"`
+	State   string  `json:"state" doc:"waiting、sending、delivered、unsure 或 dropped"`
+	Via     *string `json:"via" doc:"从哪条路送的：text 附话，continue 接着做，wake 叫醒，interrupt 停下再说"`
+	Reason  *string `json:"reason" doc:"为什么丢弃或没送成，固定代码"`
+}
+
+// Checked 是送之前问发送者的。
+type Checked struct {
+	Message string  `json:"message"`
+	Key     *string `json:"key"`
+	Text    string  `json:"text" doc:"原来要送的内容"`
+}
+
 // Info 说明一类事件。
 type Info struct {
 	Type  Type
@@ -198,6 +235,7 @@ var All = []Info{
 	{SessionLimit, "因额度、限流或欠费停下", Limited{}},
 	{SessionEnd, "会话结束", Ended{}},
 	{TurnStart, "用户发来一次请求，或会话被叫醒", Asked{}},
+	{TurnAdd, "这一轮中途又来了一句话", Asked{}},
 	{TurnStep, "模型即将再被调用一次", Step{}},
 	{TurnEnd, "这一轮要停下", Turned{}},
 	{ToolAsk, "工具要执行，还没决定放不放行", Tool{}},
@@ -208,6 +246,12 @@ var All = []Info{
 	{ActorStart, "子 agent 开始", Acted{}},
 	{ActorEnd, "子 agent 要停下", Acted{}},
 	{UserWait, "会话停在那里等人", Waiting{}},
+	{MessageSent, "收下了一句话", Said{}},
+	{MessageWaiting, "没送成，接着等", Said{}},
+	{MessageDelivered, "宿主收下了", Said{}},
+	{MessageUnsure, "送出去没有回音", Said{}},
+	{MessageDropped, "不送了", Said{}},
+	{MessageCheck, "马上要送，还要不要。只问说话的那一家", Checked{}},
 }
 
 // Known 看是不是底座自己的事件名。
