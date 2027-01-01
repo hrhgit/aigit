@@ -4,14 +4,14 @@
 //! - `run --once` 拿 `round.lock` 自己做一轮，不因常驻在跑而跳过；
 //! - 只有一处算“下次何时醒”，等待外部检查时按正常轮询间隔再查；
 //! - 每轮醒来比较启动时的程序文件，发现已升级替换就释放锁并交接给新版本；
-//! - 轮询本机事件用 `AIGIT_NO_RUNNER=1` 只读流，每轮用独立 `CenterConn` 跑完即关，不留 `[aigit] <defunct>` 僵尸；
+//! - 等本机事件用 `AIGIT_NO_RUNNER=1` 只读流，每轮用独立 `CenterConn` 跑完即关，不留 `[aigit] <defunct>` 僵尸；
 //! - 起中心流失败时同一原因只记一次日志、写入 `last_round`（错码 `center`）；
 //! - 配置写坏时保留旧配置、记一次日志和 `config` 警报，配置文件再变才重读。
 
 mod local;
 mod pack_maintenance;
 
-use local::{has_unseen_event, poll_center_for_events, recheck_at};
+use local::{has_unseen_event, wait_for_local_event};
 
 pub use crate::daemon_support::{BackgroundMode, DAEMON_LOG_MAX, trim_log_if_large};
 
@@ -390,7 +390,10 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
             NextAction::RunAt(due) | NextAction::ExitAt(due) => due,
         };
         let exiting = matches!(next, NextAction::ExitAt(_)) && now >= due;
-        if poll_center_for_events(repo, ctx, exiting) {
+        if !exiting {
+            ctx.pack_maintenance.idle(repo);
+        }
+        if wait_for_local_event(repo, ctx, due, exiting) {
             return WaitEvent::Run {
                 woke_by_local: true,
             };
@@ -398,12 +401,6 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
         if exiting {
             return WaitEvent::IdleExit;
         }
-
-        ctx.pack_maintenance.idle(repo);
-        // 一次睡眠兼顾本机复查、配置和订阅检查、到期工作。维护所用的时间也算在内。
-        let now = Instant::now();
-        let wake = due.min(ctx.next_center_check).min(now + MIN_WAKE_STEP);
-        std::thread::sleep(wake.saturating_duration_since(now));
     }
 }
 
@@ -445,6 +442,7 @@ fn check_config_reload(
                 ConfigCheck::Unchanged
             } else {
                 ctx.notifications.close();
+                ctx.poll_center.close();
                 ctx.notifications =
                     crate::notify::Notifications::open(repo, &ctx.cfg, &mut ctx.poll_center);
                 ConfigCheck::Reloaded
@@ -527,7 +525,6 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
                 ctx.last_local_activity = before_round_read;
                 ctx.cursor = outcome.start_event;
             }
-            ctx.next_center_check = recheck_at(before_round_read, ctx);
             ctx.last_round_ok = true;
             ctx.consecutive_errors = 0;
             ctx.push_deferred = outcome.push_deferred || outcome.needs_retry;

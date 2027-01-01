@@ -1,4 +1,4 @@
-//! 等待期间只查已落盘的事件序号。on-event 可能不投递，故仍按原间隔复查。
+//! 只等已落盘的事件。on-event 可能不投递，中心在等待中复查。
 use super::{CenterConn, DaemonCtx, Error, MIN_WAKE_STEP, Repo, Result, err};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -15,30 +15,53 @@ fn last_event(center: &mut CenterConn) -> Result<i64> {
         .ok_or_else(|| Error::new("aigit", "中心回答里缺少 last_event"))
 }
 
-// 轮首先读，轮尾才知道读到了哪里。按读之前的时刻计时，长轮结束即复查。
-// 轮内用的是另一条连接，不能据此撤掉等待流的重连退避。
-pub(super) fn recheck_at(before_read: Instant, ctx: &DaemonCtx) -> Instant {
-    if ctx.stream_backoff.is_zero() {
-        before_read + MIN_WAKE_STEP
-    } else {
-        ctx.next_center_check
+fn receive(ctx: &mut DaemonCtx, due: Instant, exiting: bool) -> Result<Option<i64>> {
+    let now = Instant::now();
+    let wake = due.min(now + MIN_WAKE_STEP);
+    if now < ctx.next_center_check && (!exiting || !ctx.stream_backoff.is_zero()) {
+        std::thread::sleep(
+            wake.min(ctx.next_center_check)
+                .saturating_duration_since(now),
+        );
+        return Ok(None);
     }
+    if exiting {
+        return last_event(&mut ctx.poll_center).map(Some);
+    }
+    // 等待流最多留到业务轮询或闲退，主循环仍按原步长检查配置和远端订阅。
+    let recovering = ctx.last_center_error.is_some() || !ctx.stream_backoff.is_zero();
+    let wait = if recovering {
+        Duration::ZERO
+    } else {
+        due.saturating_duration_since(now)
+            .min(Duration::from_secs(ctx.cfg.poll_interval).max(MIN_WAKE_STEP))
+    };
+    let Some(next) = ctx.poll_center.wait_event(ctx.cursor, wait, wake)? else {
+        return Ok(None);
+    };
+    if recovering {
+        // 等待和主干查询都恢复才撤掉警报。
+        return ctx
+            .poll_center
+            .main_info(true)
+            .map(|info| Some(info.last_event));
+    }
+    if next > ctx.cursor && !ctx.last_round_ok {
+        // 一次等待只取一条。同步失败时轮首没有交回最新序号，合并积压，避免逐条重试。
+        return last_event(&mut ctx.poll_center).map(Some);
+    }
+    Ok(Some(next))
 }
 
-pub(super) fn poll_center_for_events(repo: &Repo, ctx: &mut DaemonCtx, exiting: bool) -> bool {
-    let now_inst = Instant::now();
-    if now_inst < ctx.next_center_check && (!exiting || !ctx.stream_backoff.is_zero()) {
-        return false;
-    }
-    let result = if ctx.last_center_error.is_some() {
-        // 出错后先确认主干和机器号都能正常读取，再撤掉警报。
-        ctx.poll_center.main_info(true).map(|info| info.last_event)
-    } else {
-        last_event(&mut ctx.poll_center)
-    };
-    match result {
-        Ok(seq) => {
-            ctx.next_center_check = now_inst + MIN_WAKE_STEP;
+pub(super) fn wait_for_local_event(
+    repo: &Repo,
+    ctx: &mut DaemonCtx,
+    due: Instant,
+    exiting: bool,
+) -> bool {
+    match receive(ctx, due, exiting) {
+        Ok(None) => false,
+        Ok(Some(seq)) => {
             let recovered = ctx.last_center_error.take().is_some();
             ctx.stream_backoff = Duration::ZERO;
             if seq > ctx.cursor {
@@ -57,7 +80,7 @@ pub(super) fn poll_center_for_events(repo: &Repo, ctx: &mut DaemonCtx, exiting: 
                 (ctx.stream_backoff * 2).min(Duration::from_secs(30))
             };
             ctx.stream_backoff = next_wait;
-            ctx.next_center_check = now_inst + next_wait;
+            ctx.next_center_check = Instant::now() + next_wait;
             false
         }
     }

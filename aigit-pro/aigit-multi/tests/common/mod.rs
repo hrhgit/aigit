@@ -104,10 +104,20 @@ impl Cluster {
     fn make_machine(seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
         let mut inner =
             TestRepo::from_seed("aigit-multi-m", &format!("{tag}-{name}"), multi_bin(), seed);
-        inner.link_bin(multi_bin(), "aigit-multi");
         static VERSIONS: OnceLock<PathBuf> = OnceLock::new();
         let versions = plugin_bin(&VERSIONS, "aigit-versions", "aigit-versions");
-        inner.link_bin(versions, "aigit-versions");
+        for (src, name) in [
+            (Path::new(multi_bin()), "aigit-multi"),
+            (versions.as_path(), "aigit-versions"),
+        ] {
+            // macOS 的 lsof 会把同一文件的所有硬链接报成同一路径，
+            // 收尾检查可能误认甚至杀掉别的试验场里仍在运行的程序。
+            if cfg!(target_os = "macos") {
+                aigit_test_kit::copy_bin(src, inner.bin_dir.join(name));
+            } else {
+                inner.link_bin(src, name);
+            }
+        }
         inner.add_extra_lock(inner.data_dir().join("multi").join("daemon.lock"));
         inner.add_extra_lock(inner.data_dir().join("multi").join("round.lock"));
         inner.git(

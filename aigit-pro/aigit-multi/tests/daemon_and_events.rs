@@ -336,6 +336,7 @@ fn idle_daemon_compacts_repeated_subscription_packs() {
 
 /// 首次读取与订阅登记之间发布。之后让一次旧读晚于最后一次发布才返回，
 /// 并断掉只读流。两次发布都关闭事件投递，远端轮询间隔长于测试等待上限。
+/// 最后扣住新一次等待，确认停用无需等到轮询到期。
 #[cfg(unix)]
 #[test]
 fn last_publish_survives_registration_gap_stale_reply_and_stream_restart() {
@@ -359,18 +360,32 @@ if args[1:] != ['request', '--stream'] or not os.environ.get('AIGIT_NO_RUNNER'):
     os.execv(args[0], args)
 with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
     for line in sys.stdin.buffer:
-        child.stdin.write(line)
+        request = json.loads(line)
+        waiting = request.get('op') == 'events' and request.get('wait_ms', 0) > 0
+        idle = waiting and request['wait_ms'] > 120000 and (root / 'idle').exists()
+        seen = root / 'idle-read'
+        if waiting and seen.exists() and not idle:
+            prior = json.loads(seen.read_bytes())
+            if request['since'] == prior['since']:
+                (root / 'reopened').touch()
+            elif request['since'] > prior['since']:
+                (root / 'stopping').touch()
+                sys.stdin.buffer.read()
+                break
+        # 先从真实中心取到旧回答，再让测试发布最后一笔。
+        if idle:
+            request['wait_ms'] = 0
+            child.stdin.write(json.dumps(request).encode() + b'\n')
+        else:
+            child.stdin.write(line)
         child.stdin.flush()
         reply = child.stdout.readline()
         if not reply:
             break
-        request = json.loads(line)
         if request.get('on_disk'):
-            if (root / 'idle-read').exists():
-                (root / 'reopened').touch()
             for phase in ['startup', 'idle']:
                 gate = root / phase
-                if gate.exists():
+                if gate.exists() and (phase == 'startup' or idle):
                     temp = root / (phase + '-tmp')
                     temp.write_bytes(line)
                     temp.rename(root / (phase + '-read'))
@@ -399,8 +414,10 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ch
         if phase == "idle" {
             let request: serde_json::Value =
                 serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            assert_eq!(request["op"], "changes");
-            assert_eq!(request["ids"], serde_json::json!([]));
+            assert_eq!(request["op"], "events");
+            assert_eq!(request["on_disk"], true);
+            assert_eq!(request["limit"], 1);
+            assert!(request["wait_ms"].as_u64().unwrap() > WAIT_LIMIT.as_millis() as u64);
         }
         a.write(&work, "message", phase);
         let published = a.publish(&work);
@@ -418,12 +435,15 @@ with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ch
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["notification"].clone()
             };
             daemon.wait_for_result("subscription established", || mode() == "listening");
+            fs::write(cluster.root.join("idle"), "").unwrap();
             a.config("aigit-multi.notify", "false");
             daemon.wait_for_result("configuration switched to polling", || mode() == "poll");
-            fs::write(cluster.root.join("idle"), "").unwrap();
         }
     }
     assert!(cluster.root.join("reopened").exists());
+    daemon.wait_for_result("next wait is in flight", || {
+        cluster.root.join("stopping").exists()
+    });
     a.stop_sync();
     assert!(
         daemon

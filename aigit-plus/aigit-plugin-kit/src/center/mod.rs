@@ -9,7 +9,9 @@ mod stderr;
 mod stream;
 
 pub use stderr::{STDERR_TAIL_CAP, StderrTail};
-pub use stream::{READ_ONLY_KERNEL_OPS, Stream, StreamBreak, can_retry_after_send};
+pub use stream::{
+    PendingRead, READ_ONLY_KERNEL_OPS, ReadOutcome, Stream, StreamBreak, can_retry_after_send,
+};
 
 use crate::{Error, Result};
 use serde_json::{Value, json};

@@ -1,10 +1,13 @@
 //! 本机中心流式连接：`aigit request --stream` 复用、自动重开与常用只读查询。
 
 use crate::{Error, Result, is_own_change};
-use aigit_plugin_kit::center::{CHANGES_BATCH_SIZE, Refused, Stream};
+use aigit_plugin_kit::center::{
+    CHANGES_BATCH_SIZE, PendingRead, ReadOutcome, Refused, Stream, checked,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// 解析后的 `op: "main"` 回答。
 #[derive(Debug, Clone)]
@@ -29,6 +32,12 @@ pub struct CenterConn {
     cwd: PathBuf,
     no_runner: bool,
     stream: Option<Stream>,
+    waiting: Option<EventWait>,
+}
+
+struct EventWait {
+    read: PendingRead,
+    retried: bool,
 }
 
 impl CenterConn {
@@ -37,26 +46,70 @@ impl CenterConn {
             cwd: cwd.to_path_buf(),
             no_runner: false,
             stream: None,
+            waiting: None,
         }
     }
 
     /// 构造不触发后台 runner / 事件投递的只读查询连接（设置 `AIGIT_NO_RUNNER=1`），
-    /// 供常驻循环等待期间轮询 `main` 而不让长驻 `aigit request --stream` 派生未回收子进程。
+    /// 供常驻循环等待本机事件，不让长驻 `aigit request --stream` 派生未回收子进程。
     pub fn new_no_runner(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             no_runner: true,
             stream: None,
+            waiting: None,
         }
     }
 
     /// 显式关闭底层流并回收 `aigit request --stream` 子进程。
     pub fn close(&mut self) {
+        self.waiting = None;
         self.stream = None;
+    }
+
+    /// 从 since 起等第一条已落盘事件。到 wake 还没回答就留给下次继续等。
+    /// 同步轮可能已推进游标，调用方只采纳比当前游标新的序号。
+    pub fn wait_event(&mut self, since: i64, wait: Duration, wake: Instant) -> Result<Option<i64>> {
+        let mut pending = self.waiting.take();
+        let mut retried = pending.as_ref().is_some_and(|p| p.retried);
+        loop {
+            let read = match pending.take() {
+                Some(pending) => Ok(pending.read),
+                None => {
+                    let stream = match self.stream.take() {
+                        Some(stream) => stream,
+                        None => open_stream(&self.cwd, self.no_runner)?,
+                    };
+                    let wait_ms = i64::try_from(wait.as_millis())
+                        .map_err(|_| Error::new("config", "等待事件的时间超出范围"))?;
+                    stream.begin_read(&json!({
+                        "op":"events", "since":since, "on_disk":true, "limit":1, "wait_ms":wait_ms,
+                    }))
+                }
+            };
+            match read.and_then(|r| r.receive(wake.saturating_duration_since(Instant::now()))) {
+                Ok(ReadOutcome::Waiting(read)) => {
+                    self.waiting = Some(EventWait { read, retried });
+                    return Ok(None);
+                }
+                Ok(ReadOutcome::Ready(stream, answer)) => {
+                    self.stream = Some(stream);
+                    let answer = checked(answer, "aigit request --stream", &[])?;
+                    let next = answer["next"]
+                        .as_i64()
+                        .ok_or_else(|| Error::new("aigit", "中心回答里缺少 next"))?;
+                    return Ok(Some(next));
+                }
+                Err(e) if retried => return Err(Error::new("aigit", e.into_message())),
+                Err(_) => retried = true,
+            }
+        }
     }
 
     /// 发一个请求，保留中心业务拒绝（`Refused`）。
     pub fn answer(&mut self, req: &Value) -> Result<std::result::Result<Value, Refused>> {
+        // 闲退前等操作要核对发起时的现状，已发出但尚未答复的等待不能占用这条流。
+        self.waiting = None;
         let cwd = &self.cwd;
         let no_runner = self.no_runner;
         Stream::answer_reopen(&mut self.stream, req, || open_stream(cwd, no_runner))

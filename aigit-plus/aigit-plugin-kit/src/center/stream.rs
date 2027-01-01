@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 /// 内核只读请求名清单（与 `aigit-core::request::dispatch::execute_read` 一致）。
@@ -53,6 +54,37 @@ pub struct Stream {
     input: Option<ChildStdin>,
     output: Option<BufReader<ChildStdout>>,
     stderr: StderrTail,
+}
+
+type Reader = BufReader<ChildStdout>;
+type Reply = std::result::Result<Value, StreamBreak>;
+
+/// 正在等一句只读回答。读线程只拿走 stdout，取消时仍由持有者关流并回收子进程。
+pub struct PendingRead {
+    stream: Stream,
+    reply: Receiver<(Reader, Reply)>,
+}
+
+/// 只在取到完整回答后交回可复用的流，防止迟到的回答被当作下一句的结果。
+pub enum ReadOutcome {
+    Waiting(PendingRead),
+    Ready(Stream, Value),
+}
+
+impl PendingRead {
+    /// 最多等这段时间。返回原始回答，业务拒绝仍保留在 JSON 中。
+    pub fn receive(mut self, step: Duration) -> std::result::Result<ReadOutcome, StreamBreak> {
+        match self.reply.recv_timeout(step) {
+            Ok((output, result)) => {
+                self.stream.output = Some(output);
+                Ok(ReadOutcome::Ready(self.stream, result?))
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(ReadOutcome::Waiting(self)),
+            Err(RecvTimeoutError::Disconnected) => Err(StreamBreak::AfterSend(
+                "aigit request --stream 的读线程提前结束了".into(),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +160,37 @@ impl Stream {
     }
 
     fn exchange(&mut self, req: &Value, retry: Retry) -> std::result::Result<Value, StreamBreak> {
+        self.send(req)?;
+        let Some(output) = self.output.as_mut() else {
+            return Err(StreamBreak::AfterSend(
+                "aigit request --stream 输出已关闭".into(),
+            ));
+        };
+        Self::read_reply(output, &self.stderr, retry)
+    }
+
+    /// 发一句只读请求，允许调用者分段等回答或随时放掉整条流。
+    pub fn begin_read(mut self, req: &Value) -> std::result::Result<PendingRead, StreamBreak> {
+        if !READ_ONLY_KERNEL_OPS.contains(&req["op"].as_str().unwrap_or_default()) {
+            return Err(StreamBreak::BeforeSend("只能分段等只读请求的回答".into()));
+        }
+        self.send(req)?;
+        let mut output = self.output.take().expect("stream output");
+        let stderr = self.stderr.clone();
+        let (sender, reply) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let result = Self::read_reply(&mut output, &stderr, Retry::ReadOnly);
+                let _ = sender.send((output, result));
+            })
+            .map_err(|e| StreamBreak::AfterSend(format!("启动读线程失败：{e}")))?;
+        Ok(PendingRead {
+            stream: self,
+            reply,
+        })
+    }
+
+    fn send(&mut self, req: &Value) -> std::result::Result<(), StreamBreak> {
         if let Ok(Some(status)) = self.child.try_wait() {
             return Err(StreamBreak::BeforeSend(
                 self.with_stderr(format!("aigit request --stream 已退出（{status}）")),
@@ -161,28 +224,27 @@ impl Stream {
                 StreamBreak::AfterSend(message)
             });
         }
-        let Some(output) = self.output.as_mut() else {
-            return Err(StreamBreak::AfterSend(
-                "aigit request --stream 输出已关闭".into(),
-            ));
-        };
+        Ok(())
+    }
+
+    fn read_reply(output: &mut Reader, stderr: &StderrTail, retry: Retry) -> Reply {
         let mut line = String::new();
         match output.read_line(&mut line) {
             Ok(0) => Err(StreamBreak::AfterSend(
-                self.with_stderr("aigit request --stream 提前结束了".into()),
+                stderr.attach("aigit request --stream 提前结束了".into()),
             )),
             Ok(_) => match serde_json::from_str::<Value>(&line) {
                 Ok(v) if matches!(retry, Retry::Explicit) && v.is_object() => Ok(v),
                 Ok(v) if line.ends_with('\n') && v["ok"].is_boolean() => Ok(v),
                 Ok(_) => Err(StreamBreak::AfterSend(
-                    self.with_stderr("aigit request --stream 没有返回完整的回答".into()),
+                    stderr.attach("aigit request --stream 没有返回完整的回答".into()),
                 )),
                 Err(e) => Err(StreamBreak::AfterSend(
-                    self.with_stderr(format!("aigit request --stream 返回了非法 JSON：{e}")),
+                    stderr.attach(format!("aigit request --stream 返回了非法 JSON：{e}")),
                 )),
             },
             Err(e) => Err(StreamBreak::AfterSend(
-                self.with_stderr(format!("读取 aigit request --stream 失败：{e}")),
+                stderr.attach(format!("读取 aigit request --stream 失败：{e}")),
             )),
         }
     }

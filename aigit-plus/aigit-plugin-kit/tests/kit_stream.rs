@@ -79,6 +79,42 @@ fn shell_script_command(script: &str) -> Command {
 
 #[cfg(unix)]
 #[test]
+fn pending_read_can_resume_reuse_and_cancel_the_stream() {
+    use aigit_plugin_kit::center::ReadOutcome;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = shell_script_command(
+        r#"read -r _request
+while [ ! -f ready ]; do sleep 0.01; done
+echo '{"ok":true,"next":1}'
+read -r _request
+echo '{"ok":true,"next":2}'
+read -r _request
+cat >/dev/null
+touch closed"#,
+    );
+    cmd.current_dir(tmp.path());
+    let stream = Stream::open_command(cmd).unwrap();
+    let request = json!({"op": "events", "wait_ms": 1000});
+    let read = stream.begin_read(&request).unwrap();
+    let ReadOutcome::Waiting(read) = read.receive(Duration::ZERO).unwrap() else {
+        panic!("read completed before the reply");
+    };
+    std::fs::write(tmp.path().join("ready"), "").unwrap();
+    let ReadOutcome::Ready(mut stream, result) = read.receive(aigit_test_kit::WAIT_LIMIT).unwrap()
+    else {
+        panic!("missing reply");
+    };
+    assert_eq!(result["next"], 1);
+    assert_eq!(stream.ask(&request).unwrap()["next"], 2);
+    let pid = stream.pid();
+    drop(stream.begin_read(&request).unwrap());
+    assert!(tmp.path().join("closed").exists());
+    assert!(!aigit_plugin_kit::platform::is_process_alive(pid));
+}
+
+#[cfg(unix)]
+#[test]
 fn stream_ask_with_reopen_retries_retryable_and_honors_before_reopen_rejection() {
     // 1. 第一次进程读完请求后直接崩溃（AfterSend）；第二次正常答 ok。
     let opens = AtomicUsize::new(0);
