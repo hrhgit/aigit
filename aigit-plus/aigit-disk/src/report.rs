@@ -34,7 +34,9 @@ pub struct CacheReport {
 impl CacheReport {
     pub fn from_measured(m: &MeasuredCache, v: &Verdict) -> Self {
         let (cost_ns, hits) = match &m.candidate.scope {
-            crate::find::CacheScope::Build { evidence, .. } => (evidence.cost_ns, Some(evidence.hits)),
+            crate::find::CacheScope::Build { evidence, .. } => {
+                (evidence.cost_ns, Some(evidence.hits))
+            }
             _ => (None, None),
         };
         Self {

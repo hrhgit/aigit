@@ -112,7 +112,11 @@ impl SpaceTracker {
 
     pub(crate) fn make_room(&self, candidate: &crate::find::CacheCandidate) -> bool {
         matches!(candidate.scope, crate::find::CacheScope::Build { .. })
-            && self.project.as_ref().zip(self.build_goal).is_some_and(|(usage, goal)| usage.bytes > goal)
+            && self
+                .project
+                .as_ref()
+                .zip(self.build_goal)
+                .is_some_and(|(usage, goal)| usage.bytes > goal)
     }
 
     pub fn is_cache_tight(

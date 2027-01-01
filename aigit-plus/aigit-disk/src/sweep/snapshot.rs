@@ -194,7 +194,9 @@ fn observe_tree_entry(hasher: &mut DefaultHasher, root: &Path, path: &Path, meta
 
 fn candidate_scope_root<'a>(c: &'a CacheCandidate, repo: &'a Repo) -> Option<&'a Path> {
     match &c.scope {
-        CacheScope::Build { .. } => c.path.starts_with(crate::build::root(&repo.common_dir))
+        CacheScope::Build { .. } => c
+            .path
+            .starts_with(crate::build::root(&repo.common_dir))
             .then_some(repo.common_dir.as_path()),
         CacheScope::Worktree(wt) => c
             .path

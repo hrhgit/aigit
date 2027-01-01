@@ -57,7 +57,9 @@ pub fn evaluate_plan(
         let tight = tracker.make_room(&m.candidate)
             || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
         let mut verdict = inuse::decide(&m, held, tight, false, cfg.idle, now_secs);
-        if verdict.is_clean() && let Err(reason) = crate::build::acquire(&m.candidate) {
+        if verdict.is_clean()
+            && let Err(reason) = crate::build::acquire(&m.candidate)
+        {
             verdict = Verdict::keep(reason);
         }
         if verdict.is_clean() {
@@ -320,8 +322,13 @@ fn execute(
             None => crate::project::measure(repo, roots, caches)?,
         });
     }
-    tracker.build_goal = crate::budget::goal(repo, cfg, credit.as_ref(), tracker.project.as_ref(),
-        samples.iter().map(|s| &s.measured));
+    tracker.build_goal = crate::budget::goal(
+        repo,
+        cfg,
+        credit.as_ref(),
+        tracker.project.as_ref(),
+        samples.iter().map(|s| &s.measured),
+    );
     crate::build::order(&mut samples, |s| &s.measured, cfg, &tracker);
     let discovered_paths: HashSet<String> = samples
         .iter()

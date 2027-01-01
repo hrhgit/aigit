@@ -170,8 +170,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     )?;
     let project = crate::project::report(Some(usage.bytes), cfg.max_project_size);
     tracker.project = Some(usage);
-    tracker.build_goal = crate::budget::goal(repo, &cfg,
-        crate::budget::read(&repo.state_dir)?.as_ref(), tracker.project.as_ref(), all_measured.iter());
+    tracker.build_goal = crate::budget::goal(
+        repo,
+        &cfg,
+        crate::budget::read(&repo.state_dir)?.as_ref(),
+        tracker.project.as_ref(),
+        all_measured.iter(),
+    );
 
     let evaluated = sweep::evaluate_plan(all_measured, &cfg, &held_map, &mut tracker, now());
     let mut grouped = group_evaluated(evaluated);
@@ -352,8 +357,11 @@ pub fn render(json: &Value) -> String {
         lines.push(render_cache_line(c, now_secs));
     }
     if let Some(builds) = json["build"]["caches"].as_array().filter(|v| !v.is_empty()) {
-        lines.push(format!("共享编译结果 {} 份，共 {}", builds.len(),
-            format_bytes(json["build"]["bytes"].as_u64().unwrap_or(0))));
+        lines.push(format!(
+            "共享编译结果 {} 份，共 {}",
+            builds.len(),
+            format_bytes(json["build"]["bytes"].as_u64().unwrap_or(0))
+        ));
     }
 
     let t = &json["totals"];

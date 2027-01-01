@@ -48,7 +48,7 @@ def check(root, disk):
             return False
 
     assert sweep(preview=True)['dry_run'] and not budget.exists()
-    assert not request(0), 'no measured balance yet'
+    assert request(0) and not budget.exists(), 'previews must not activate a write protocol'
     report = sweep()
     before = remaining()
     assert before == report['project']['remaining'] and charge < before < 2 * charge
@@ -97,6 +97,9 @@ def check(root, disk):
     assert sweep(preview=True)['cleaned'][0]['path'] == str(old) and old.exists()
     assert sweep()['cleaned'][0]['path'] == str(old) and not old.exists()
     assert request(0)
+    budget.unlink()
+    assert not request(0)
+    sweep()
     budget.write_text('{')
     assert not request(0)
     assert sweep()['project']['remaining'] == remaining() > charge

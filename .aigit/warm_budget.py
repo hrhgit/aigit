@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 
 
@@ -94,10 +95,20 @@ def reserve(directory, files, metadata_bytes):
     state = common / 'aigit' / 'disk'
     if state.parent.is_symlink() or state.is_symlink():
         raise ValueError('invalid project budget directory')
+    gate = state / 'build-budget.lock'
+    # A repo checkout can advance before the installed disk plugin. The first
+    # measuring sweep creates the permanent gate to start shared accounting.
+    # Once started, even a missing or damaged balance blocks new publications.
+    if not os.path.lexists(gate) and not os.path.lexists(state / 'build-budget.json'):
+        if os.getenv('AIGIT_WARM_TRACE') == '1':
+            print('aigit warm: saving before the first budget sweep; no credit issued yet',
+                  file=sys.stderr)
+        yield True
+        return
     amount = allocation(directory, files, metadata_bytes)
     # Sweeps take this exclusively just at the two accounting boundaries.
     # Waiting compilers hold no per-sweep lock while actually compiling.
-    with locked(state / 'build-budget.lock', fcntl.LOCK_SH):
+    with locked(gate, fcntl.LOCK_SH):
         entry = directory.relative_to(common / 'aigit-build-cache' / 'v1').as_posix()
         debit(state, limit, amount, entry)
         yield True

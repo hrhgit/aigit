@@ -40,7 +40,9 @@ fn read_tag(path: &Path) -> Option<Evidence> {
         return None;
     }
     let bytes = fs::read(file).ok()?;
-    let data = bytes.strip_prefix(CACHEDIR_TAG_SIGNATURE)?.strip_prefix(b"\n")?;
+    let data = bytes
+        .strip_prefix(CACHEDIR_TAG_SIGNATURE)?
+        .strip_prefix(b"\n")?;
     let evidence: Evidence = serde_json::from_slice(data).ok()?;
     (evidence.version == 1).then_some(evidence)
 }
@@ -50,13 +52,18 @@ fn key(name: &str) -> bool {
 }
 
 fn directories(path: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(path).into_iter().flatten().flatten()
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
 }
 
 fn keyed(path: &Path) -> bool {
-    path.file_name().and_then(|name| name.to_str()).is_some_and(key)
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(key)
 }
 
 pub fn root(common: &Path) -> PathBuf {
@@ -66,27 +73,38 @@ pub fn root(common: &Path) -> PathBuf {
 pub(crate) fn discover(repo: &crate::Repo, caches: &mut Vec<CacheCandidate>) {
     let common = repo.common_dir.as_path();
     let base = root(common);
-    if ![common, &common.join("aigit-build-cache"), &base].iter()
-        .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) {
+    if ![common, &common.join("aigit-build-cache"), &base]
+        .iter()
+        .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+    {
         return;
     }
-    let history = crate::state::read(&repo.state_path()).ok().flatten().unwrap_or_default().build_evictions;
+    let history = crate::state::read(&repo.state_path())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .build_evictions;
     for language in directories(&base) {
         for slot in directories(&language).filter(|p| keyed(p)) {
             let lock = slot.with_extension("lock");
             if !regular(&lock) {
                 continue;
             }
-            let mut add = |path: PathBuf, evidence| caches.push(CacheCandidate {
-                scope: CacheScope::Build { lock: lock.clone(), evidence,
-                    repeated: history.get(path.to_string_lossy().as_ref()) == Some(&true) },
-                path,
-                why: CacheWhy::Tag,
-                is_symlink: false,
-                has_worktree: false,
-                locked: false,
-                protection: None,
-            });
+            let mut add = |path: PathBuf, evidence| {
+                caches.push(CacheCandidate {
+                    scope: CacheScope::Build {
+                        lock: lock.clone(),
+                        evidence,
+                        repeated: history.get(path.to_string_lossy().as_ref()) == Some(&true),
+                    },
+                    path,
+                    why: CacheWhy::Tag,
+                    is_symlink: false,
+                    has_worktree: false,
+                    locked: false,
+                    protection: None,
+                })
+            };
             if let Some(tag) = read_tag(&slot) {
                 if tag.lock == Scope::Entry {
                     add(slot, tag);
@@ -101,7 +119,9 @@ pub(crate) fn discover(repo: &crate::Repo, caches: &mut Vec<CacheCandidate>) {
                 }
             });
             for path in group.filter(|p| keyed(p)) {
-                if let Some(tag) = read_tag(&path) && tag.lock == Scope::Group {
+                if let Some(tag) = read_tag(&path)
+                    && tag.lock == Scope::Group
+                {
                     add(path, tag);
                 }
             }
@@ -138,9 +158,11 @@ fn complete(path: &Path) -> Option<()> {
     if outputs.is_empty() && !record["shared"].as_str().is_some_and(key) {
         return None;
     }
-    (files.len() == outputs.len() && outputs.iter().all(|(file, hash)| {
-        files.contains(file) && hash.as_str().is_some_and(key)
-    })).then_some(())
+    (files.len() == outputs.len()
+        && outputs
+            .iter()
+            .all(|(file, hash)| files.contains(file) && hash.as_str().is_some_and(key)))
+    .then_some(())
 }
 
 /// Probe without creating files even in preview. The live sweep keeps this
@@ -182,9 +204,13 @@ impl Price {
     fn compare(self, other: Self, room: u64) -> Ordering {
         let retain = |p: Self| p.repeated && p.work > 0 && p.bytes <= room;
         let (x, y) = (self.work, other.work);
-        let (p, q) = (u128::from(self.bytes.max(1)), u128::from(other.bytes.max(1)));
+        let (p, q) = (
+            u128::from(self.bytes.max(1)),
+            u128::from(other.bytes.max(1)),
+        );
         // Compare exact ratios without overflowing the intermediate products.
-        retain(self).cmp(&retain(other))
+        retain(self)
+            .cmp(&retain(other))
             .then_with(|| (x / p).cmp(&(y / q)))
             .then_with(|| ((x % p) * q).cmp(&((y % q) * p)))
     }
@@ -208,11 +234,17 @@ fn shared_output(m: &MeasuredCache) -> Option<PathBuf> {
 
 /// Preserve the original positions of unpriced caches. Fill the priced
 /// positions in order of increasing expected rebuild work per byte.
-pub(crate) fn order<T>(items: &mut [T], measured: impl Fn(&T) -> &MeasuredCache,
-    cfg: &crate::config::Config, tracker: &crate::space::SpaceTracker) {
+pub(crate) fn order<T>(
+    items: &mut [T],
+    measured: impl Fn(&T) -> &MeasuredCache,
+    cfg: &crate::config::Config,
+    tracker: &crate::space::SpaceTracker,
+) {
     items.sort_by(|left, right| {
         let (a, b) = (measured(left), measured(right));
-        a.written.cmp(&b.written).then_with(|| a.candidate.path.cmp(&b.candidate.path))
+        a.written
+            .cmp(&b.written)
+            .then_with(|| a.candidate.path.cmp(&b.candidate.path))
     });
     let mut prices = HashMap::new();
     let mut aliases = HashMap::new();
@@ -221,18 +253,31 @@ pub(crate) fn order<T>(items: &mut [T], measured: impl Fn(&T) -> &MeasuredCache,
     let mut measured_bytes = 0u64;
     for (index, m) in items.iter().map(&measured).enumerate() {
         total += m.bytes;
-        let CacheScope::Build { evidence, repeated, .. } = &m.candidate.scope else { continue };
+        let CacheScope::Build {
+            evidence, repeated, ..
+        } = &m.candidate.scope
+        else {
+            continue;
+        };
         let Some(ns) = evidence.cost_ns else { continue };
         slots.push(index);
         let path = &m.candidate.path;
         measured_bytes += m.bytes;
-        prices.insert(path, Price { work: u128::from(ns) * (1 + u128::from(evidence.hits)),
-            bytes: m.bytes, repeated: *repeated });
+        prices.insert(
+            path,
+            Price {
+                work: u128::from(ns) * (1 + u128::from(evidence.hits)),
+                bytes: m.bytes,
+                repeated: *repeated,
+            },
+        );
         if let Some(link) = shared_output(m) {
             aliases.insert(path, link);
         }
     }
-    if slots.len() < 2 { return; }
+    if slots.len() < 2 {
+        return;
+    }
     for (alias, link) in &aliases {
         let part = prices[alias];
         if let Some(price) = prices.get_mut(link) {
@@ -241,22 +286,28 @@ pub(crate) fn order<T>(items: &mut [T], measured: impl Fn(&T) -> &MeasuredCache,
             price.repeated |= part.repeated;
         }
     }
-    let project_debt = tracker.project.as_ref().zip(cfg.max_project_size)
+    let project_debt = tracker
+        .project
+        .as_ref()
+        .zip(cfg.max_project_size)
         .map_or(0, |(u, max)| u.bytes.saturating_sub(max));
     let cache_debt = total.saturating_sub(cfg.max_size.unwrap_or(u64::MAX));
     let room = measured_bytes.saturating_sub(project_debt.max(cache_debt));
-    let mut priced: Vec<_> = slots.iter().map(|&i| {
-        let path = &measured(&items[i]).candidate.path;
-        let mut price = prices[path];
-        if let Some(link) = aliases.get(path) {
-            if let Some(whole) = prices.get(link) {
-                price = *whole;
-            } else if !link.is_dir() {
-                price.work = 0;
+    let mut priced: Vec<_> = slots
+        .iter()
+        .map(|&i| {
+            let path = &measured(&items[i]).candidate.path;
+            let mut price = prices[path];
+            if let Some(link) = aliases.get(path) {
+                if let Some(whole) = prices.get(link) {
+                    price = *whole;
+                } else if !link.is_dir() {
+                    price.work = 0;
+                }
             }
-        }
-        (i, price)
-    }).collect();
+            (i, price)
+        })
+        .collect();
     // The input is already in age and path order, including ties.
     priced.sort_by(|a, b| a.1.compare(b.1, room));
     let mut positions: Vec<_> = (0..items.len()).collect();

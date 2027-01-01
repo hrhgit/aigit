@@ -1,10 +1,10 @@
 //! Write credit for optional build outputs. Publishers debit before copying and
 //! hold a shared lock until publication. Only the two observations are exclusive.
 
-use crate::remove::{check_optional_real_dir, check_optional_regular_file, map_error};
 use crate::config::Config;
 use crate::find::CacheScope;
 use crate::measure::MeasuredCache;
+use crate::remove::{check_optional_real_dir, check_optional_regular_file, map_error};
 use crate::{Repo, Result, err, inuse};
 use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,9 @@ pub(crate) fn read(state: &Path) -> Result<Option<Credit>> {
     if record.get("version").is_some_and(|v| v != 1) {
         return err("state", "共享编译额度版本不受支持");
     }
-    Ok(serde_json::from_value::<Credit>(record).ok().filter(|c| c.remaining <= c.limit))
+    Ok(serde_json::from_value::<Credit>(record)
+        .ok()
+        .filter(|c| c.remaining <= c.limit))
 }
 
 pub(crate) fn available(state: &Path, limit: u64) -> Result<Option<u64>> {
@@ -131,9 +133,13 @@ pub(crate) fn reconcile(
     };
     let after = read(state)?;
     let remaining = balance(used, limit, before.as_ref(), after.as_ref());
-    let request = after.filter(|c| c.limit == limit).and_then(|c| c.request).filter(|r| {
-        r.bytes > remaining && (!r.repeated || before.as_ref().and_then(|c| c.request.as_ref()) != Some(r))
-    });
+    let request = after
+        .filter(|c| c.limit == limit)
+        .and_then(|c| c.request)
+        .filter(|r| {
+            r.bytes > remaining
+                && (!r.repeated || before.as_ref().and_then(|c| c.request.as_ref()) != Some(r))
+        });
     // Publishers use this shorter lock only to make concurrent debits atomic.
     drop(fsutil::lock_exclusive_checked(&state.join(DEBIT))?);
     let credit = Credit {

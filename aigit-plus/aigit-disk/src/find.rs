@@ -47,8 +47,15 @@ impl CacheWhy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheScope {
     Worktree(PathBuf),
-    Center { owner: String, owner_dir: PathBuf },
-    Build { lock: PathBuf, evidence: crate::build::Evidence, repeated: bool },
+    Center {
+        owner: String,
+        owner_dir: PathBuf,
+    },
+    Build {
+        lock: PathBuf,
+        evidence: crate::build::Evidence,
+        repeated: bool,
+    },
 }
 
 impl CacheScope {

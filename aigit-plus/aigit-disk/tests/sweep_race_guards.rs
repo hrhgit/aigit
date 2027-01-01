@@ -15,7 +15,12 @@ use std::fs::{self};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn paused_at<T>(lab: &Lab, args: &[&str], point: &str, change: impl FnOnce() -> T) -> (Out, T) {
+pub(super) fn paused_at<T>(
+    lab: &Lab,
+    args: &[&str],
+    point: &str,
+    change: impl FnOnce() -> T,
+) -> (Out, T) {
     static GATE_SEQ: AtomicU64 = AtomicU64::new(0);
     let gate = lab.root.join(format!(
         "gate-{}-{}",

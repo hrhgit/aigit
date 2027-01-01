@@ -92,9 +92,13 @@ pub(super) fn process_one(
                 all_samples.iter().map(|s| &s.measured.candidate.path),
             )?);
             if tracker.build_goal.is_some() {
-                tracker.build_goal = crate::budget::goal(repo, cfg,
-                    crate::budget::read(&repo.state_dir)?.as_ref(), tracker.project.as_ref(),
-                    all_samples.iter().map(|s| &s.measured));
+                tracker.build_goal = crate::budget::goal(
+                    repo,
+                    cfg,
+                    crate::budget::read(&repo.state_dir)?.as_ref(),
+                    tracker.project.as_ref(),
+                    all_samples.iter().map(|s| &s.measured),
+                );
             }
         }
     }
