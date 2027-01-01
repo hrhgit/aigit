@@ -4,6 +4,7 @@ package agy
 import (
 	"encoding/json/v2"
 	"path/filepath"
+	"strings"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
@@ -12,8 +13,10 @@ import (
 
 type Host struct{}
 
-func (Host) Name() string    { return "agy" }
-func (Host) Private() string { return "ANTIGRAVITY_" }
+func (Host) Name() string { return "agy" }
+func (Host) Private(name string) bool {
+	return strings.HasPrefix(name, "ANTIGRAVITY_")
+}
 func (Host) Hooks() []string {
 	return []string{"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"}
 }

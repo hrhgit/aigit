@@ -2,6 +2,7 @@ package serve
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +29,7 @@ const (
 
 // view 是会话此刻的样子，抄出来用，不占着锁。
 type view struct {
+	tags       map[string]string
 	name, host string
 	seen       bool
 	phase      session.Phase
@@ -46,7 +48,7 @@ func (e *entry) look() view {
 	st := e.st
 	name, id, _ := strings.Cut(st.Session, "/")
 	return view{
-		name: st.Session, host: name, seen: st.Started != 0, phase: st.Phase, place: st.Place,
+		tags: maps.Clone(st.Tags), name: st.Session, host: name, seen: st.Started != 0, phase: st.Phase, place: st.Place,
 		halted: st.Halted, full: st.Pushed >= session.MaxPushes, idleAt: time.UnixMilli(st.IdleAt), last: st.Last,
 		actors: keys(st.Actors),
 		target: host.Target{Session: id, PID: st.PID, Dir: st.Place.Dir, Address: st.Address},

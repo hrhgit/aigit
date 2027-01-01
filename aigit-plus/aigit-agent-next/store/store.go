@@ -381,6 +381,20 @@ func (l *Log) Last() uint64 {
 	return l.next - 1
 }
 
+// Visit 顺序读一遍需要的记录，避免分页时反复从段首扫描。
+func (l *Log) Visit(after uint64, each func(*event.Event)) error {
+	last := l.Last()
+	if after >= last {
+		return nil
+	}
+	return l.each(after+1, func(e *event.Event, _ record) bool {
+		if e != nil && e.Seq > after && e.Seq <= last {
+			each(e)
+		}
+		return e == nil || e.Seq < last
+	})
+}
+
 // Since 给出编号大于 seq 的事件，最多 limit 条。changed 在又有新事件时关闭。
 func (l *Log) Since(seq uint64, limit int) (events []*event.Event, changed <-chan struct{}, err error) {
 	events, changed, ok := l.sinceRecent(seq, limit)

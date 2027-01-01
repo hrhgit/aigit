@@ -12,7 +12,7 @@
 | 2（已做完） | Codex、`agy`、`dsh` 适配器 | 四家过同一套测试，各跑一次真实会话。见[宿主实测](hosts.md#四家现在能做到什么) |
 | 3（已做完） | 送话 | 插话、排队、挂在文件上、轮末、叫醒都走 `say`。每个中断点都不丢、不重复。见[送话](messages.md)，真实会话只在 Claude Code 上试过，[另外三家还没有](hosts.md#四家怎样从外面送话) |
 | 4（已做完） | 脚本规则、长开的插件 | [scripts.md](scripts.md) 的规则例子照原文能跑，`why` 能说清每次结果的来由。另写了一个长开的 Go 插件和一个 shell 插件，在 [`examples/agent-plugins/`](../../examples/agent-plugins/)，只用公开接口。[速度](service.md#规则和长开的插件)已在 Linux 上量过 |
-| 5 | 启动、续开、停下，查记录、模型、额度 | 旧命令能查到的都能查到 |
+| 5（已做完） | 启动、续开、停下，查记录、模型、额度 | [会话和查询](interface.md#会话)四家过同一套测试。三家真实会话停下后同号续开，Claude Code 未登录。四家模型和额度已与旧版[逐项对照](hosts.md#启动和查询实测) |
 | 6 | 流程、定时 | 审查流程的例子在真实会话上走完，中途重启服务一次 |
 | 7 | 换过去，删旧的 | 见下节 |
 
@@ -30,9 +30,12 @@
 | `turnStart`、`onWrite` 登记 | 登记 `turn.start`、`tool.start` |
 | `sessions`、`turns`、`recent`、`models`、`quota`、`stop-reason`、`whoami`、`start`、`hosts` | 同名 |
 | `status` 里读过和改过的文件 | `files` |
+| 启动后中断、结束和贴标签 | `stop`、`stop --end`、`tag`，另有 `tasks` 查未结束的工具和任务 |
 | `host queue`、`host steer`、`wake-token` | 收进适配器，不再公开 |
 | `install`、`uninstall`、`settings`、`status` | 同名 |
 | `context` | 不属于底座，另开任务 |
+
+第 5 步的对应表由 `aigit-plus/aigit-agent-next/control_test.go` 覆盖。`TestControl` 和 `TestQueries` 每家跑一遍，前者用替身核对启动参数和进程，后者把各家通知送进真实服务。`TestSwitchInSameProcess` 分别检查换号和换号后的读取记录。`claude/reason_test.go`、`codex/models_test.go` 分别核对跨摘要和队列的额度报错、不同格式的模型列表。`codex/reason_test.go` 只认所查一轮的最终错误，`agy/reason_test.go` 核对会话号和报错时间范围。
 
 不在新底座里的：记版本、占目录、落地、冲突和同伴提醒、文件来源提醒、`aigit who`、测试排队、编译错误比对。
 

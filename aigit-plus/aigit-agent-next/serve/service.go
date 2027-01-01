@@ -64,8 +64,10 @@ type Service struct {
 
 // entry 是一个会话。处理它的事件时拿着 mu，问插件时不拿。
 type entry struct {
-	mu sync.Mutex
-	st *session.State
+	opening sync.Mutex
+	child   *running
+	mu      sync.Mutex
+	st      *session.State
 }
 
 // flight 是正在处理的一次 hook。
@@ -405,6 +407,8 @@ func (s *Service) sweepOne(e *entry) {
 	defer e.mu.Unlock()
 	st := e.st
 	switch {
+	case e.child != nil:
+		return
 	case st.Phase != session.Ended && st.PID != 0 && !kit.ProcessAlive(st.PID):
 		now := time.Now().UnixMilli()
 		events := st.Gone(wire.NewID(), now)

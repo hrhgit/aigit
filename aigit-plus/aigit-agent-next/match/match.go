@@ -25,18 +25,19 @@ func (a *Any) UnmarshalJSON(data []byte) error {
 
 // Match 是一个条件，写了的几项要同时满足。
 type Match struct {
-	Type    Any            `json:"type,omitzero" doc:"事件名，可写 tool.*"`
-	Host    Any            `json:"host,omitzero" doc:"哪家宿主"`
-	Session Any            `json:"session,omitzero" doc:"宿主/会话号"`
-	Dir     Any            `json:"dir,omitzero" doc:"工作目录"`
-	Actor   Any            `json:"actor,omitzero" doc:"main、sub 或子 agent 的编号"`
-	Kind    Any            `json:"kind,omitzero" doc:"read、write、overwrite、run"`
-	Path    Any            `json:"path,omitzero" doc:"读或写到这些路径，写法同 .gitignore"`
-	Command Any            `json:"command,omitzero" doc:"以这些词开头的命令"`
-	OK      *bool          `json:"ok,omitzero"`
-	Outcome Any            `json:"outcome,omitzero" doc:"怎样结束的"`
-	Data    map[string]any `json:"data,omitzero" doc:"其他字段等于这个值"`
-	Not     *Match         `json:"not,omitzero" doc:"里面写的全都对上时排除"`
+	Tags    map[string]string `json:"tags,omitzero" doc:"会话带有这些标签"`
+	Type    Any               `json:"type,omitzero" doc:"事件名，可写 tool.*"`
+	Host    Any               `json:"host,omitzero" doc:"哪家宿主"`
+	Session Any               `json:"session,omitzero" doc:"宿主/会话号"`
+	Dir     Any               `json:"dir,omitzero" doc:"工作目录"`
+	Actor   Any               `json:"actor,omitzero" doc:"main、sub 或子 agent 的编号"`
+	Kind    Any               `json:"kind,omitzero" doc:"read、write、overwrite、run"`
+	Path    Any               `json:"path,omitzero" doc:"读或写到这些路径，写法同 .gitignore"`
+	Command Any               `json:"command,omitzero" doc:"以这些词开头的命令"`
+	OK      *bool             `json:"ok,omitzero"`
+	Outcome Any               `json:"outcome,omitzero" doc:"怎样结束的"`
+	Data    map[string]any    `json:"data,omitzero" doc:"其他字段等于这个值"`
+	Not     *Match            `json:"not,omitzero" doc:"里面写的全都对上时排除"`
 
 	paths []pathRule
 }
@@ -85,6 +86,11 @@ func foreign(t string) bool {
 // Hits 看一条事件对不对得上。
 func (m *Match) Hits(e *event.Event) bool {
 	host, _, _ := strings.Cut(e.Session, "/")
+	for key, want := range m.Tags {
+		if value, ok := e.Tags[key]; !ok || value != want {
+			return false
+		}
+	}
 	tool := e.Tool()
 	switch {
 	case m.Type != nil && !slices.ContainsFunc(m.Type, func(t string) bool { return typeHits(t, string(e.Type)) }),

@@ -47,12 +47,15 @@ type Open struct {
 
 // State 是一个会话。
 type State struct {
-	Session string  `json:"session"`
-	Phase   Phase   `json:"phase"`
-	Place   Place   `json:"place"`
-	PID     int     `json:"pid"`
-	Model   *string `json:"model"`
-	Turn    *string `json:"turn"`
+	Tags      map[string]string `json:"tags,omitzero"`
+	Launching bool              `json:"launching,omitzero"` // 首帧先于宿主的第一条请求通知到达
+	Managed   bool              `json:"managed,omitzero"`
+	Session   string            `json:"session"`
+	Phase     Phase             `json:"phase"`
+	Place     Place             `json:"place"`
+	PID       int               `json:"pid"`
+	Model     *string           `json:"model"`
+	Turn      *string           `json:"turn"`
 	// Ending 是这一轮已经报过要停下，正在问要不要接着做。
 	Ending bool `json:"ending"`
 	// Pushed 是用户上次发话以后，连着让它接着做了几次。
@@ -119,6 +122,7 @@ type step struct {
 }
 
 func (s *step) emit(e *event.Event) *event.Event {
+	e.Tags = maps.Clone(s.Tags)
 	e.V, e.At, e.Session = event.Version, s.at, s.Session
 	e.ID = fmt.Sprintf("%s.%d", s.id, len(s.out))
 	if e.Repo == "" {
@@ -217,6 +221,18 @@ func (s *step) arrive(e *event.Event, r *host.Report) {
 	}
 	if r.Model != nil {
 		s.Model = r.Model
+	}
+	// 启动命令已经记了原话，后到的通知补上真正的回合号，不能另结一轮。
+	if s.Launching && e.Actor == nil && !e.Inferred {
+		if e.Type == event.SessionStart {
+			s.emit(e)
+			return
+		}
+		if e.Type == event.TurnStart {
+			s.Turn = nil
+			e.Confirms = true
+		}
+		s.Launching = false
 	}
 	switch d := e.Data.(type) {
 	case event.Started:
@@ -409,7 +425,7 @@ func (s *step) closeTurn() {
 	if !s.Ending {
 		s.guess(event.TurnEnd, event.Turned{Outcome: event.Unknown}, Open{Place: s.Place, Turn: s.Turn})
 	}
-	s.Turn, s.Ending = nil, false
+	s.Turn, s.Ending, s.Launching = nil, false, false
 }
 
 // closeOpen 结束还开着的工具、子 agent、任务和回合。

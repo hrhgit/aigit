@@ -24,10 +24,11 @@ const dataName = "agent-next"
 
 // repo 是一个仓库的事件记录、登记、规则和只听的各家。
 type repo struct {
-	common string
-	log    *store.Log
-	asker  *ask.Asker
-	rules  *rules
+	requests requests
+	common   string
+	log      *store.Log
+	asker    *ask.Asker
+	rules    *rules
 
 	mu       sync.Mutex
 	base     *ask.Registry                   // 配置里登记的
@@ -114,7 +115,7 @@ func openRepo(place session.Place) (*repo, error) {
 		return nil, err
 	}
 	r := &repo{
-		common: place.Repo, log: log, extra: map[string]map[string]ask.Entry{}, serving: map[string]*serving{},
+		common: place.Repo, log: log, requests: requests{dir: filepath.Join(dir, "turns")}, extra: map[string]map[string]ask.Entry{}, serving: map[string]*serving{},
 		cursors: map[string]uint64{}, began: map[string]time.Time{}, moved: make(chan struct{}), follows: map[string]bool{},
 		cursorAt: filepath.Join(dir, "cursors.json"), saved: map[string]uint64{},
 	}

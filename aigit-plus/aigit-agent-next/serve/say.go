@@ -34,10 +34,11 @@ func (l *list[T]) UnmarshalJSON(data []byte) error {
 
 // target 是一个收件人：会话地址，或挑会话的条件。
 type target struct {
-	Session string `json:"session"`
-	Host    string `json:"host"`
-	Dir     string `json:"dir"`
-	State   string `json:"state"`
+	Tags    map[string]string `json:"tags"`
+	Session string            `json:"session"`
+	Host    string            `json:"host"`
+	Dir     string            `json:"dir"`
+	State   string            `json:"state"`
 	picks   bool
 }
 
@@ -64,6 +65,11 @@ func (t *target) UnmarshalJSON(data []byte) error {
 }
 
 func (t *target) hits(v view) bool {
+	for key, value := range t.Tags {
+		if got, ok := v.tags[key]; !ok || got != value {
+			return false
+		}
+	}
 	return (t.Session == "" || t.Session == v.name) && (t.Host == "" || t.Host == v.host) &&
 		(t.Dir == "" || t.Dir == v.place.Dir) && (t.State == "" || t.State == string(v.phase))
 }

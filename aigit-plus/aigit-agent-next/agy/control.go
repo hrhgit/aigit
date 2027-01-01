@@ -1,0 +1,87 @@
+package agy
+
+import (
+	"cmp"
+	"encoding/json/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
+)
+
+func (Host) Identify() string {
+	return cmp.Or(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"), os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+}
+
+func (Host) Plan(a host.Launch) (*exec.Cmd, func(), error) {
+	args := []string{"--output-format=stream-json", "--print=" + a.Prompt}
+	if a.Prompt == "" {
+		args = nil
+	}
+	if a.Unattended {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if a.Session != "" {
+		args = append(args, "--conversation="+a.Session)
+	}
+	return host.Native(a, host.Options(a, args)...), nil, nil
+}
+
+func (Host) SessionID(line []byte) string {
+	var row struct {
+		ID string `json:"conversation_id"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return ""
+	}
+	return row.ID
+}
+
+func (Host) Models(dir string) (host.Catalog, error) {
+	out, err := host.Output(dir, "agy", "", "models")
+	c := host.Catalog{Complete: true}
+	for line := range strings.Lines(string(out)) {
+		if id, _, ok := strings.Cut(line, "\t"); ok {
+			c.Add(strings.TrimSpace(id), []string{"none", "low", "medium", "high", "xhigh", "max"})
+		}
+	}
+	return c, err
+}
+
+func (Host) Recent(t host.Target, n int) ([]host.Item, error) {
+	path := t.Address["transcript"]
+	if path == "" {
+		for _, app := range []string{"antigravity-cli", "antigravity"} {
+			path = filepath.Join(host.Home("", ".gemini"), app, "brain", t.Session, ".system_generated", "logs", "transcript.jsonl")
+			if _, err := os.Stat(path); err == nil {
+				break
+			}
+		}
+	}
+	return host.Tail(path, n, func(raw []byte) []host.Item {
+		var row struct {
+			Type    string `json:"type"`
+			At      string `json:"created_at"`
+			Content string `json:"content"`
+			Calls   []struct {
+				Name string `json:"name"`
+				Args any    `json:"args"`
+			} `json:"tool_calls"`
+		}
+		if json.Unmarshal(raw, &row) != nil {
+			return nil
+		}
+		who := map[string]string{"USER_INPUT": "user", "PLANNER_RESPONSE": "agent"}[row.Type]
+		if who == "" {
+			return nil
+		}
+		at := host.Seconds(row.At)
+		items := host.Content(at, who, row.Content)
+		for _, call := range row.Calls {
+			items = append(items, host.Item{Who: "tool", Tool: call.Name, Args: call.Args, At: at})
+		}
+		return items
+	})
+}

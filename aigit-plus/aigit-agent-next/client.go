@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -59,7 +60,7 @@ func spawn(home wire.Home) error {
 	for _, pair := range os.Environ() {
 		name, _, _ := strings.Cut(pair, "=")
 		for _, h := range serve.Hosts {
-			if strings.HasPrefix(name, h.Private()) {
+			if h.Private(name) {
 				_ = os.Unsetenv(name)
 			}
 		}
@@ -202,6 +203,15 @@ func runOp(app *kit.App, home wire.Home, op *serve.Op, args map[string]any) erro
 	if dir, err = filepath.Abs(dir); err != nil {
 		return err
 	}
+	// 没有首条消息时把终端交给宿主。目录和续开资格仍由服务核对。
+	prompt, _ := args["prompt"].(string)
+	interactive := op.Name == "start" && prompt == "" && args["dry-run"] != true && args["unattended"] != true
+	if interactive {
+		if args["tags"] != nil {
+			return kit.Errorf("usage", "带标签启动需要 --prompt")
+		}
+		args["dry-run"] = true
+	}
 	req := wire.Request{V: wire.Version, Op: op.Name, ID: wire.NewID(), Cwd: dir}
 	if req.Args, err = json.Marshal(args); err != nil {
 		return err
@@ -213,6 +223,23 @@ func runOp(app *kit.App, home wire.Home, op *serve.Op, args map[string]any) erro
 	defer func() { _ = c.Close() }()
 	if !reply.OK {
 		return &kit.Error{Code: reply.Error, Message: reply.Message}
+	}
+	if interactive {
+		var launch struct {
+			Dir  string `json:"dir"`
+			Plan struct {
+				Program string   `json:"program"`
+				Args    []string `json:"args"`
+			} `json:"plan"`
+		}
+		if err := kit.Decode(reply.Data, &launch); err != nil {
+			return err
+		}
+		cmd := exec.Command(launch.Plan.Program, launch.Plan.Args...)
+		cmd.Dir = launch.Dir
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		kit.RemoveEnv(cmd, "AIGIT_AGENT")
+		return cmd.Run()
 	}
 	if op.Name != "listen" {
 		return say(app, op, reply.Data)

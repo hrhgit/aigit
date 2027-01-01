@@ -3,6 +3,7 @@ package serve
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -88,13 +89,13 @@ var matchParam = Param{"match", "json", "条件，只要对得上的"}
 // Ops 是操作表。
 var Ops []Op
 
-func init() { Ops = table() }
+func init() { Ops = append(table(), controls()...) }
 
 func table() []Op {
 	return []Op{
 		{
 			Name: "sessions", About: "列出会话和它们此刻的状态", Run: sessions, Text: sessionsText, Inside: true,
-			Params: []Param{{"all", "bool", "已经结束的也列出来"}, {"everywhere", "bool", "所有仓库的，默认只列这个仓库的"}},
+			Params: []Param{matchParam, {"all", "bool", "已经结束的也列出来"}, {"everywhere", "bool", "所有仓库的，默认只列这个仓库的"}},
 		},
 		{
 			Name: "events", About: "查这个仓库的事件", Run: events, Inside: true,
@@ -113,7 +114,7 @@ func table() []Op {
 			Name: "say", About: "给会话送话：插话、排队、挂在文件上、轮末交待、叫醒", Run: say, Text: saidText, Inside: true, Writes: true,
 			Args: []string{"to", "text"},
 			Params: []Param{
-				{"to", "any", "会话地址，几个写成数组，或条件 {host,session,dir,state}"},
+				{"to", "any", "会话地址，几个写成数组，或条件 {host,session,dir,state,tags}"},
 				{"text", "string", "要说的话"},
 				{"when", "any", "什么时候送：interrupt、next、turn.end、idle 或一个条件，几个写成数组"},
 				{"need", "string", "要它动手写 act（默认），看看就行写 read"},
@@ -176,32 +177,44 @@ func Find(name string) *Op {
 
 // SessionView 是给外面看的会话。
 type SessionView struct {
-	Session string        `json:"session"`
-	Phase   session.Phase `json:"phase"`
-	Dir     string        `json:"dir"`
-	PID     int           `json:"pid"`
-	Model   *string       `json:"model"`
-	Turn    *string       `json:"turn"`
-	Started int64         `json:"started"`
-	Last    int64         `json:"last"`
-	Tools   []string      `json:"tools"`
-	Tasks   []string      `json:"tasks"`
-	Actors  []string      `json:"actors"`
+	Tags    map[string]string `json:"tags"`
+	Session string            `json:"session"`
+	Phase   session.Phase     `json:"phase"`
+	Dir     string            `json:"dir"`
+	PID     int               `json:"pid"`
+	Model   *string           `json:"model"`
+	Turn    *string           `json:"turn"`
+	Started int64             `json:"started"`
+	Last    int64             `json:"last"`
+	Tools   []string          `json:"tools"`
+	Tasks   []string          `json:"tasks"`
+	Actors  []string          `json:"actors"`
 }
 
 func sessions(c *Call) (any, error) {
 	views := []SessionView{}
+	var filter target
+	if raw, ok := c.Args["match"]; ok {
+		data, err := json.Marshal(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(data, &filter); err != nil {
+			return nil, kit.Errorf("usage", "%v", err)
+		}
+	}
 	place, _ := locate(c.req.Cwd)
 	for _, e := range c.s.entries() {
 		e.mu.Lock()
 		st := e.st
 		v := SessionView{
-			Session: st.Session, Phase: st.Phase, Dir: st.Place.Dir, PID: st.PID, Model: st.Model, Turn: st.Turn,
+			Tags: maps.Clone(st.Tags), Session: st.Session, Phase: st.Phase, Dir: st.Place.Dir, PID: st.PID, Model: st.Model, Turn: st.Turn,
 			Started: st.Started, Last: st.Last, Tools: keys(st.Tools), Tasks: keys(st.Tasks), Actors: keys(st.Actors),
 		}
 		here := st.Place.Repo == place.Repo || c.Args["everywhere"] == true
 		e.mu.Unlock()
-		if here && v.Started != 0 && (v.Phase != session.Ended || c.Args["all"] == true) {
+		h, _, _ := strings.Cut(v.Session, "/")
+		if here && filter.hits(view{name: v.Session, host: h, place: session.Place{Dir: v.Dir}, phase: v.Phase, tags: v.Tags}) && v.Started != 0 && (v.Phase != session.Ended || c.Args["all"] == true) {
 			views = append(views, v)
 		}
 	}

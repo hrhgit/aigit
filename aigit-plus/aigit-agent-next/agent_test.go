@@ -26,6 +26,10 @@ import (
 
 // 测试程序自己也当插件用：名字是 aigit-<名> 时，按 PLUG_<名> 里写的做。
 func TestMain(m *testing.M) {
+	if h := os.Getenv("CONTROL_HOST"); h != "" && filepath.Base(os.Args[0]) == exeName(h) {
+		controlHost(h)
+		os.Exit(0)
+	}
 	if strings.HasPrefix(filepath.Base(os.Args[0]), "codex") {
 		os.Exit(fakeCodex())
 	}

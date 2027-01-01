@@ -3,6 +3,7 @@ package codex
 
 import (
 	"encoding/json/v2"
+	"strings"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
@@ -11,8 +12,10 @@ import (
 
 type Host struct{}
 
-func (Host) Name() string    { return "codex" }
-func (Host) Private() string { return "CODEX_" }
+func (Host) Name() string { return "codex" }
+func (Host) Private(name string) bool {
+	return name != "CODEX_HOME" && strings.HasPrefix(name, "CODEX_")
+}
 
 // 压缩后自带 SessionStart。模型请求只有开始能翻成 turn.step。
 func (Host) Hooks() []string {

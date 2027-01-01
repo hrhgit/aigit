@@ -66,25 +66,27 @@ const (
 
 // Event 是一条事件。
 type Event struct {
-	V       int     `json:"v" doc:"格式版本"`
-	Seq     uint64  `json:"seq" doc:"本仓库递增的编号"`
-	ID      string  `json:"id" doc:"同一件事重试时不变"`
-	Type    Type    `json:"type" doc:"事件名"`
-	At      int64   `json:"at" doc:"Unix 毫秒"`
-	Session string  `json:"session" doc:"宿主/会话号"`
-	Actor   *string `json:"actor" doc:"子 agent 的编号，主 agent 为 null"`
-	Turn    *string `json:"turn" doc:"这一轮的编号"`
-	Repo    string  `json:"repo" doc:"仓库的公共 git 目录"`
-	Dir     string  `json:"dir" doc:"工作目录的根，路径都相对它"`
-	Cwd     string  `json:"cwd" doc:"宿主当时所在的目录"`
-	Cause   *string `json:"cause" doc:"由谁引起：规则文件、插件的名字或 cli，不是谁引起的为 null"`
+	Tags    map[string]string `json:"tags,omitzero" doc:"当时的会话标签"`
+	V       int               `json:"v" doc:"格式版本"`
+	Seq     uint64            `json:"seq" doc:"本仓库递增的编号"`
+	ID      string            `json:"id" doc:"同一件事重试时不变"`
+	Type    Type              `json:"type" doc:"事件名"`
+	At      int64             `json:"at" doc:"Unix 毫秒"`
+	Session string            `json:"session" doc:"宿主/会话号"`
+	Actor   *string           `json:"actor" doc:"子 agent 的编号，主 agent 为 null"`
+	Turn    *string           `json:"turn" doc:"这一轮的编号"`
+	Repo    string            `json:"repo" doc:"仓库的公共 git 目录"`
+	Dir     string            `json:"dir" doc:"工作目录的根，路径都相对它"`
+	Cwd     string            `json:"cwd" doc:"宿主当时所在的目录"`
+	Cause   *string           `json:"cause" doc:"由谁引起：规则文件、插件的名字或 cli，不是谁引起的为 null"`
 	// Late 是迟到的，只作记录。Inferred 是底座补上的，宿主没有报。
 	Late     bool     `json:"late,omitzero" doc:"迟到的，只作记录"`
 	Inferred bool     `json:"inferred,omitzero" doc:"底座推断补上的，宿主没有报"`
 	Can      []string `json:"can" doc:"宿主此刻接得住的回答"`
 	Data     any      `json:"data" doc:"各类事件自己的字段"`
 	// Big 只在内存里，登记时用 want 要了的插件才收到。
-	Big Big `json:"-"`
+	Big      Big  `json:"-"`
+	Confirms bool `json:"-"` // 启动后第一次收到宿主报来的请求
 }
 
 // Big 是大块或私密的内容，不进事件记录。

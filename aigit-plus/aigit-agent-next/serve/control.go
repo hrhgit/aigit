@@ -1,0 +1,416 @@
+package serve
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/sha256"
+	"encoding/json/v2"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/session"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+)
+
+func controls() []Op {
+	target := Param{"session", "string", "宿主/会话号"}
+	adapter := Param{"host", "string", "宿主名"}
+	model := Param{"model", "string", "模型名"}
+	id := Param{"id", "string", "重发时使用同一个编号"}
+	return []Op{
+		{
+			Name: "start", About: "启动或续开会话", Run: once(start), Inside: true, Writes: true, Args: []string{"host"},
+			Params: []Param{
+				adapter, target, {"resume", "string", "宿主自己的会话号"},
+				{"dir", "string", "工作目录"}, model, {"effort", "string", "思考强度"},
+				{"prompt", "string", "首条消息"},
+				{"unattended", "bool", "无人值守"},
+				{"tags", "json", "会话标签"},
+				{"speed", "string", "standard 或 fast"},
+				{"dry-run", "bool", "只看启动命令"}, id,
+			},
+		},
+		{
+			Name: "stop", About: "停下这一轮，或结束会话", Run: once(stopSession), Inside: true, Writes: true, Args: []string{"session"},
+			Params: []Param{target, {"end", "bool", "结束会话"}, id},
+		},
+		{
+			Name: "tag", About: "修改会话标签", Run: once(tag), Inside: true, Writes: true, Args: []string{"session"},
+			Params: []Param{target, {"set", "json", "标签对象，值为 null 删除"}, id},
+		},
+		{Name: "whoami", About: "当前命令所属的会话", Local: whoami},
+		{
+			Name: "models", About: "列出模型和思考强度", Local: models, Inside: true, Args: []string{"host"},
+			Params: []Param{adapter},
+		},
+		{
+			Name: "quota", About: "当前可用额度", Local: quota, Inside: true, Args: []string{"host"},
+			Params: []Param{adapter, model},
+		},
+		{
+			Name: "recent", About: "读宿主的会话记录", Run: recent, Inside: true, Args: []string{"session"},
+			Params: []Param{target, {"last", "int", "最近几条，默认 20"}},
+		},
+		{
+			Name: "stop-reason", About: "指定一轮的停止原因", Run: reason, Inside: true, Args: []string{"session"},
+			Params: []Param{target, {"turn", "string", "回合号"},
+				{"start", "int", "开始时间，Unix 秒"}},
+		},
+		{
+			Name: "turns", About: "查请求原话、起止和结果", Run: turns, Inside: true, Args: []string{"session"},
+			Params: []Param{
+				target, {"agent", "string", "只查这个宿主/会话号"},
+				{"dir", "string", "只查这个工作目录"},
+				{"since", "int", "此时还没结束的请求，Unix 秒"},
+				{"last", "int", "只列最近几轮"},
+			},
+		},
+		{
+			Name: "files", About: "会话读写过的文件", Run: files, Inside: true, Args: []string{"session"},
+			Params: []Param{target, {"all", "bool", "包括已结束会话"},
+				{"since", "int", "从这个事件编号之后查"}, matchParam},
+		},
+		{
+			Name: "tasks", About: "还在跑的工具和后台任务", Run: tasks, Inside: true, Args: []string{"session"},
+			Params: []Param{target},
+		},
+	}
+}
+
+// 先留下意图。服务在宿主启动后、收到会话号前消失，也不能再开一个。
+func once(do func(*Call) (any, error)) func(*Call) (any, error) {
+	return func(c *Call) (any, error) {
+		if c.Args["dry-run"] == true {
+			return do(c)
+		}
+		id, _ := c.Args["id"].(string)
+		id = cmp.Or(id, c.req.ID)
+		folder := c.s.home.Path("actions")
+		if err := os.MkdirAll(folder, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(folder, fmt.Sprintf("%x", sha256.Sum256([]byte(c.who+"\x00"+c.req.Op+"\x00"+id))))
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if os.IsExist(err) {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return nil, err
+			}
+			if len(raw) == 0 {
+				return nil, kit.Errorf("pending", "这次操作已受理，结果还未知")
+			}
+			var data any
+			err = json.Unmarshal(raw, &data)
+			return data, err
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = f.Close()
+		result, err := do(c)
+		if err != nil {
+			_ = os.Remove(path)
+			return nil, err
+		}
+		raw, err := json.Marshal(result)
+		if err != nil {
+			return nil, err
+		}
+		return result, kit.WriteAtomic(path, raw)
+	}
+}
+
+func validID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, `/\*?[]`)
+}
+
+func start(c *Call) (any, error) {
+	var a host.Launch
+	if err := c.decode(&a); err != nil {
+		return nil, err
+	}
+	if a.Resume != "" {
+		if a.Session != "" {
+			return nil, kit.Errorf("usage", "只写一个会话号")
+		}
+		a.Session = a.Resume
+	}
+	if h, id, ok := strings.Cut(a.Session, "/"); ok {
+		if a.Host != "" && a.Host != h || id == "" {
+			return nil, kit.Errorf("usage", "宿主和会话号不符")
+		}
+		a.Host, a.Session = h, id
+	}
+	adapter, ok := Hosts[a.Host].(host.Controller)
+	if !ok {
+		return nil, kit.Errorf("unsupported", "没有宿主 %s", a.Host)
+	}
+	if a.Speed != "" && (!a.Unattended || !slices.Contains([]string{"standard", "fast"}, a.Speed)) {
+		return nil, kit.Errorf("usage", "无人值守速度只能是 standard 或 fast")
+	}
+	if a.Speed != "" {
+		if _, ok := adapter.(host.Speed); !ok {
+			return nil, kit.Errorf("unsupported", "这家不能指定速度")
+		}
+	}
+	if a.Session != "" {
+		if !validID(a.Session) {
+			return nil, kit.Errorf("usage", "会话号不对")
+		}
+		e := c.s.session(a.Host + "/" + a.Session)
+		if !e.opening.TryLock() {
+			return nil, kit.Errorf("busy", "正在续开")
+		}
+		defer e.opening.Unlock()
+		v := e.look()
+		if v.phase == session.Busy || v.phase == session.Waiting || v.phase == session.Idle && v.target.PID != 0 {
+			return nil, kit.Errorf("busy", "会话仍在运行")
+		}
+		a.Dir = cmp.Or(a.Dir, v.place.Dir)
+	}
+	if !filepath.IsAbs(a.Dir) {
+		a.Dir = filepath.Join(c.req.Cwd, a.Dir)
+	}
+	place, ok := locate(a.Dir)
+	if !ok {
+		return nil, kit.Errorf("no_repo", "请在接入的目录启动")
+	}
+	if strings.TrimSpace(a.Prompt) == "" && (!a.DryRun || a.Unattended) {
+		return nil, kit.Errorf("usage", "后台启动需要 --prompt")
+	}
+	return c.s.launch(adapter, a, place)
+}
+
+func (s *Service) launch(adapter host.Controller, a host.Launch, place session.Place) (any, error) {
+	cmd, cleanup, err := adapter.Plan(a)
+	if err != nil {
+		return nil, err
+	}
+	if cleanup != nil {
+		defer func() {
+			if cleanup != nil {
+				cleanup()
+			}
+		}()
+	}
+	if a.DryRun {
+		return map[string]any{"agent": a.Host, "dir": a.Dir, "plan": map[string]any{"program": cmd.Path, "args": cmd.Args[1:]}}, nil
+	}
+	kit.RemoveEnv(cmd, "AIGIT_AGENT")
+	frames := &firstFrame{adapter: adapter, id: make(chan string, 1)}
+	cmd.Stdout = frames
+	log, err := os.CreateTemp(string(s.home), "start-*.log")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = log.Close() }()
+	cmd.Stderr = log
+	began := time.Now().UnixMilli()
+	group, err := kit.StartGroup(cmd)
+	if err != nil {
+		_ = os.Remove(log.Name())
+		return nil, err
+	}
+	var id string
+	select {
+	case id = <-frames.id:
+	case <-group.Done():
+		select {
+		case id = <-frames.id:
+		default:
+		}
+	}
+	if !validID(id) || a.Session != "" && a.Session != id {
+		_ = group.Finish(0)
+		group.Close()
+		return nil, kit.Errorf("start_failed", "宿主没有给出预期的会话号，见 %s", log.Name())
+	}
+	name := a.Host + "/" + id
+	e := s.session(name)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.child != nil {
+		_ = group.Finish(0)
+		group.Close()
+		return nil, kit.Errorf("busy", "会话仍在运行")
+	}
+	st := e.st
+	st.Managed = true
+	st.PID = group.PID()
+	if st.Tags == nil {
+		st.Tags = map[string]string{}
+	}
+	maps.Copy(st.Tags, a.Tags)
+	var events []*event.Event
+	if st.Last < began || st.Phase == session.Ended || st.Turn == nil {
+		r := &host.Report{PID: group.PID(), Big: event.Big{Prompt: &a.Prompt}, Events: []*event.Event{{Type: event.TurnStart, Data: event.Asked{By: event.ByUser}, Inferred: true}}}
+		if a.Model != "" {
+			r.Model = &a.Model
+		}
+		events = st.Hook(wire.NewID(), began, place, r, false)
+		st.Launching = true
+	}
+	if err = s.save(st, events); err != nil {
+		_ = group.Finish(0)
+		group.Close()
+		return nil, err
+	}
+	child := &running{adapter: adapter, started: began, target: host.Target{Session: id, Dir: a.Dir, Address: maps.Clone(st.Address)}, group: group, done: make(chan struct{})}
+	e.child = child
+	go s.waitChild(e, child, cleanup, log.Name())
+	cleanup = nil
+	return map[string]any{"session": name, "pid": group.PID(), "dir": a.Dir, "log": log.Name()}, nil
+}
+
+// 只保留会话号出现前尚未写完的一行。
+type firstFrame struct {
+	adapter host.Controller
+	buf     []byte
+	id      chan string
+	found   bool
+}
+
+func (f *firstFrame) Write(data []byte) (int, error) {
+	n := len(data)
+	for !f.found && len(data) > 0 {
+		line, tail, ok := bytes.Cut(data, []byte{'\n'})
+		f.buf = append(f.buf, line...)
+		if !ok {
+			break
+		}
+		if id := f.adapter.SessionID(f.buf); id != "" {
+			f.found = true
+			f.id <- id
+		}
+		f.buf = nil
+		data = tail
+	}
+	return n, nil
+}
+
+type running struct {
+	adapter host.Controller
+	target  host.Target
+	started int64
+	group   *kit.ProcessGroup
+	done    chan struct{}
+	stop    bool
+	end     bool
+	err     error
+}
+
+func (s *Service) waitChild(e *entry, child *running, cleanup func(), log string) {
+	state, err := child.group.Wait()
+	if cleanup != nil {
+		cleanup()
+	}
+	var reply *string
+	if err == nil && state.Success() {
+		// 没装 hook 时，向宿主核对最后一条。续开失败或仅有之前的回答不能算本轮回复。
+		if tail, readErr := child.adapter.Recent(child.target, 1); readErr == nil && len(tail) == 1 && tail[0].Who == "agent" && tail[0].At >= child.started/1000 {
+			reply = &tail[0].Text
+		}
+		_ = os.Remove(log)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer close(child.done)
+	child.group.Close()
+	e.child = nil
+	st := e.st
+	st.PID = 0
+	st.Launching = false
+	now := time.Now().UnixMilli()
+	var events []*event.Event
+	if st.Phase != session.Ended && st.Turn != nil {
+		outcome := event.Normal
+		var why *string
+		if child.stop {
+			outcome = event.Unknown
+			why = event.Ptr("interrupt")
+		} else if err != nil || !state.Success() {
+			outcome = event.Failed
+		}
+		id := wire.NewID()
+		r := &host.Report{Big: event.Big{Reply: reply}, Halted: child.stop, Events: []*event.Event{{Type: event.TurnEnd, Data: event.Turned{Outcome: outcome, Reason: why}, Inferred: true}}}
+		events = st.Hook(id, now, st.Place, r, false)
+		if len(events) > 0 {
+			events = append(events, st.After(id, now, events[len(events)-1], session.Verdict{})...)
+		}
+	}
+	if (!child.stop || child.end) && st.Phase != session.Ended {
+		events = append(events, st.Gone(wire.NewID(), now)...)
+	}
+	child.err = s.save(st, events)
+}
+
+func stopSession(c *Call) (any, error) {
+	name, _ := c.Args["session"].(string)
+	e := c.s.known(name)
+	if e == nil {
+		return nil, kit.Errorf("no_session", "找不到会话 %s", name)
+	}
+	end := c.Args["end"] == true
+	result := map[string]any{"session": name, "end": end}
+	e.mu.Lock()
+	child := e.child
+	if child == nil {
+		defer e.mu.Unlock()
+		if end && e.st.Phase == session.Idle && e.st.PID == 0 && e.st.Managed {
+			return result, c.s.save(e.st, e.st.Gone(wire.NewID(), time.Now().UnixMilli()))
+		}
+		return nil, kit.Errorf("unsupported", "没有可控制的启动进程")
+	}
+	select {
+	case <-child.group.Done():
+		e.mu.Unlock()
+		<-child.done
+		return nil, kit.Errorf("ended", "进程已经退出")
+	default:
+	}
+	child.stop = true
+	child.end = child.end || end
+	err := child.group.Finish(0)
+	e.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	<-child.done
+	return result, child.err
+}
+
+func tag(c *Call) (any, error) {
+	var a struct {
+		Session string             `json:"session"`
+		Set     map[string]*string `json:"set"`
+		ID      string             `json:"id"`
+	}
+	if err := c.decode(&a); err != nil {
+		return nil, err
+	}
+	e := c.s.known(a.Session)
+	if e == nil {
+		return nil, kit.Errorf("no_session", "找不到会话")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.st.Tags == nil {
+		e.st.Tags = map[string]string{}
+	}
+	for k, v := range a.Set {
+		if v == nil {
+			delete(e.st.Tags, k)
+		} else {
+			e.st.Tags[k] = *v
+		}
+	}
+	return map[string]any{"session": a.Session, "tags": maps.Clone(e.st.Tags)}, c.s.saveSession(e.st)
+}

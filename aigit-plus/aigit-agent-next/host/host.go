@@ -6,8 +6,8 @@ import "github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/event"
 // Host 是一家宿主：把它的原始内容翻成事件，把回答翻成它的格式。只做翻译，不做决定。
 type Host interface {
 	Name() string
-	// Private 是这家会话专用的环境变量开头，常驻服务不能带着它们。
-	Private() string
+	// Private 判断变量是否只属于本次会话。服务保留配置目录，去掉会话身份。
+	Private(name string) bool
 	// Read 把一次 hook 翻成事件。这次没什么可报的给 nil。
 	Read(raw []byte, env map[string]string) (*Report, error)
 	// Write 把合并好的回答翻回去，空的表示什么都不说。
@@ -23,6 +23,7 @@ type Report struct {
 	Hook    string // 宿主自己的 hook 名
 	Session string // 宿主自己的会话号，不带宿主名
 	PID     int    // 宿主进程，不知道是 0
+	Switch  bool   // 宿主明确在同一进程里换了主会话
 	Cwd     string
 	Model   *string
 	Turn    *string

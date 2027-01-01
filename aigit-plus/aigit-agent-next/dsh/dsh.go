@@ -13,8 +13,10 @@ import (
 
 type Host struct{}
 
-func (Host) Name() string    { return "dsh" }
-func (Host) Private() string { return "DSH_" }
+func (Host) Name() string { return "dsh" }
+func (Host) Private(name string) bool {
+	return name != "DSH_HOME" && strings.HasPrefix(name, "DSH_")
+}
 func (Host) Hooks() []string {
 	return []string{"agent/created", "agent/pre-step", "tools/pre-execute", "tools/post-execute",
 		"approval/asked", "job/settled", "compaction/end", "agent/turn-stopping", "turn/end", "session/disposed"}

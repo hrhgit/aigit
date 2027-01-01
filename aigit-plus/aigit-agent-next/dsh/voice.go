@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
-	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
 // dsh 没有从外面发话的命令，由转接模块在进程里开一个只听本机的端口，随每次通知报来端口和口令。
@@ -70,29 +69,37 @@ var logName = regexp.MustCompile(`^session(?:\.v([1-9]\d*))?\.jsonl(\.zstd)?$`)
 
 // Trace 见接口。一个会话可能有几代格式的记录，看最新的一代。
 func (Host) Trace(to host.Target, sent host.Sent, marks []string) (host.Trace, error) {
-	home := to.Address["home"]
-	if home == "" {
-		home = filepath.Join(kit.HomeDir(), ".dsh")
-	}
-	files, err := filepath.Glob(filepath.Join(home, "sessions", "*", to.Session, "session*"))
+	log, err := history(to)
 	if err != nil {
 		return host.Trace{}, err
 	}
-	newest, log, packed := -1, "", false
+	if filepath.Ext(log) == ".zstd" {
+		return host.Trace{}, errors.New("dsh 的会话记录是压缩的，暂时无法核对送达")
+	}
+	return host.Search(log, sent.At, marks, recorded)
+}
+
+func history(to host.Target) (string, error) {
+	home := to.Address["home"]
+	if home == "" {
+		home = host.Home("DSH_HOME", ".dsh")
+	}
+	files, err := filepath.Glob(filepath.Join(home, "sessions", "*", to.Session, "session*"))
+	if err != nil {
+		return "", err
+	}
+	newest, log := -1, ""
 	for _, file := range files {
 		if m := logName.FindStringSubmatch(filepath.Base(file)); m != nil {
 			if n, _ := strconv.Atoi(m[1]); n > newest {
-				newest, log, packed = n, file, m[2] != ""
+				newest, log = n, file
 			}
 		}
 	}
 	if log == "" {
-		return host.Trace{}, errors.New("找不到 dsh 的会话记录")
+		return "", errors.New("找不到 dsh 的会话记录")
 	}
-	if packed {
-		return host.Trace{}, errors.New("dsh 的会话记录是压缩的，读不了")
-	}
-	return host.Search(log, sent.At, marks, recorded)
+	return log, nil
 }
 
 func recorded(raw []byte) host.Line {

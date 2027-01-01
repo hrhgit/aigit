@@ -71,7 +71,7 @@ func about() string {
 	var b strings.Builder
 	b.WriteString("agent 底座：统一各家宿主的事件和回答\n\n操作：\n")
 	for _, op := range serve.Ops {
-		b.WriteString("  " + op.Name + strings.Repeat(" ", 10-len(op.Name)) + op.About + "\n")
+		b.WriteString("  " + op.Name + strings.Repeat(" ", 14-len(op.Name)) + op.About + "\n")
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -90,6 +90,9 @@ func params(app *kit.App, op *serve.Op) {
 }
 
 func collect(app *kit.App, op *serve.Op, rest []string, args map[string]any) error {
+	if (op.Name == "recent" || op.Name == "stop-reason") && len(rest) == 2 {
+		rest = []string{rest[0] + "/" + rest[1]}
+	}
 	for _, p := range op.Params {
 		if p.Type == "list" {
 			args[p.Name], rest = rest, nil

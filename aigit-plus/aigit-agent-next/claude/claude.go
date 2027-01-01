@@ -21,7 +21,9 @@ type Host struct{}
 func (Host) Name() string { return "claude" }
 
 // Private 见接口。
-func (Host) Private() string { return "CLAUDE" }
+func (Host) Private(name string) bool {
+	return name != "CLAUDE_CONFIG_DIR" && strings.HasPrefix(name, "CLAUDE")
+}
 
 // Hooks 里没有 Notification 和 PostCompact：前者和 PermissionRequest 说的是同一件事，
 // 后者已经有 source 为 compact 的 SessionStart。
@@ -81,6 +83,7 @@ func (Host) Read(raw []byte, env map[string]string) (*host.Report, error) {
 	}
 	switch p.Hook {
 	case "SessionStart":
+		r.Switch = p.Source == "clear" || p.Source == "resume"
 		source := p.Source
 		if source == "startup" {
 			source = "new"

@@ -84,6 +84,15 @@ func Abilities(h Host) []string {
 	if _, ok := h.(Recorder); ok {
 		can = append(can, "history")
 	}
+	if _, ok := h.(Controller); ok {
+		can = append(can, "start", "resume", "stop", "identify", "models", "recent")
+	}
+	if _, ok := h.(Meter); ok {
+		can = append(can, "quota")
+	}
+	if _, ok := h.(Diagnosis); ok {
+		can = append(can, "stop_reason")
+	}
 	return can
 }
 

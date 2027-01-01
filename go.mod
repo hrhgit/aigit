@@ -7,7 +7,10 @@ ignore ./target
 require (
 	github.com/dop251/goja v0.0.0-20261230221936-7d7fc5d13c9e
 	github.com/fsnotify/fsnotify v1.9.0
+	github.com/klauspost/compress v1.18.2
+	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/spf13/pflag v1.1.0
+	go.yaml.in/yaml/v3 v3.0.4
 	golang.org/x/sys v0.51.0
 	mvdan.cc/sh/v3 v3.15.0
 )

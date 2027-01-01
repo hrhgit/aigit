@@ -34,7 +34,7 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 
 ## 四家现在能做到什么
 
-新底座按实际收到的 hook 和真实会话里生效的回答登记能力。各家样例和时间线在 `aigit-plus/aigit-agent-next/<宿主>/testdata/<版本>/`。启动等后续能力见[迁移顺序](move.md#先后)，旧版情况见[原适配器对照表](../plus/agent/hosts/README.md)。
+新底座按实际收到的 hook 和真实会话里生效的回答登记能力。各家样例和时间线在 `aigit-plus/aigit-agent-next/<宿主>/testdata/<版本>/`。启动和查询见[实测记录](#启动和查询实测)，旧版情况见[原适配器对照表](../plus/agent/hosts/README.md)。
 
 | | Claude Code | Codex | `agy` | `dsh` |
 |---|---|---|---|---|
@@ -49,6 +49,10 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 | 等批准 | 有 | 有 | 未录到 | 有 |
 | 压缩后重新开始 | 有 | 有 | 未录到 | 有 |
 | 会话结束 | 有 | 有 | 没有 | 有 |
+| 后台启动、续开和停下 | 能 | 能 | 能 | 能 |
+| 读记录、查模型 | 能 | 能 | 能 | 能 |
+| 查额度 | 本机订阅 | 直连或 Magpie | 未提供 | 未提供 |
+| 查停止原因 | 请求和最终报错 | 最终回合记录 | 日志里的额度报错 | 只保留通知里的原因 |
 
 **Claude Code 2.1.358 录到的**，样例在 `aigit-agent-next/claude/testdata/`：
 
@@ -134,6 +138,19 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 | 没有会话结束事件 | 有进程号且确认进程消失时，底座补 `session.end`。缺进程号时仅凭静默无法确认结束 |
 
 会改变用户意图的，例如停下一轮、启动会话，做不到就报错，不找替代。
+
+## 启动和查询实测
+
+2027-01-02 在 Mac 的临时仓库里，用独立的 `AIGIT_AGENT_HOME` 启动新底座。先等宿主把请求写进自己的记录，再停下，检查原进程消失和 `sessions` 变成 `idle`。用原号续开，核对 `turns` 里有两轮，第一轮中断，第二轮正常，`recent` 和 `turns` 都读到第二轮的 `OK`。
+
+| 宿主 | 真实会话 | 模型数 | 额度结果 |
+|---|---|---:|---|
+| Codex | 通过 | 32 | Magpie 读数不全，`unknown / partial` |
+| agy | 通过 | 23 | 宿主未提供可用读数，`unsupported` |
+| dsh | 通过，使用 `magpie-responses/auto/gpt-6-luna` | 29 | `unsupported` |
+| Claude Code | 本机未登录，待补 | 9 | `unknown / not_logged_in` |
+
+逐家比较新旧命令，模型名称、顺序、强度和完整性一致。额度除查询时间外逐字段一致。可用、耗尽、部分账号缺读数、直连和多账号的恢复时间用固定数据核对。DSH 默认模型连接失败，实测选了列表中的可用模型，记录来自 `session.v4.jsonl.zstd`。Codex 的 Linux 问题在本机用三种文件格式和无可用缓存时的 `model/list` 回包覆盖，尚缺原 Linux 机器的复测。
 
 ## 怎么保证不坏
 

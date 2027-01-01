@@ -72,6 +72,19 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 		place: place,
 		late:  h.Tries >= maxTries,
 	}
+	if !t.late && r.Switch && r.Actor == nil && r.PID > 0 {
+		for _, entry := range s.entries() {
+			entry.mu.Lock()
+			st := entry.st
+			if st.Session != t.name && strings.HasPrefix(st.Session, h.Host+"/") && st.PID == r.PID && st.Last <= t.at && st.Phase != session.Ended {
+				if err := s.save(st, st.Gone(wire.NewID(), t.at)); err != nil {
+					entry.mu.Unlock()
+					return nil, err
+				}
+			}
+			entry.mu.Unlock()
+		}
+	}
 	reply, err := t.run()
 	defer s.nudge(t.name)
 	if h.Tries > 0 {
@@ -223,6 +236,10 @@ func (t *turn) record() (made, asks []*event.Event, err error) {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.st.Seen(t.id) == nil {
+		// 服务亲自启动的会话以进程组为准，通知可能来自组内的另一个进程。
+		if entry.child != nil {
+			t.r.PID = entry.child.group.PID()
+		}
 		if err := t.s.save(entry.st, entry.st.Hook(t.id, t.at, t.place, t.r, t.late)); err != nil {
 			return nil, nil, err
 		}
@@ -294,6 +311,9 @@ func (s *Service) save(st *session.State, events []*event.Event) error {
 		}
 		repo, err := s.open(session.Place{Repo: events[0].Repo, Dir: events[0].Dir})
 		if err != nil {
+			return err
+		}
+		if err := repo.requests.record(events[:n]); err != nil {
 			return err
 		}
 		if err := repo.log.Append(events[:n]...); err != nil {

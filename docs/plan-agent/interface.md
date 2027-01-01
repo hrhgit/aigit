@@ -101,7 +101,7 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 
 ## 能做什么
 
-已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay`、`schema`，第 3 步加了 `say`、`messages`、`recall` 和 `hosts`，第 4 步加了 `rules`，其余按[先后](move.md#先后)加。
+已有 `sessions`、`listen`、`events`、`why`、`status`、`crashes`、`record`、`replay`、`schema`，第 3 步加了 `say`、`messages`、`recall` 和 `hosts`，第 4 步加了 `rules`，第 5 步完成下表的会话和查询，其余按[先后](move.md#先后)加。
 
 操作只有一套。命令行写作 `aigit agent <操作>`，脚本里是同名函数，程序里发 `{"op":"start",…}`。
 
@@ -118,6 +118,21 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 
 标签是给编排用的。派工时启动会话并贴上 `card=7a5b`，之后别的规则就能只听这张卡的事件、只给它送话，不用靠环境变量传来传去。
 
+第 7 步切换前，临时仓库直接用编译出来的 `aigit-agent-next`。命令行、规则和长开的插件都用 `宿主/会话号`。例如在命令行启动后，把回答中的 `session` 填进后几条命令。
+
+```sh
+aigit-agent-next start codex --prompt '检查当前改动' --tags '{"job":"review"}'
+aigit-agent-next sessions --match '{"tags":{"job":"review"}}'
+aigit-agent-next tag codex/会话号 --set '{"stage":"reading","job":null}'
+aigit-agent-next stop codex/会话号
+aigit-agent-next start --session codex/会话号 --prompt '接着检查'
+aigit-agent-next stop codex/会话号 --end
+```
+
+- 给了 `--prompt` 就由服务启动一轮，宿主报出真实会话号后返回。`--unattended` 让宿主免询问执行，Codex 可另选 `--speed standard|fast`。`--dry-run` 只看计划。命令行省略首条消息时交给前台终端，DSH 单轮模式需要首条消息。
+- `stop` 控制本次服务启动的后台进程，停下后保留空闲会话。`--end` 结束会话。外部启动或服务重起后失去控制的进程报 `unsupported`。同一个操作重发可给相同 `--id`。启动中服务中断、无法确认结果时，同号返回 `pending`。
+- `whoami` 在调用方读宿主环境，`agent` 是完整地址，`host` 和 `session` 是分开的宿主名和原号。多个身份同时出现时只认当前目录唯一忙碌的候选。脚本处理事件时直接读事件的 `session`。
+
 ### 查
 
 | 操作 | 做什么 |
@@ -128,6 +143,10 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 | `tasks` | 还开着的工具和后台任务 |
 | `messages` | 一句话走到哪了 |
 | `hosts`、`models`、`quota`、`stop-reason` | 各家的能力、模型、额度、停下的原因 |
+
+`turns [宿主/会话号]` 按开始时间排列，可按 `--dir`、`--since`（Unix 秒）、`--last` 筛选。每个会话单独保存请求和结果，事件记录里不带原话。`recent 宿主/会话号 --last 5` 从宿主记录读文字和工具调用。`files` 默认只列还在的会话，指定地址或加 `--all` 可以查已结束会话留在事件里的记录，`--since` 用事件编号。
+
+`models` 可指定一家，`quota 宿主` 可加 `--model`。`stop-reason 宿主/会话号` 默认查最后一轮，也可用 `--turn` 或 `--start`（Unix 秒）指定一轮。`hosts` 列出能力。没有读数时看 `supported` 和 `reason`，额度和停止原因各自独立。
 
 ### 事件和定时
 
