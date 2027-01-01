@@ -27,12 +27,12 @@ fn f01_fetch_killed_after_stale_manifest_does_not_close_peer_change() {
     b.run_once_ok();
     assert_eq!(b.open_changes().len(), 2);
 
-    // 远端回拨至旧现状单 M1，乙在 fetch 后被杀 / 丢回复，均不覆盖已收下抄本。
+    // 远端回拨至已在本机的旧现状单 M1，乙在写入 seen 后被杀 / 丢回复，均不覆盖已收下抄本。
     a.inner
         .git(&cluster.remote, &["update-ref", &mref, &m1_oid]);
     let killed = b.multi_env(
         &["run", "--once", "--json"],
-        &[("AIGIT_TEST_ERRORPOINT", "fetch:1=kill_after")],
+        &[("AIGIT_TEST_ERRORPOINT", "seen:1=kill_after")],
     );
     assert_eq!(killed.code, 86);
     b.inner.git(
@@ -45,7 +45,7 @@ fn f01_fetch_killed_after_stale_manifest_does_not_close_peer_change() {
     );
     let lost = b.multi_env(
         &["run", "--once", "--json"],
-        &[("AIGIT_TEST_ERRORPOINT", "fetch:1=lost_reply")],
+        &[("AIGIT_TEST_ERRORPOINT", "seen:1=lost_reply")],
     );
     assert_ne!(lost.code, 0);
 

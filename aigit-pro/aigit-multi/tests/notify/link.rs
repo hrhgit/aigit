@@ -255,8 +255,10 @@ fn an_existing_sheet_under_another_machine_discards_the_whole_batch() {
         true
     );
     assert!(b.status_json()["subscriptions"]["origin"]["error"].is_string());
+    // 包体已经过 Git 核验。普通查询重新确认主干引用后，只需采用在库的对象。
     let trace = collect_git_trace(&c.root.join("trace"));
-    assert!(trace.iter().any(|cmd| cmd == "fetch"), "{trace:?}");
+    assert!(trace.iter().any(|cmd| cmd == "ls-remote"), "{trace:?}");
+    assert!(!trace.iter().any(|cmd| cmd == "fetch"), "{trace:?}");
     stop(c);
 }
 

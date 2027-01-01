@@ -3,11 +3,11 @@
 
 use crate::config::Config;
 use crate::manifest::{self, ParsedManifest};
-use crate::remote::{self, RemoteRefs, SyncError};
+use crate::remote::{self, RemoteRefs};
 use crate::state::State;
-use crate::{MainInfo, Repo, Result, refs};
+use crate::{MainInfo, Repo, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStatus {
@@ -17,7 +17,11 @@ pub struct SourceStatus {
     pub error: Option<String>,
 }
 
+pub(crate) type Sheets = BTreeMap<String, Result<ParsedManifest>>;
+
 pub(crate) struct Discovery {
+    pub sheets: Sheets,
+    pub fetched: bool,
     pub refs: RemoteRefs,
     pub primary_error: Option<remote::RemoteError>,
     pub routes: BTreeMap<String, String>,
@@ -42,7 +46,9 @@ pub(crate) fn discover(
             .map(|name| {
                 (
                     name,
-                    scope.spawn(move || read_source(repo, name, cfg, main)),
+                    scope.spawn(move || {
+                        remote::ask(repo, name, &main.branch, cfg.remote_timeout_duration())
+                    }),
                 )
             })
             .collect();
@@ -69,108 +75,161 @@ pub(crate) fn discover(
     };
     state.sources.clear();
     let mut candidates = Vec::new();
+    let mut extras_by_name = Vec::new();
     for (name, result) in extras {
         let mut status = SourceStatus::default();
         match result {
-            Ok(other) => {
+            Ok(mut other) => {
+                other.machines.remove(&main.machine);
                 status.machines = other.machines.len();
+                extras_by_name.push((name, other.main));
                 candidates.extend(other.machines.into_iter().map(|(id, oid)| (name, id, oid)));
             }
-            Err(e) => {
-                let err = e.into_error();
-                status.error_code = Some(err.code.to_string());
-                status.error = Some(err.message);
-            }
+            Err(e) => source_error(&mut status, e),
         }
         state.sources.insert(name.clone(), status);
     }
 
     let mut routes = BTreeMap::new();
-    if !candidates.is_empty() {
-        // 只有同一机器经两路送来不同单时，才需要提前拉主远端的那一份。
-        let competing: BTreeMap<_, _> = candidates
-            .iter()
-            .filter_map(|(_, id, oid)| {
-                let other = refs.machines.get(id)?;
-                (oid != other).then(|| (id.clone(), other.clone()))
-            })
-            .collect();
-        if let Err(e) = fetch_sheets(repo, primary, cfg, &competing) {
-            match e {
-                SyncError::Local(e) => return Err(e),
-                SyncError::Remote(e) => {
-                    primary_error = Some(e);
-                    refs = RemoteRefs::default();
-                }
+    let mut sheets = Sheets::new();
+    let fetched = !extras_by_name.is_empty();
+    if fetched {
+        let mut wants = BTreeMap::<&str, Vec<&String>>::new();
+        for (name, head) in &extras_by_name {
+            wants.entry(name).or_default().extend(head);
+        }
+        for (name, _, oid) in &candidates {
+            wants.entry(name).or_default().push(oid);
+        }
+        // 优先用能提供最多缺件的来源。其余来源只领还没人取的对象。
+        let mut batches = vec![(primary, primary_ids(&refs, cfg.versions).collect())];
+        batches.extend(
+            extras_by_name
+                .iter()
+                .map(|(name, _)| (name.as_str(), wants.remove(name.as_str()).unwrap())),
+        );
+        let failures = fetch_sources(repo, cfg, batches)?;
+        if let Some(e) = failures.get(primary) {
+            primary_error = Some(e.clone());
+            refs = RemoteRefs::default();
+        }
+        for (name, _) in extras_by_name {
+            if let Some(e) = failures.get(name.as_str()) {
+                source_error(state.sources.get_mut(name).unwrap(), e.clone());
             }
         }
-        select(repo, &mut refs, candidates, &mut routes, state)?;
+        candidates.retain(|(name, _, _)| state.sources[*name].error_code.is_none());
+        let ids = candidates
+            .iter()
+            .flat_map(|(_, machine, oid)| {
+                std::iter::once(oid.clone()).chain(refs.machines.get(machine).cloned())
+            })
+            .collect::<Vec<_>>();
+        sheets = manifest::read_commits_map(repo, &ids)?;
+        select(&sheets, &mut refs, candidates, &mut routes, state);
     }
     Ok(Discovery {
         refs,
         primary_error,
         routes,
+        sheets,
+        fetched,
     })
 }
 
-fn read_source(
-    repo: &Repo,
-    name: &str,
-    cfg: &Config,
-    main: &MainInfo,
-) -> std::result::Result<RemoteRefs, SyncError> {
-    let timeout = cfg.remote_timeout_duration();
-    let mut refs = remote::ask(repo, name, &main.branch, timeout)?;
-    refs.machines.remove(&main.machine);
-    let mut objects = missing_sheets(repo, &refs.machines)?;
-    if let Some(commit) = &refs.main
-        && !repo.has_commit(commit)?
-    {
-        objects.push(refs::remote_main_ref(&main.branch));
-    }
-    remote::fetch_objects(repo, name, &objects, timeout)?;
-    Ok(refs)
+fn source_error(status: &mut SourceStatus, e: remote::RemoteError) {
+    let err = e.into_error();
+    status.error_code = Some(err.code.to_string());
+    status.error = Some(err.message);
 }
 
-fn missing_sheets(repo: &Repo, sheets: &BTreeMap<String, String>) -> Result<Vec<String>> {
-    let missing = repo.missing_commits(&sheets.values().cloned().collect::<Vec<_>>())?;
-    Ok(sheets
+pub(crate) fn primary_ids(refs: &RemoteRefs, versions: bool) -> impl Iterator<Item = &String> {
+    refs.main
         .iter()
-        .filter(|(_, oid)| missing.contains(oid))
-        .map(|(id, _)| refs::machine_ref(id))
-        .collect())
+        .chain(refs.machines.values().filter(move |_| versions))
 }
 
-fn fetch_sheets(
+pub(crate) fn missing_objects<'a>(
     repo: &Repo,
-    name: &str,
+    ids: impl Iterator<Item = &'a String>,
+) -> Result<Vec<String>> {
+    let ids: BTreeSet<_> = ids.cloned().collect();
+    repo.missing_commits(&ids.into_iter().collect::<Vec<_>>())
+}
+
+fn fetch_sources<'a>(
+    repo: &Repo,
     cfg: &Config,
-    sheets: &BTreeMap<String, String>,
-) -> std::result::Result<(), SyncError> {
-    let objects = missing_sheets(repo, sheets)?;
-    Ok(remote::fetch_objects(
+    batches: Vec<(&'a str, Vec<&String>)>,
+) -> Result<BTreeMap<&'a str, remote::RemoteError>> {
+    let mut missing: BTreeSet<_> = missing_objects(
         repo,
-        name,
-        &objects,
-        cfg.remote_timeout_duration(),
-    )?)
+        batches.iter().flat_map(|(_, ids)| ids.iter().copied()),
+    )?
+    .into_iter()
+    .collect();
+    let mut failures = BTreeMap::new();
+    while !missing.is_empty() {
+        let mut available: Vec<_> = batches
+            .iter()
+            .filter(|(name, _)| !failures.contains_key(name))
+            .collect();
+        available.sort_by_cached_key(|(_, ids)| {
+            std::cmp::Reverse(
+                ids.iter()
+                    .filter(|oid| missing.contains(**oid))
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+            )
+        });
+        let jobs: Vec<_> = available
+            .into_iter()
+            .filter_map(|(name, wants)| {
+                let ids: Vec<_> = wants
+                    .iter()
+                    .filter(|oid| missing.remove(**oid))
+                    .map(|oid| (*oid).clone())
+                    .collect();
+                (!ids.is_empty()).then_some((*name, ids))
+            })
+            .collect();
+        if jobs.is_empty() {
+            break;
+        }
+        let results = std::thread::scope(|scope| {
+            let tasks: Vec<_> = jobs
+                .iter()
+                .map(|(name, ids)| {
+                    scope.spawn(|| {
+                        remote::fetch_round(repo, name, ids, cfg.remote_timeout_duration())
+                    })
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|task| task.join().expect("fetch source"))
+                .collect::<Vec<_>>()
+        });
+        let mut uncertain = Vec::new();
+        for ((name, ids), result) in jobs.into_iter().zip(results) {
+            if let Err(e) = result {
+                failures.insert(name, e);
+                uncertain.extend(ids);
+            }
+        }
+        // 一批分多次拉或回信丢失时，已落盘的对象仍可供其它来源复用。
+        missing.extend(repo.missing_commits(&uncertain)?);
+    }
+    Ok(failures)
 }
 
 fn select(
-    repo: &Repo,
+    parsed: &Sheets,
     refs: &mut RemoteRefs,
     candidates: Vec<(&String, String, String)>,
     routes: &mut BTreeMap<String, String>,
     state: &mut State,
-) -> Result<()> {
-    let mut ids = Vec::new();
-    for (_, machine, oid) in &candidates {
-        ids.push(oid.clone());
-        ids.extend(refs.machines.get(machine).cloned());
-    }
-    ids.sort();
-    ids.dedup();
-    let parsed = manifest::read_commits_map(repo, &ids)?;
+) {
     let get = |oid: &String| parsed.get(oid).and_then(|r| r.as_ref().ok());
     for (name, machine, oid) in candidates {
         let Some(incoming) = get(&oid) else {
@@ -179,7 +238,17 @@ fn select(
             status.error = Some(format!("无法读取机器 {machine} 的现状单 {oid}"));
             continue;
         };
-        let current = refs.machines.get(&machine).and_then(get);
+        if !crate::peer_sync::belongs_to(incoming, &machine) {
+            let status = state.sources.get_mut(name).unwrap();
+            status.error_code = Some("manifest".into());
+            status.error = Some(format!("机器 {machine} 的现状单归属不符"));
+            continue;
+        }
+        let current = refs
+            .machines
+            .get(&machine)
+            .and_then(get)
+            .filter(|sheet| crate::peer_sync::belongs_to(sheet, &machine));
         if matches!(incoming, ParsedManifest::UnsupportedFormat { .. }) {
             let status = state.sources.get_mut(name).unwrap();
             status.error_code = Some("format".into());
@@ -199,5 +268,4 @@ fn select(
             .selected
             .push(id.clone());
     }
-    Ok(())
 }

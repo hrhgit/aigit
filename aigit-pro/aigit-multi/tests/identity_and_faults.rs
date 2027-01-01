@@ -316,6 +316,7 @@ fn crash_between_every_step_recovers_identically() {
         "ask:1=kill_after",
         "fetch:1=kill_before",
         "fetch:1=kill_after",
+        "seen:1=kill_after",
         "push:1=kill_before",
         "push:1=kill_after",
         "push:2=kill_before",
@@ -548,4 +549,43 @@ fn copy_dir_all(src: &Path, dst: &Path) {
             fs::copy(entry.path(), to).unwrap();
         }
     }
+}
+
+#[test]
+fn shared_main_fetch_uses_the_observed_commit_and_checks_the_local_old_value() {
+    let c = Cluster::new("main-fetch-race", &["alpha", "beta"]);
+    let (a, b) = (&c.machines[0], &c.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let run = ["run", "--once", "--json"];
+    let shared = "refs/remotes/origin/main";
+    let base = b.main_commit();
+    let first = a.manual_commit_on_main("first", "1", "first");
+    a.inner.git(a.repo(), &["push", "origin", "main"]);
+
+    let paused =
+        crate::common::PausedRun::spawn(b, &run, "before_fetch", c.root.join("ask-race"), &[]);
+    paused.wait_ready("shared main observed");
+    let second = a.manual_commit_on_main("second", "2", "second");
+    a.inner.git(a.repo(), &["push", "origin", "main"]);
+    let out = paused.release_and_wait("fetch the observed main");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(b.main_commit(), first);
+    assert_eq!(b.local_refs(shared)[shared], first);
+
+    let paused =
+        crate::common::PausedRun::spawn(b, &run, "after_fetch", c.root.join("write-race"), &[]);
+    paused.wait_ready("objects stored before writing tracking refs");
+    assert_eq!(b.local_refs(shared)[shared], first);
+    b.inner
+        .git(b.repo(), &["update-ref", shared, &base, &first]);
+    let out = paused.release_and_wait("reject stale expected value");
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(b.local_refs(shared)[shared], base);
+    assert_eq!(b.main_commit(), first);
+
+    b.run_once_ok();
+    assert_eq!(b.local_refs(shared)[shared], second);
+    assert_eq!(b.main_commit(), second);
+    assert_eq!(c.remote_refs()["refs/heads/main"], second);
 }

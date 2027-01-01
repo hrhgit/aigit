@@ -1,14 +1,12 @@
 //! 一轮同步的选项与结果输出（JSON 与人类可读文字）。
 
 use crate::config::Config;
-use crate::manifest::{self, ParsedManifest};
-use crate::refs;
 use crate::remote::{RemoteError, RemoteRefs, SyncError};
 use crate::state::{PeerError, RoundFingerprint, State};
 use crate::trunk::Relation;
 use crate::{Error, MainInfo, Repo, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// 一轮同步内各步骤共享的只读上下文（全轮只算一次机器显示名和 `site`）。
@@ -75,8 +73,6 @@ pub struct RoundOpts {
     pub allow_rejoin: bool,
     /// 允许远端本机现状单 `site` 不同时按新 `site` 覆盖（`install --moved` 传 `true`）。
     pub allow_moved: bool,
-    /// 复用调用方刚拉入对象库的对端现状单（`install` 步骤 3 核对完分支后传 `true`，避免步骤 5 重复 `git fetch`）。
-    pub reuse_fetched_peers: bool,
 }
 
 /// 一轮结束后的摘要（`aigit multi run --once --json` 的唯一输出形状）。
@@ -162,57 +158,6 @@ impl RoundOutcome {
             text
         }
     }
-}
-
-/// 统计远端当前在场（`seen`）机器里的 `(活跃台数含本机, 已注销台数)`，与 `status` 口径完全一致。
-pub(crate) fn count_remote_machines(
-    repo: &Repo,
-    remote_name: &str,
-    versions: bool,
-    parsed_cache: &BTreeMap<String, ParsedManifest>,
-) -> Result<(usize, usize)> {
-    if !versions {
-        return Ok((0, 0));
-    }
-    let seen_prefix = refs::local_seen_machines_prefix(remote_name);
-    let acc_prefix = refs::local_remote_machines_prefix(remote_name);
-    let raw = repo.list_refs_many(&[&seen_prefix, &acc_prefix])?;
-
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut accepted: Vec<(String, String)> = Vec::new();
-    for (refname, oid) in raw {
-        if let Some(mid) = refs::parse_prefixed_machine(&seen_prefix, &refname) {
-            seen.insert(mid.to_string());
-        } else if let Some(mid) = refs::parse_prefixed_machine(&acc_prefix, &refname) {
-            accepted.push((mid.to_string(), oid));
-        }
-    }
-
-    let present_oids: Vec<String> = accepted
-        .into_iter()
-        .filter(|(mid, _)| seen.contains(mid))
-        .map(|(_, oid)| oid)
-        .collect();
-    let uncached: Vec<String> = present_oids
-        .iter()
-        .filter(|oid| !parsed_cache.contains_key(*oid))
-        .cloned()
-        .collect();
-    let freshly_read = manifest::read_commits_map(repo, &uncached)?;
-
-    let mut active = 0usize;
-    let mut forgotten = 0usize;
-    for oid in &present_oids {
-        let parsed = parsed_cache
-            .get(oid)
-            .or_else(|| freshly_read.get(oid).and_then(|r| r.as_ref().ok()));
-        match parsed {
-            Some(ParsedManifest::Forgotten(_)) => forgotten += 1,
-            Some(_) => active += 1,
-            None => {}
-        }
-    }
-    Ok((active, forgotten))
 }
 
 /// 记录远端通信错误并按分类返回（优先把原远端错误返给调用方，写盘失败不掩盖真实错误）。

@@ -169,6 +169,39 @@ pub fn fetch_objects(
     Ok(())
 }
 
+/// 一轮内按已问到的确切提交取对象。禁止 Git 顺手更新远端跟踪分支，
+/// 否则问过以后远端走了一步，写入的跟踪位置和本轮采用的提交就会不同。
+pub(crate) fn fetch_round(
+    repo: &Repo,
+    remote: &str,
+    ids: &[String],
+    timeout: Option<Duration>,
+) -> std::result::Result<(), RemoteError> {
+    for chunk in ids.chunks(REFSPEC_CHUNK) {
+        let call_n = FETCH_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        maybe_pause("before_fetch", call_n);
+        let fault = check_errorpoint("fetch", call_n);
+        apply_before_fault(fault, "fetch")?;
+        let mut args = vec![
+            "fetch",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--quiet",
+            remote,
+        ];
+        args.extend(chunk.iter().map(String::as_str));
+        let out = run_remote_git(repo, remote, &format!("git fetch {remote}"), &args, timeout)?;
+        apply_after_fault(fault, "fetch")?;
+        maybe_pause("after_fetch", call_n);
+        if out.code != 0 {
+            return Err(classify_remote_error(repo, remote, &out.stderr, "fetch"));
+        }
+    }
+    Ok(())
+}
+
 /// 批量拉取对象，遇 `MissingRef` 时退回逐条跳过已消失的远端引用（不掩盖离线/认证/超时错误）。
 pub fn fetch_objects_resilient(
     repo: &Repo,

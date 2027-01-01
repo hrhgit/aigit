@@ -12,7 +12,7 @@ use crate::peer_sync::PeerSyncOutcome;
 use crate::refs;
 use crate::remote::RemoteRefs;
 use crate::round_fetch;
-use crate::round_outcome::{count_remote_machines, record_remote_error};
+use crate::round_outcome::record_remote_error;
 use crate::round_push::{self, Step5Outcome};
 use crate::round_steps::Steps;
 use crate::sources;
@@ -21,7 +21,7 @@ use crate::sweep;
 use crate::trunk::{self, Relation, TrunkStep};
 use crate::{CenterConn, Error, Repo, Result, now};
 use aigit_multi_kit::versions::TheirsResult;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 /// 过期检查间隔（秒）：每小时一次。
@@ -174,7 +174,7 @@ fn run_one_body(
 
     if let Some(e) = found.primary_error {
         if cfg.versions {
-            exchange_offline(&ctx, center, st)?;
+            exchange_offline(&ctx, center, found.sheets, st)?;
         }
         return record_remote_error(repo, run.remote_name, st, run.started_at, run.started, e);
     }
@@ -184,7 +184,7 @@ fn run_one_body(
     {
         finish_idle(&ctx, st, counts)
     } else {
-        run_active_steps(&ctx, center, run.opts, st)
+        run_active_steps(&ctx, center, run.opts, found.fetched, found.sheets, st)
     }?;
     if !fact_failures.is_empty() {
         return crate::err("fact_plugin", fact_failures.join("\n"));
@@ -193,7 +193,12 @@ fn run_one_body(
 }
 
 /// 主远端离线时照常发布本机现状单、接收直连版本。保留主远端的回执和主干位置。
-fn exchange_offline(ctx: &RoundCtx<'_>, center: &mut CenterConn, st: &mut State) -> Result<()> {
+fn exchange_offline(
+    ctx: &RoundCtx<'_>,
+    center: &mut CenterConn,
+    sheets: sources::Sheets,
+    st: &mut State,
+) -> Result<()> {
     let machine = &ctx.main_info.machine;
     let copy_ref = refs::local_remote_machine_ref(ctx.remote_name, machine);
     let copy = crate::manifest::read_ref(ctx.repo, &copy_ref)?;
@@ -219,20 +224,7 @@ fn exchange_offline(ctx: &RoundCtx<'_>, center: &mut CenterConn, st: &mut State)
     )?;
     plan.advertise(ctx.repo)?;
     if !ctx.routes.is_empty() {
-        let plan = crate::peer_sync::plan_peer_fetches(
-            ctx.repo,
-            ctx.remote_name,
-            machine,
-            ctx.remote_refs,
-            true,
-        )?;
-        let mut peers = crate::peer_sync::finish_peers(
-            ctx.repo,
-            ctx.remote_name,
-            machine,
-            ctx.remote_refs,
-            plan,
-        )?;
+        let mut peers = round_fetch::offline_peers(ctx, sheets)?;
         let received = step6_theirs(ctx, local_main, &mut peers, st)?;
         record_applied(st, received.applied_updates);
         crate::facts::receive(ctx, local_main, &mut peers)?;
@@ -289,11 +281,13 @@ fn run_active_steps(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
     opts: RoundOpts,
+    fetched: bool,
+    sheets: sources::Sheets,
     st: &mut State,
 ) -> Result<RoundOutcome> {
-    // 2. 拉共有主干、本机现状单和对端现状单（合并成一次 fetch，拉入 seen 校验后才收下）。
+    // 2. 拉共有主干、本机现状单和对端现状单（批量拿缺件，写入 seen 校验后才收下）。
     let mut steps = Steps::start(&ctx.repo.common_dir, ctx.started);
-    let mut step2 = round_fetch::run(ctx, opts.reuse_fetched_peers || !ctx.routes.is_empty(), st)?;
+    let mut step2 = round_fetch::run(ctx, fetched, sheets, st)?;
     steps.done("拉取");
 
     // 任务卡、消息这些事实先交出去，不等主干和推送。出错留到最后报，不挡住主干。
@@ -348,7 +342,10 @@ fn run_active_steps(
     if let Some(ss) = &synced_shared {
         st.set_synced_shared(ctx.remote_name, ss.clone());
     }
-    let cur_shared_main = push_res.new_shared_main.clone().or(step2.shared_main);
+    let cur_shared_main = push_res
+        .new_shared_main
+        .clone()
+        .or_else(|| step2.shared_main.clone());
     let final_rel = push_res.updated_relation.unwrap_or(trunk_step.relation);
     let trunk_needs_retry = trunk_step.needs_retry
         || push_res.trunk_needs_retry
@@ -375,6 +372,7 @@ fn run_active_steps(
     // 7. 每日孤儿引用清扫（versions 开着、本轮没延推、到点或 state.json 丢失时执行）。
     let swept_refs = step7_sweep(ctx, center, &own_plan, &push_res, st)?;
 
+    let counts = step2.count_machines(ctx.remote_refs, push_res.pushed_manifest);
     finish_round(
         ctx,
         FinishSummary {
@@ -389,7 +387,7 @@ fn run_active_steps(
             theirs_res,
             swept_refs,
         },
-        &step2.peer_sync.parsed_cache,
+        counts,
         st,
     )
 }
@@ -564,7 +562,7 @@ struct FinishSummary {
 fn finish_round(
     ctx: &RoundCtx<'_>,
     mut s: FinishSummary,
-    parsed_cache: &BTreeMap<String, ParsedManifest>,
+    counts: (usize, usize),
     st: &mut State,
 ) -> Result<RoundOutcome> {
     let present: BTreeSet<&String> = ctx.remote_refs.machines.keys().collect();
@@ -589,8 +587,7 @@ fn finish_round(
         s.shared_main,
         synced_shared,
     );
-    let (active_machines, forgotten_machines) =
-        count_remote_machines(ctx.repo, ctx.remote_name, ctx.cfg.versions, parsed_cache)?;
+    let (active_machines, forgotten_machines) = counts;
     st.machine_counts = Some((active_machines, forgotten_machines));
     st.write(&ctx.repo.state_path())?;
 

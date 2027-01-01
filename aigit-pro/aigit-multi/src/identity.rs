@@ -2,10 +2,12 @@
 //!
 //! 每轮开头、`StaleLease` 之后、`status` 现算警报，都走这里的同一个函数；文案不写插件名。
 
+use crate::Repo;
 use crate::manifest::{self, Manifest, ParsedManifest};
 use crate::refs;
 use crate::remote::{self, FetchSpec, RemoteError, SyncError};
-use crate::{Repo, Result};
+use crate::sources::Sheets;
+use crate::tracking::Updates;
 use std::time::Duration;
 
 /// 本机名下远端现状单的五种状态。
@@ -95,72 +97,35 @@ pub struct SelfSync {
     pub rolled_back: bool,
 }
 
-/// 本机现状单拉取规划（把 `copy_ref` 的读取结果交给 `finish_self_manifest` 复用，避免读两遍）。
-#[derive(Debug, Clone)]
-pub struct SelfFetchPlan {
-    pub spec: Option<FetchSpec>,
-    pub prev_copy_oid: Option<String>,
-}
-
-/// 规划是否需要从远端拉取本机名下的现状单（便于和主干、对端现状单合并成一次 `git fetch`）。
-pub fn plan_self_fetch(
-    repo: &Repo,
-    remote_name: &str,
-    self_machine: &str,
-    remote_oid: Option<&str>,
-) -> Result<SelfFetchPlan> {
-    let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
-    let prev_copy_oid = repo.read_ref(&copy_ref)?;
-    let Some(r_oid) = remote_oid else {
-        return Ok(SelfFetchPlan {
-            spec: None,
-            prev_copy_oid,
-        });
-    };
-    let need_fetch = prev_copy_oid.as_deref() != Some(r_oid) || !repo.has_commit(r_oid)?;
-    let spec = need_fetch.then(|| FetchSpec {
-        remote_ref: refs::machine_ref(self_machine),
-        local_ref: refs::local_seen_machine_ref(remote_name, self_machine),
-    });
-    Ok(SelfFetchPlan {
-        spec,
-        prev_copy_oid,
-    })
-}
-
-/// 在所需拉取完成后，本地解析并判定本机现状单状态（不发任何远端命令）。
-pub fn finish_self_manifest(
-    repo: &Repo,
+/// 本机回执与其他现状单共用读取结果，但继续按本机机器号、地点和最大序号判定。
+pub(crate) fn accept_self_manifest(
     remote_name: &str,
     self_machine: &str,
     self_site: &str,
     remote_oid: Option<&str>,
-    plan: SelfFetchPlan,
+    prev_copy_oid: Option<&str>,
+    sheets: &Sheets,
+    updates: &mut Updates,
 ) -> std::result::Result<SelfSync, SyncError> {
     let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
-    let seen_ref = refs::local_seen_machine_ref(remote_name, self_machine);
-
-    let prev_copy_oid = plan.prev_copy_oid;
-    let prev_copy_parsed = match &prev_copy_oid {
-        Some(oid) => Some(
-            manifest::read_commit(repo, oid)
-                .map_err(|e| SyncError::Remote(RemoteError::RemoteError(e.message)))?,
-        ),
-        None => None,
+    let read = |oid: &str| {
+        sheets[oid]
+            .as_ref()
+            .map_err(|e| SyncError::Remote(RemoteError::RemoteError(e.message.clone())))
     };
-    let prev_copy_seq = prev_copy_parsed.as_ref().and_then(ParsedManifest::seq);
+    let prev_copy_parsed = prev_copy_oid.map(read).transpose()?;
+    let prev_copy_seq = prev_copy_parsed.and_then(ParsedManifest::seq);
 
     let Some(r_oid) = remote_oid else {
         // 远端上已没有本机名下的现状单：若是注销或重号则清掉抄本消警报；
         // 若是本机自己的旧抄本则先留着（推成了再替换），避免推前被杀丢掉 prev_copy_seq。
-        repo.delete_ref(&seen_ref)?;
-        if let Some(prev_parsed) = &prev_copy_parsed
+        if let Some(prev_parsed) = prev_copy_parsed
             && !matches!(
                 classify_self_manifest(Some(prev_parsed), self_machine, self_site),
                 SelfManifestState::Own(_) | SelfManifestState::UnsupportedFormat { .. }
             )
         {
-            repo.delete_ref(&copy_ref)?;
+            updates.set(&copy_ref, prev_copy_oid, None);
         }
         return Ok(SelfSync {
             state: SelfManifestState::Missing,
@@ -170,9 +135,8 @@ pub fn finish_self_manifest(
         });
     };
 
-    let parsed = manifest::read_commit(repo, r_oid)
-        .map_err(|e| SyncError::Remote(RemoteError::RemoteError(e.message)))?;
-    let state = classify_self_manifest(Some(&parsed), self_machine, self_site);
+    let parsed = read(r_oid)?;
+    let state = classify_self_manifest(Some(parsed), self_machine, self_site);
     let r_seq = parsed.seq();
     let prev_seq = match (prev_copy_seq, r_seq) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -182,8 +146,8 @@ pub fn finish_self_manifest(
         matches!(&state, SelfManifestState::Own(m) if prev_copy_seq.is_some_and(|ps| m.seq < ps));
 
     // 非同位旧单回拨时，把抄本同步到远端最新（包括 forgotten / duplicate_machine / format 以便 status 现算）。
-    if !rolled_back && prev_copy_oid.as_deref() != Some(r_oid) {
-        repo.update_ref(&copy_ref, r_oid)?;
+    if !rolled_back {
+        updates.set(&copy_ref, prev_copy_oid, Some(r_oid));
     }
 
     Ok(SelfSync {
@@ -203,11 +167,34 @@ pub fn sync_self_manifest(
     remote_oid: Option<&str>,
     timeout: Option<Duration>,
 ) -> std::result::Result<SelfSync, SyncError> {
-    let plan = plan_self_fetch(repo, remote_name, self_machine, remote_oid)?;
-    if let Some(spec) = &plan.spec {
-        remote::fetch(repo, remote_name, std::slice::from_ref(spec), timeout)?;
-    }
-    finish_self_manifest(repo, remote_name, self_machine, self_site, remote_oid, plan)
+    let seen_ref = refs::local_seen_machine_ref(remote_name, self_machine);
+    let copy_ref = refs::local_remote_machine_ref(remote_name, self_machine);
+    let local = repo.list_refs_many(&[&seen_ref, &copy_ref])?;
+    let prev = local.get(&copy_ref);
+    let ids: Vec<_> = remote_oid.map(str::to_string).into_iter().collect();
+    let missing = repo.missing_commits(&ids)?;
+    remote::fetch_round(repo, remote_name, &missing, timeout)?;
+    let mut seen = Updates::default();
+    seen.set(
+        &seen_ref,
+        local.get(&seen_ref).map(String::as_str),
+        remote_oid,
+    );
+    seen.write(repo)?;
+    let ids: Vec<_> = ids.into_iter().chain(prev.cloned()).collect();
+    let sheets = manifest::read_commits_map(repo, &ids)?;
+    let mut accepted = Updates::default();
+    let result = accept_self_manifest(
+        remote_name,
+        self_machine,
+        self_site,
+        remote_oid,
+        prev.map(String::as_str),
+        &sheets,
+        &mut accepted,
+    )?;
+    accepted.write(repo)?;
+    Ok(result)
 }
 
 /// 换本机现状单遇到 `StaleLease` 后：重新拉取远端那一份并交给同一个判定函数；
