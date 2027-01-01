@@ -1,4 +1,5 @@
 import AigitFormal.Workdir.Safety
+import AigitFormal.Workdir.Partial
 import Lean.Data.Json
 
 /-! Executable fixtures for crates/aigit/tests/workdir_golden.rs. A peer lands
@@ -10,12 +11,14 @@ open Lean (Json toJson)
 namespace Replay
 
 inductive Phase where
-  | merge_before_files | merge_files | merge_index | ref_recorded | merge_head | independent
+  | merge_before_files | merge_files | merge_index
+  | ref_unlogged | ref_recorded | merge_head | independent
   deriving DecidableEq, Lean.ToJson
 
 inductive Action where
   | commitAll | commitX | commitY | unrelated | localCommit | localEdits
   | resetSoft | restoreBoth | checkGap | interruptJoin | publish
+  | loseLog | stageOnly | editOutside | interruptResume
   deriving Lean.ToJson
 
 def empty : Tree := fun _ => none
@@ -27,7 +30,7 @@ def peer : Tree
 
 def plan (phase : Phase) : Plan :=
   let delta := Change.mk ["x", "y"] empty peer
-  let staged := phase == .merge_index || phase == .ref_recorded || phase == .merge_head
+  let staged := [.merge_index, .ref_recorded, .ref_unlogged, .merge_head].contains phase
   ⟨1, delta, delta, if staged then delta else ⟨[], empty, empty⟩, staged⟩
 
 def start : Tip := ⟨0, empty, true, true, false, []⟩
@@ -36,7 +39,8 @@ def initial : Phase → Scene
   | .merge_before_files => ⟨start, empty, empty, .writing, []⟩
   | .merge_files => ⟨start, peer, empty, .writing, []⟩
   | .merge_index => ⟨start, peer, peer, .writing, []⟩
-  | .ref_recorded => ⟨start, peer, peer, .pending, []⟩
+  | .ref_unlogged => ⟨start, peer, peer, .pending .missing true, []⟩
+  | .ref_recorded => ⟨start, peer, peer, .pending .unchanged true, []⟩
   | .merge_head => ⟨⟨1, peer, false, true, true, [⟨empty, peer⟩]⟩, peer, peer, .applied, []⟩
   | .independent => ⟨start, peer, peer, .clear, []⟩
 
@@ -57,10 +61,14 @@ def step (p : Plan) (s : Scene) : Action → Scene
     commit {s with files := tree, index := tree} tree
   | .localEdits => {s with files := put s.files "x" (some "edited"),
                            index := put s.index "x" (some "staged")}
-  | .resetSoft => {s with tip := start, log := .pending}
+  | .resetSoft => {s with tip := start, log := .pending .changed true}
+  | .loseLog => {s with log := .pending .missing true}
+  | .stageOnly => {s with index := put s.index "x" (some "staged")}
+  | .editOutside => {s with log := .pending .unchanged false}
   | .restoreBoth => {s with files := empty, index := empty}
   | .checkGap => s
   | .interruptJoin => recover p s (.interrupted [])
+  | .interruptResume => recover p s .applied
   | .publish => recover p s .finish
 
 /-- Two commits eventually contain the same bytes as one full receipt.
@@ -73,9 +81,20 @@ theorem partial_then_complete_counterexample :
     full.tip.tree "x" = split.tip.tree "x" ∧ full.tip.tree "y" = split.tip.tree "y" ∧
     verdict p full = .received ∧ verdict p split = .unsettled := by decide
 
+/-- The same HEAD, index and files can mean a missing ref update or a
+    completed update followed by a soft reset. A comparison of those
+    three alone would silently undo the user's reset in the latter case. -/
+theorem soft_reset_counterexample :
+    let p := plan .ref_recorded
+    let before := initial .ref_recorded
+    let reset := step p (initial .merge_head) .resetSoft
+    before.tip = reset.tip ∧ before.files = reset.files ∧ before.index = reset.index ∧
+    verdict p before = .resume ∧ verdict p reset = .unsettled := by
+  exact ⟨rfl, rfl, rfl, by decide, by decide⟩
+
 def label : Verdict → String
   | .done => "done"
-  | .notStarted => "not_started"
+  | .notStarted | .resume => "not_started"
   | .received => "received"
   | .undone => "undone"
   | .unsettled => "unsettled"
@@ -108,17 +127,22 @@ def trace (name : String) (phase : Phase) (actions : List Action) (revert := fal
 end Replay
 open Replay
 
-def golden : Json := .arr #[
+def golden : Json := .arr (#[
   trace "before-files" .merge_before_files [.publish],
   trace "local-overwrite" .merge_files [.localEdits, .publish],
   trace "commit-elsewhere" .merge_index [.unrelated, .publish, .publish],
   trace "half-commit" .merge_index [.commitX, .checkGap, .publish, .commitY, .publish],
   trace "join-retry" .merge_index [.commitAll, .localCommit, .localEdits,
                                    .interruptJoin, .interruptJoin, .publish, .publish],
-  trace "ref-intent" .ref_recorded [.publish],
+  trace "ref-intent" .ref_unlogged [.publish],
+  trace "ref-resume" .ref_recorded [.publish, .publish],
+  trace "ref-retry" .ref_recorded [.interruptResume, .localEdits, .publish],
+  trace "ref-lost-log" .ref_recorded [.loseLog, .publish],
+  trace "ref-stage-only" .ref_recorded [.stageOnly, .publish],
+  trace "ref-edit-outside" .ref_recorded [.editOutside, .publish],
   trace "ref-followed" .merge_head [.localCommit, .localEdits, .publish],
   trace "back-at-base" .merge_head [.resetSoft, .publish, .restoreBoth, .publish],
   trace "received-revert" .merge_index [.commitAll, .publish] true,
-  trace "independent-revert" .independent [.commitAll, .publish] true ]
+  trace "independent-revert" .independent [.commitAll, .publish] true ] ++ Partial.traces)
 
 end Workdir

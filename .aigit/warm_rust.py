@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from warm import (CACHE_ERRORS, cache_root, check_times, digest, generation, input_sums, key,
-                  publish, remember, restore, same_contents, trace, turn, used)
+                  publish, read_turn, remember, restore, same_contents, trace, turn)
 from warm_tools import compiler_identity, native
 
 
@@ -432,8 +432,13 @@ class Build:
         # Published files are immutable and a repair swaps the entire entry.
         # A reader verifies every clone against its own copy of the record,
         # so it can run while another reader or another revision is compiling.
-        if self.group.is_dir() and self.try_read():
-            return True
+        if self.group.is_dir():
+            try:
+                with read_turn(self.group):
+                    if self.try_read():
+                        return True
+            except FileNotFoundError:
+                pass  # A detached entry is a miss. Recheck as a writer.
         # Recheck after taking the writer's turn. Both sources and published
         # results may have changed. In a batch the Cargo child waits for a
         # busy key and submits the original request again after release.
@@ -463,7 +468,6 @@ class Build:
             return False
         directory, record = match
         try:
-            used(directory)
             if unit.symbols:
                 unit.symbols.restore(directory, record)
             else:
@@ -480,7 +484,7 @@ class Build:
             trace(f'Rust restore: {error}')
             return False
 
-    def save(self, messages):
+    def save(self, messages, cost_ns):
         unit = self.unit
         try:
             if unit.symbols:
@@ -499,11 +503,15 @@ class Build:
             record = dict(depfile=deps, stderr=messages.decode(), folder=str(unit.depfile.parent),
                           cwd=str(Path.cwd()), generated=str(unit.generated) if unit.generated else None)
             if receipt:
+                # Measure disjoint portions of this invocation. A source hit
+                # needs both the revision record and its linked program.
+                cost_ns = max(0, cost_ns - receipt.get('link_ns', 0))
                 record['shared'] = self.link.save(receipt, unit, destination != checksum)
-                publish(self.group / destination, {}, record)
+                publish(self.group / destination, {}, record, lock='group', cost_ns=cost_ns)
             else:
                 hint = self.group / 'last' if unit.symbols else None
-                publish(self.group / destination, unit.files, record, hint, verified=verified)
+                publish(self.group / destination, unit.files, record, hint, verified=verified,
+                        lock='group', cost_ns=cost_ns)
             if self.batch is not None and verified and 'program' not in unit.files:
                 memo = self.batch.libraries.setdefault(self.index, {})
                 memo.update({str(unit.files[label]): pair for label, pair in verified.items()})
@@ -525,9 +533,10 @@ def rust_build(args):
         except RUST_ERRORS as error:
             trace(f'Rust bypass: {error}')
             return None
+        start = time.monotonic_ns()
         status, messages = compile_unit(command, build.link)
         if status == 0:
-            build.save(messages)
+            build.save(messages, time.monotonic_ns() - start)
         return status
 
 

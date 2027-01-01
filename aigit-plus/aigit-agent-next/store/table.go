@@ -17,7 +17,7 @@ import (
 // tableSize 是整理一次之前至少攒多大。
 const tableSize = 4 << 20
 
-// Table 是一张小表，全在内存里，改一项就在文件后面接一行，同一项以最后一行为准。
+// Table 是一张小表，全在内存里，每次改动接一行，同一项以最后一行为准。
 // 比每次整份替换快得多，攒大了再重写一份。
 type Table struct {
 	path string
@@ -33,7 +33,7 @@ type Table struct {
 
 type row struct {
 	Key   string         `json:"key"`
-	Value jsontext.Value `json:"value"` // null 是删掉
+	Value jsontext.Value `json:"value" kit:"nullable"` // null 是删掉
 }
 
 // ReadTable 只读一遍，不改文件。读不出来的行数在 bad 里，没写完的最后一行不算。
@@ -56,15 +56,27 @@ func ReadTable(path string) (rows map[string]jsontext.Value, bad int, err error)
 		if err != nil {
 			return nil, 0, err
 		}
-		var r row
-		if json.Unmarshal(line, &r) != nil || r.Key == "" {
+		var batch []row
+		if jsontext.Value(line).Kind() == '[' {
+			err = kit.Decode(line, &batch)
+		} else {
+			batch = make([]row, 1)
+			err = kit.Decode(line, &batch[0])
+		}
+		if err != nil || len(batch) == 0 || slices.ContainsFunc(batch, func(r row) bool { return r.Key == "" }) {
 			bad++
 			continue
 		}
+		apply(rows, batch)
+	}
+}
+
+func apply(rows map[string]jsontext.Value, batch []row) {
+	for _, r := range batch {
 		if r.Value.Kind() == 'n' {
 			delete(rows, r.Key)
 		} else {
-			rows[r.Key] = r.Value.Clone()
+			rows[r.Key] = r.Value
 		}
 	}
 }
@@ -136,26 +148,39 @@ type Row struct {
 // Put 存一项，value 是 nil 时删掉。只进系统缓存，进程被杀不会丢，断电可能丢。
 func (t *Table) Put(key string, value any) error { return t.save([]Row{{key, value}}, false) }
 
-// Save 一起存几项，落盘以后才返回。没存成时内存里也不变。
+// Save 一起存几项，落盘以后才返回。多项共用一行，截断后整批都不生效。
 func (t *Table) Save(rows ...Row) error { return t.save(rows, true) }
 
 func (t *Table) save(all []Row, sync bool) error {
-	var lines []byte
-	values := make([]jsontext.Value, len(all))
+	if len(all) == 0 {
+		return nil
+	}
+	batch := make([]row, len(all))
 	for i, r := range all {
 		data, err := json.Marshal(r.Value)
 		if err != nil {
 			return err
 		}
-		line, err := json.Marshal(row{r.Key, data})
-		if err != nil {
-			return err
-		}
-		lines, values[i] = append(append(lines, line...), '\n'), data
+		batch[i] = row{r.Key, data}
 	}
+	var record any = batch
+	if len(batch) == 1 {
+		record = batch[0]
+	}
+	line, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, err := t.file.WriteAt(lines, t.size)
+	// 先整理再追加。整理失败时，本次改动还没有写入。
+	if t.size > max(tableSize, 2*t.base) {
+		if err := t.rewrite(); err != nil {
+			return err
+		}
+	}
+	_, err = t.file.WriteAt(line, t.size)
 	if err == nil && sync {
 		err = t.file.Sync()
 	}
@@ -163,18 +188,8 @@ func (t *Table) save(all []Row, sync bool) error {
 		_ = t.file.Truncate(t.size)
 		return kit.Errorf("write", "写不进 %s：%v", t.path, err)
 	}
-	t.size += int64(len(lines))
-	for i, r := range all {
-		if r.Value == nil {
-			delete(t.rows, r.Key)
-		} else {
-			t.rows[r.Key] = values[i]
-		}
-	}
-	// 本来就有这么多内容时，每次都整理没有用。
-	if t.size > max(tableSize, 2*t.base) {
-		return t.rewrite()
-	}
+	t.size += int64(len(line))
+	apply(t.rows, batch)
 	return nil
 }
 

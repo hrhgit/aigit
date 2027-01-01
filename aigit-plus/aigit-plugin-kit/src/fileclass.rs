@@ -19,7 +19,7 @@ pub enum Class {
 }
 
 /// 一份 gitignore 规则。先读入，供同一次检查中的多批路径共用。
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub struct Rules(Vec<u8>);
 
 impl Rules {

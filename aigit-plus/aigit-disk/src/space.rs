@@ -1,6 +1,7 @@
 //! 文件系统剩余空间、整仓预算与缓存预算。
 
 use crate::config::Config;
+use crate::measure::MeasuredCache;
 use aigit_plugin_kit::platform::{self, FsSpace};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,10 +44,13 @@ pub fn collect_filesystems(paths: &[PathBuf], cfg: &Config) -> Vec<FsSnapshot> {
 #[derive(Debug, Default)]
 pub struct SpaceTracker {
     pub(crate) project: Option<crate::project::Usage>,
+    pub(crate) build_goal: Option<u64>,
     dry_run: bool,
     by_id: HashMap<u64, FsSpace>,
     path_to_id: HashMap<PathBuf, u64>,
     rep_paths: HashMap<u64, PathBuf>,
+    #[cfg(test)]
+    probes: usize,
 }
 
 impl SpaceTracker {
@@ -62,6 +66,17 @@ impl SpaceTracker {
         let _ = self.query_space(path);
     }
 
+    /// 采样已经读过缓存根的卷号。只有该卷已有本轮余量时才省去系统查询。
+    pub(crate) fn register_cache(&mut self, cache: &MeasuredCache) {
+        if let Some(id) = cache.root_fs
+            && self.by_id.contains_key(&id)
+        {
+            self.path_to_id.insert(cache.candidate.path.clone(), id);
+        } else {
+            self.register_path(&cache.candidate.path);
+        }
+    }
+
     fn query_space(&mut self, path: &Path) -> Option<FsSpace> {
         if let Some(&id) = self.path_to_id.get(path)
             && let Some(&sp) = self.by_id.get(&id)
@@ -73,6 +88,10 @@ impl SpaceTracker {
         } else {
             path.parent().unwrap_or(path)
         };
+        #[cfg(test)]
+        {
+            self.probes += 1;
+        }
         let sp = platform::fs_space(probe).ok()?;
         self.path_to_id.insert(path.to_path_buf(), sp.fs_id);
         self.rep_paths
@@ -89,6 +108,15 @@ impl SpaceTracker {
                 .as_ref()
                 .zip(cfg.max_project_size)
                 .is_some_and(|(usage, limit)| usage.bytes > limit)
+    }
+
+    pub(crate) fn make_room(&self, candidate: &crate::find::CacheCandidate) -> bool {
+        matches!(candidate.scope, crate::find::CacheScope::Build { .. })
+            && self
+                .project
+                .as_ref()
+                .zip(self.build_goal)
+                .is_some_and(|(usage, goal)| usage.bytes > goal)
     }
 
     pub fn is_cache_tight(
@@ -162,5 +190,71 @@ impl SpaceTracker {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::{CacheCandidate, CacheScope, CacheWhy};
+    use crate::measure::measure_cache;
+    use aigit_test_kit::TestRepo;
+    use std::fs;
+
+    fn sample(root: &Path, name: &str) -> MeasuredCache {
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        measure_cache(CacheCandidate {
+            path,
+            scope: CacheScope::Worktree(root.to_path_buf()),
+            why: CacheWhy::Tag,
+            is_symlink: false,
+            has_worktree: false,
+            locked: false,
+            protection: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn registered_volume_is_reused_until_real_removal() {
+        let lab = TestRepo::scratch("aigit-disk", "volume");
+        let first = sample(&lab.repo, "one");
+        let second = sample(&lab.repo, "two");
+        let mut tracker = SpaceTracker::new(false);
+        tracker.register_cache(&first);
+        tracker.register_cache(&second);
+        let expected = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(tracker.probes, expected);
+        let path = &second.candidate.path;
+        assert_eq!(
+            tracker.query_space(path),
+            tracker.query_space(&first.candidate.path)
+        );
+        assert_eq!(tracker.probes, expected);
+        fs::remove_dir(&first.candidate.path).unwrap();
+        tracker.record_freed(&first.candidate.path, first.bytes);
+        assert!(tracker.query_space(path).is_some());
+        assert_eq!(tracker.probes, expected + 1);
+    }
+
+    #[test]
+    fn unregistered_or_unknown_volume_requires_a_path_probe() {
+        let lab = TestRepo::scratch("aigit-disk", "unknown-volume");
+        let mut first = sample(&lab.repo, "one");
+        let mut second = sample(&lab.repo, "two");
+        let mut tracker = SpaceTracker::new(true);
+        let actual = tracker.query_space(&lab.repo).unwrap();
+        first.root_fs = Some(actual.fs_id.wrapping_add(1));
+        second.root_fs = None;
+        for cache in [&first, &second] {
+            tracker.register_cache(cache);
+            assert_eq!(tracker.query_space(&cache.candidate.path), Some(actual));
+        }
+        assert_eq!(tracker.probes, 3);
+        tracker.record_freed(&first.candidate.path, 4096);
+        let updated = tracker.query_space(&second.candidate.path).unwrap();
+        assert_eq!(updated.free, (actual.free + 4096).min(actual.total));
+        assert_eq!(tracker.probes, 3);
     }
 }

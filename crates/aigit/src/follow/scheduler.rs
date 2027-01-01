@@ -64,13 +64,15 @@ pub(super) fn pending(center: &Center, main: &str, probe: bool) -> Result<bool> 
     let Some(t) = center.cli.follow_target()? else {
         return Ok(true);
     };
-    if t.main != main || t.config != center.main_branch || center.cli.due(&t)? {
+    if t.main != main || t.config != center.main_branch {
         return Ok(true);
     }
-    Ok(probe && wake_ready(center)?)
+    // Even when a different directory is still running, an unlock is a new
+    // wake. Register it before deciding whether this dispatch is a duplicate.
+    Ok((probe && wake_ready(center)?) || center.cli.due(&t)?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum WalkNeed {
     None,
     Spread,

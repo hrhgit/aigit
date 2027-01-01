@@ -83,6 +83,8 @@ func loop(home string, watch *kit.ExeWatch) error {
 		return err
 	}
 	busy := make(map[string]chan jsontext.Value)
+	wakes := startWakes()
+	defer wakes.close()
 	var next time.Time
 	for {
 		leaving := watch.Changed()
@@ -92,6 +94,7 @@ func loop(home string, watch *kit.ExeWatch) error {
 			if err != nil {
 				kit.Log(kit.LevelWarn, kit.AsError(err).Code, err.Error())
 			} else {
+				wakes.update(dirs)
 				for dir := range s.Repos {
 					if !slices.Contains(dirs, dir) {
 						delete(s.Repos, dir)

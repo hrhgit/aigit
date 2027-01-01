@@ -28,8 +28,14 @@ common_dir() {
     # once in the workspace, for all the tools called by this driver.
     AIGIT_WARM_COMMON=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
     AIGIT_WARM_WORKSPACE=$(pwd -P) || return 1
-    export AIGIT_WARM_COMMON AIGIT_WARM_WORKSPACE
-    store=$AIGIT_WARM_COMMON/aigit/warm/v1  # as cache_root in warm.py
+    # Resolve the local budget once, including when cargo invokes tools from
+    # a registry checkout. A config error only disables saving new entries.
+    AIGIT_WARM_PROJECT_LIMIT=$(git config --int --get aigit-disk.maxProjectSize 2>/dev/null) || {
+        [ "$?" = 1 ] || AIGIT_WARM_PROJECT_LIMIT=invalid
+    }
+    AIGIT_WARM_MAX_SIZE=$(git config --int --get aigit-warm.maxSize 2>/dev/null) || AIGIT_WARM_MAX_SIZE=
+    export AIGIT_WARM_COMMON AIGIT_WARM_WORKSPACE AIGIT_WARM_PROJECT_LIMIT AIGIT_WARM_MAX_SIZE
+    store=$AIGIT_WARM_COMMON/aigit-build-cache/v1  # as cache_root in warm.py
 }
 
 find_client() {

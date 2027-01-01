@@ -317,6 +317,9 @@ fn ask_current(
         let cand = item.entry["candidate"].as_str().unwrap_or_default();
         reasked.insert((id, cand.to_string(), item.by.to_string()));
     }
+    // A runner launched to follow may have found a new check on entry.
+    // It can no longer guarantee to start the walk before that check returns.
+    super::wake::retire(center);
     pre_land::ask_and_submit(center, item.entry, item.by, lock_env)
 }
 

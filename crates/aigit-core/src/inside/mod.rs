@@ -27,22 +27,7 @@ pub(crate) struct Inside {
     pub(super) repo: gix::Repository,
 }
 
-/// Things in the environment that change what git reads, which the library
-/// does not follow in the same way. With any of them set, git is asked.
-const ODD_ENVIRONMENT: [&str; 10] = [
-    "AIGIT_NO_LIB", // tests: everything must also work with the library off
-    "GIT_NAMESPACE",
-    "GIT_SHALLOW_FILE",
-    "GIT_GRAFT_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-];
-
-/// More of them, which change where git looks for a repository.
+/// Variables which change where git looks for a repository.
 const ODD_SEARCH: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
 
 fn any_set(keys: &[&str]) -> bool {
@@ -55,9 +40,7 @@ fn any_set(keys: &[&str]) -> bool {
 pub(crate) fn locate(start: &Path) -> Option<(Located, Inside)> {
     use gix::discover::repository::Path as Found;
     use gix::discover::upwards::{Options, TrustPolicy};
-    if any_set(&ODD_ENVIRONMENT) {
-        return None;
-    }
+    aigit_git_env::for_library()?;
     let start = std::fs::canonicalize(start).ok()?;
     if !start.is_dir() {
         return None;
@@ -90,7 +73,7 @@ pub(crate) fn locate(start: &Path) -> Option<(Located, Inside)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !linked => gitdir.clone(),
         Err(_) => return None, // a submodule, or something that cannot be read
     };
-    let lib = Inside::open(&common)?;
+    let lib = Inside::open_checked(&common)?;
     let bare = lib.bare()?;
     let top = match top {
         // Inside a git directory there is no work tree to speak of.
@@ -124,9 +107,11 @@ pub(crate) fn locate(start: &Path) -> Option<(Located, Inside)> {
 impl Inside {
     /// Open the git directory `dir` (the shared one, or a work tree's own).
     pub(crate) fn open(dir: &Path) -> Option<Inside> {
-        if any_set(&ODD_ENVIRONMENT) {
-            return None;
-        }
+        aigit_git_env::for_library()?;
+        Self::open_checked(dir)
+    }
+
+    fn open_checked(dir: &Path) -> Option<Inside> {
         // Not the variables that point a git somewhere else (the work tree,
         // the index): `Git` takes those away from the gits it starts, too.
         let options = gix::open::Options::default()

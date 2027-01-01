@@ -2,8 +2,8 @@
 //! 记下所有文件和目录（含根）修改时间的最大值，检测内部是否挂载了别的文件系统。
 
 use crate::find::CacheCandidate;
-use aigit_plugin_kit::platform;
-use std::collections::HashSet;
+use aigit_plugin_kit::platform::{self, DiskMetadata, DiskReader, EntryType, FileDiskInfo};
+use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -12,6 +12,8 @@ use std::time::UNIX_EPOCH;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasuredCache {
     pub candidate: CacheCandidate,
+    /// 真实缓存根所在卷；软链接、已替换的根和不提供卷号的平台留空。
+    pub root_fs: Option<u64>,
     pub bytes: u64,
     pub files: u64,
     /// 块内所有文件与目录（含根）修改时间的最大值（Unix 秒）。
@@ -40,16 +42,32 @@ pub fn mtime_secs(meta: &Metadata) -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn add_file_usage(meta: &Metadata, seen: &mut HashSet<(u64, u64)>, stats: &mut TreeStats) {
-    stats.files += 1;
-    let info = platform::file_disk_info(meta);
-    if let Some((dev, ino, nlink)) = info.hardlink
-        && nlink > 1
-        && !seen.insert((dev, ino))
-    {
-        return;
+/// 一个计量范围内，普通文件和目录直接合计，硬链接留下身份供跨范围去重。
+#[derive(Debug, Default)]
+pub(crate) struct Contents {
+    pub unique: u64,
+    pub links: HashMap<(u64, u64), u64>,
+}
+
+impl Contents {
+    /// 返回这个文件给本范围新增的字节数，供只计文件的缓存报告使用。
+    pub fn add_file(&mut self, info: FileDiskInfo) -> u64 {
+        if let Some((dev, ino, count)) = info.hardlink
+            && count > 1
+        {
+            if self.links.insert((dev, ino), info.disk_bytes).is_some() {
+                return 0;
+            }
+        } else {
+            self.unique += info.disk_bytes;
+        }
+        info.disk_bytes
     }
-    stats.bytes = stats.bytes.saturating_add(info.disk_bytes);
+}
+
+fn add_file_usage(info: FileDiskInfo, contents: &mut Contents, stats: &mut TreeStats) {
+    stats.files += 1;
+    stats.bytes = stats.bytes.saturating_add(contents.add_file(info));
 }
 
 /// 回收工作目录时只需检查缓存内的挂载点。普通文件不参与判断，软链接不跟随。
@@ -87,86 +105,97 @@ pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
 /// 清理时在同一趟遍历中留下复核依据。读不全时通知调用方，不能据此批准删除。
 pub(crate) fn measure_observed(
     candidate: CacheCandidate,
-    mut observe: impl FnMut(&Path, Option<&Metadata>),
+    observe: impl FnMut(&Path, Option<&DiskMetadata>),
 ) -> Option<MeasuredCache> {
-    let root_meta = fs::symlink_metadata(&candidate.path).ok()?;
+    measure_accounted(candidate, None, observe)
+}
+
+/// 项目预算和缓存扫描共用这次读取。目录占用只计入项目，缓存报告沿用文件合计。
+pub(crate) fn measure_accounted(
+    mut candidate: CacheCandidate,
+    scan: Option<&mut crate::project::Scan>,
+    mut observe: impl FnMut(&Path, Option<&DiskMetadata>),
+) -> Option<MeasuredCache> {
+    let root_meta = DiskMetadata::from(&fs::symlink_metadata(&candidate.path).ok()?);
     observe(&candidate.path, Some(&root_meta));
-    let mut written = mtime_secs(&root_meta);
+    let mut written = root_meta.modified.as_secs();
 
-    // 根是软链接：不跟着往里量，也不动。
-    if candidate.is_symlink || root_meta.file_type().is_symlink() {
-        let mut cand = candidate;
-        cand.is_symlink = true;
-        return Some(MeasuredCache {
-            candidate: cand,
-            bytes: 0,
-            files: 0,
-            written,
-            has_mount: false,
-        });
-    }
-
-    // 根不是真实目录（比如已被替换成普通文件）：标记为不可核实，不尝试遍历。
-    if !root_meta.file_type().is_dir() {
-        observe(&candidate.path, None);
+    // 根是软链接则不跟随。若被替换成普通文件，另标记为不可核实。
+    candidate.is_symlink |= root_meta.kind == EntryType::Symlink;
+    if candidate.is_symlink || !root_meta.is_dir() {
+        if !candidate.is_symlink {
+            observe(&candidate.path, None);
+        }
         return Some(MeasuredCache {
             candidate,
+            root_fs: None,
             bytes: 0,
             files: 0,
-            written,
+            written: i64::try_from(written).unwrap_or(i64::MAX),
             has_mount: false,
         });
     }
 
-    let root_fs = platform::file_disk_info(&root_meta).fs_id;
+    let root_fs = root_meta.disk.fs_id;
     let mut stats = TreeStats::default();
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut contents = Contents::default();
+    let id = scan
+        .as_ref()
+        .and_then(|_| platform::file_identity(&candidate.path));
+    let mut complete = true;
+    let mut observe = |path: &Path, meta: Option<&DiskMetadata>| {
+        complete &= meta.is_some();
+        observe(path, meta);
+    };
     let mut has_mount = false;
 
+    let mut reader = DiskReader::default();
     let mut stack = vec![candidate.path.clone()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(entries) = reader.read_sorted(&dir) else {
             observe(&dir, None);
             continue;
         };
-        let mut entries = Vec::new();
-        for entry in rd {
-            match entry {
-                Ok(entry) => entries.push((entry.file_name(), entry.path())),
-                Err(_) => observe(&dir, None),
-            }
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut subdirs = Vec::new();
-        for (_, path) in entries {
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                observe(&dir, None);
+                continue;
+            };
+            let path = dir.join(entry.name);
+            let Ok(meta) = entry.metadata else {
                 observe(&path, None);
                 continue;
             };
             observe(&path, Some(&meta));
-            written = written.max(mtime_secs(&meta));
-            let ft = meta.file_type();
-            if !ft.is_symlink() && ft.is_dir() {
-                let entry_fs = platform::file_disk_info(&meta).fs_id;
-                if is_different_fs(root_fs, entry_fs) {
+            written = written.max(meta.modified.as_secs());
+            if meta.is_dir() {
+                if is_different_fs(root_fs, meta.disk.fs_id) {
                     has_mount = true;
                     continue;
                 }
+                contents.unique += meta.disk.disk_bytes;
                 subdirs.push(path);
             } else {
-                add_file_usage(&meta, &mut seen, &mut stats);
+                add_file_usage(meta.disk, &mut contents, &mut stats);
             }
         }
-        for sub in subdirs.into_iter().rev() {
-            stack.push(sub);
-        }
+        stack.extend(subdirs.into_iter().rev());
     }
 
+    if complete
+        && !has_mount
+        && !candidate.has_worktree
+        && let (Some(scan), Some(id)) = (scan, id)
+    {
+        scan.record(&candidate.path, id, contents);
+    }
     Some(MeasuredCache {
         candidate,
+        root_fs,
         bytes: stats.bytes,
         files: stats.files,
-        written,
+        written: i64::try_from(written).unwrap_or(i64::MAX),
         has_mount,
     })
 }
@@ -177,9 +206,9 @@ pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStat
         return TreeStats::default();
     };
     let mut stats = TreeStats::default();
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen = Contents::default();
     if !root_meta.file_type().is_dir() {
-        add_file_usage(&root_meta, &mut seen, &mut stats);
+        add_file_usage(platform::file_disk_info(&root_meta), &mut seen, &mut stats);
         return stats;
     }
     let root_fs = platform::file_disk_info(&root_meta).fs_id;
@@ -206,7 +235,7 @@ pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStat
                 }
                 stack.push(p);
             } else {
-                add_file_usage(&meta, &mut seen, &mut stats);
+                add_file_usage(platform::file_disk_info(&meta), &mut seen, &mut stats);
             }
         }
     }
@@ -216,14 +245,14 @@ pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStat
 /// 量一组相对路径文件（用于 `du` 的 tracked / untracked）。
 pub fn measure_rel_files(root: &Path, rels: &[String]) -> TreeStats {
     let mut stats = TreeStats::default();
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen = Contents::default();
     for rel in rels {
         let p = root.join(rel);
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
         if !meta.file_type().is_dir() {
-            add_file_usage(&meta, &mut seen, &mut stats);
+            add_file_usage(platform::file_disk_info(&meta), &mut seen, &mut stats);
         }
     }
     stats

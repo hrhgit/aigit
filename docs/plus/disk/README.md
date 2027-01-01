@@ -27,11 +27,11 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 ## 看：`aigit disk du`
 
-每个工作目录（`git worktree list` 里的全部，含主检出；跳过裸仓库与盘上已消失的目录）分五块报大小：检出的文件、缓存、生成物（来自本工作目录绑定清单 `aigit-generated.json` 或匹配 `aigit.generated`）、其它被忽略的、没人管的（没跟踪也没忽略）。同时报这个目录有没有改动在做、有没有被 `hold` 占着、工作区干不干净、内容是不是全在主干里（与 `prune` 共用同一判定，允许“并入主干”合并提交）；每块缓存凭什么认它是缓存、最后一次被写是什么时候、现在清不清得了、清不了是为什么（如空间够用、最近写过或被 `aigit hold` 占着）。再加中心的数据目录（`<git 公共目录>/aigit`，别的插件的缓存也在里面，同一插件、同一结论的超过五块时文字里合成一行，JSON 照列全部）和各个文件系统的剩余空间。`du`、`clean -n`、自动的一圈共用同一套找、量、判断逻辑。
+每个工作目录（`git worktree list` 里的全部，含主检出；跳过裸仓库与盘上已消失的目录）分五块报大小：检出的文件、缓存、生成物（来自本工作目录绑定清单 `aigit-generated.json` 或匹配 `aigit.generated`）、其它被忽略的、没人管的（没跟踪也没忽略）。同时报这个目录有没有改动在做、有没有被 `hold` 占着、工作区干不干净、内容是不是全在主干里（与 `prune` 共用同一判定，允许“并入主干”合并提交）；每块缓存凭什么认它是缓存、最后一次被写是什么时候、现在清不清得了、清不了是为什么（如空间够用、最近写过或被 `aigit hold` 占着）。再加中心的数据目录（`<git 公共目录>/aigit`，别的插件的缓存也在里面，同一插件、同一结论的超过五块时文字里合成一行，JSON 照列全部）、各份共享编译结果的大小、耗时与命中次数，以及各个文件系统的剩余空间。`du`、`clean -n`、自动的一圈共用同一套找、量、判断逻辑。
 
 派活的一方可以拿它找“内容全在主干里、没人在用”的目录接着用，不新建：构建输出认路径，换一个目录不能用，同一个目录接着用就一直有效，省盘，也省一次冷构建。插件只给事实；派给谁不归它管（派活在 aigit 外面）。
 
-**整仓超额、缓存超额或磁盘余量不足时，从最久没写过的缓存开始清，够用就停。** 跨目录复用编译结果是另一件事，由 `aigit-test` 那边做，这里只负责腾空间。
+**整仓超额、缓存超额或磁盘余量不足时，清到够用就停。** 普通缓存先清最久没写的。共享编译结果还参考重编耗时、占用、命中和连续回收记录。多次因余额不足而放弃保存同一份结果时，可以提前从其它空闲共享结果里腾位置。见[清理规则](rules.md#共享编译结果)。
 
 工作目录可用 [文件分类声明](../files.md) 登记额外的缓存目录和私密文件。块内有声明为私密的文件时整块保留；带缓存标记的目录里没声明的手写文件仍会随之删除，直接跑 `cargo clean` 也会删除构建目录里的手写文件。
 
@@ -41,9 +41,9 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 |---|---|
 | `aigit disk install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.disk`（经 `aigit plugin add disk --on-event --events version --events landed --events closed --events dir_connected --status`），别的不改 |
 | `aigit disk du [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看” |
-| `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样，空间够时什么都不清。`-n`（`--dry-run`）不拿锁、不清空 `trash/`、不动手、不写状态，按“假如清掉了”往下算线；`--now` 不看剩余空间和写入时间，没被 `aigit hold` 占着的都清；给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
+| `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样。`-n`（`--dry-run`）试取现有编译锁，模拟清理，不写状态。`--now` 跳过空间和时间条件，仍保留占位、使用中的锁和内容保护。给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
 | `aigit disk prune [-n] [--expire <时间>] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
-| `aigit disk status [--json]` | 严格只读：不扫目录、不建目录、不建锁、不写文件，读上一圈记下的数并现算警报与剩余空间 |
+| `aigit disk status [--json]` | 严格只读：不扫目录、不建目录、不建锁、不写文件，读上一圈记下的数与共享编译可预留的余额，现算警报与剩余空间 |
 
 `aigit-disk sweep` 是内部命令（`--help` 中隐藏），由 `on-event` 在通过门槛后脱开拉起执行一圈自动清理，跑完即退出。
 
@@ -59,7 +59,7 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 | `aigit-disk.idle` | `3600`（秒） | 多久之内写过的不清，空间紧也不动；`0` 表示不看写入时间 |
 | `aigit-disk.interval` | `600`（秒） | 整数秒，空间紧时普通事件两圈之间至少隔多久；`closed` 和 `landed` 不等，失败后仍按此间隔重试 |
 | `aigit-disk.minFree` | `20g`，最多取磁盘总量的四分之一 | 剩余空间低于这条线就触发清理。支持百分数（如 `10%`）或大小（`k`/`m`/`g`，1024 进制，如 `20g`），写了就按写的算 |
-| `aigit-disk.maxProjectSize` | 不设 | 本机整仓占用上限，包含所有登记的工作目录和 Git 公共目录，如 `80g`。超额时清旧缓存，仍超额就报警 |
+| `aigit-disk.maxProjectSize` | 不设 | 本机整仓占用上限，包含所有登记的工作目录和 Git 公共目录，如 `80g`。超额时回收缓存，仍超额就报警。支持预留的共享编译副本用同一份余额。外部写入仍可能超额 |
 | `aigit-disk.maxSize` | 不设 | 另设的缓存合计上限，大小写法同上 |
 | `aigit-disk.pruneExpire` | `7d` | 目录多久没人碰才能整个删，支持 `now` 或 `s`/`m`/`h`/`d`/`w` 时长 |
 | `aigit.generated` | 没有 | 插件公共约定（见 `../../plugins/conventions.md`）：用户或其它工具声明的被忽略、可重生成路径，可写多条；`du` 合并本目录绑定清单 `aigit-generated.json` 单列成“生成物”，`prune` 删整个目录时按清单和证据根核实后才跟着删（见 `rules.md` 的“生成物的依据”），平时 `clean` 不动 |
@@ -68,7 +68,7 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 ## 要内核知道的
 
-没有。用到的都是现成的：`git worktree list --porcelain -z`，`git ls-files --others --ignored --exclude-standard --directory -z`，`aigit dirs --json`，`aigit -C <目录> hold --list --json`，事件订阅，`status` 的警报出口，外部命令。插件数据放在 `<数据目录>/disk/`：`state.json`、`lock`、`trash/`、`prune-stage/`、`preserved/`、`sweep.log`（其中 `prune-stage/` 存回收中途的生成物暂存，`preserved/` 存无法安全放回原处的持久保留副本，均不随 `trash/` 清空）。
+没有。用到的都是现成的：`git worktree list --porcelain -z`，`git ls-files --others --ignored --exclude-standard --directory -z`，`aigit dirs --json`，`aigit -C <目录> hold --list --json`，事件订阅，`status` 的警报出口，外部命令。插件数据放在 `<数据目录>/disk/`：`state.json`、`lock`、`build-budget.json` 与两把编译额度锁、`trash/`、`prune-stage/`、`preserved/`、`sweep.log`（其中 `prune-stage/` 存回收中途的生成物暂存，`preserved/` 存无法安全放回原处的持久保留副本，均不随 `trash/` 清空）。
 
 以后要是想在新目录建好时给它备好依赖（从别的目录复制一份，文件系统支持时不占空间），才会碰到缺口：事件是留下它的那条命令结束以后才送的，赶不上 agent 自己开始装依赖，两边会同时写一个目录。那需要“目录建好时当场叫到”的一个时机，是给命令行加接口的事，到时候过 `AGENTS.md` 的三问；现在不提。
 

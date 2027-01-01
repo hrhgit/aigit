@@ -230,11 +230,13 @@ impl WorkDir {
             "tree": run.to,
             "paths": paths,
         });
+        let main_checkout = run.branch.as_ref() == Some(&branch_ref(center));
         self.state.following = Some(run);
         self.save()?;
         // An external program can wait on a subscriber. Hand over pending
         // events at the actual call site, including the main checkout during
         // initial branch alignment, before the walk has even started.
+        let _waiting = crate::queue::FollowWait::enter(center, main_checkout);
         let names = plugin::on_event_names(center).unwrap_or_default();
         plugin::kick(center, &names, None, true, false);
         let limit = center.git.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);

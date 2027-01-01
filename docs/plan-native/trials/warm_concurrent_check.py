@@ -387,6 +387,7 @@ def wait_for_owner(root, folder, cache, warm):
 if __name__ == '__main__':
     src = Path.cwd()
     volume = src.parent
+    sys.path.insert(0, str(src / '.aigit'))
     warm = runpy.run_path('.aigit/warm.py')
     store = warm['cache_root']('rust').parent
     if not volume.is_mount() or not store.resolve().is_relative_to(volume):

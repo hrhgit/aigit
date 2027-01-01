@@ -65,7 +65,7 @@ if ! read_identity; then
             mv "$slot.$$" "$slot"
     fi
 fi
-store="$AIGIT_WARM_COMMON/aigit/warm/v1/clang/$identity"
+store="$AIGIT_WARM_COMMON/aigit-build-cache/v1/clang/$identity"
 cache_cc() {
     "$compiler" -fdepscan=inline -Xclang -fcas-path -Xclang "$store" -Xclang -fcache-compile-job "$@"
 }

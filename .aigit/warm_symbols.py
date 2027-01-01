@@ -9,7 +9,7 @@ import struct
 import tempfile
 import uuid
 
-from warm import restore
+from warm import record_hit, restore
 
 
 def identifier(binary):
@@ -123,9 +123,15 @@ class Symbols:
         if 'shared' in record:
             # A repaired link can have a new UUID. The input key stays the
             # same. Verify the current link as a unit, including its own dSYM.
-            directory = directory.parent / 'links' / record['shared']
-            original = json.loads((directory / 'record.json').read_bytes())
-            if original.get('link') != record['shared']:
+            identity = record['shared']
+            if len(identity) != 64 or any(c not in '0123456789abcdef' for c in identity):
+                raise ValueError('invalid link identity')
+            observed = directory.lstat()
+            link = directory.parent / 'links' / identity
+            original = json.loads((link / 'record.json').read_bytes())
+            if original.get('link') != identity:
                 raise ValueError('shared link changed')
-            record = original
-        restore(directory, record, self.files, self.prepare)
+            restore(link, original, self.files, self.prepare)
+            record_hit(directory, {'record.json'}, 'group', observed)
+        else:
+            restore(directory, record, self.files, self.prepare)

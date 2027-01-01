@@ -1,18 +1,19 @@
 """Store and retrieve verified sets of build outputs, shared by all work trees."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
 from warm_files import clone, copy_metadata, digest, exchange, fetch, generation, same_contents
-from warm_trim import TAG, account
+from warm_trim import account
 
 
 def check_times(paths, started):
@@ -48,15 +49,14 @@ def key(value):
 
 
 def cache_root(language):
-    # Inside the center's data directory, where aigit-disk looks for tagged
-    # caches to clean. The shell entry and the small client use this path too.
+    # Same build root as aigit-disk, the shell entry and the small client.
     workspace = Path(__file__).resolve().parents[1]
     common = os.getenv('AIGIT_WARM_COMMON') if str(workspace) == os.getenv('AIGIT_WARM_WORKSPACE') else None
     if not common:
         common = subprocess.check_output(
             ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
             cwd=workspace, stderr=subprocess.DEVNULL, text=True).rstrip('\n')
-    return Path(common) / 'aigit/warm/v1' / language
+    return Path(common) / 'aigit-build-cache/v1' / language
 
 
 @contextmanager
@@ -78,6 +78,19 @@ def turn(identity, *, wait=True, inherited=None):
             fcntl.flock(lock, fcntl.LOCK_EX)
             trace(f'wait_ns={time.monotonic_ns() - start}')
         yield waited
+
+
+@contextmanager
+def read_turn(identity):
+    # Let the cleaner see ordinary readers. If a writer is building another
+    # revision, try the immutable clone under the usual digest checks anyway.
+    # In a batch, blocking here could prevent that same writer from finishing.
+    with identity.with_suffix('.lock').open('rb') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        yield
 
 
 def copy_output(source, destination):
@@ -173,8 +186,11 @@ def share_output(root, output):
                     stamp = generation(compact)
                     compact.replace(output)
                     trace(f'shared_bytes={output.stat().st_size}')
+                    record_hit(directory, {'data', 'record.json'}, 'self')
                     return [stamp, checksum]
-        publish(directory, {'data': output}, {}, verified={'data': [stamp, checksum]})
+        # This is block sharing after compilation. No tool invocation is saved.
+        publish(directory, {'data': output}, {}, verified={'data': [stamp, checksum]},
+                lock='self', cost_ns=0)
         return [stamp, checksum]
 
 
@@ -200,13 +216,113 @@ def compact_outputs(hint, directory, files):
     return verified
 
 
-def publish(directory, files, record, hint=None, *, verified=None, lasting=True):
+TAG = 'CACHEDIR.TAG'
+SIGNATURE = b'Signature: 8a477f597d28d172789f06886806bc55\n'
+
+
+def marker(lock, cost_ns, hits):
+    # The two Go fast paths update the final integer under the same file lock.
+    data = dict(version=1, cost_ns=cost_ns, lock=lock, hits=hits)
+    return SIGNATURE + json.dumps(data, separators=(',', ':')).encode() + b'\n'
+
+
+def admission(directory, files, sizes, *, cost_ns=None):
+    from warm_budget import reserve
+    # A marker or a block-sharing copy cannot save a future compilation.
+    return reserve(directory, files, sizes, reclaim=bool(cost_ns))
+
+
+def tag_verified_entry(directory, fd, names, lock):
+    # Directories made before per-entry cleanup have no measured cost. Only
+    # adopt the exact set of files we just verified. Unknown contents stay put.
+    if set(os.listdir(fd)) != names:
+        return
+    for name in names:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return
+    data = marker(lock, None, 1)
+    with admission(directory, {}, [len(data)]):
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        with os.fdopen(os.open(TAG, flags, 0o644, dir_fd=fd), 'wb') as output:
+            output.write(data)
+
+
+def record_hit(directory, names, lock, observed=None):
+    # Hits are evidence for retention, never an input to the compiler. Use
+    # the directory handle so a repair cannot redirect a late update to the
+    # next generation. A damaged or unavailable marker cannot undo a hit.
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if observed is not None and not os.path.samestat(observed, os.fstat(fd)):
+                return
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                tag = os.open(TAG, flags, dir_fd=fd)
+            except FileNotFoundError:
+                tag_verified_entry(directory, fd, names, lock)
+                return
+            with os.fdopen(tag, 'r+b') as stream:
+                info = os.fstat(tag)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return
+                fcntl.flock(tag, fcntl.LOCK_EX)
+                old = stream.read()
+                if not old.startswith(SIGNATURE):
+                    return
+                data = json.loads(old[len(SIGNATURE):])
+                hits, cost = data['hits'], data['cost_ns']
+                if (type(hits) is int and 0 <= hits < 2**64 - 1 and
+                        marker(lock, cost, hits) == old):
+                    os.pwrite(tag, marker(lock, cost, hits + 1), 0)
+        finally:
+            os.close(fd)
+    except CACHE_ERRORS as error:
+        trace(f'cache hit accounting: {error}')
+
+
+def metadata_size(files, record):
+    if record is None:
+        return 65  # checksum plus newline
+    # Sizes before the clone: five integers of at most 20 characters each
+    # per file generation, and one 64-character digest per output.
+    generations = {label: [2**64 - 1] * 5 for label in files}
+    hashes = {label: '0' * 64 for label in files}
+    value = hashes['program'] if files.keys() == {'program'} else hashes
+    return len(json.dumps(dict(record, digest=value, generation=generations)))
+
+
+def check_replacement(directory, pending, lock):
+    # After the swap the temporary directory owns the old generation. Never
+    # let its cleanup remove additions that the build does not produce.
+    if directory.is_symlink():
+        raise ValueError('refusing to replace a linked directory')
+    expected = set(os.listdir(pending))
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name not in expected or not entry.is_file(follow_symlinks=False):
+                raise ValueError(f'unrecognized build output: {entry.name}')
+            if entry.name == TAG:
+                data = (directory / TAG).read_bytes()
+                if not data.startswith(SIGNATURE):
+                    raise ValueError('unknown build marker')
+                tag = json.loads(data[len(SIGNATURE):])
+                if tag['version'] != 1 or tag['lock'] != lock:
+                    raise ValueError('unknown build marker')
+
+
+def publish(directory, files, record, hint=None, *, verified=None, lock='group', cost_ns=None):
     # The per-key lock covers the whole read, build and publish sequence.
     # A failed verification can leave a damaged entry to replace.
     directory.parent.mkdir(parents=True, exist_ok=True)
     if hint:
         verified = compact_outputs(hint, directory, files)
-    with tempfile.TemporaryDirectory(dir=directory.parent) as name:
+    slot = nullcontext()
+    if lock:
+        tag = marker(lock, cost_ns, 0)
+        slot = admission(directory, files, [len(tag), metadata_size(files, record)], cost_ns=cost_ns)
+    with slot, tempfile.TemporaryDirectory(dir=directory.parent) as name:
         pending = Path(name)
         hashes = {}
         for label, path in files.items():
@@ -224,10 +340,10 @@ def publish(directory, files, record, hint=None, *, verified=None, lasting=True)
             record['digest'] = hashes['program'] if files.keys() == {'program'} else hashes
             record['generation'] = {label: generation(pending / label) for label in files}
             (pending / 'record.json').write_text(json.dumps(record))
-        if lasting:
-            # Each entry can be dropped on its own. That is only a later miss.
-            (pending / 'CACHEDIR.TAG').write_text(TAG)
+        if lock:
+            (pending / TAG).write_bytes(tag)
         if directory.is_dir():
+            check_replacement(directory, pending, lock)
             # The old entry ends up in the scratch directory, so the usual
             # cleanup removes only this cache entry.
             if not exchange(pending, directory):
@@ -236,7 +352,7 @@ def publish(directory, files, record, hint=None, *, verified=None, lasting=True)
             pending.rename(directory)
     if hint:
         remember(hint, directory.name)
-    if lasting:
+    if lock:
         account(cache_root(''), directory, turn, remember)
 
 
@@ -259,9 +375,9 @@ def verified_copy(source, destination, expected, saved):
         raise ValueError(f'缓存中的编译文件已变化 {source}')
 
 
-def restore(directory, record, files, prepare=None):
+def restore(directory, record, files, prepare=None, *, lock='group'):
     # Prepare and check the whole set before changing any compiler output.
-    used(directory)
+    observed = directory.lstat() if lock else None
     parent = Path(os.path.commonpath([path.parent for path in files.values()]))
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as name:
@@ -284,13 +400,16 @@ def restore(directory, record, files, prepare=None):
             if path.parent != parent:
                 path.parent.mkdir(parents=True, exist_ok=True)
             (pending / label).replace(path)
+        if lock:
+            metadata = 'record.json' if 'generation' in record else 'checksum'
+            record_hit(directory, set(files) | {metadata}, lock, observed)
         # Only unmodified, privately verified copies can supply an input
         # digest to another compiler. A rename can move ctime, so look last.
         return {str(path): [generation(path), hashes[label]]
                 for label, path in files.items()} if not prepare else {}
 
 
-CACHE_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+CACHE_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, ImportError,
                 subprocess.CalledProcessError)
 
 

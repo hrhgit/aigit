@@ -13,6 +13,7 @@ mod imp;
 pub use imp::finish_orphan_group;
 
 mod dirfs;
+mod disk_entries;
 mod exe;
 #[cfg(target_os = "macos")]
 mod group_macos;
@@ -23,6 +24,7 @@ mod wsl;
 pub use dirfs::{
     DirFd, DirStat, EntryType, PinnedNode, is_symlink_or_not_dir_error, supports_pinned_dir_ops,
 };
+pub use disk_entries::{DiskEntry, DiskMetadata, DiskReader};
 pub use exe::{
     ExeFingerprint, ExeStatus, ExeWatch, PLUGIN_LAUNCHER_ENV, invoked_exe, plugin_launcher,
 };

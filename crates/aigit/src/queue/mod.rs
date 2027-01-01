@@ -8,10 +8,12 @@ mod kick;
 mod ops;
 mod record_db;
 pub(crate) mod record_gap;
+mod wake;
 
 pub(crate) use checks::{RUNNER_LOCK, has_work};
 pub(crate) use kick::{kick, kick_with, probe_work};
 pub(crate) use ops::{alarms, broken_checks, retry_entry};
+pub(crate) use wake::{FollowWait, retire as release_follow};
 
 use crate::background;
 use crate::center::Center;
@@ -51,9 +53,11 @@ struct Want {
 /// process held a lock this run wanted.
 pub(crate) fn run(center: &Center, initial: AlignResult) -> Result<(Value, String)> {
     #[cfg(test)]
-    return run_with_hooks(center, initial, &mut || {}, &mut || {});
+    let result = run_with_hooks(center, initial, &mut || {}, &mut || {});
     #[cfg(not(test))]
-    run_inner(center, initial)
+    let result = run_inner(center, initial);
+    wake::retire(center);
+    result
 }
 
 #[cfg(test)]

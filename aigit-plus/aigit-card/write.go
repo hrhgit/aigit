@@ -65,18 +65,7 @@ func (r repository) write(app *kit.App, a *action, h *history) error {
 		return err
 	}
 	if by.explicit && a.op.Op != "" {
-		if a.name == "stop" && a.op.Blocked != nil && by.execution != nil {
-			c, err := cs.find(a.id())
-			if err != nil {
-				return err
-			}
-			if c.To != nil {
-				if err = c.expectExecutor(by.execution, r.work, by.agent); err != nil {
-					return err
-				}
-			}
-		}
-		if routed, err := cs.route(app, a, h, vetted, unlock); routed || err != nil {
+		if routed, err := cs.route(app, a, h, by, vetted, unlock); routed || err != nil {
 			return err
 		}
 	}

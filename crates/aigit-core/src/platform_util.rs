@@ -42,8 +42,8 @@ pub fn shell_path(path: &Path) -> Option<String> {
 }
 
 /// Start `exe args…` so that it keeps running after the caller exits or is killed.
-/// Keep the previous generation when the current log grows too large.
-pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::Result<()> {
+/// Return its PID. Keep the previous generation when the current log grows too large.
+pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::Result<u32> {
     // Two starts may both see an oversized file. Lock only on rotation and
     // recheck the path so the second start cannot replace .1 with the new file.
     if std::fs::metadata(log).is_ok_and(|m| m.len() >= LOG_MAX)
@@ -72,12 +72,13 @@ pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::
         .env_remove(crate::platform_locks::ENV);
     platform::detach_command(&mut cmd);
     let mut child = cmd.spawn()?;
+    let pid = child.id();
     // Reap it when it ends: a long-lived caller (`aigit request --stream`) would
     // otherwise collect zombies; a short-lived one exits first and init reaps it.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
+    Ok(pid)
 }
 
 /// Kill a child started with `own_group`, together with what it started.

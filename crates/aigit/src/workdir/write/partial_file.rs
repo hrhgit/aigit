@@ -1,9 +1,10 @@
 //! A killed read-tree can leave a regular file containing only the beginning
-//! of the incoming blob. Preserve the exact bytes before treating that path
+//! of the blob being written. Preserve the exact bytes before treating that path
 //! as part of the interrupted write, since a user could have typed them too.
 use super::super::WorkDir;
-use super::index_undo::{IndexEntry, path_to_utf8};
+use super::index_undo::{IndexEntry, RawDiffEntry, path_to_utf8};
 use super::recover_files::WriteStep;
+use crate::center::Center;
 use aigit_core::error::{Result, err};
 use std::fs;
 use std::io::Write;
@@ -11,20 +12,43 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl WriteStep {
-    pub(super) fn preserve_partial_file(
+    pub(super) fn rollback_target(
+        &self,
+        center: &Center,
+        wd: &WorkDir,
+        now: &str,
+    ) -> Result<String> {
+        // Roll back the original checkout, or continue the previous
+        // rollback in its own direction, preserving subsequent edits.
+        let (original, expected) = match &self.rollback {
+            Some(restore) => (&restore.to, &restore.from),
+            None => (&self.files.from, &self.files.to),
+        };
+        super::super::resolution::rollback_tree(center, now, original, expected, |diff, current| {
+            self.preserve_partial_file(wd, diff, current)
+        })
+    }
+
+    fn preserve_partial_file(
         &self,
         wd: &WorkDir,
-        path: &[u8],
+        diff: &RawDiffEntry,
         current: &IndexEntry,
-        target: &IndexEntry,
     ) -> Result<bool> {
-        if self.index.is_some()
-            || !matches!(target.mode.as_str(), "100644" | "100755")
-            || current.mode != target.mode
-        {
+        // Once the index was recorded the forward write necessarily
+        // finished, but a later rollback can itself have been interrupted.
+        let target = match &self.rollback {
+            Some(_) => diff.src.as_ref(),
+            None if self.index.is_none() => diff.dst.as_ref(),
+            None => None,
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        if !matches!(target.mode.as_str(), "100644" | "100755") || current.mode != target.mode {
             return Ok(false);
         }
-        let name = path_to_utf8(path.to_vec())?;
+        let name = path_to_utf8(diff.path.clone())?;
         let source = wd.root.join(&name);
         if !source
             .ancestors()

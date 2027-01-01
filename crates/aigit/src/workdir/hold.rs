@@ -60,7 +60,12 @@ impl Drop for PidHoldGuard {
 
 fn write_hold_atomic(gitdir: &Path, key: &str, body: &str) -> Result<PathBuf> {
     let dir = gitdir.join(DIR);
-    fs::create_dir_all(&dir)?;
+    // A command waiting for the worktree lock must never recreate a removed gitdir.
+    if let Err(e) = fs::create_dir(&dir)
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
     let seq = PID_HOLD_SEQ.fetch_add(1, Ordering::Relaxed);
     let part = dir.join(format!(".{key}.{}.{seq}", std::process::id()));
     let file = dir.join(key);
@@ -100,6 +105,7 @@ pub(crate) fn current(gitdir: &Path) -> Vec<HoldEntry> {
     };
     let now = now();
     let mut found = vec![];
+    let mut expired = Vec::new();
     for entry in list.flatten() {
         let key = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
@@ -112,8 +118,10 @@ pub(crate) fn current(gitdir: &Path) -> Vec<HoldEntry> {
             }
             continue;
         }
-        let raw = fs::read_to_string(&path).ok();
-        let trimmed = raw.as_deref().map(str::trim).unwrap_or("");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
         if let Some(pid_text) = trimmed.strip_prefix("pid:")
             && let Ok(pid) = pid_text.parse::<u32>()
         {
@@ -124,7 +132,7 @@ pub(crate) fn current(gitdir: &Path) -> Vec<HoldEntry> {
                     pid: Some(pid),
                 });
             } else {
-                let _ = fs::remove_file(&path);
+                expired.push((path, raw));
             }
         } else if let Ok(until) = trimmed.parse::<i64>()
             && until > now
@@ -135,7 +143,19 @@ pub(crate) fn current(gitdir: &Path) -> Vec<HoldEntry> {
                 pid: None,
             });
         } else {
-            let _ = fs::remove_file(&path);
+            expired.push((path, raw));
+        }
+    }
+    // A reader may have observed an expired key immediately before its renewal.
+    // Never wait here: callers include worktree writers and cleanup holding LOCK.
+    if !expired.is_empty() {
+        platform::test_pause("hold_before_cleanup");
+        if let Ok(Some(_lock)) = LockGuard::try_take(&gitdir.join(LOCK)) {
+            for (path, old) in expired {
+                if fs::read_to_string(&path).is_ok_and(|current| current == old) {
+                    let _ = fs::remove_file(path);
+                }
+            }
         }
     }
     found.sort_by(|a, b| a.key.cmp(&b.key));
@@ -171,8 +191,16 @@ pub fn hold(start: &Path, ask: &Ask) -> Result<Value> {
 
     let (root, gitdir) = WorkDir::find_at(&Git::around(start), start)?;
     if let Some(key) = key {
-        // Taken: whoever brings main in has finished before this returns.
+        let original = platform::file_identity(&gitdir);
+        platform::test_pause("hold_before_lock");
         let _lock = LockGuard::take(&gitdir.join(LOCK))?;
+        // A prune may have won the lock and removed this worktree while we waited.
+        if original.is_none() || platform::file_identity(&gitdir) != original {
+            return err(
+                "not_a_workdir",
+                format!("{} 的工作目录已被移除或替换", root.display()),
+            );
+        }
         if ask.release {
             release_locked(&gitdir, key)?;
         } else {

@@ -1,4 +1,5 @@
 import AigitFormal.Delivery.Dispatch
+import AigitFormal.Delivery.Relay
 import AigitFormal.Delivery.Inbox
 import Lean.Data.Json
 
@@ -99,8 +100,29 @@ private def stopRace : Json :=
 
 end Dispatch
 
+private def relaySteps (s : Relay.State) : List Relay.Action → List Json
+  | [] => []
+  | a :: rest =>
+    let op := match a with
+      | .sync => "sync"
+      | .send (some _) => "old"
+      | .send none => "manual"
+      | .deliver => "deliver"
+      | .restart => "restart"
+    let next := Relay.step .checked s a
+    let text := next.result.map fun
+      | .current => "current"
+      | .stale => "stale"
+      | .manual => "manual"
+    let row := Json.mkObj [
+      ("op", toJson op), ("pending", toJson next.pending.isSome),
+      ("execution", toJson next.worker.execution), ("revision", toJson next.worker.revision),
+      ("result", toJson text)]
+    row :: relaySteps next rest
+
 def golden : Json := Json.mkObj [
   ("stop_race", Dispatch.stopRace),
+  ("relay", toJson (relaySteps Relay.initial Relay.scenario)),
   ("inbox", toJson (inboxCases.map (inboxSteps {}))),
   ("dispatch", toJson (Dispatch.checkpoints {} {} Dispatch.scenario))]
 

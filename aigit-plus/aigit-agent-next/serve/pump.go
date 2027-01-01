@@ -142,7 +142,8 @@ func (s *Service) hold(slot message.Slot, reason string) {
 
 func (s *Service) send(v view, slot message.Slot, p *pump) time.Duration {
 	die("wake.before")
-	text, ids, err := s.prepare(slot, wire.NewID(), message.MaxText)
+	try := wire.NewID()
+	text, ids, err := s.prepare(slot, try, message.MaxText)
 	if err != nil {
 		s.failed(v, err)
 		return retrace
@@ -166,7 +167,7 @@ func (s *Service) send(v view, slot message.Slot, p *pump) time.Duration {
 		p.refused = 0
 		err = s.mail.Confirm(v.name, ids)
 	case host.Refused:
-		err = s.mail.Refuse(ids, got.Why)
+		err = s.mail.Refuse(try, ids, got.Why)
 		wait = refusedWait[min(p.refused, len(refusedWait)-1)]
 		p.refused++
 	case host.Silent:
@@ -242,15 +243,16 @@ func (s *Service) trace(v view, sent host.Sent, all []message.Message, ended, gi
 			missing = append(missing, all[i].ID)
 		}
 	}
+	try := all[0].Try.ID
 	problem := s.mail.Confirm(v.name, found)
 	switch {
 	case problem != nil || len(missing) == 0:
 	case err == nil && (t.Settled || ended):
-		problem = s.mail.Refuse(missing, "会话记录里没有这句话")
+		problem = s.mail.Refuse(try, missing, "会话记录里没有这句话")
 	case giveUp && err != nil:
-		problem = s.mail.Doubt(missing, err.Error())
+		problem = s.mail.Doubt(try, missing, err.Error())
 	case giveUp:
-		problem = s.mail.Doubt(missing, "会话记录里还没有，也不能证明没收到")
+		problem = s.mail.Doubt(try, missing, "会话记录里还没有，也不能证明没收到")
 	default:
 		return false
 	}

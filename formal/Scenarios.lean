@@ -1,13 +1,15 @@
 import AigitFormal
 
-/-! The Rust tests embed these files. The default invocation checks their
+/-! The Rust and Go tests replay these files. The default invocation checks their
     exact contents. Regenerate explicitly after reviewing a model change. -/
 private def scenarios : List (String × Lean.Json) := [
   ("landing", Landing.golden),
+  ("multi-landing", Multi.Reopen.golden),
   ("workdir", Workdir.golden),
   ("park", Park.golden),
   ("store", Store.golden),
-  ("delivery", Delivery.golden)]
+  ("delivery", Delivery.golden),
+  ("mail", Mail.golden)]
 
 def main (args : List String) : IO Unit := do
   let write ← match args with

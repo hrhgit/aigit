@@ -1,4 +1,34 @@
 #!/bin/sh
+# The helper may not yet have been compiled on this Mac. Keep the shell
+# hit path independent of Python and update the same final field in place.
+record_hit() {
+    if [ "$(uname -s)" = Darwin ]; then
+        /usr/bin/lockf -s 9 || return
+        held=$(/usr/bin/stat -f '%d:%i:%l' <&9) || return
+        [ "$held" = "$(/usr/bin/stat -f '%d:%i:1' "$tag")" ] || return
+    else
+        flock -x 9 || return
+        held=$(stat -Lc '%d:%i:%h' /proc/self/fd/9) || return
+        [ "$held" = "$(stat -c '%d:%i:1' "$tag")" ] || return
+    fi
+    {
+        IFS= read -r signature && IFS= read -r data
+    } < "$tag" || return
+    [ "$signature" = 'Signature: 8a477f597d28d172789f06886806bc55' ] || return
+    prefix='{"version":1,"cost_ns":'
+    delimiter=',"lock":"self","hits":'
+    cost=${data#"$prefix"}
+    cost=${cost%%"$delimiter"*}
+    hits=${data#*"$delimiter"}
+    hits=${hits%\}}
+    case "$cost" in null) ;; ''|*[!0-9]*) return ;; esac
+    case "$hits" in ''|0?*|*[!0-9]*) return ;; esac
+    [ "$data" = "$prefix$cost$delimiter$hits}" ] || return
+    next=$((hits + 1))
+    [ "$next" -gt "$hits" ] || return
+    printf '%s\n%s%s%s%s}\n' "$signature" "$prefix" "$cost" "$delimiter" "$next" >&9
+}
+
 # Only look at an already-published private link result. An absent, damaged
 # or racing entry goes to the regular worker, which locks and rechecks it.
 restore_link() {
@@ -22,15 +52,23 @@ restore_link() {
     # Same SHA-256 of a JSON string as warm.key. None of the allowed
     # characters above need escaping. Only Go-validated IDs get published.
     hash=$(printf '"%s"' "$id" | sha256) || return 1
-    directory="$AIGIT_WARM_COMMON/aigit/warm/v1/go-link/${hash%% *}"
+    directory="$AIGIT_WARM_COMMON/aigit-build-cache/v1/go-link/${hash%% *}"
     [ -x "$directory/program" ] || return 1
+    tag="$directory/CACHEDIR.TAG"
+    [ -f "$tag" ] && [ ! -L "$tag" ] || return 1
+    # Pin the opened file before looking up the checksum. A concurrent
+    # repair or deletion must not turn a later hit into a new marker.
+    clone_link "$3" 9<> "$tag"
+}
+
+clone_link() {
     read -r expected < "$directory/checksum" || return 1
-    stage=$(mktemp -d "$3.warm.XXXXXXXX") || return 1
+    stage=$(mktemp -d "$1.warm.XXXXXXXX") || return 1
     result=1
-    touch -c "$directory/CACHEDIR.TAG"
     if fetch "$directory/program" "$stage/program" &&
        [ -x "$stage/program" ] && check=$(sha256 < "$stage/program") &&
-       [ "${check%% *}" = "$expected" ] && /bin/mv "$stage/program" "$3"; then
+       [ "${check%% *}" = "$expected" ] && /bin/mv "$stage/program" "$1"; then
+        record_hit
         result=0
     else
         rm -f "$stage/program"

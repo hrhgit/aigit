@@ -3,8 +3,42 @@
 use crate::Result;
 use crate::find::{CacheCandidate, CacheProtection, CacheScope, CacheWhy};
 use aigit_plugin_kit::fileclass::{Matcher, Rules};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+
+type DirectoryMatches = HashMap<Vec<u8>, bool>;
+
+/// 同一轮发现共用隔离的 Git。只记规则原文和目录相对路径的匹配结果，
+/// 目录是否存在、是否是链接和里面有哪些文件，仍按工作目录分别查。
+#[derive(Default)]
+pub(crate) struct DirectoryMatcher {
+    pub git: Matcher,
+    by_rules: Option<HashMap<Rules, DirectoryMatches>>,
+}
+
+impl DirectoryMatcher {
+    pub(crate) fn for_worktrees(count: usize) -> Self {
+        Self {
+            git: Matcher::default(),
+            by_rules: (count > 1).then(HashMap::new),
+        }
+    }
+
+    fn matches(&mut self, rules: &Rules, paths: &[Vec<u8>]) -> Result<Vec<bool>> {
+        let Some(by_rules) = &mut self.by_rules else {
+            return self.git.matches(rules, paths);
+        };
+        let known = by_rules.entry(rules.clone()).or_default();
+        let fresh: Vec<_> = paths
+            .iter()
+            .filter(|path| !known.contains_key(*path))
+            .collect();
+        let hits = self.git.matches(rules, &fresh)?;
+        known.extend(fresh.into_iter().cloned().zip(hits));
+        Ok(paths.iter().map(|path| known[path]).collect())
+    }
+}
 
 fn relative_bytes(root: &Path, path: &Path) -> Vec<u8> {
     let mut rel = Vec::new();
@@ -26,7 +60,7 @@ pub(crate) fn declared_caches(
     root: &Path,
     dirs: &[String],
     rules: &Rules,
-    matcher: &mut Matcher,
+    matcher: &mut DirectoryMatcher,
     only_cache_at: Option<&Path>,
 ) -> Result<Vec<(String, CacheCandidate)>> {
     if rules.is_empty() {

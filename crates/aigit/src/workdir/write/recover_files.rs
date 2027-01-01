@@ -43,6 +43,10 @@ pub(crate) struct WriteStep {
     pub(super) from: String,
     pub(super) to: String,
     pub(super) files: TreeMove,
+    /// The last attempt to restore files, restricted to paths still ours.
+    /// Keep the original diff for deciding whether a commit took the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rollback: Option<TreeMove>,
     pub(super) action: Action,
     /// Real-index entries recorded right before modifying `<gitdir>/index`.
     /// `None` means this step has not touched the real index yet.
@@ -166,6 +170,7 @@ impl WriteStep {
             from,
             to,
             files,
+            rollback: None,
             action,
             index: None,
             format: STEP_FORMAT,
@@ -226,13 +231,14 @@ impl WriteStep {
             Verdict::Done => self.tail(center, wd)?,
             Verdict::Resume => {
                 self.resume_ref(center, wd, path)?;
+                failpoint("resume_ref");
                 self.tail(center, wd)?;
             }
             Verdict::Received { head } => {
                 wd.join_received(center, self, &head, path)?;
                 self.tail(center, wd)?;
             }
-            Verdict::NotStarted => self.rollback_inner(center, wd)?,
+            Verdict::NotStarted => self.rollback_inner(center, wd, path)?,
             Verdict::Undone => self.drop_stale_merging(wd)?,
             Verdict::Unknown { why, at } => {
                 return Err(self.unsettled(center, path, &why, at.as_deref()));
@@ -267,18 +273,19 @@ impl WriteStep {
         Ok(())
     }
 
-    fn rollback_inner(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
+    fn rollback_inner(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         let mut files_written = false;
         if self.files.from != self.files.to {
             let now = wd.snapshot(center)?;
-            let target = super::super::resolution::rollback_tree(
-                center,
-                &now,
-                &self.files.from,
-                &self.files.to,
-                |path, current, target| self.preserve_partial_file(wd, path, current, target),
-            )?;
+            let target = self.rollback_target(center, wd, &now)?;
             if target != now {
+                let mut step = self.clone();
+                step.rollback = Some(TreeMove {
+                    from: now.clone(),
+                    to: target.clone(),
+                });
+                step.save(path)?;
+                failpoint("rollback_before_files");
                 if let Err(e) = wd.apply(&now, &target) {
                     if e.code == "changed" && !e.data["ignored"].is_array() {
                         return Err(Error::new("busy", e.message).with(e.data));

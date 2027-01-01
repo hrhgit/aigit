@@ -80,7 +80,7 @@ def generated_inputs(tree):
 
 
 def corrupt(tree, calls, label, expected):
-    cache = tree / '.git/aigit/warm/v1/rust'
+    cache = tree / '.git/aigit-build-cache/v1/rust'
     paths = {'rmeta': '*/out/libaigit_disk-*.rmeta', 'dwarf': '*/out/all-*.dSYM/Contents/Resources/DWARF/*'}
     output, = (tree / 'target/debug/build/aigit-disk').glob(paths[label])
     original = digest(output)
@@ -103,7 +103,7 @@ def corrupt(tree, calls, label, expected):
 
 def batch(tree, calls):
     # The worker is a disposable tool. A damaged one must never be executed.
-    client, = (tree / '.git/aigit/warm/v1/rust-client').glob('*/*/program')
+    client, = (tree / '.git/aigit-build-cache/v1/rust-client').glob('*/*/program')
     client.write_bytes(b'broken')
     shutil.rmtree(tree / 'target')
     calls.write_text('')

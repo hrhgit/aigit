@@ -15,6 +15,7 @@ mod install_status;
 mod local_record;
 mod machines;
 mod max;
+mod multi_landing;
 mod notify;
 mod regressions_daemon_and_state;
 mod regressions_f01_f05;

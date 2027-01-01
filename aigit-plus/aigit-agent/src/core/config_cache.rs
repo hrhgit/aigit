@@ -4,7 +4,7 @@
 //! origin, candidate, and included config file plus the resolved `git` binary.
 //! On the hook hot path, a cache hit only `stat`s those files (0 `git` processes).
 
-use super::config::{Config, has_ephemeral_config_env, parse_bool};
+use super::config::{Config, parse_bool};
 use super::delivery::premise::Wait;
 use super::state;
 use super::test_queue::TestQueue;
@@ -118,9 +118,9 @@ fn cache_lock_path(data: &Path) -> PathBuf {
     state::home(data).join("config-cache.lock")
 }
 
-/// Resolve lazily so temporary Git settings bypass even repository discovery.
+/// Local overrides must bypass both disk caches, including repository discovery.
 pub(super) fn disk_cache_dir(resolve: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-    if has_ephemeral_config_env() {
+    if !kit_git::local_config_unchanged() {
         return None;
     }
     resolve().filter(|path| path.is_dir())

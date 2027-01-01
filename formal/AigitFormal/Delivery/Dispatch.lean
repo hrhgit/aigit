@@ -1,6 +1,6 @@
 /-!
 One dispatched card. Execution numbers name fresh successful starts. The
-numeric order is ghost information: Rust compares random execution IDs for
+numeric order is ghost information: Go compares random execution IDs for
 equality. Assume fresh IDs, nonwrapping counters and per-card atomic writes.
 Directory and session match throughout, exercising the weakest executor check.
 Move and stop requests carry generation and order, *not* execution. Order counts
@@ -17,6 +17,7 @@ verified checkout. Rejection and acceptance are mutually exclusive durable
 outcomes at the destination. Waiting, restarting from persistent state and
 observing acceptance at the source have no authority effects. The grants list
 is an independent audit of rights to report results, not OS processes.
+Relay.lean checks how the command reaches this model across machines.
 -/
 namespace Delivery.Dispatch
 

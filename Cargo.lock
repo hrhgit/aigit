@@ -79,6 +79,7 @@ dependencies = [
 name = "aigit-core"
 version = "0.4.0"
 dependencies = [
+ "aigit-git-env",
  "aigit-store",
  "filetime",
  "getrandom",
@@ -121,6 +122,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "aigit-git-env"
+version = "0.4.0"
 
 [[package]]
 name = "aigit-graph"
@@ -288,6 +293,7 @@ dependencies = [
 name = "aigit-plugin-kit"
 version = "0.4.0"
 dependencies = [
+ "aigit-git-env",
  "aigit-test-kit",
  "clap",
  "gix",

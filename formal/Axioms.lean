@@ -28,6 +28,13 @@ import AigitFormal
 #print axioms Workdir.received_exact_join
 #print axioms Workdir.revert_distinguishes_origin
 #print axioms Workdir.Replay.partial_then_complete_counterexample
+#print axioms Workdir.resume_requires_evidence
+#print axioms Workdir.resume_exact
+#print axioms Workdir.Replay.soft_reset_counterexample
+#print axioms Workdir.Partial.retry_restores
+#print axioms Workdir.Partial.edit_or_backup
+#print axioms Workdir.Partial.rollback_counterexample
+#print axioms Workdir.Partial.no_prefix_leak
 -- Parking, restoring and remote author holds
 #print axioms Park.landing_sound
 #print axioms Park.at_most_once
@@ -81,6 +88,10 @@ import AigitFormal
 #print axioms Delivery.Dispatch.refused_offer
 #print axioms Delivery.Dispatch.round_trip_isolated
 #print axioms Delivery.Dispatch.same_order_restart
+#print axioms Delivery.Relay.shortest_overwrite
+#print axioms Delivery.Relay.no_overwrite
+#print axioms Delivery.Relay.changed_target
+#print axioms Delivery.Relay.manual_control
 #print axioms Delivery.Inbox.retired
 #print axioms Delivery.Inbox.stale_receipt
 #print axioms Delivery.Inbox.old_session
@@ -88,6 +99,22 @@ import AigitFormal
 #print axioms Delivery.Inbox.lost_retry
 #print axioms Delivery.Inbox.indistinguishable
 #print axioms Delivery.Inbox.no_exactly_once
+-- Agent-next message replacement and late observations
+#print axioms Mail.retired_step
+#print axioms Mail.replaced_forever
+#print axioms Mail.withdrawal_result
+#print axioms Mail.late_observation
+#print axioms Mail.unsure_waits
+#print axioms Mail.unsure_omitted
+#print axioms Mail.receipt_matches_replay
+#print axioms Mail.shortest_replacement
+#print axioms Mail.Lookup.shortest_late_write
+-- Closing remote drafts after the owner expires the landed versions
+#print axioms Multi.Reopen.gitLive_eq
+#print axioms Multi.Reopen.expiry_preserves_reopening
+#print axioms Multi.Reopen.waiting_iff
+#print axioms Multi.Reopen.expired_draft_witness
+#print axioms Multi.Reopen.checked_schedules
 -- Multi-machine exchange
 #print axioms Exchange.newest
 #print axioms Exchange.late
@@ -483,6 +510,75 @@ import AigitFormal
 #print axioms WarmSchedule.deadline
 #print axioms WarmSchedule.wait_break_even
 #print axioms WarmSchedule.shorter_path
+
+-- Shared background service, independent jobs and resource bounds
+#print axioms Background.valid_step
+#print axioms Background.stale
+#print axioms Background.no_lost_wake
+#print axioms Background.drain
+#print axioms Background.accounting
+#print axioms Background.bounds
+#print axioms Background.one_service
+#print axioms Background.service_count
+#print axioms Background.parallel
+#print axioms Background.isolated_count
+#print axioms Background.no_fixed_cap
+#print axioms Background.fits_iff
+#print axioms Background.required_processes
+#print axioms Background.duplicate_wakes
+#print axioms Background.tight
+#print axioms Background.separate_effects
+#print axioms Background.totals
+#print axioms Background.peak
+#print axioms Background.work
+#print axioms Background.no_fixed_work
+#print axioms Background.break_even
+
+
+-- Whole-project cleanup and rebuild cost (docs/plan-native/cleanup.md)
+#print axioms Cleanup.Block.live_mono
+#print axioms Cleanup.Project.monotone
+#print axioms Cleanup.Project.max_reclaim
+#print axioms Cleanup.Project.feasible_iff
+#print axioms Cleanup.Project.unbounded_writes
+#print axioms Cleanup.Project.sweep_suffix
+#print axioms Cleanup.Project.sweep_excess
+#print axioms Cleanup.Project.shortest_prefix
+#print axioms Cleanup.Block.last_owner
+#print axioms Cleanup.Project.deduct
+#print axioms Cleanup.Project.conservation
+#print axioms Cleanup.shared_and_pinned
+#print axioms Cleanup.Protocol.preserved
+#print axioms Cleanup.Protocol.invariant
+#print axioms Cleanup.Protocol.at_most_once
+#print axioms Cleanup.Protocol.protected_interval
+#print axioms Cleanup.Protocol.no_new_user
+#print axioms Cleanup.Protocol.recovery
+#print axioms Cleanup.Protocol.check_then_move_race
+#print axioms Cleanup.Quota.hard_limit
+#print axioms Cleanup.Quota.independent_checks_overbook
+#print axioms Cleanup.Accounting.refresh_exact
+#print axioms Cleanup.Accounting.indistinguishable
+#print axioms Cleanup.Accounting.must_read
+#print axioms Cleanup.Accounting.least_reads
+#print axioms Cleanup.Accounting.within_requires_all
+#print axioms Cleanup.Offline.choices_spec
+#print axioms Cleanup.Offline.attainable
+#print axioms Cleanup.Offline.least
+#print axioms Cleanup.Offline.impossible_iff
+#print axioms Cleanup.Offline.finer
+#print axioms Cleanup.Offline.more_room
+#print axioms Cleanup.Offline.saving_iff
+#print axioms Cleanup.Forecast.pick_spec
+#print axioms Cleanup.Forecast.legal
+#print axioms Cleanup.Forecast.cumulative
+#print axioms Cleanup.Forecast.gap
+#print axioms Cleanup.Examples.mixed_trace
+#print axioms Cleanup.Examples.dependent_hit
+#print axioms Cleanup.Examples.impossible_pins
+#print axioms Cleanup.Examples.unknown_next
+#print axioms Cleanup.Examples.sharp_prediction
+
 -- Scheduling tests without fixed places (docs/plan-native/test-scheduling.md)
 #print axioms TestSchedule.places_block
 #print axioms TestSchedule.wait_bound

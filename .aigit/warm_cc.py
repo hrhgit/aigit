@@ -52,7 +52,7 @@ def compile_object(args):
             if directory.is_dir():
                 try:
                     record = json.loads((directory / 'record.json').read_bytes())
-                    restore(directory, record, {'object': output})
+                    restore(directory, record, {'object': output}, lock='self')
                     sys.stderr.write(record['stderr'])
                     trace(f'C hit {output.name}')
                     result = 0
@@ -63,7 +63,7 @@ def compile_object(args):
             result = child.returncode
             sys.stderr.buffer.write(child.stderr)
             if result == 0 and folder not in output.read_bytes() and folder not in child.stderr:
-                publish(directory, {'object': output}, {'stderr': child.stderr.decode()})
+                publish(directory, {'object': output}, {'stderr': child.stderr.decode()}, lock='self')
                 trace(f'C saved {output.name}')
     except CACHE_ERRORS as error:
         trace(f'C bypass: {error}')

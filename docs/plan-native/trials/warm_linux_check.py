@@ -144,7 +144,7 @@ def unavailable(src, other, store):
 
 def main(root, *names):
     src, other = root / 'src', root / 'other'
-    store = src / '.git/aigit/warm/v1'
+    store = src / '.git/aigit-build-cache/v1'
     steps = [race, reuse, broken, damaged, unavailable]
     for step in steps:
         if not names or step.__name__ in names:

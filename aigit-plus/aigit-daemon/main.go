@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -101,9 +102,17 @@ func run(app *kit.App, cmd string, once bool) error {
 	if on {
 		serviceChanged, err = install(home)
 		text = "本仓库已交给底座，登录后自动启动，中断的工作一分钟内接着做"
-	} else if alone {
-		serviceChanged, err = uninstall(home)
-		text = "底座已撤掉"
+	} else {
+		// 最后一个仓库卸载时系统会直接结束常驻进程，先撤销本次登记。
+		if pid := loadState(home).PID; pid != nil {
+			_, err = updateWake(git.CommonDir, nil, *pid)
+		}
+		if alone {
+			var uninstallErr error
+			serviceChanged, uninstallErr = uninstall(home)
+			err = errors.Join(err, uninstallErr)
+			text = "底座已撤掉"
+		}
 	}
 	if err == nil {
 		app.Say(map[string]bool{"ok": true, "changed": changed || serviceChanged}, text)

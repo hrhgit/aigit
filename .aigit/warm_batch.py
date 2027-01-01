@@ -39,7 +39,7 @@ def prepare_client(path):
                         '-C', 'strip=symbols', '-o', path, '-'], input=source,
                        stderr=subprocess.PIPE, check=True)
         # Cargo runs this file directly, so it must not be cleaned under it.
-        publish(directory, {'program': path}, None, lasting=False)
+        publish(directory, {'program': path}, None, lock=None)
         return str(client)
 
 
@@ -110,9 +110,9 @@ class Batch:
         events.unregister(stream)
         scope, cwd, build = self.pending.pop(stream)
         with scope, chdir(cwd):
-            messages = receive(stream)
-            if messages is not None:
-                build.save(messages)
+            reply = receive(stream)
+            if reply is not None and len(reply) >= 8:
+                build.save(reply[8:], int.from_bytes(reply[:8], 'big'))
 
 
 def listen(listener, cargo, selected):

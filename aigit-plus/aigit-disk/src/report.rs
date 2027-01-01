@@ -12,6 +12,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheReport {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hits: Option<u64>,
     pub bytes: u64,
     pub files: u64,
     pub why: &'static str,
@@ -30,8 +34,16 @@ pub struct CacheReport {
 
 impl CacheReport {
     pub fn from_measured(m: &MeasuredCache, v: &Verdict) -> Self {
+        let (cost_ns, hits) = match &m.candidate.scope {
+            crate::find::CacheScope::Build { evidence, .. } => {
+                (evidence.cost_ns, Some(evidence.hits))
+            }
+            _ => (None, None),
+        };
         Self {
             path: m.candidate.path.to_string_lossy().into_owned(),
+            cost_ns,
+            hits,
             bytes: m.bytes,
             files: m.files,
             why: m.candidate.why.kind_str(),
@@ -207,7 +219,7 @@ pub fn render_report(r: &SweepReport) -> String {
     if r.exhausted {
         lines.push("提示：空间仍然紧张，已无可自动清理的缓存。".into());
     } else if r.kept.iter().any(|k| k.reason == Some(inuse::REASON_SPACE)) {
-        lines.push("提示：空间够用时不清。现在就要清，加 --now。".into());
+        lines.push("提示：加 --now 可跳过空间和写入时间条件。".into());
     }
     lines.join("\n")
 }

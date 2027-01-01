@@ -74,17 +74,19 @@ impl CliDb {
             .unwrap_or(false))
     }
 
-    pub(super) fn record_due(&self, cutoff: i64) -> Result<bool> {
+    // The newest due check identifies the batch even while older entries
+    // are being consumed. The index on checked serves this with one seek.
+    pub(super) fn latest_record_due(&self, cutoff: i64) -> Result<Option<i64>> {
         Ok(self
             .with_read(|db| {
                 db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM record_dir WHERE checked<=?1)",
+                    "SELECT max(checked) FROM record_dir WHERE checked<=?1",
                     [cutoff],
                     |row| row.get(0),
                 )
                 .map_err(db_err)
             })?
-            .unwrap_or(false))
+            .flatten())
     }
 
     pub(super) fn due_record_dirs(&self, cutoff: i64) -> Result<Vec<Directory>> {

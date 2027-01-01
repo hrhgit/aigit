@@ -7,25 +7,17 @@ use gix::bstr::ByteSlice;
 use std::path::Path;
 
 pub(super) fn open(dir: &Path) -> Option<gix::Repository> {
-    if [
-        "AIGIT_NO_LIB",
-        "GIT_NAMESPACE",
-        "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-    ]
-    .iter()
-    .any(|name| std::env::var_os(name).is_some())
-    {
-        return None;
-    }
+    aigit_git_env::for_library()?;
+    open_checked(dir)
+}
+
+fn open_checked(dir: &Path) -> Option<gix::Repository> {
+    // 临时设置由下方按原顺序补上，避免 gix 合并同名小节。
+    let mut permissions = gix::open::Permissions::default();
+    permissions.config.env = false;
     let options = gix::open::Options::default()
         .clone_without_trust()
+        .permissions(permissions)
         .open_path_as_is(true)
         .bail_if_untrusted(true)
         .strict_config(true)
@@ -47,7 +39,8 @@ pub(super) fn open(dir: &Path) -> Option<gix::Repository> {
 }
 
 pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> {
-    let repo = open(&dirs.git_dir)?;
+    let transport = aigit_git_env::for_library()?;
+    let repo = open_checked(&dirs.git_dir)?;
     let snapshot = repo.config_snapshot();
     let config = snapshot.plumbing();
     let mut entries = Vec::new();
@@ -59,7 +52,6 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
             Git | User => "global",
             Local => "local",
             Worktree => "worktree",
-            Env => "command",
             _ => continue,
         };
         let path = meta.path.as_ref()?;
@@ -101,6 +93,18 @@ pub(super) fn config(dirs: &RepoDirs) -> Option<Vec<(ConfigOriginEntry, bool)>> 
                 has_value,
             ));
         }
+    }
+    for (key, value) in transport {
+        entries.push((
+            ConfigOriginEntry {
+                scope: "command".into(),
+                origin: "command line:".into(),
+                key,
+                raw_value: value.as_bytes().to_vec(),
+                value,
+            },
+            true,
+        ));
     }
     Some(entries)
 }

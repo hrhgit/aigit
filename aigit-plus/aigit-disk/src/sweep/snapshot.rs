@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::find::{self, CacheCandidate, CacheScope};
 use crate::measure::{self, MeasuredCache};
+use crate::project::Scan;
 use crate::prune_guard::strip_trailing_sep;
 use crate::{Repo, Result, err};
 use aigit_plugin_kit::platform::{self, FileIdentity, FileStamp};
@@ -11,7 +12,6 @@ use std::fs::{self, Metadata};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ComponentStamp {
@@ -161,31 +161,28 @@ impl WorktreeGuard {
     }
 }
 
-fn observe_tree_entry(hasher: &mut DefaultHasher, root: &Path, path: &Path, meta: &Metadata) {
+fn observe_tree_entry(
+    hasher: &mut DefaultHasher,
+    root: &Path,
+    path: &Path,
+    meta: &platform::DiskMetadata,
+) {
+    use platform::EntryType;
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.hash(hasher);
-    let ft = meta.file_type();
-    let kind: u8 = if ft.is_symlink() {
-        1
-    } else if ft.is_dir() {
-        2
-    } else if ft.is_file() {
-        3
-    } else {
-        4
+    let kind = match meta.kind {
+        EntryType::Symlink => 1,
+        EntryType::Dir => 2,
+        EntryType::File => 3,
+        EntryType::Other => 4,
     };
     hasher.write_u8(kind);
-    if ft.is_symlink() {
+    if meta.kind == EntryType::Symlink {
         fs::read_link(path).ok().hash(hasher);
     }
-    hasher.write_u64(meta.len());
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    hasher.write_u128(mtime_ns);
-    if let Some((dev, ino, _)) = platform::file_disk_info(meta).hardlink {
+    hasher.write_u64(meta.len);
+    hasher.write_u128(meta.modified.as_nanos());
+    if let Some((dev, ino, _)) = meta.disk.hardlink {
         hasher.write_u64(dev);
         hasher.write_u64(ino);
     }
@@ -193,6 +190,10 @@ fn observe_tree_entry(hasher: &mut DefaultHasher, root: &Path, path: &Path, meta
 
 fn candidate_scope_root<'a>(c: &'a CacheCandidate, repo: &'a Repo) -> Option<&'a Path> {
     match &c.scope {
+        CacheScope::Build { .. } => c
+            .path
+            .starts_with(crate::build::root(&repo.common_dir))
+            .then_some(repo.common_dir.as_path()),
         CacheScope::Worktree(wt) => c
             .path
             .strip_prefix(wt)
@@ -218,16 +219,16 @@ pub(super) struct Sample {
 
 impl Sample {
     /// 预演只报告测量结果，无需采集删除前用来比对的身份和树指纹。
-    pub fn preview(candidate: CacheCandidate) -> Option<Self> {
+    pub fn preview(candidate: CacheCandidate, scan: Option<&mut Scan>) -> Option<Self> {
         Some(Self {
-            measured: measure::measure_cache(candidate)?,
+            measured: measure::measure_accounted(candidate, scan, |_, _| {})?,
             dir_chain: None,
             wt_guard: None,
             tree: None,
         })
     }
 
-    pub fn take(candidate: CacheCandidate, repo: &Repo) -> Option<Self> {
+    pub fn take(candidate: CacheCandidate, repo: &Repo, scan: Option<&mut Scan>) -> Option<Self> {
         let scope_root = candidate_scope_root(&candidate, repo).map(Path::to_path_buf);
         let chain_before = if !candidate.is_symlink {
             scope_root
@@ -248,7 +249,7 @@ impl Sample {
         let cache_root = candidate.path.clone();
         let mut hasher = DefaultHasher::new();
         let mut complete = true;
-        let measured = measure::measure_observed(candidate, |path, meta| match meta {
+        let measured = measure::measure_accounted(candidate, scan, |path, meta| match meta {
             Some(m) => observe_tree_entry(&mut hasher, &cache_root, path, m),
             None => complete = false,
         })?;
@@ -275,7 +276,7 @@ impl Sample {
         candidate_scope_root(&self.measured.candidate, repo)
     }
 
-    pub fn remeasure_bytes(&self, repo: &Repo) -> u64 {
+    pub fn remeasure_bytes(&self, repo: &Repo, scan: Option<&mut Scan>) -> u64 {
         let c = &self.measured.candidate;
         if !self
             .scope_root(repo)
@@ -284,8 +285,9 @@ impl Sample {
             return 0;
         }
         let mut complete = true;
-        let bytes = measure::measure_observed(c.clone(), |_, meta| complete &= meta.is_some())
-            .map_or(0, |m| m.bytes);
+        let bytes =
+            measure::measure_accounted(c.clone(), scan, |_, meta| complete &= meta.is_some())
+                .map_or(0, |m| m.bytes);
         if complete { bytes } else { 0 }
     }
 
@@ -295,10 +297,17 @@ impl Sample {
                 .wt_guard
                 .as_ref()
                 .is_some_and(WorktreeGuard::matches_now),
-            CacheScope::Center { .. } => {
+            CacheScope::Center { .. } | CacheScope::Build { .. } => {
                 self.scope_root(repo).is_some()
                     && fs::symlink_metadata(&repo.common_dir).is_ok_and(|m| m.file_type().is_dir())
             }
+        }
+    }
+
+    pub fn worktree_git_dir(&self) -> Option<&Path> {
+        match self.wt_guard.as_ref()? {
+            WorktreeGuard::MainDir { dot_git, .. } => Some(dot_git),
+            WorktreeGuard::GitFile(g) => Some(&g.admin_path),
         }
     }
 
@@ -357,6 +366,14 @@ impl Review {
         if !sample.same_root(repo) || sample.tree.is_none() {
             return changed(&c.path);
         }
+        if matches!(c.scope, CacheScope::Build { .. }) {
+            // This locked generation has just been checked against its complete
+            // flat manifest. A nested worktree would add a .git file or directory.
+            if Sample::take(c.clone(), repo, None).as_ref() != Some(sample) {
+                return changed(&c.path);
+            }
+            return Ok(());
+        }
         let worktrees = repo
             .worktrees()
             .map_err(|_| round_changed::<()>(&repo.common_dir).unwrap_err())?;
@@ -408,7 +425,7 @@ impl Review {
             }
         }
         if c.has_worktree != find::cache_contains_worktree(&c.path, &roots)
-            || Sample::take(c.clone(), repo).as_ref() != Some(sample)
+            || Sample::take(c.clone(), repo, None).as_ref() != Some(sample)
         {
             return changed(&c.path);
         }

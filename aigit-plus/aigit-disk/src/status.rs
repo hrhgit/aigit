@@ -34,6 +34,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     }
 
     let alarms = compute_alarms(&cfg, st.as_ref(), &free);
+    let mut project = crate::project::report(
+        st.as_ref().and_then(|s| s.project_bytes),
+        cfg.max_project_size,
+    );
+    if let Some(limit) = cfg.max_project_size {
+        project["build_remaining"] = json!(crate::budget::available(&repo.state_dir, limit)?);
+    }
 
     let last_json = st.as_ref().and_then(|s| s.last.as_ref()).map(|l| {
         json!({
@@ -68,7 +75,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "on": auto_on,
             "why": auto_why,
         },
-        "project": crate::project::report(st.as_ref().and_then(|s| s.project_bytes), cfg.max_project_size),
+        "project": project,
         "last": last_json,
         "caches": caches_json,
         "free": free_json,
@@ -237,6 +244,12 @@ pub fn render(report: &Value) -> String {
     }
 
     lines.extend(crate::project::render(&report["project"]));
+    if let Some(balance) = report["project"].get("build_remaining") {
+        lines.push(match balance.as_u64() {
+            Some(bytes) => format!("共享编译还可预留 {}", format_bytes(bytes)),
+            None => "共享编译额度待核算，下一轮完整清理后生效".to_string(),
+        });
+    }
     if let Some(caches) = report["caches"].as_object() {
         let count = caches["count"].as_u64().unwrap_or(0);
         let bytes = caches["bytes"].as_u64().unwrap_or(0);

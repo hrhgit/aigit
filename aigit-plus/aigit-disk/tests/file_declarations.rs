@@ -5,6 +5,64 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn clean_reuses_only_identical_directory_rules_and_leaves_generated_files_to_du() {
+    let lab = Lab::new("shared-declarations");
+    let main = lab.repo();
+    let same = lab.connect("same");
+    let different = lab.connect("different");
+    lab.config_set("aigit-disk.minFree", "0%");
+    lab.config_set("aigit.generated", "other_ignored/report");
+    for wt in [&main, &same, &different] {
+        lab.write(wt, "target/out", "built");
+        lab.write(wt, "other_ignored/report", "generated");
+    }
+    lab.write(&main, ".aigit/files/cache", "/target/\n");
+    lab.write(&same, ".aigit/files/cache", "/target/\n");
+    lab.write(&different, ".aigit/files/cache", "/build/\n");
+    lab.write(&different, "build/out", "built");
+
+    let trace = lab.root.join("trace");
+    fs::create_dir(&trace).unwrap();
+    let preview = lab.exec(
+        common::disk_bin(),
+        &main,
+        &["clean", "-n", "--json"],
+        &[
+            ("AIGIT_EXE", lab.aigit.to_str().unwrap()),
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(preview.code, 0, "{} {}", preview.out, preview.err);
+    let kept = preview.json["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 3, "{}", preview.out);
+    for path in [
+        main.join("target"),
+        same.join("target"),
+        different.join("build"),
+    ] {
+        assert!(
+            kept.iter().any(|row| row["path"] == json!(path)),
+            "{}",
+            preview.out
+        );
+    }
+    let du = lab.disk(&["du", "--json"]);
+    assert_eq!(du.code, 0, "{} {}", du.out, du.err);
+    let dirs = du.json["dirs"].as_array().unwrap();
+    assert_eq!(dirs.len(), 3, "{}", du.out);
+    for dir in dirs {
+        assert_eq!(dir["generated"]["files"], 1, "{dir}");
+    }
+    let gits = common::collect_git_trace(&trace);
+    assert!(!gits.is_empty(), "missing Git trace");
+    let count = |name: &str| gits.iter().filter(|git| *git == name).count();
+    assert!(count("ls-files") <= 3, "{gits:?}");
+    assert!(count("init") <= 1, "{gits:?}");
+    assert!(count("check-ignore") <= 2, "{gits:?}");
+}
+
+#[test]
 fn declared_nested_cache_is_cleaned_but_private_file_keeps_entire_block() {
     let lab = Lab::new("declared-cache");
     let repo = lab.repo();

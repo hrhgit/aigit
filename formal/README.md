@@ -8,15 +8,23 @@ cd formal && ./check.sh
 
 `check.sh` 先用 `lake build` 编译证明，再用 `Axioms.lean` 列出主要定理依赖的公理，有 `sorryAx` 就失败。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。构建产物放在 `.lake/`。
 
-脚本还会重新计算并核对七份对照文件。队列和多机交换用 `queue-v3-golden.jsonl` 和 `multi-golden.jsonl`。`verify_queue_v3_golden.py` 按内容模型独立复算队列轨迹，`verify_exchange.py` 验证改错多机关键动作或条件后相应证明会失败。其余五份由 [Scenarios.lean](Scenarios.lean) 统一核对。
+脚本还会重新计算并核对九份对照文件。队列和多机交换用 `queue-v3-golden.jsonl` 和 `multi-golden.jsonl`。`verify_queue_v3_golden.py` 按内容模型独立复算队列轨迹，`verify_exchange.py` 验证改错多机关键动作或条件后相应证明会失败。其余七份由 [Scenarios.lean](Scenarios.lean) 统一核对。
 
-## 撤回、工作目录恢复、停放、存储和派工
+## 撤回、跨机同步、工作目录恢复、停放、存储、派工和送话
 
-这五个模型的 44 组场景由默认级 Rust 测试重放，涵盖逐笔撤回与重开、同步中断后保护现场、放回修复与跨机占位、落盘和事件号、换机和待办回执。模型前提、反例、生成与重放命令见[五项验证](scenarios.md)。
+Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场景。Lean 在旧规则上搜索出错的操作顺序，真程序重放时检查文件、Git 提交、任务结果和消息记录。模型前提、反例、生成与重放命令见[场景验证](scenarios.md)。
 
 ## 从现成目录复制编译结果（`AigitFormal/WarmCopy.lean`）
 
 [WarmCopy](AigitFormal/WarmCopy.lean) 给出和从头编译结果一致的条件、路径漏记的反例与按项选择的编译成本下界。见[复制现成目录](../docs/plan-native/warm-copy.md)。[WarmCost](AigitFormal/WarmCost.lean) 进一步证明多语言请求共用结果时的最低编译工作量、总 CPU 收支条件、用时下界和预估偏差的影响。[WarmReuse](AigitFormal/WarmReuse.lean) 进一步给出核对次数、按块写入、并发取回和多语言混合请求的成本下界。[WarmSchedule](AigitFormal/WarmSchedule.lean) 给出依赖关系已知时的最早完成时间、等待与重新编译的取舍，以及缩短并行分支能省的时间上限。模型前提与实际工具的对照见[多语言并发与总成本](../docs/plan-native/warm-cost.md)和[跨目录复用与剩余开销](../docs/plan-native/warm-edge.md)。
+
+## 后台需要多少进程
+
+[Background.lean](AigitFormal/Background.lean) 把同一目录的目标与独立检查、逐条通知分开，证明在调度时可以共用一个进程，其他目录等待时仍能接活。另证每项最多一份在跑、一次待做，真正需要独立进程时的数量、累计工作量和瞬时占用的条件上界。现行程序的重复启动、内置 Git 对照和模型前提见[后台进程与开销](../docs/plan-native/background.md)。
+
+## 整仓清理与重编成本
+
+[Cleanup](AigitFormal/Cleanup.lean) 证明了共享数据的最大可回收量、占位保护和中断恢复的条件、预留写入量时的总上限，以及计量至少要读哪些项。沿用 WarmReuse 的多语言编译成本，给出已知请求时可执行的最优方案，并证明连续按预测选择最多多花多少。[条件、反例和定向检查](../docs/plan-native/cleanup.md)
 
 ## 测试怎么排（`AigitFormal/TestSchedule.lean`）
 

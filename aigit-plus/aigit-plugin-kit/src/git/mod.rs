@@ -11,6 +11,7 @@ mod ops;
 mod read;
 mod watch;
 
+pub use aigit_git_env::local_config_unchanged;
 pub(crate) use config::config_regexp_in_dirs;
 pub use config::{clear_queries, config_regexp_in, drop_cleared, parse_bool};
 pub use diff::{

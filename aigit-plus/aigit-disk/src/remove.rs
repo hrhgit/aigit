@@ -279,8 +279,8 @@ pub fn remove_cache(cache_path: &Path, trash_dir: &Path) -> io::Result<RemoveMet
             format!("trash 路径缺少父目录：{}", trash_dir.display()),
         ));
     };
-    let res =
-        remove_cache_in_scope(state_dir, cache_path, None, false).map_err(RemoveError::into_io)?;
+    let res = remove_cache_in_scope(state_dir, cache_path, None, false, remove_tree_nofollow)
+        .map_err(RemoveError::into_io)?;
     if res == RemoveMethod::Changed {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -291,12 +291,13 @@ pub fn remove_cache(cache_path: &Path, trash_dir: &Path) -> io::Result<RemoveMet
 }
 
 /// 跨平台安全删一块缓存：核验非软链接与作用域真实父目录，优先原子改名进 `disk/trash/` 后
-/// 不跟软链接自底向上删除；跨文件系统（`CrossesDevices` / `EXDEV`）时原地安全自底向上删除。
+/// 交给调用方在工作目录锁外删除。跨卷不能改名，持有调用方的锁直到原地删除结束。
 pub(crate) fn remove_cache_in_scope(
     state_dir: &Path,
     cache_path: &Path,
     scope_root: Option<&Path>,
     require_tag: bool,
+    after_rename: impl FnOnce(&Path) -> Result<(), RemoveError>,
 ) -> Result<RemoveMethod, RemoveError> {
     let clean_cache = strip_trailing_sep(cache_path);
     ensure_real_dir(state_dir, "disk")?;
@@ -328,14 +329,16 @@ pub(crate) fn remove_cache_in_scope(
     let trash_dir = state_dir.join("trash");
     ensure_real_dir(&trash_dir, "disk/trash")?;
     let slot = unique_path_in(&trash_dir, "")?;
+    crate::testhook::pause("before_cache_rename");
     match fs::rename(&clean_cache, &slot) {
         Ok(()) => {
             crate::testhook::failpoint("after_cache_rename");
-            remove_tree_nofollow(&slot)?;
+            after_rename(&slot)?;
             Ok(RemoveMethod::ViaTrash)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(RemoveMethod::AlreadyGone),
         Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+            crate::testhook::pause("before_in_place_delete");
             remove_tree_nofollow(&clean_cache)?;
             Ok(RemoveMethod::InPlace)
         }
@@ -395,14 +398,17 @@ mod tests {
             b"keep"
         );
 
-        let res = remove_cache_in_scope(&state_dir, &cache, Some(&wt), true).unwrap();
+        let res = remove_cache_in_scope(&state_dir, &cache, Some(&wt), true, remove_tree_nofollow)
+            .unwrap();
         assert_eq!(res, RemoveMethod::ViaTrash);
         assert!(!cache.exists());
 
         // Missing CACHEDIR.TAG when required -> Changed (kept).
         let untagged = wt.join("no-tag");
         fs::create_dir_all(&untagged).unwrap();
-        let res2 = remove_cache_in_scope(&state_dir, &untagged, Some(&wt), true).unwrap();
+        let res2 =
+            remove_cache_in_scope(&state_dir, &untagged, Some(&wt), true, remove_tree_nofollow)
+                .unwrap();
         assert_eq!(res2, RemoveMethod::Changed);
         assert!(untagged.is_dir());
 
@@ -430,7 +436,8 @@ mod tests {
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("CACHEDIR.TAG"), CACHEDIR_TAG_SIGNATURE).unwrap();
         symlink(&outside, cache.join("escape")).unwrap();
-        let res = remove_cache_in_scope(&state_dir, &cache, Some(&wt), true).unwrap();
+        let res = remove_cache_in_scope(&state_dir, &cache, Some(&wt), true, remove_tree_nofollow)
+            .unwrap();
         assert_eq!(res, RemoveMethod::ViaTrash);
         assert!(!cache.exists());
         assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"keep");
@@ -438,7 +445,14 @@ mod tests {
         // Symlinked cache root is refused (Changed).
         let link_cache = wt.join("link-cache");
         symlink(&outside, &link_cache).unwrap();
-        let res2 = remove_cache_in_scope(&state_dir, &link_cache, Some(&wt), false).unwrap();
+        let res2 = remove_cache_in_scope(
+            &state_dir,
+            &link_cache,
+            Some(&wt),
+            false,
+            remove_tree_nofollow,
+        )
+        .unwrap();
         assert_eq!(res2, RemoveMethod::Changed);
         assert!(remove_cache(&link_cache, &state_dir.join("trash")).is_err());
         assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"keep");

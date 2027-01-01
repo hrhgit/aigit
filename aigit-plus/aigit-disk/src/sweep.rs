@@ -10,7 +10,7 @@ use self::checks::LiveChecks;
 use self::snapshot::Sample;
 use self::state_io::{probe_state_stamp, save_state};
 use crate::config::Config;
-use crate::find::{DiscoverResult, discover_all};
+use crate::find::{DiscoverResult, discover_caches};
 use crate::inuse::{self, Verdict};
 use crate::measure::MeasuredCache;
 use crate::pending;
@@ -44,11 +44,7 @@ pub fn evaluate_plan(
     now_secs: i64,
 ) -> Vec<(MeasuredCache, Verdict)> {
     let mut items = measured;
-    items.sort_by(|a, b| {
-        a.written
-            .cmp(&b.written)
-            .then_with(|| a.candidate.path.cmp(&b.candidate.path))
-    });
+    crate::build::order(&mut items, |m| m, cfg, tracker);
     let mut total_cache_bytes: u64 = items.iter().map(|m| m.bytes).sum();
     let mut out = Vec::with_capacity(items.len());
     for m in items {
@@ -58,8 +54,14 @@ pub fn evaluate_plan(
             .worktree()
             .and_then(|wt| held_map.get(wt).copied())
             .unwrap_or(false);
-        let tight = tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
-        let verdict = inuse::decide(&m, held, tight, false, cfg.idle, now_secs);
+        let tight = tracker.make_room(&m.candidate)
+            || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
+        let mut verdict = inuse::decide(&m, held, tight, false, cfg.idle, now_secs);
+        if verdict.is_clean()
+            && let Err(reason) = crate::build::acquire(&m.candidate)
+        {
+            verdict = Verdict::keep(reason);
+        }
         if verdict.is_clean() {
             total_cache_bytes = total_cache_bytes.saturating_sub(m.bytes);
             tracker.record_freed(&m.candidate.path, m.bytes);
@@ -89,6 +91,7 @@ pub(super) struct SweepAcc {
     refreshed_sizes: Option<std::collections::HashMap<PathBuf, u64>>,
     pub cleaned: Vec<CleanedItem>,
     pub cleaned_paths: HashSet<String>,
+    pub evicted: Vec<String>,
     pub kept: Vec<CacheReport>,
     pub failed: Vec<FailedItem>,
     pub failed_records: Vec<(String, String, Option<String>, u64)>,
@@ -108,43 +111,49 @@ impl SweepAcc {
 }
 
 struct Plan {
+    credit: Option<crate::budget::Credit>,
     common_id: Option<platform::FileIdentity>,
     cfg: Config,
     discover: DiscoverResult,
     filter_dirs: Vec<PathBuf>,
     samples: Vec<Sample>,
+    scan: Option<crate::project::Scan>,
 }
 
 fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     let common_id = platform::file_identity(&repo.common_dir);
     let cfg = Config::load(repo)?;
-    let discover = discover_all(repo, &cfg)?;
+    let credit = if opts.dry_run {
+        crate::budget::read(&repo.state_dir)?
+    } else {
+        crate::budget::before_scan(&repo.state_dir, cfg.max_project_size.is_some())?
+    };
+    let discover = discover_caches(repo, &cfg)?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
-    let mut samples: Vec<_> = discover
+    // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
+    let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
+        .then(crate::project::Scan::default);
+    let samples: Vec<_> = discover
         .worktrees
         .iter()
         .flat_map(|wt| &wt.caches)
         .chain(&discover.center_caches)
         .filter_map(|c| {
             if opts.dry_run {
-                Sample::preview(c.clone())
+                Sample::preview(c.clone(), scan.as_mut())
             } else {
-                Sample::take(c.clone(), repo)
+                Sample::take(c.clone(), repo, scan.as_mut())
             }
         })
         .collect();
-    samples.sort_by(|a, b| {
-        a.measured
-            .written
-            .cmp(&b.measured.written)
-            .then_with(|| a.measured.candidate.path.cmp(&b.measured.candidate.path))
-    });
     Ok(Plan {
+        credit,
         common_id,
         cfg,
         discover,
         filter_dirs,
         samples,
+        scan,
     })
 }
 
@@ -162,7 +171,7 @@ fn register_all_filesystems(
         tracker.register_path(&repo.data_dir);
     }
     for s in samples {
-        tracker.register_path(&s.measured.candidate.path);
+        tracker.register_cache(&s.measured);
     }
     tracker.register_path(&repo.common_dir);
     tracker
@@ -207,44 +216,52 @@ fn run_manual(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
 
 fn run_automatic(repo: &Repo, opts: &SweepOptions) -> Result<SweepOutcome> {
     let disk = DiskWorkspace::open_or_create(&repo.state_dir).map_err(remove::map_error)?;
+    let source = std::env::var("AIGIT_DISK_SWEEP_TRIGGER").ok();
+    // 只有直接调用 sweep 才带来新请求。事件进程和接续轮都在领已有的待办。
+    let mut direct = !matches!(source.as_deref(), Some("event" | "pending"));
     let mut previous = None;
     loop {
         crate::testhook::pause("before_sweep_lock");
         let lock = match disk.try_lock().map_err(remove::map_error)? {
             Some(lock) => lock,
             None => {
-                pending::mark(repo)?;
+                if direct {
+                    pending::mark(repo)?;
+                    direct = false;
+                }
                 let Some(lock) = disk.try_lock().map_err(remove::map_error)? else {
                     return previous.unwrap_or(Ok(SweepOutcome::Busy));
                 };
                 lock
             }
         };
-        aigit_plugin_kit::git::clear_queries();
-        // Consume the marker before taking any measurements, so the resulting
-        // plan starts after every event covered by the marker.
-        let pending = pending::begin(repo)?;
-        let started_at = now();
-        let clock = Instant::now();
-        let trigger = if previous.is_some()
-            || pending && std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() != Ok("event")
-        {
-            "pending"
-        } else if std::env::var("AIGIT_DISK_SWEEP_TRIGGER").as_deref() == Ok("event") {
-            "event"
-        } else {
-            "sweep"
-        };
-        let result = execute_locked(repo, opts, &disk, prepare(repo, opts), started_at);
-        write_log(repo, started_at, trigger, clock, &result);
-        pending::finish(repo)?;
+        // 从决定启动到拿到锁，另一圈可能已接手。持锁复核，仍要接续中断留下的 sweeping。
+        if direct || pending::due(repo) {
+            aigit_plugin_kit::git::clear_queries();
+            // 先取走待办再开始采样，保证本轮覆盖已接手的所有事件。
+            let pending = pending::begin(repo)?;
+            let started_at = now();
+            let clock = Instant::now();
+            let trigger = if previous.is_none() && source.as_deref() == Some("event") {
+                "event"
+            } else if pending || previous.is_some() {
+                "pending"
+            } else {
+                "sweep"
+            };
+            let result = execute_locked(repo, opts, &disk, prepare(repo, opts), started_at);
+            write_log(repo, started_at, trigger, clock, &result);
+            pending::finish(repo)?;
+            previous = Some(result);
+        }
+        // 即使旧任务已由别处处理，持锁检查期间也可能收到下一份待办。
         crate::testhook::pause("before_sweep_unlock");
         drop(lock);
         crate::testhook::pause("after_sweep_unlock");
         if !pending::exists(repo) {
-            return result;
+            return previous.unwrap_or(Ok(SweepOutcome::Busy));
         }
-        previous = Some(result);
+        direct = false;
     }
 }
 
@@ -295,21 +312,32 @@ fn execute(
     started_at: i64,
 ) -> Result<SweepOutcome> {
     let Plan {
+        credit,
         common_id,
         cfg,
         discover,
         filter_dirs,
-        samples,
+        mut samples,
+        scan,
     } = plan;
     let cfg = &cfg;
     let mut tracker = register_all_filesystems(repo, &discover, &samples, opts.dry_run);
     if cfg.max_project_size.is_some() {
-        tracker.project = Some(crate::project::measure(
-            repo,
-            discover.worktrees.iter().map(|wt| &wt.path),
-            samples.iter().map(|s| &s.measured.candidate.path),
-        )?);
+        let roots = discover.worktrees.iter().map(|wt| &wt.path);
+        let caches = samples.iter().map(|s| &s.measured.candidate.path);
+        tracker.project = Some(match scan {
+            Some(scan) => scan.finish(repo, roots, caches)?,
+            None => crate::project::measure(repo, roots, caches)?,
+        });
     }
+    tracker.build_goal = crate::budget::goal(
+        repo,
+        cfg,
+        credit.as_ref(),
+        tracker.project.as_ref(),
+        samples.iter().map(|s| &s.measured),
+    );
+    crate::build::order(&mut samples, |s| &s.measured, cfg, &tracker);
     let discovered_paths: HashSet<String> = samples
         .iter()
         .map(|s| s.measured.candidate.path.to_string_lossy().into_owned())
@@ -319,6 +347,7 @@ fn execute(
         refreshed_sizes: None,
         cleaned: Vec::new(),
         cleaned_paths: HashSet::new(),
+        evicted: Vec::new(),
         kept: Vec::new(),
         failed: Vec::new(),
         failed_records: Vec::new(),
@@ -359,7 +388,7 @@ fn execute(
         interrupted_at = Some(samples.len());
     }
 
-    finish_execute(
+    let outcome = finish_execute(
         opts,
         cfg,
         &filter_dirs,
@@ -370,7 +399,18 @@ fn execute(
         &discovered_paths,
         acc,
         started_at,
-    )
+    )?;
+    if let Some(disk) = disk
+        && matches!(outcome, SweepOutcome::Done(_))
+    {
+        let project = tracker
+            .project
+            .as_ref()
+            .map(|u| u.bytes)
+            .zip(cfg.max_project_size);
+        crate::budget::reconcile(disk.state_dir(), credit, project)?;
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]

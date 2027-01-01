@@ -6,12 +6,12 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 unsafe extern "C" {
     fn getppid() -> i32;
@@ -71,22 +71,56 @@ mod system {
 }
 use system::{digest, fetch};
 
+/// Update just the final number of the marker written by warm.marker. Hold
+/// the original handle through the clone so a replacement keeps its own count.
+fn record_hit(mut tag: File) -> io::Result<()> {
+    const PREFIX: &str = "Signature: 8a477f597d28d172789f06886806bc55\n{\"version\":1,\"cost_ns\":";
+    tag.lock()?;
+    let mut data = String::new();
+    tag.read_to_string(&mut data)?;
+    let Some((cost, hits)) = data
+        .strip_prefix(PREFIX)
+        .and_then(|s| s.strip_suffix("}\n"))
+        .and_then(|s| s.split_once(",\"lock\":\"self\",\"hits\":"))
+    else {
+        return Ok(());
+    };
+    if cost != "null" && cost.parse::<u64>().is_err() {
+        return Ok(());
+    }
+    if let Ok(count) = hits.parse::<u64>() {
+        let next = format!("{}}}\n", count.saturating_add(1));
+        let offset = data.len() - hits.len() - 2;
+        tag.write_all_at(next.as_bytes(), offset as u64)?;
+    }
+    Ok(())
+}
+
 /// Read an already-published single executable. A miss, an unsupported file
 /// system or damage always sends the caller through the ordinary locked path.
 fn restore(directory: &Path, output: &Path) -> Option<()> {
-    let expected = fs::read_to_string(directory.join("checksum")).ok()?;
-    // Its age decides what gets cleaned first.
-    if let Ok(tag) = File::options()
-        .append(true)
+    // An old entry needs the worker's full inventory check before tagging.
+    #[cfg(target_os = "macos")]
+    const TAG_FLAGS: i32 = 0x100 | 0x4; // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(target_os = "linux")]
+    const TAG_FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+    let tag = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(TAG_FLAGS)
         .open(directory.join("CACHEDIR.TAG"))
-    {
-        let _ = tag.set_modified(SystemTime::now());
+        .ok()?;
+    let info = tag.metadata().ok()?;
+    if !info.is_file() || info.nlink() != 1 {
+        return None;
     }
+    let expected = fs::read_to_string(directory.join("checksum")).ok()?;
     fetch(&directory.join("program"), output)?;
     let executable = fs::metadata(output).is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
     if executable
         && fs::read(output).ok().and_then(|b| digest(&b)).as_deref() == Some(expected.trim())
     {
+        let _ = record_hit(tag);
         return Some(());
     }
     let _ = fs::remove_file(output);
@@ -109,7 +143,7 @@ fn go_entry(args: &[OsString]) -> Option<PathBuf> {
     }
     let hash = digest(format!("\"{id}\"").as_bytes())?;
     let common = env::var_os("AIGIT_WARM_COMMON")?;
-    Some(Path::new(&common).join("aigit/warm/v1/go-link").join(hash))
+    Some(Path::new(&common).join("aigit-build-cache/v1/go-link").join(hash))
 }
 
 fn go_turn(directory: &Path, trace: bool) -> io::Result<File> {
@@ -228,12 +262,13 @@ fn link(address: &OsStr, args: &[OsString]) -> io::Result<()> {
 
 fn compile(mut socket: UnixStream, command: &[u8]) -> io::Result<()> {
     let mut args = command.split(|&b| b == 0).map(OsStr::from_bytes);
+    let start = Instant::now();
     let mut child = Command::new(args.next().unwrap())
         .args(args)
         .env_remove("AIGIT_WARM_CARGO_RUN")
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut messages = Vec::new();
+    let mut messages = vec![0; 8];
     let mut stderr = child.stderr.take().unwrap();
     let mut buf = [0; 8192];
     loop {
@@ -254,6 +289,9 @@ fn compile(mut socket: UnixStream, command: &[u8]) -> io::Result<()> {
     }
     // The compiler has already succeeded. A failed cache write must never
     // launch it a second time. Wait for publication before releasing Cargo.
+    // Send the tool's own duration, excluding the coordinator's other jobs.
+    let elapsed = start.elapsed().as_nanos() as u64;
+    messages[..8].copy_from_slice(&elapsed.to_be_bytes());
     if send(&mut socket, &messages).is_ok() {
         let _ = socket.read_to_end(&mut Vec::new());
     }

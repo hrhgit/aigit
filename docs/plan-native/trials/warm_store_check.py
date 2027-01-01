@@ -78,6 +78,13 @@ def check(root):
         stream.write(b'damaged')
     expect(missing(entry, record, output), 'damage not noticed')
 
+    mixed = saved[0] / 'extra.txt'
+    mixed.write_bytes(b'keep')
+    with warm.turn(entry.parent):
+        warm_trim.trim(store, 0)
+        expect(entry.is_dir(), 'removed a group in use')
+    expect(mixed.read_bytes() == b'keep', 'removed an unrecognized file')
+
     # The same size and time, so only a generation can tell.
     source.write_bytes(b'a' * 100)
     for byte in (b'b', b'c', b'd'):

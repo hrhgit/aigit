@@ -1,7 +1,7 @@
 //! `prune` 动手前的复核与实际删除流程（生成物暂存、重扫、清缓存、`git worktree remove` 与失败放回）。
 
 use crate::config::Config;
-use crate::inuse::{REASON_LINK, REASON_WORKTREE};
+use crate::inuse::{self, REASON_LINK, REASON_WORKTREE};
 use crate::prune::{LivePruneState, check_active_signals};
 use crate::prune_guard::{VerifiedWorktree, is_symlink_path, verify_same_worktree};
 use crate::prune_ignored::{IgnoredOk, check_ignored_and_caches};
@@ -120,6 +120,23 @@ pub(crate) fn remove_worktree(
     disk: &remove::DiskWorkspace,
 ) -> Result<std::result::Result<(), PruneDirEntry>> {
     let dir_str = wt.path.to_string_lossy().into_owned();
+    // 占位可以在锁外复查期间到达。只有拿到同一把锁且目录空闲才允许暂存和删除。
+    let work_lock = inuse::try_worktree_lock(&verified.admin_dir)?;
+    let reason = if work_lock.is_none() {
+        Some(inuse::REASON_WORKTREE_BUSY)
+    } else if inuse::is_worktree_held(&wt.path)? {
+        Some(inuse::REASON_HELD)
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Ok(Err(PruneDirEntry::keep(
+            &dir_str,
+            branch.clone(),
+            reason,
+            inuse::describe_reason(Some(reason)),
+        )));
+    }
     let staged = match prune_stage::stage(
         &repo.state_dir,
         &wt.path,
@@ -213,8 +230,14 @@ fn remove_worktree_caches(
                 msg,
             )));
         }
-        let rm_res =
-            remove::remove_cache_in_scope(disk.state_dir(), &cache.path, Some(&wt.path), false);
+        // 整轮 prune 结束后统一清空回收目录，避免在工作目录锁里逐个删除缓存文件。
+        let rm_res = remove::remove_cache_in_scope(
+            disk.state_dir(),
+            &cache.path,
+            Some(&wt.path),
+            false,
+            |_| Ok(()),
+        );
         match rm_res {
             Ok(remove::RemoveMethod::Changed) => {
                 return Ok(Some(PruneDirEntry::keep(

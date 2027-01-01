@@ -1,8 +1,12 @@
 //! Rebuildable scheduling hints. No transaction spans a Git or callback operation.
-use crate::center::{CliDb, db_err, is_missing_table};
+use crate::center::{CliDb, db_err, is_missing_table, set_in};
 use aigit_core::error::Result;
 use aigit_core::names;
 use rusqlite::{Connection, OptionalExtension, params};
+
+// Only an external request for new work invalidates a dispatch at the same
+// main. Completing tickets or making progress on inventory must not do so.
+const LAST_WAKE: &str = "follow_wake";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS follow_target(
@@ -84,6 +88,10 @@ fn read_target(db: &Connection) -> Result<Option<Target>> {
 }
 
 impl CliDb {
+    pub(crate) fn follow_wake(&self) -> Result<Option<String>> {
+        self.get(LAST_WAKE)
+    }
+
     pub(super) fn follow_target(&self) -> Result<Option<Target>> {
         Ok(self.with_read(read_target)?.flatten())
     }
@@ -147,7 +155,7 @@ impl CliDb {
                 params![id, gitdir, poke],
             )
             .map_err(db_err)?;
-            Ok(())
+            set_in(db, LAST_WAKE, &poke)
         })
     }
 
@@ -207,6 +215,7 @@ impl CliDb {
                     params![id, gitdir, poke],
                 )
                 .map_err(db_err)?;
+                set_in(db, LAST_WAKE, &poke)?;
             }
             Ok(())
         })
@@ -305,14 +314,18 @@ impl CliDb {
     }
 
     pub(super) fn wake(&self, wait: &str) -> Result<bool> {
+        let poke = names::new_id()?;
         self.write(|db| {
             let changed = db
                 .execute(
                     "UPDATE follow_dir SET poke=?1
                  WHERE reason='busy' AND wait_id=?2 AND poke IS NULL",
-                    params![names::new_id()?, wait],
+                    params![poke, wait],
                 )
                 .map_err(db_err)?;
+            if changed == 1 {
+                set_in(db, LAST_WAKE, &poke)?;
+            }
             Ok(changed == 1)
         })
     }

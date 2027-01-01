@@ -33,7 +33,7 @@ def check_repair(root, tree, retry):
     link, = retry.read_text().splitlines()
     identifier, = [arg for arg in json.loads(link) if arg.startswith('-buildid=')]
     key = runpy.run_path(str(tree / '.aigit/warm.py'))['key']
-    cached = root / 'src/.git/aigit/warm/v1/go-link' / key(identifier) / 'program'
+    cached = root / 'src/.git/aigit-build-cache/v1/go-link' / key(identifier) / 'program'
     checksum = digest(cached)
     damage(cached)
     retry.write_text('')

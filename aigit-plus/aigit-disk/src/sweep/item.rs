@@ -22,7 +22,8 @@ fn evaluate_single(
     checks: &mut LiveChecks,
     force_fresh: bool,
 ) -> Result<Verdict> {
-    let tight = tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
+    let tight = tracker.make_room(&m.candidate)
+        || tracker.is_cache_tight(&m.candidate.path, total_cache_bytes, cfg);
     let verdict = |held| inuse::decide(m, held, tight, opts.now_mode, cfg.idle, now());
     let first = verdict(false);
     match m.candidate.scope.worktree() {
@@ -58,6 +59,9 @@ pub(super) fn process_one(
 
     let path_str = m.candidate.path.to_string_lossy().into_owned();
     if opts.dry_run {
+        if let Err(reason) = crate::build::acquire(&m.candidate) {
+            return keep(acc, m, reason);
+        }
         acc.cleaned.push(CleanedItem {
             path: path_str,
             bytes: m.bytes,
@@ -71,20 +75,37 @@ pub(super) fn process_one(
     let disk = disk.expect("non-dry-run sweep holds disk workspace");
     if acc.refreshed_sizes.is_none()
         && !opts.now_mode
-        && tracker.over_budget(acc.total_cache_bytes, cfg)
+        && (tracker.over_budget(acc.total_cache_bytes, cfg) || tracker.make_room(&m.candidate))
         && !tracker.is_filesystem_tight(&m.candidate.path, cfg)
     {
         crate::testhook::pause("before_size_verify");
-        if cfg.max_project_size.is_some() {
+        // 复核只使用此刻重读的计量结果，绝不沿用排序时的数据。
+        let mut scan = cfg
+            .max_project_size
+            .map(|_| crate::project::Scan::default());
+        refresh_total(repo, &sample, all_samples, acc, scan.as_mut());
+        if let Some(scan) = scan {
             let worktrees = repo.worktrees()?;
-            tracker.project = Some(crate::project::measure(
+            tracker.project = Some(scan.finish(
                 repo,
                 worktrees.iter().map(|wt| &wt.path),
                 all_samples.iter().map(|s| &s.measured.candidate.path),
             )?);
+            if tracker.build_goal.is_some() {
+                tracker.build_goal = crate::budget::goal(
+                    repo,
+                    cfg,
+                    crate::budget::read(&repo.state_dir)?.as_ref(),
+                    tracker.project.as_ref(),
+                    all_samples.iter().map(|s| &s.measured),
+                );
+            }
         }
-        refresh_total(repo, &sample, all_samples, acc);
     }
+    let build_lock = match crate::build::acquire(&sample.measured.candidate) {
+        Ok(guard) => guard,
+        Err(reason) => return keep(acc, &sample.measured, reason),
+    };
     if let Err(error) = checks.review.verify(repo, cfg, &mut sample) {
         let reason = match error.code.as_ref() {
             "changed" => inuse::REASON_CHANGED,
@@ -115,6 +136,15 @@ pub(super) fn process_one(
     if !sample.same_root(repo) {
         return keep(acc, m, inuse::REASON_CHANGED);
     }
+    // same_root 已核实工作目录和管理目录。最后一次占位检查必须和改名在同一把锁里。
+    let work_lock = if let Some(gitdir) = sample.worktree_git_dir() {
+        let Some(lock) = inuse::try_worktree_lock(gitdir)? else {
+            return keep(acc, m, inuse::REASON_WORKTREE_BUSY);
+        };
+        Some(lock)
+    } else {
+        None
+    };
     checks.invalidate();
     let fresh_verdict =
         evaluate_single(cfg, opts, m, acc.total_cache_bytes, tracker, checks, true)?;
@@ -122,7 +152,7 @@ pub(super) fn process_one(
         acc.kept.push(CacheReport::from_measured(m, &fresh_verdict));
         return Ok(());
     }
-    if !sample.same_root(repo) {
+    if !sample.same_root(repo) || !crate::build::matches_entry(&m.candidate) {
         return keep(acc, m, inuse::REASON_CHANGED);
     }
     let Some(scope_root) = sample.scope_root(repo) else {
@@ -133,6 +163,12 @@ pub(super) fn process_one(
         &m.candidate.path,
         Some(scope_root),
         m.candidate.why.requires_tag(),
+        |slot| {
+            drop(work_lock);
+            drop(build_lock);
+            crate::testhook::pause("after_cache_rename");
+            remove::remove_tree_nofollow(slot)
+        },
     );
     apply_remove_result(rm_res, m, path_str, tracker, checks, acc)
 }
@@ -148,6 +184,9 @@ fn apply_remove_result(
     match rm_res {
         Ok(remove::RemoveMethod::Changed) => return keep(acc, m, inuse::REASON_CHANGED),
         Ok(_) => {
+            if matches!(m.candidate.scope, crate::find::CacheScope::Build { .. }) {
+                acc.evicted.push(path_str.clone());
+            }
             acc.cleaned_paths.insert(path_str.clone());
             acc.cleaned.push(CleanedItem {
                 path: path_str,
@@ -193,7 +232,13 @@ fn keep(acc: &mut SweepAcc, m: &MeasuredCache, reason: &'static str) -> Result<(
 
 /// Recount bytes once, without treating changes elsewhere as a deletion veto.
 /// Removed blocks contribute zero; unverified paths never authorize deletion.
-fn refresh_total(repo: &Repo, sample: &Sample, all_samples: &[Sample], acc: &mut SweepAcc) {
+fn refresh_total(
+    repo: &Repo,
+    sample: &Sample,
+    all_samples: &[Sample],
+    acc: &mut SweepAcc,
+    mut scan: Option<&mut crate::project::Scan>,
+) {
     let sizes: HashMap<_, _> = all_samples
         .iter()
         .filter(|other| {
@@ -202,10 +247,10 @@ fn refresh_total(repo: &Repo, sample: &Sample, all_samples: &[Sample], acc: &mut
         })
         .map(|other| {
             let m = &other.measured;
-            let bytes = if m.candidate.path == sample.measured.candidate.path {
+            let bytes = if scan.is_none() && m.candidate.path == sample.measured.candidate.path {
                 m.bytes
             } else {
-                other.remeasure_bytes(repo)
+                other.remeasure_bytes(repo, scan.as_deref_mut())
             };
             (m.candidate.path.clone(), bytes)
         })
