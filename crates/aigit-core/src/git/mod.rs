@@ -10,6 +10,7 @@ mod merge_verify;
 mod policy;
 mod read;
 mod tips;
+mod tree_changes;
 pub(crate) mod tree_edit;
 mod write;
 
@@ -22,6 +23,7 @@ pub use history::{StepBatch, StepCommit};
 pub use merge::{Merge, MergeAsk};
 pub(crate) use policy::{MergePolicy, POLICY_CORE_KEYS, POLICY_SECTIONS};
 pub use read::parse_actor;
+pub use tree_changes::{TreeChange, TreeComparisons};
 pub use tree_edit::{ExistingEntry, TreeEdit, TreeEditor, TreeMode};
 pub use write::RefUpdate;
 
@@ -98,6 +100,8 @@ pub struct Git {
     /// Structured tree-diff cache keyed by full `(a, b)` tree ids so `changed`
     /// and `added` avoid serializing/deserializing strings on miss or hit.
     diffs: Arc<Mutex<DiffCache>>,
+    /// Detailed tree comparisons shared only by the workers in one batch.
+    comparisons: Option<TreeComparisons>,
     /// Per-request trunk history caches so `advance` + `record_main_transition` and
     /// `effective_base` / `conflict::refresh` do not repeat walks (R-28, R-38).
     history_cache: Arc<Mutex<HistoryCache>>,
@@ -243,6 +247,7 @@ impl Git {
             gitdir: None,
             facts: Arc::default(),
             diffs: Arc::default(),
+            comparisons: None,
             history_cache: Arc::default(),
             lib: Arc::default(),
             started: Arc::default(),
@@ -293,6 +298,7 @@ impl Git {
             gitdir,
             facts: self.facts.clone(),
             diffs: self.diffs.clone(),
+            comparisons: self.comparisons.clone(),
             history_cache: self.history_cache.clone(),
             lib: self.lib.clone(),
             started: self.started.clone(),

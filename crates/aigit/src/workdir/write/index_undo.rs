@@ -106,6 +106,18 @@ pub(in crate::workdir) fn diff_tree_entries(
     if from == to {
         return Ok(Vec::new());
     }
+    if let Some(changes) = git.tree_changes(from, to) {
+        use crate::workdir::resolution::file_entry_as_index;
+        return Ok(changes
+            .iter()
+            .map(|change| RawDiffEntry {
+                path: change.path.clone(),
+                src: file_entry_as_index(change.before.clone()),
+                dst: file_entry_as_index(change.after.clone()),
+                unmerged: false,
+            })
+            .collect());
+    }
     let out = git.exec_bytes(
         &[
             "diff-tree",

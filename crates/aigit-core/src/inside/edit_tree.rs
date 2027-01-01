@@ -10,7 +10,7 @@ use gix::objs::Kind;
 use gix::objs::tree::{Entry, EntryKind};
 use std::collections::HashMap;
 
-fn entry_kind_to_mode(kind: EntryKind) -> Option<TreeMode> {
+pub(super) fn entry_kind_to_mode(kind: EntryKind) -> Option<TreeMode> {
     match kind {
         EntryKind::Blob => Some(TreeMode::Blob),
         EntryKind::BlobExecutable => Some(TreeMode::BlobExecutable),

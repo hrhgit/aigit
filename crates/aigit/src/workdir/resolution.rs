@@ -333,7 +333,9 @@ fn tree_mode_from_octal(mode: &str) -> Option<TreeMode> {
     }
 }
 
-fn file_entry_as_index(entry: Option<ExistingEntry>) -> Option<super::write::IndexEntry> {
+pub(super) fn file_entry_as_index(
+    entry: Option<ExistingEntry>,
+) -> Option<super::write::IndexEntry> {
     match entry {
         Some(ExistingEntry::File { mode, oid }) => {
             let mode = match mode {

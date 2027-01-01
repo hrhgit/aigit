@@ -361,6 +361,79 @@ fn tree_paths_present_subdir_non_utf8_and_missing_subtree_parity() {
     }
 }
 
+#[test]
+fn shared_tree_changes_keep_both_modes_gitlinks_and_raw_paths() {
+    use aigit_core::git::{ExistingEntry::File, TreeComparisons, TreeMode::*};
+    use std::sync::Arc;
+
+    let repo = Repo::new("tree-changes");
+    let (commit, _) = commit_with_non_utf8_path(&repo, &repo.open(How::Program));
+    let blob = repo.git(&["rev-parse", &format!("{commit}:top.txt")]);
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{commit},dir"),
+    ]);
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100755,{blob},top.txt"),
+    ]);
+    let tree = repo.git(&["write-tree"]);
+    let batch = TreeComparisons::default();
+    let compare = |how| {
+        let mut git = repo.open(how);
+        git.share_tree_comparisons(&batch);
+        git.tree_changes(&tree, &commit)
+    };
+    if library_is_off() {
+        assert!(compare(How::Library).is_none());
+        return;
+    }
+    let changes = compare(How::Library).unwrap();
+    assert!(Arc::ptr_eq(&changes, &compare(How::Library).unwrap()));
+    assert!(compare(How::Program).is_none());
+    assert_eq!(changes.len(), 4);
+    assert_eq!(changes[0].path, b"dir");
+    assert_eq!(
+        changes[0].before,
+        Some(File {
+            mode: Commit,
+            oid: commit.clone()
+        })
+    );
+    assert_eq!(changes[0].after, None);
+    assert_eq!(changes[1].path, b"dir/sub/a.txt");
+    assert_eq!(changes[2].path, b"dir/sub/bad\xff.txt");
+    assert_eq!(changes[2].before, None);
+    assert_eq!(
+        changes[2].after,
+        Some(File {
+            mode: Blob,
+            oid: blob.clone()
+        })
+    );
+    assert_eq!(changes[3].path, b"top.txt");
+    assert_eq!(
+        changes[3].before,
+        Some(File {
+            mode: BlobExecutable,
+            oid: blob.clone()
+        })
+    );
+    assert_eq!(
+        changes[3].after,
+        Some(File {
+            mode: Blob,
+            oid: blob
+        })
+    );
+    repo.git(&["config", "diff.orderFile", "order"]);
+    assert!(compare(How::Library).is_none());
+}
+
 fn commit_with_non_utf8_path(repo: &Repo, program: &aigit_core::Git) -> (String, String) {
     // Build a synthetic tree containing a non-UTF-8 sibling `dir/sub/bad\xff.txt`
     // using raw `git mktree -z` (portable, touches no OS filename encoding).
