@@ -79,6 +79,15 @@ pub struct PushReport {
 }
 
 impl PushReport {
+    /// 多条回执按引用名匹配，避免按条重复扫整份报告。与 status_of 一样取首条。
+    pub(crate) fn by_ref(&self) -> std::collections::HashMap<&str, &PushItemStatus> {
+        self.items
+            .iter()
+            .rev()
+            .map(|item| (item.remote_ref.as_str(), &item.status))
+            .collect()
+    }
+
     pub fn status_of(&self, remote_ref: &str) -> Option<&PushItemStatus> {
         self.items
             .iter()

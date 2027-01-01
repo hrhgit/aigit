@@ -170,3 +170,128 @@ fn sweep_removes_self_orphans_but_keeps_unknown_and_other_machines() {
         "unknown change ref must stay"
     );
 }
+
+fn checked_draft(cluster: &Cluster) -> (String, String, String) {
+    let a = &cluster.machines[0];
+    a.install_origin();
+    a.inner.git(
+        &cluster.remote,
+        &["config", "receive.advertiseAtomic", "false"],
+    );
+    let tip = a.manual_commit_on_main("base", "checked\n", "candidate");
+    let work = a.connect("draft");
+    a.write(&work, "draft", "unpublished\n");
+    let version = a.publish(&work);
+    let id = version["status"]["change"]["id"].as_str().unwrap();
+    let commit = version["status"]["version"]["commit"].as_str().unwrap();
+    a.config("aigit-multi.check", "v1:gate");
+    a.inner.write_exec(a.inner.bin_dir.join("aigit-gate"), r#"#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+answer = 'passed' if req['published'] else 'publish'
+print(json.dumps(dict(protocol=1, op='check', ok=True, result=dict(commit=req['commit'], decision=answer))))
+"#);
+    (
+        tip,
+        format!("refs/heads/aigit-check/{}", a.machine_id()),
+        format!("refs/aigit/v/{id}/{commit}"),
+    )
+}
+
+#[test]
+fn candidate_and_version_share_one_push_before_manifest() {
+    let c = Cluster::new("check-batch", &["alpha"]);
+    let a = &c.machines[0];
+    let (tip, candidate, version) = checked_draft(&c);
+    let old_main = c.remote_refs()["refs/heads/main"].clone();
+    let trace = c.root.join("trace");
+    fs::create_dir(&trace).unwrap();
+    let out = a.multi_env(
+        &["run", "--once", "--json"],
+        &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(out.json["check"]["decision"], "pending");
+    assert_eq!(out.json["pushed_versions"], 1);
+    assert_eq!(out.json["pushed_manifest"], true);
+    let refs = c.remote_refs();
+    assert_eq!(refs[&candidate], tip);
+    assert_eq!(refs["refs/heads/main"], old_main);
+    assert_eq!(refs[&version], version.rsplit('/').next().unwrap());
+    assert_remote_matches_manifest_exactly(&c, &a.machine_id());
+    let commands = crate::common::collect_git_trace(&trace);
+    assert_eq!(
+        commands.iter().filter(|cmd| *cmd == "push").count(),
+        2,
+        "{commands:?}"
+    );
+    assert_eq!(a.run_once_ok()["pushed_main"], true);
+    assert_eq!(c.remote_refs()["refs/heads/main"], tip);
+}
+
+#[test]
+fn partial_candidate_batch_never_confirms_a_missing_ref() {
+    for reject_candidate in [true, false] {
+        let c = Cluster::new("check-partial", &["alpha"]);
+        let a = &c.machines[0];
+        let (tip, candidate, version) = checked_draft(&c);
+        let sheet = format!("refs/aigit/machines/{}", a.machine_id());
+        let before = c.remote_refs();
+        let hook = c.remote.join("hooks/update");
+        let refused = if reject_candidate {
+            &candidate
+        } else {
+            &version
+        };
+        aigit_test_kit::write_exec(&hook, &format!("#!/bin/sh\ntest \"$1\" != '{refused}'\n"));
+        let failure = a.run_once();
+        assert_ne!(failure.code, 0, "{failure:?}");
+        let partial = c.remote_refs();
+        assert_eq!(partial[&sheet], before[&sheet]);
+        // 候选未确认时保留原直连单。只有版本被拒时，仍按原规则先供直连。
+        assert_eq!(
+            a.local_refs(&sheet)[&sheet] == before[&sheet],
+            reject_candidate
+        );
+        assert_eq!(partial["refs/heads/main"], before["refs/heads/main"]);
+        assert_eq!(partial.contains_key(&candidate), !reject_candidate);
+        assert_eq!(partial.contains_key(&version), reject_candidate);
+        fs::remove_file(hook).unwrap();
+        let retry = a.run_once_ok();
+        assert_eq!(retry["pushed_main"], !reject_candidate);
+        assert_eq!(retry["pushed_manifest"], true);
+        if reject_candidate {
+            assert_eq!(retry["check"]["decision"], "pending");
+            assert_eq!(a.run_once_ok()["pushed_main"], true);
+        }
+        let refs = c.remote_refs();
+        assert_eq!(refs[&candidate], tip);
+        assert_eq!(refs["refs/heads/main"], tip);
+        assert_remote_matches_manifest_exactly(&c, &a.machine_id());
+    }
+}
+
+#[test]
+fn confirmed_candidate_survives_lost_reply_to_later_version_batch() {
+    let c = Cluster::new("check-later-batch", &["alpha"]);
+    let a = &c.machines[0];
+    let (tip, candidate, _) = checked_draft(&c);
+    a.batch_publish("dd00000000000004", 150);
+    let sheet = format!("refs/aigit/machines/{}", a.machine_id());
+    let old = c.remote_refs()[&sheet].clone();
+    let failure = a.multi_env(
+        &["run", "--once", "--json"],
+        &[("AIGIT_TEST_ERRORPOINT", "push:2=lost_reply")],
+    );
+    assert_eq!(failure.json["error"], "offline");
+    let remote = c.remote_refs();
+    assert_eq!(remote[&candidate], tip);
+    assert_eq!(remote[&sheet], old);
+    assert_ne!(a.local_refs(&sheet)[&sheet], old);
+    let state: Value =
+        serde_json::from_slice(&fs::read(a.data_dir().join("multi/state.json")).unwrap()).unwrap();
+    assert_eq!(state["check"]["commit"], tip);
+    assert_eq!(state["check"]["decision"], "pending");
+    assert_eq!(a.run_once_ok()["pushed_main"], true);
+    assert_remote_matches_manifest_exactly(&c, &a.machine_id());
+}

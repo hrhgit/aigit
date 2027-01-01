@@ -1,14 +1,15 @@
 //! 一轮里的推送（全包唯一写本机现状单的函数）：严格按“先加 -> 再换单 -> 最后删”三步执行。
 //!
-//! 1. 加：主干（只往后接）和新的版本引用。任何版本引用没进去就不换单、照实报错；
+//! 1. 加：主干（只往后接）或送检候选，和新的版本引用。任何版本引用没进去就不换单、照实报错；
 //!    主干因非快进被拒不算错，转为落后或分叉。
 //! 2. 换单：带条件地换本机现状单。没换成不删任何引用；
 //!    遇 `StaleLease` 拉回交给统一判定函数。
 //! 3. 删：上一份在远端、新一份不需要的本机版本引用。删不掉不算本轮失败，由每日清扫补齐。
 
+use crate::check::HeadPush;
 use crate::config::Config;
 use crate::identity;
-use crate::own::{OwnPlan, PendingManifest};
+use crate::own::OwnPlan;
 use crate::refs;
 use crate::remote::{self, FetchSpec, PushItemStatus, PushOp, RejectKind, map_push_rejection};
 use crate::round::RoundCtx;
@@ -38,104 +39,68 @@ pub struct Step5Outcome {
     pub new_synced_shared: Option<String>,
 }
 
-/// Result of the push preflight. No remote operation is performed by the
-/// `Empty` or `Deferred` branches. Keeping this boundary explicit makes the
-/// later add/replace/delete stages consume one accepted plan.
-enum PushPreparation {
-    Empty,
-    Deferred,
-    Ready { trunk_push: Option<TrunkPush> },
-}
-
 /// 执行三步推送（遵守 `pushInterval`，按上次“试推”时间算）。
 pub(crate) fn execute(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
     local_main: &str,
-    mut trunk_push: Option<TrunkPush>,
-    own_plan: &OwnPlan,
+    trunk_push: Option<TrunkPush>,
+    own_plan: &mut OwnPlan<'_>,
     st: &mut State,
     respect_push_interval: bool,
 ) -> Result<Step5Outcome> {
-    let preparation = prepare_push(ctx, &mut trunk_push, own_plan, st, respect_push_interval)?;
-    let PushPreparation::Ready { trunk_push } = preparation else {
-        return Ok(match preparation {
-            PushPreparation::Empty => Step5Outcome::default(),
-            PushPreparation::Deferred => Step5Outcome {
-                deferred: true,
-                ..Step5Outcome::default()
-            },
-            PushPreparation::Ready { .. } => unreachable!(),
-        });
-    };
-    execute_prepared(ctx, center, local_main, trunk_push, own_plan, st)
-}
-
-fn prepare_push(
-    ctx: &RoundCtx<'_>,
-    trunk_push: &mut Option<TrunkPush>,
-    own_plan: &OwnPlan,
-    st: &mut State,
-    respect_push_interval: bool,
-) -> Result<PushPreparation> {
     if trunk_push.is_none() || ctx.cfg.check.is_none() {
         st.check = None;
     }
     if trunk_push.is_none() && !own_plan.has_push() {
         st.push_deferred = false;
-        return Ok(PushPreparation::Empty);
+        return Ok(Step5Outcome::default());
     }
     if should_defer(ctx.cfg, st, respect_push_interval, ctx.started_at) {
         own_plan.advertise(ctx.repo)?;
         st.push_deferred = true;
-        return Ok(PushPreparation::Deferred);
+        return Ok(Step5Outcome {
+            deferred: true,
+            ..Default::default()
+        });
     }
 
-    crate::check::prepare(ctx, st, trunk_push)?;
-    if trunk_push.is_none() && !own_plan.has_push() {
+    let mut head = crate::check::prepare(ctx, st, trunk_push)?;
+    if head.is_none() && !own_plan.has_push() {
         st.push_deferred = false;
-        return Ok(PushPreparation::Empty);
+        return Ok(Step5Outcome::default());
     }
 
     // 只要真正准备发推送，就记下“上次试推时间”（哪怕被拒或失败，也防止常驻空转）。
     st.last_push_attempt_at = Some(now());
     st.push_deferred = false;
 
-    Ok(PushPreparation::Ready {
-        trunk_push: trunk_push.take(),
-    })
-}
-
-fn execute_prepared(
-    ctx: &RoundCtx<'_>,
-    center: &mut CenterConn,
-    local_main: &str,
-    trunk_push: Option<TrunkPush>,
-    own_plan: &OwnPlan,
-    st: &mut State,
-) -> Result<Step5Outcome> {
     let mut out = Step5Outcome::default();
 
-    // 1. 加：主干（领先或合并提交）+ 本机新版本引用；合并提交推成后立即 advance 本机主干。
+    // 候选或主干与版本同批发送。每一条都有独立回执，允许只成功一部分。
     if let Err(e) = step1_add(
         ctx,
         center,
         local_main,
-        trunk_push.as_ref(),
-        &own_plan.add_version_ops,
+        &mut head,
+        std::mem::take(&mut own_plan.add_version_ops),
         st,
         &mut out,
     ) {
-        own_plan.advertise(ctx.repo)?;
+        // 候选尚未确认时停在原送检边界。其余失败仍让直连先看到新单。
+        if !matches!(head, Some(HeadPush::Candidate(_))) {
+            own_plan.advertise(ctx.repo)?;
+        }
         return Err(e);
     }
 
     // 2. 换单：带条件替换本机现状单（同步写入第 1 步刚推进的主干与 synced_shared）。
-    if let Some(pending) = own_plan.manifest.resolve_after_step1(
+    if let Some(pending) = std::mem::take(&mut own_plan.manifest).resolve_after_step1(
         out.new_local_main.as_deref(),
         out.new_synced_shared.as_deref(),
     ) {
-        step2_replace_manifest(ctx, &pending, st, &mut out)?;
+        let oid = crate::own::advertise(ctx.repo, &pending, own_plan.previous)?;
+        step2_replace_manifest(ctx, pending.lease, oid, st, &mut out)?;
     }
 
     // 3. 删：仅在换单成功后删除旧版本引用；删不掉不算本轮失败（每日清扫会补）。
@@ -159,47 +124,60 @@ fn step1_add(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
     local_main: &str,
-    trunk_push: Option<&TrunkPush>,
-    add_version_ops: &[PushOp],
+    head: &mut Option<HeadPush>,
+    mut ops: Vec<PushOp>,
     st: &mut State,
     out: &mut Step5Outcome,
 ) -> Result<()> {
-    let mut ops = Vec::with_capacity(usize::from(trunk_push.is_some()) + add_version_ops.len());
-    if let Some(tp) = trunk_push {
-        ops.push(tp.to_push_op());
+    if let Some(h) = head.as_ref() {
+        ops.insert(0, h.operation(ctx));
     }
-    ops.extend(add_version_ops.iter().cloned());
-    if ops.is_empty() {
-        return Ok(());
-    }
-
-    let report = match remote::push(ctx.repo, ctx.remote_name, &ops, true, ctx.timeout()) {
-        Ok(r) => r,
-        Err(e) => return ctx.fail_remote(st, e),
-    };
-
-    if let Some(tp) = trunk_push {
-        check_main_push(ctx, center, local_main, tp, &report, st, out)?;
-    }
-
-    for op in add_version_ops {
-        let PushOp::FastForward { remote_ref, .. } = op else {
-            continue;
+    // 送检的结果需在第一批收到回执后立即记下，后续批断开也不能丢失。
+    // 主干则仍等版本全部发完才推进本机，保持原先的中断恢复顺序。
+    let mut remaining = ops.as_slice();
+    while !remaining.is_empty() {
+        let len = if matches!(head, Some(HeadPush::Candidate(_))) {
+            remaining.len().min(remote::REFSPEC_CHUNK)
+        } else {
+            remaining.len()
         };
-        match report.status_of(remote_ref) {
-            Some(PushItemStatus::Ok) => out.pushed_versions += 1,
-            Some(PushItemStatus::Rejected { kind, summary }) => {
-                let err = map_push_rejection(remote_ref, *kind, summary, &report.stderr);
-                return ctx.fail_remote(st, err);
+        let (batch, rest) = remaining.split_at(len);
+        let report = match remote::push(ctx.repo, ctx.remote_name, batch, true, ctx.timeout()) {
+            Ok(r) => r,
+            Err(e) => return ctx.fail_remote(st, e),
+        };
+        let statuses = report.by_ref();
+        let confirm = |st: &mut State, reference: &str| match statuses.get(reference).copied() {
+            Some(PushItemStatus::Ok) => Ok(()),
+            Some(PushItemStatus::Rejected { kind, summary }) => ctx.fail_remote(
+                st,
+                map_push_rejection(reference, *kind, summary, &report.stderr),
+            ),
+            None => ctx.record_and_err(
+                st,
+                "remote_error",
+                format!("远端未返回 {reference} 的推送结果"),
+            ),
+        };
+        let first_version = usize::from(head.is_some());
+        match head.as_ref() {
+            Some(HeadPush::Main(tp)) => {
+                check_main_push(ctx, center, local_main, tp, &report, st, out)?
             }
-            None => {
-                return ctx.record_and_err(
-                    st,
-                    "remote_error",
-                    format!("远端未返回版本引用 {remote_ref} 的推送结果"),
-                );
+            Some(HeadPush::Candidate(check)) => {
+                confirm(st, &refs::remote_main_ref(&check.candidate))?;
+                st.check = Some(check.clone());
+            }
+            None => {}
+        }
+        *head = None;
+        for op in &batch[first_version..] {
+            if let PushOp::FastForward { remote_ref, .. } = op {
+                confirm(st, remote_ref)?;
+                out.pushed_versions += 1;
             }
         }
+        remaining = rest;
     }
     Ok(())
 }
@@ -218,7 +196,10 @@ fn check_main_push(
     match report.status_of(&main_ref) {
         Some(PushItemStatus::Ok) => {
             out.pushed_main = true;
-            ctx.repo.update_ref(&shared_ref, &trunk_push.commit)?;
+            // 有对应 fetch 映射时 Git push 已经写过这条跟踪引用。
+            if ctx.repo.read_ref(&shared_ref)?.as_deref() != Some(&trunk_push.commit) {
+                ctx.repo.update_ref(&shared_ref, &trunk_push.commit)?;
+            }
             out.new_shared_main = Some(trunk_push.commit.clone());
             if trunk_push.is_merge {
                 out.merged_main = true;
@@ -293,16 +274,16 @@ fn check_main_push(
 
 fn step2_replace_manifest(
     ctx: &RoundCtx<'_>,
-    pending: &PendingManifest,
+    lease: Option<String>,
+    oid: String,
     st: &mut State,
     out: &mut Step5Outcome,
 ) -> Result<()> {
-    let oid = crate::own::advertise(ctx.repo, pending)?;
     let own_ref = refs::machine_ref(&ctx.main_info.machine);
     let op = PushOp::ReplaceWithLease {
         commit: oid.clone(),
         remote_ref: own_ref.clone(),
-        expect_oid: pending.lease.clone(),
+        expect_oid: lease,
     };
 
     let report = match remote::push(ctx.repo, ctx.remote_name, &[op], true, ctx.timeout()) {
@@ -313,14 +294,13 @@ fn step2_replace_manifest(
     match report.status_of(&own_ref) {
         Some(PushItemStatus::Ok) => {
             out.pushed_manifest = true;
-            ctx.repo.update_ref(
-                &refs::local_remote_machine_ref(ctx.remote_name, &ctx.main_info.machine),
-                &oid,
-            )?;
-            ctx.repo.update_ref(
-                &refs::local_seen_machine_ref(ctx.remote_name, &ctx.main_info.machine),
-                &oid,
-            )?;
+            let machine = &ctx.main_info.machine;
+            let copy = refs::local_remote_machine_ref(ctx.remote_name, machine);
+            let seen = refs::local_seen_machine_ref(ctx.remote_name, machine);
+            let updates = format!("update {copy} {oid}\nupdate {seen} {oid}\n");
+            ctx.repo
+                .run_input(&["update-ref", "--stdin"], Some(updates.as_bytes()))?
+                .checked(|| "更新已确认的本机现状单抄本".into())?;
             Ok(())
         }
         Some(PushItemStatus::Rejected {

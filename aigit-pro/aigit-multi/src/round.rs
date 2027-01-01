@@ -309,7 +309,7 @@ fn run_active_steps(
     let mut synced_shared = trunk_step.synced_shared.clone();
 
     // 4. 本机的改动（versions 开着才做）。
-    let own_plan = step4_own(
+    let mut own_plan = step4_own(
         ctx,
         center,
         &trunk_step,
@@ -327,7 +327,7 @@ fn run_active_steps(
         center,
         &cur_main,
         trunk_step.push,
-        &own_plan,
+        &mut own_plan,
         st,
         opts.respect_push_interval,
     )?;
@@ -422,15 +422,15 @@ fn apply_trunk_state(ctx: &RoundCtx<'_>, st: &mut State, trunk_step: &TrunkStep)
     }
 }
 
-fn step4_own(
+fn step4_own<'a>(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
     trunk_step: &TrunkStep,
     shared_main: Option<&str>,
-    self_sync: Option<&SelfSync>,
+    self_sync: Option<&'a SelfSync>,
     opts: RoundOpts,
     st: &mut State,
-) -> Result<OwnPlan> {
+) -> Result<OwnPlan<'a>> {
     let Some(self_sync) = self_sync else {
         return Ok(OwnPlan::default());
     };
@@ -506,7 +506,7 @@ fn select_theirs_targets(
 fn step7_sweep(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    own_plan: &OwnPlan,
+    own_plan: &OwnPlan<'_>,
     push_res: &Step5Outcome,
     st: &mut State,
 ) -> Result<usize> {

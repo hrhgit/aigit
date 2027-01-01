@@ -1,6 +1,6 @@
 //! 可选的共享主干检查。`aigit-multi` 只向每台机器自己的候选分支发送待检查的确切提交。
 //! 检查程序只读外部结论，同一对父提交和同一棵树沿用已经送检的合并提交。
-use crate::remote::{self, PushItemStatus, PushOp};
+use crate::remote::PushOp;
 use crate::round::RoundCtx;
 use crate::state::State;
 use crate::trunk::TrunkPush;
@@ -67,23 +67,40 @@ fn same_merge(repo: &Repo, current: &str, previous: &str) -> Result<bool> {
     if !repo.has_commit(previous)? {
         return Ok(false);
     }
-    let spec = |commit: &str| format!("{commit}^{{tree}}");
     Ok(
         repo.commit_parents(current)? == repo.commit_parents(previous)?
-            && repo.ok(&["rev-parse", &spec(current)])?
-                == repo.ok(&["rev-parse", &spec(previous)])?,
+            && repo.tree_of(current)? == repo.tree_of(previous)?,
     )
+}
+
+/// 送检与推主干互斥。候选的等待状态要等 Git 确认该分支才记下。
+pub(crate) enum HeadPush {
+    Main(TrunkPush),
+    Candidate(Check),
+}
+
+impl HeadPush {
+    pub fn operation(&self, ctx: &RoundCtx<'_>) -> PushOp {
+        match self {
+            Self::Main(tp) => tp.to_push_op(),
+            Self::Candidate(check) => PushOp::ReplaceWithLease {
+                commit: check.commit.clone(),
+                remote_ref: refs::remote_main_ref(&check.candidate),
+                expect_oid: ctx.remote_refs.heads.get(&check.candidate).cloned(),
+            },
+        }
+    }
 }
 
 /// 等待和失败都只挡主干，版本仍然参加这一轮原有的三步推送。
 pub(crate) fn prepare(
     ctx: &RoundCtx<'_>,
     st: &mut State,
-    push: &mut Option<TrunkPush>,
-) -> Result<()> {
+    mut push: Option<TrunkPush>,
+) -> Result<Option<HeadPush>> {
     let (Some(provider), Some(tp)) = (&ctx.cfg.check, push.as_mut()) else {
         st.check = None;
-        return Ok(());
+        return Ok(push.map(HeadPush::Main));
     };
     require_sheets(ctx.cfg.versions)?;
     let candidate = branch(&ctx.main_info.machine);
@@ -110,42 +127,18 @@ pub(crate) fn prepare(
             format!("检查程序 {provider} 的答复与本次送检提交或阶段不符"),
         );
     }
-    let mut decision = answer.decision;
-    if decision == Decision::Publish {
-        let reference = refs::remote_main_ref(&candidate);
-        let op = PushOp::ReplaceWithLease {
-            commit: tp.commit.clone(),
-            remote_ref: reference.clone(),
-            expect_oid: previous.cloned(),
-        };
-        st.last_push_attempt_at = Some(crate::now());
-        let report = match remote::push(ctx.repo, ctx.remote_name, &[op], true, ctx.timeout()) {
-            Ok(report) => report,
-            Err(e) => return ctx.fail_remote(st, e),
-        };
-        match report.status_of(&reference) {
-            Some(PushItemStatus::Ok) => decision = Decision::Pending,
-            Some(PushItemStatus::Rejected { kind, summary }) => {
-                return ctx.fail_remote(
-                    st,
-                    remote::map_push_rejection(&reference, *kind, summary, &report.stderr),
-                );
-            }
-            None => {
-                return ctx.record_and_err(
-                    st,
-                    "remote_error",
-                    format!("远端缺少候选分支 {reference} 的回执"),
-                );
-            }
-        }
-    }
+    let publish = answer.decision == Decision::Publish;
+    let decision = if publish {
+        Decision::Pending
+    } else {
+        answer.decision
+    };
     let since = st
         .check
         .as_ref()
         .filter(|c| c.commit == tp.commit && c.decision == decision)
         .map_or(ctx.started_at, |c| c.since);
-    st.check = Some(Check {
+    let check = Check {
         remote: ctx.remote_name.into(),
         provider: provider.clone(),
         candidate,
@@ -153,9 +146,12 @@ pub(crate) fn prepare(
         decision,
         detail: answer.detail,
         since,
-    });
-    if decision != Decision::Passed {
-        *push = None;
+    };
+    if publish {
+        return Ok(Some(HeadPush::Candidate(check)));
     }
-    Ok(())
+    st.check = Some(check);
+    Ok(push
+        .filter(|_| decision == Decision::Passed)
+        .map(HeadPush::Main))
 }

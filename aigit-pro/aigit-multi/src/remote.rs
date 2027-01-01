@@ -269,10 +269,11 @@ pub fn delete_refs(
         })
         .collect();
     let report = push(repo, remote, &ops, false, timeout)?;
+    let statuses = report.by_ref();
     let mut deleted = 0usize;
     let mut failed = 0usize;
     for r in remote_refs {
-        if report.status_of(r).is_some_and(PushItemStatus::is_ok) {
+        if statuses.get(r.as_str()).is_some_and(|s| s.is_ok()) {
             deleted += 1;
         } else {
             failed += 1;
@@ -359,7 +360,7 @@ pub fn fetch(
 }
 
 /// 动作 3（推）：按 `REFSPEC_CHUNK` 分批执行 `git push --porcelain`，逐条返回结果。
-/// `stop_on_reject` 为 `true` 时，批内若出现除 `refs/heads/*` 非快进之外的拒绝即停止后续批次。
+/// `stop_on_reject` 为 `true` 时，批内若出现除主干非快进之外的拒绝即停止后续批次。
 pub fn push(
     repo: &Repo,
     remote: &str,
@@ -367,9 +368,6 @@ pub fn push(
     stop_on_reject: bool,
     timeout: Option<Duration>,
 ) -> std::result::Result<PushReport, RemoteError> {
-    if ops.is_empty() {
-        return Ok(PushReport::default());
-    }
     let mut report = PushReport::default();
     for chunk in ops.chunks(REFSPEC_CHUNK) {
         let call_n = PUSH_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
@@ -397,13 +395,20 @@ pub fn push(
         if items.is_empty() && out.code != 0 {
             return Err(classify_remote_error(repo, remote, &out.stderr, "push"));
         }
+        // 候选也是 heads 下的引用，但它按指定旧值写，拒绝时不能当作主干抢输。
+        let main = chunk.iter().find_map(|op| match op {
+            PushOp::FastForward { remote_ref, .. } if remote_ref.starts_with("refs/heads/") => {
+                Some(remote_ref)
+            }
+            _ => None,
+        });
         let chunk_fatal_reject = stop_on_reject
             && items.iter().any(|i| match &i.status {
                 PushItemStatus::Ok => false,
                 PushItemStatus::Rejected {
                     kind: RejectKind::NonFastForward,
                     ..
-                } if i.remote_ref.starts_with("refs/heads/") => false,
+                } if main == Some(&i.remote_ref) => false,
                 PushItemStatus::Rejected { .. } => true,
             });
         report.items.extend(items);

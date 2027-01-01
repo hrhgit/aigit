@@ -31,14 +31,14 @@ pub enum ManifestPlan {
 impl ManifestPlan {
     /// 第 1 步主干推送结束后，决定第 2 步是否需要换单并写入最新的 `main` 与 `synced_shared`。
     pub fn resolve_after_step1(
-        &self,
+        self,
         new_local_main: Option<&str>,
         new_synced_shared: Option<&str>,
     ) -> Option<PendingManifest> {
         let (mut pending, must_push) = match self {
             Self::None => return None,
-            Self::Always(p) => (p.clone(), true),
-            Self::IfTrunkChanges(p) => (p.clone(), false),
+            Self::Always(p) => (p, true),
+            Self::IfTrunkChanges(p) => (p, false),
         };
         let main_changed = new_local_main.is_some_and(|m| m != pending.manifest.main);
         let synced_changed = new_synced_shared
@@ -58,7 +58,9 @@ impl ManifestPlan {
 
 /// 本机改动这一步的规划结果。
 #[derive(Debug, Default)]
-pub struct OwnPlan {
+pub struct OwnPlan<'a> {
+    /// 本轮已验过的本机远端单。仅当直连引用仍指向同一提交时可复用。
+    pub(crate) previous: Option<&'a Manifest>,
     /// 若本机身份被挡住（`duplicate_machine` / `forgotten` / `format`），返回 `(kind, text)`。
     pub blocked: Option<(&'static str, String)>,
     /// 推第 1 步：要新增到远端的本机版本引用。
@@ -71,10 +73,10 @@ pub struct OwnPlan {
     pub current_remote_refs: BTreeSet<String>,
 }
 
-impl OwnPlan {
+impl OwnPlan<'_> {
     pub(crate) fn advertise(&self, repo: &Repo) -> Result<()> {
         if let ManifestPlan::Always(pending) = &self.manifest {
-            advertise(repo, pending)?;
+            advertise(repo, pending, self.previous)?;
         }
         Ok(())
     }
@@ -87,20 +89,20 @@ impl OwnPlan {
 }
 
 /// `own::plan` 的本轮输入（减少位置参数）。
-pub(crate) struct OwnInput<'a> {
+pub(crate) struct OwnInput<'a, 'sync> {
     pub local_main: &'a str,
     pub shared_main: Option<&'a str>,
     pub synced_shared: Option<&'a str>,
-    pub self_sync: &'a SelfSync,
+    pub self_sync: &'sync SelfSync,
     pub opts: RoundOpts,
 }
 
 /// 计算本机改动这一步的三步推送计划。
-pub(crate) fn plan(
+pub(crate) fn plan<'a>(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
-    input: &OwnInput<'_>,
-) -> Result<OwnPlan> {
+    input: &OwnInput<'_, 'a>,
+) -> Result<OwnPlan<'a>> {
     let policy = match resolve_self_policy(
         input.self_sync,
         ctx.remote_name,
@@ -138,13 +140,13 @@ pub(crate) fn plan(
     };
     let desired_refs = desired.desired_version_refs();
 
-    let advertised = ctx.repo.read_ref(&refs::machine_ref(&desired.machine))?;
     if !policy.force_rewrite
-        && advertised == policy.lease
         && let Some(rm) = policy.prev_remote
         && rm.same_content(&desired)
+        && ctx.repo.read_ref(&refs::machine_ref(&desired.machine))? == policy.lease
     {
         return Ok(OwnPlan {
+            previous: policy.prev_remote,
             manifest: ManifestPlan::IfTrunkChanges(PendingManifest {
                 manifest: desired,
                 lease: policy.lease,
@@ -168,6 +170,7 @@ pub(crate) fn plan(
     )?;
 
     Ok(OwnPlan {
+        previous: policy.prev_remote,
         blocked: None,
         add_version_ops,
         manifest: ManifestPlan::Always(PendingManifest {
@@ -181,27 +184,47 @@ pub(crate) fn plan(
 }
 
 /// 本机供直连读取的单子独立于主远端的已确认抄本。两条路共用一个序号空间。
-pub(crate) fn advertise(repo: &Repo, pending: &PendingManifest) -> Result<String> {
+pub(crate) fn advertise(
+    repo: &Repo,
+    pending: &PendingManifest,
+    verified: Option<&Manifest>,
+) -> Result<String> {
     let desired = &pending.manifest;
     let refname = refs::machine_ref(&desired.machine);
-    let mut next = desired.clone();
-    let previous = match manifest::read_ref(repo, &refname)? {
-        Some((_, manifest::ParsedManifest::UnsupportedFormat { format, .. })) => {
-            return crate::err(
-                "format",
-                format!("本机现状单格式（第 {format} 版）不受支持，已保留原单"),
-            );
-        }
-        Some((oid, manifest::ParsedManifest::Active(prev))) => {
-            if prev.same_content(desired) && pending.previous_seq.is_none_or(|seq| prev.seq > seq) {
-                return Ok(oid);
+    let advertised = repo.read_ref(&refname)?;
+    let parsed;
+    let previous = match advertised.as_deref() {
+        None => None,
+        Some(_) if advertised == pending.lease && verified.is_some() => verified,
+        Some(oid) => {
+            parsed = manifest::read_commit(repo, oid)?;
+            match &parsed {
+                manifest::ParsedManifest::UnsupportedFormat { format, .. } => {
+                    return crate::err(
+                        "format",
+                        format!("本机现状单格式（第 {format} 版）不受支持，已保留原单"),
+                    );
+                }
+                manifest::ParsedManifest::Active(prev) => Some(prev.as_ref()),
+                manifest::ParsedManifest::Forgotten(_) => None,
             }
-            next.seq = desired.seq.max(prev.seq.saturating_add(1));
-            Some(prev)
         }
-        _ => None,
     };
-    let oid = manifest::write_active_commit(repo, &next, previous.as_deref())?;
+    if let (Some(prev), Some(oid)) = (previous, advertised)
+        && pending.previous_seq.is_none_or(|seq| prev.seq > seq)
+        && prev.same_content(desired)
+    {
+        return Ok(oid);
+    }
+    let mut next;
+    let current = if let Some(prev) = previous.filter(|prev| prev.seq >= desired.seq) {
+        next = desired.clone();
+        next.seq = prev.seq.saturating_add(1);
+        &next
+    } else {
+        desired
+    };
+    let oid = manifest::write_active_commit(repo, current, previous)?;
     repo.update_ref(&refname, &oid)?;
     Ok(oid)
 }
@@ -270,21 +293,21 @@ fn build_add_ops(
     on_remote_refs: &BTreeSet<String>,
     force_push_all: bool,
 ) -> Vec<PushOp> {
-    let iter: Vec<&String> = if force_push_all {
-        desired_refs.iter().collect()
-    } else {
-        desired_refs.difference(on_remote_refs).collect()
+    let add = |refname: &String| {
+        let (_, commit) = refs::parse_version_ref(refname)?;
+        Some(PushOp::FastForward {
+            commit: commit.to_string(),
+            remote_ref: refname.clone(),
+        })
     };
-    let mut ops = Vec::with_capacity(iter.len());
-    for refname in iter {
-        if let Some((_, commit)) = refs::parse_version_ref(refname) {
-            ops.push(PushOp::FastForward {
-                commit: commit.to_string(),
-                remote_ref: refname.clone(),
-            });
-        }
+    if force_push_all {
+        desired_refs.iter().filter_map(add).collect()
+    } else {
+        desired_refs
+            .difference(on_remote_refs)
+            .filter_map(add)
+            .collect()
     }
-    ops
 }
 
 /// 只删归本机的改动名下的远端引用（核对中心 `dir.machine`，绝不误删对端改动）。
