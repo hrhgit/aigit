@@ -14,9 +14,9 @@ import struct
 import subprocess
 import time
 
-from warm import (CACHE_ERRORS, cache_root, check_times, generation, input_sums, key,
-                  publish, remember, restore, same_contents, trace, turn)
-from warm_tools import compiler_identity
+from warm import (CACHE_ERRORS, cache_root, check_times, digest, generation, input_sums, key,
+                  publish, remember, restore, same_contents, trace, turn, used)
+from warm_tools import compiler_identity, native
 
 
 RUST_ERRORS = CACHE_ERRORS + (struct.error,)
@@ -97,13 +97,12 @@ def remember_libraries(index, verified):
         remember(memo, saved | verified)
 
 
-def verify_libraries(stamps, started):
-    # Cargo hard-links completed outputs into deps/. This changes ctime, but
-    # leaves the same file and content generation observable during this build.
+def verify_libraries(stamps, started, links, base):
+    # Cargo hard-links completed outputs into deps/. This changes ctime. Where
+    # the filesystem has no separate content generation, compare the contents.
     for path, previous in stamps.items():
-        if path.stat().st_ctime_ns > started:
-            current = generation(path)
-            if not same_contents(previous, current):
+        if path.stat().st_ctime_ns > started and not same_contents(previous, generation(path)):
+            if digest(path) != links[str(path.relative_to(base) if base else path)]:
                 raise ValueError(f'library changed during compilation: {path}')
 
 
@@ -174,7 +173,7 @@ def reviewed_macro(library, consumer, cargo):
     # Identify the actual producer from rustc's source list. A same-named
     # local patch or a new version does not inherit the review. The dylib
     # itself is also a normal, content-checked --extern input.
-    if library.suffix != '.dylib':
+    if library.suffix != native.LIBRARY:
         return False
     dep = library.with_name(library.stem.removeprefix('lib') + '.d')
     sources, _ = dependencies(dep.read_text(), None)
@@ -262,13 +261,6 @@ def compile_unit(args, link):
     return compiler.returncode, messages
 
 
-def macro_args(args, library):
-    # Apple's linker uses the absolute output as LC_ID_DYLIB by default.
-    # Name only compiler plugins by filename at link time. The compiler still
-    # loads them via --extern with an absolute path in the receiving tree.
-    return [*args, '-C', f'link-arg=-Wl,-install_name,@rpath/{library.name}']
-
-
 # These crates.io releases use OUT_DIR only to include this generated source.
 # Recheck that assumption before adding a new release.
 GENERATED = {
@@ -314,27 +306,12 @@ class Unit:
             self.location = str(Path.cwd())
             self.prepare_program(True)
 
-    def prepare_program(self, test):
-        from warm_symbols import Symbols
-        if 'split-debuginfo=unpacked' not in self.args or 'debuginfo=line-tables-only' not in self.args:
-            raise ValueError('unsupported debug format')
-        # Keep incremental compilation, but avoid hundreds of small objects
-        # per test. Respect explicit Cargo profiles and RUSTFLAGS.
-        if (test and 'incremental=incremental' in self.settings
-                and not any('codegen-units=' in arg for arg in self.args)):
-            extra = ['-C', 'codegen-units=16']
-            self.args = [*self.args, *extra]
-            self.settings.extend(extra)
-        self.symbols = Symbols(self.files['program'], test, self.env)
-        self.files = self.symbols.files
-        # For movable units the linker runs both steps. Otherwise rustc would
-        # strip even a finished executable, rewriting its entire private copy.
-        if self.base:
-            flags = ['-C', 'split-debuginfo=off']
-        else:
-            flags = ['-C', 'split-debuginfo=packed', '-C', 'strip=debuginfo']
+    def add(self, *flags):
         self.args = [*self.args, *flags]
         self.settings.extend(flags)
+
+    def prepare_program(self, test):
+        self.symbols = native.program(self, test)
 
     def prepare_movable(self, crate, stem, folder):
         cwd = Path.cwd()
@@ -363,10 +340,9 @@ class Unit:
             if local:
                 self.remap(cwd, '.')
         elif kind == 'proc-macro' and registry and '--emit=dep-info,link' in self.args:
-            library = folder / f'lib{stem}.dylib'
-            self.args = macro_args(self.args, library)
-            self.settings.extend(self.args[-2:])
-            self.files = {'dylib': library}
+            library = folder / f'lib{stem}{native.LIBRARY}'
+            self.add(*native.plugin_args(library))
+            self.files = {'library': library}
         elif kind == 'bin' and crate == 'build_script_build' and '--emit=dep-info,link' in self.args:
             return
         elif local and kind in ('bin', 'test') and '--emit=dep-info,link' in self.args:
@@ -446,11 +422,9 @@ class Build:
         self.unit = unit = Unit(args, env)
         root = batch.root if batch is not None else cache_root('rust')
         compiler = compiler_identity(root, args[0], env, batch)
-        environment = {k: env.get(k) for k in ('SDKROOT', 'MACOSX_DEPLOYMENT_TARGET',
-                                               'DEVELOPER_DIR', 'TOOLCHAINS', 'LIBRARY_PATH',
-                                               'SOURCE_DATE_EPOCH', 'PATH')}
+        environment = {k: env.get(k) for k in native.ENVIRONMENT}
         self.group = root / key([unit.location, compiler, unit.settings, environment])
-        self.apple = compiler[1]['apple']
+        self.selected = compiler[1].get('selected')
         self.index = profile_index(root, unit.depfile.parent)
         self.link = None
 
@@ -472,7 +446,7 @@ class Build:
         if unit.symbols and unit.base:
             from warm_link import Link
             client = unit.env.get('AIGIT_WARM_CLIENT') if self.batch is None else None
-            self.link = Link(scope, self.group, unit, self.links, self.stamps, client, self.apple)
+            self.link = Link(scope, self.group, unit, self.links, self.stamps, client, self.selected)
             return [*unit.args, '-C', f'linker={self.link.command}']
         return unit.args
 
@@ -489,6 +463,7 @@ class Build:
             return False
         directory, record = match
         try:
+            used(directory)
             if unit.symbols:
                 unit.symbols.restore(directory, record)
             else:
@@ -515,7 +490,7 @@ class Build:
             checksum = fingerprint(inputs, self.links, self.started, self.digests, unit, self.group.parent)
             if self.stamps.keys() != libraries(unit.args, unit.generated):
                 raise ValueError('library set changed during compilation')
-            verify_libraries(self.stamps, self.started)
+            verify_libraries(self.stamps, self.started, self.links, unit.base)
             if any(path.stat().st_mtime_ns < self.started for path in unit.files.values()):
                 raise ValueError('compiler output predates invocation')
             verified = {}

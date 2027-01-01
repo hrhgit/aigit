@@ -1,60 +1,26 @@
-"""Identify the compiler and the tools actually selected on this Mac."""
+"""Identify the compiler and every native tool it selects on this machine.
+
+Each platform module offers the same names. A new one (e.g. for Windows) needs
+only its own tools, library suffix and debug format. Storage is shared.
+"""
 
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 
-from warm import digest, generation, key, remember, turn
+from warm import key, remember, turn
 
-
-def apple_tools(env):
-    # The /usr/bin tools can all be the same dispatcher. The selected Xcode,
-    # its SDK and even a tool at the same pathname may change between builds.
-    def lookup(*args):
-        return subprocess.Popen(['/usr/bin/xcrun', *args], text=True, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-    with lookup('--find', 'cc') as compiler, lookup('--show-sdk-path') as sdk:
-        return Path(probe_output(compiler).rstrip('\n')), Path(probe_output(sdk).rstrip('\n'))
+if sys.platform == 'darwin':
+    import warm_apple as native
+else:
+    import warm_gnu as native
 
 
-def probe_output(child):
-    output, _ = child.communicate()
-    if child.returncode:
-        raise subprocess.CalledProcessError(child.returncode, child.args)
-    return output
-
-
-def defaults(env):
-    return not any(env.get(k) for k in ('DEVELOPER_DIR', 'TOOLCHAINS', 'SDKROOT'))
-
-
-def tools(env, selected, executable):
-    compiler, sdk = selected if selected and defaults(env) else apple_tools(env)
-    paths = {compiler, sdk / 'SDKSettings.json'}
-    rustc = shutil.which(executable, path=env.get('PATH'))
-    if rustc:
-        binary = Path(rustc).resolve()
-        paths.add(binary)
-        # rustc prepends its own host bin directory to PATH before linking.
-        # A direct installation can change this tool without changing PATH.
-        paths.update(binary.parent.parent.glob('lib/rustlib/*/bin/rust-objcopy'))
-        paths.update(binary.parent.parent.glob('lib/librustc_driver-*.dylib'))
-    for name in ('cc', 'ld', 'dsymutil', 'strip', 'rust-objcopy'):
-        command = shutil.which(name, path=env.get('PATH'))
-        if command:
-            paths.add(Path(command))
-        installed = compiler.parent / name
-        if installed.is_file():
-            paths.add(installed)
-    for library in ('System', 'c', 'm', 'iconv'):
-        stub = sdk / 'usr/lib' / f'lib{library}.tbd'
-        if stub.is_file():
-            paths.add(stub)
-    stamps = {str(p): generation(p) or digest(p) for p in paths}
-    return {'apple': [str(compiler), str(sdk)], 'stamps': stamps}
+def is_rustc(executable):
+    # A Cargo from rustup names the compiler by its full path.
+    return Path(executable).name == 'rustc'
 
 
 def compiler_identity(root, executable, env, batch):
@@ -62,16 +28,19 @@ def compiler_identity(root, executable, env, batch):
         # Compiler startup and locating the native tools are independent.
         with subprocess.Popen([executable, '-Vv'], text=True, close_fds=False,
                               stdout=subprocess.PIPE, env=env) as compiler:
-            selected = tools(env, batch.apple if batch else None, executable)
-            return [probe_output(compiler), selected]
+            selected = native.tools(env, batch.native if batch else None, executable)
+            version, _ = compiler.communicate()
+            if compiler.returncode:
+                raise subprocess.CalledProcessError(compiler.returncode, compiler.args)
+            return [version, selected]
 
     # A compiler is fixed for one Cargo invocation. A later invocation must
     # probe again even if the command and toolchain name are unchanged.
     run = env.pop('AIGIT_WARM_CARGO_RUN', None)
-    if not run or executable != 'rustc' or (batch is None and 'CARGO' not in env):
+    if not run or not is_rustc(executable) or (batch is None and 'CARGO' not in env):
         return probe()
-    scope = [str(Path(__file__).parent), env.get('PATH'), env.get('RUSTUP_TOOLCHAIN'),
-             env.get('DEVELOPER_DIR'), env.get('TOOLCHAINS'), env.get('SDKROOT')]
+    scope = [str(Path(__file__).parent), executable, env.get('PATH'), env.get('RUSTUP_TOOLCHAIN'),
+             {name: env.get(name) for name in native.ENVIRONMENT}]
     slot = root / 'compiler' / key(scope)
     if batch is not None:
         if slot not in batch.versions:

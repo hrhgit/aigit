@@ -71,7 +71,7 @@ pub(super) fn go_build(dir: &Path, exe: &Path, bin: &str, go_dir: &str) {
         aigit_plugin_kit::version::COMMIT,
         u8::from(aigit_plugin_kit::version::DIRTY)
     );
-    let mut command = if cfg!(target_os = "macos") && ws.join(".aigit/warm").is_file() {
+    let mut command = if !cfg!(windows) && ws.join(".aigit/warm").is_file() {
         let mut command = Command::new("sh");
         command.args([".aigit/warm", "go"]);
         command

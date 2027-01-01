@@ -84,7 +84,7 @@ func exe(name string) string {
 }
 
 func buildCommand(dir, program string, args ...string) *exec.Cmd {
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS != "windows" {
 		if _, err := os.Stat(filepath.Join(dir, ".aigit/warm")); err == nil {
 			args = append([]string{".aigit/warm", program}, args...)
 			program = "sh"

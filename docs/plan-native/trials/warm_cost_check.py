@@ -66,7 +66,7 @@ def go(output, version):
 @contextmanager
 def scripts(root, side):
     # Same worktrees and target directories, independent result stores.
-    cache = root / 'src/.git/aigit-build-cache/v1'
+    cache = root / 'src/.git/aigit/warm/v1'
     saved = root / ('cache-' + side)
     previous = root / 'previous'
     if previous.exists():

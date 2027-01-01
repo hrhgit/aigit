@@ -7,7 +7,8 @@ if [ -n "$AIGIT_WARM_SOCKET" ] && [ -n "$AIGIT_WARM_CC" ] &&
    [ -x "${AIGIT_WARM_CC%/*}/ar" ]; then
     tool="${AIGIT_WARM_CC%/*}/ar"
 fi
-if [ "$#" != 2 ] || [ "$1" != s ] || [ "$ZERO_AR_DATE" != 1 ] ||
+# Sharing blocks afterwards needs clones. Elsewhere this is plain ar.
+if [ "$(uname -s)" != Darwin ] || [ "$#" != 2 ] || [ "$1" != s ] || [ "$ZERO_AR_DATE" != 1 ] ||
    [ -z "$AIGIT_WARM_CLIENT" ] || [ ! -S "$AIGIT_WARM_SOCKET" ]; then
     exec "$tool" "$@"
 fi

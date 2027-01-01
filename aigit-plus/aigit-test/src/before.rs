@@ -97,18 +97,15 @@ fn queued(notice: &Notice) -> Result<Value> {
     Ok(said)
 }
 
-/// macOS 上仓库带着 `.aigit/warm` 时，测试经它编译。
+/// 仓库带着 `.aigit/warm` 时，测试经它编译。它是 sh 脚本，用不上时自己退回原命令。
 fn warm(notice: &Notice, command: &[String]) -> Option<Vec<String>> {
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
     let tests = matches!(
         words[..],
         ["cargo", "test" | "nextest", ..] | ["cargo-nextest", ..] | ["go", "test", ..]
     );
-    (cfg!(target_os = "macos")
-        && !notice.nested
-        && tests
-        && notice.directory.join(".aigit/warm").is_file())
-    .then(|| [&["sh".to_owned(), ".aigit/warm".to_owned()], command].concat())
+    (!cfg!(windows) && !notice.nested && tests && notice.directory.join(".aigit/warm").is_file())
+        .then(|| [&["sh".to_owned(), ".aigit/warm".to_owned()], command].concat())
 }
 
 fn starting(notice: &Notice) -> Result<()> {

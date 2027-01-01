@@ -1,7 +1,7 @@
-//! Short-lived worker shared by Cargo and the Go tool hook on macOS.
+//! Short-lived worker shared by Cargo and the Go tool hook.
 //! Keep the compiler in Cargo's process tree, with its jobserver and stdio.
 use std::env;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -11,35 +11,78 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 unsafe extern "C" {
     fn getppid() -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
-    fn clonefile(from: *const i8, to: *const i8, flags: u32) -> i32;
-    fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
 }
 
-fn digest(bytes: &[u8]) -> Option<String> {
-    let mut sum = [0u8; 32];
-    let len = u32::try_from(bytes.len()).ok()?;
-    // SAFETY: CommonCrypto reads exactly len bytes and writes a SHA-256 digest.
-    if unsafe { CC_SHA256(bytes.as_ptr(), len, sum.as_mut_ptr()) }.is_null() {
-        return None;
+/// The filesystem and digest calls of this system.
+#[cfg(target_os = "macos")]
+mod system {
+    use super::*;
+    use std::ffi::CString;
+
+    unsafe extern "C" {
+        fn clonefile(from: *const i8, to: *const i8, flags: u32) -> i32;
+        fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
     }
-    Some(sum.iter().map(|b| format!("{b:02x}")).collect())
+
+    pub fn fetch(from: &Path, to: &Path) -> Option<()> {
+        let input = CString::new(from.as_os_str().as_bytes()).ok()?;
+        let target = CString::new(to.as_os_str().as_bytes()).ok()?;
+        // SAFETY: both paths are valid C strings. clonefile requires a new file.
+        (unsafe { clonefile(input.as_ptr(), target.as_ptr(), 0) } == 0).then_some(())
+    }
+
+    pub fn digest(bytes: &[u8]) -> Option<String> {
+        let mut sum = [0u8; 32];
+        let len = u32::try_from(bytes.len()).ok()?;
+        // SAFETY: CommonCrypto reads exactly len bytes and writes a SHA-256 digest.
+        if unsafe { CC_SHA256(bytes.as_ptr(), len, sum.as_mut_ptr()) }.is_null() {
+            return None;
+        }
+        Some(sum.iter().map(|b| format!("{b:02x}")).collect())
+    }
 }
+
+#[cfg(not(target_os = "macos"))]
+mod system {
+    use super::*;
+
+    pub fn fetch(from: &Path, to: &Path) -> Option<()> {
+        // copy_file_range: a clone where the filesystem can, else a copy.
+        fs::copy(from, to).ok().map(|_| ())
+    }
+
+    pub fn digest(bytes: &[u8]) -> Option<String> {
+        // No crates here. The system's tool uses the CPU's instructions.
+        let mut child = Command::new("sha256sum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let sent = child.stdin.take()?.write_all(bytes);
+        let output = child.wait_with_output().ok()?;
+        (sent.is_ok() && output.status.success()).then_some(())?;
+        Some(String::from_utf8(output.stdout).ok()?.get(..64)?.to_owned())
+    }
+}
+use system::{digest, fetch};
 
 /// Read an already-published single executable. A miss, an unsupported file
 /// system or damage always sends the caller through the ordinary locked path.
 fn restore(directory: &Path, output: &Path) -> Option<()> {
     let expected = fs::read_to_string(directory.join("checksum")).ok()?;
-    let input = CString::new(directory.join("program").as_os_str().as_bytes()).ok()?;
-    let target = CString::new(output.as_os_str().as_bytes()).ok()?;
-    // SAFETY: both paths are valid C strings. clonefile requires a new file.
-    if unsafe { clonefile(input.as_ptr(), target.as_ptr(), 0) } != 0 {
-        return None;
+    // Its age decides what gets cleaned first.
+    if let Ok(tag) = File::options()
+        .append(true)
+        .open(directory.join("CACHEDIR.TAG"))
+    {
+        let _ = tag.set_modified(SystemTime::now());
     }
+    fetch(&directory.join("program"), output)?;
     let executable = fs::metadata(output).is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
     if executable
         && fs::read(output).ok().and_then(|b| digest(&b)).as_deref() == Some(expected.trim())
@@ -66,11 +109,7 @@ fn go_entry(args: &[OsString]) -> Option<PathBuf> {
     }
     let hash = digest(format!("\"{id}\"").as_bytes())?;
     let common = env::var_os("AIGIT_WARM_COMMON")?;
-    Some(
-        Path::new(&common)
-            .join("aigit-build-cache/v1/go-link")
-            .join(hash),
-    )
+    Some(Path::new(&common).join("aigit/warm/v1/go-link").join(hash))
 }
 
 fn go_turn(directory: &Path, trace: bool) -> io::Result<File> {
@@ -122,7 +161,7 @@ fn go_tool(args: &[OsString], build: bool) -> io::Result<()> {
         if restore(&directory, output).is_none() {
             let fd = lock.as_raw_fd();
             const F_SETFD: i32 = 2;
-            // SAFETY: a valid file descriptor and Darwin's integer F_SETFD argument.
+            // SAFETY: a valid file descriptor and the integer F_SETFD argument.
             if unsafe { fcntl(fd, F_SETFD, 0i32) } == 0 {
                 worker.env("AIGIT_WARM_GO_TURN", fd.to_string());
             }

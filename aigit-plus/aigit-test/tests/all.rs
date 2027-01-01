@@ -37,4 +37,6 @@ mod scheduling;
 mod snapshot;
 mod suite_only_settlement;
 mod tick;
+#[cfg(unix)]
+mod warm_entry;
 mod worker_and_timeout;

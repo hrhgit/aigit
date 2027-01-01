@@ -27,6 +27,40 @@ fn enough_space_keeps_every_cache_until_now_is_requested() {
 }
 
 #[test]
+fn many_shared_entries_of_one_owner_take_one_line_and_clean_one_by_one() {
+    let lab = Lab::new("fold-center");
+    lab.config_set("aigit-disk.minFree", "0%");
+    let entries: Vec<_> = (0..7)
+        .map(|i| {
+            let rel = format!("warm/v1/rust/group/{i}");
+            make_shared_cache(&lab.data_dir(), &rel, 20_000 + i, 4096)
+        })
+        .collect();
+    let alone = make_shared_cache(&lab.data_dir(), "test/cache/one", 20_000, 4096);
+
+    let caches = lab.disk(&["du", "--json"]).json["center"]["caches"].clone();
+    assert_eq!(caches.as_array().unwrap().len(), 8);
+    for args in [["du"].as_slice(), &["clean", "-n"]] {
+        let text = lab.disk(args).out;
+        assert!(!text.contains("warm/v1/rust"), "{text}");
+        assert_eq!(text.matches("7 块").count(), 1, "{text}");
+        assert!(text.contains(alone.to_str().unwrap()), "{text}");
+    }
+
+    // 超额时只清最久没用的那几份，其余照用。
+    let total: u64 = caches
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["bytes"].as_u64().unwrap())
+        .sum();
+    lab.config_set("aigit-disk.maxSize", &(total * 3 / 4).to_string());
+    assert_eq!(lab.sweep().code, 0);
+    assert!(!entries[6].exists() && !entries[5].exists());
+    assert!(entries[0].exists() && alone.exists());
+}
+
+#[test]
 fn oldest_caches_go_first_and_cleaning_stops_once_under_the_limit() {
     let lab = Lab::new("oldest-first");
     lab.config_set("aigit-disk.minFree", "0%");

@@ -1,55 +1,24 @@
-"""Store and retrieve verified sets of build outputs on macOS."""
+"""Store and retrieve verified sets of build outputs, shared by all work trees."""
 
 from contextlib import contextmanager
-import ctypes
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 
-
-def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+from warm_files import clone, copy_metadata, digest, exchange, fetch, generation, same_contents
+from warm_trim import TAG, account
 
 
 def check_times(paths, started):
     for path in paths:
         if path.stat().st_ctime_ns > started:
             raise ValueError(f'input changed during compilation: {path}')
-
-
-# Darwin getattrlist(2): returned attributes, device, creation time, data
-# generation, file ID. Attributes are packed on four-byte boundaries.
-_ATTRS = 0x80000000 | 0x02 | 0x200 | 0x80000 | 0x02000000
-_REQUEST = struct.pack('=HHIIIII', 5, 0, _ATTRS, 0, 0, 0, 0)
-_REPLY = struct.Struct('=II16xIqqIQ')
-_SYSTEM = ctypes.CDLL(None)
-
-
-def generation(path):
-    # GEN_COUNT is meaningful only on the same file. Zero (e.g. writable
-    # mappings) and unavailable fields both require reading the contents.
-    data = ctypes.create_string_buffer(_REPLY.size)
-    if _SYSTEM.getattrlist(os.fsencode(path), _REQUEST, data, len(data), 0x20):
-        return None
-    size, mask, device, born, born_ns, count, file = _REPLY.unpack_from(data)
-    if size != _REPLY.size or mask != _ATTRS or count == 0:
-        return None
-    return [device, file, born, born_ns, count]
-
-
-def same_contents(before, after):
-    # Creating a hard link changes ctime without modifying the data. Require
-    # the same device, file number, birth time and nonzero content generation.
-    return bool(after and before == after)
 
 
 def input_sums(saved, paths, started, *, parallel=False):
@@ -79,13 +48,15 @@ def key(value):
 
 
 def cache_root(language):
+    # Inside the center's data directory, where aigit-disk looks for tagged
+    # caches to clean. The shell entry and the small client use this path too.
     workspace = Path(__file__).resolve().parents[1]
     common = os.getenv('AIGIT_WARM_COMMON') if str(workspace) == os.getenv('AIGIT_WARM_WORKSPACE') else None
     if not common:
         common = subprocess.check_output(
             ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
             cwd=workspace, stderr=subprocess.DEVNULL, text=True).rstrip('\n')
-    return Path(common) / 'aigit-build-cache' / 'v1' / language
+    return Path(common) / 'aigit/warm/v1' / language
 
 
 @contextmanager
@@ -110,13 +81,10 @@ def turn(identity, *, wait=True, inherited=None):
 
 
 def copy_output(source, destination):
-    # clonefile preserves permissions and gives each caller independent writes.
     start = time.monotonic_ns()
-    cloned = _SYSTEM.clonefile(os.fsencode(source), os.fsencode(destination), 0) == 0
-    if not cloned:
-        shutil.copy2(source, destination)
+    result = fetch(source, destination)
     trace(f'copy_ns={time.monotonic_ns() - start}')
-    return cloned
+    return result
 
 
 def remember(file, data):
@@ -168,12 +136,12 @@ def share_blocks(previous, output):
         return
     with tempfile.TemporaryDirectory(dir=output.parent) as name:
         compact = Path(name) / 'compact'
-        if _SYSTEM.clonefile(os.fsencode(previous), os.fsencode(compact), 0):
+        if not clone(previous, compact):
             return
         changed, checksum = update_blocks(output, compact, info)
-        # copyfile.h: COPYFILE_METADATA = ACL | STAT | XATTR. Preserve the
-        # new output's permissions and timestamps, never the previous ones.
-        if _SYSTEM.copyfile(os.fsencode(output), os.fsencode(compact), None, 7):
+        # Preserve the new output's permissions and timestamps, never the
+        # previous ones.
+        if not copy_metadata(output, compact):
             return
         stamp = generation(compact)
         compact.replace(output)
@@ -200,7 +168,7 @@ def share_output(root, output):
                 except CACHE_ERRORS as error:
                     trace(f'native output: {error}')
                 else:
-                    if _SYSTEM.copyfile(os.fsencode(output), os.fsencode(compact), None, 7):
+                    if not copy_metadata(output, compact):
                         return
                     stamp = generation(compact)
                     compact.replace(output)
@@ -232,7 +200,7 @@ def compact_outputs(hint, directory, files):
     return verified
 
 
-def publish(directory, files, record, hint=None, *, verified=None):
+def publish(directory, files, record, hint=None, *, verified=None, lasting=True):
     # The per-key lock covers the whole read, build and publish sequence.
     # A failed verification can leave a damaged entry to replace.
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -242,12 +210,12 @@ def publish(directory, files, record, hint=None, *, verified=None):
         pending = Path(name)
         hashes = {}
         for label, path in files.items():
-            cloned = copy_output(path, pending / label)
+            cloned, checksum = copy_output(path, pending / label)
             prior = verified.get(label) if verified else None
             if cloned and prior and same_contents(prior[0], generation(path)):
                 hashes[label] = prior[1]
             else:
-                hashes[label] = digest(pending / label)
+                hashes[label] = checksum or digest(pending / label)
         if record is None:
             # A single program with no other data can be checked by the
             # small native client as well as by the Python worker.
@@ -256,29 +224,44 @@ def publish(directory, files, record, hint=None, *, verified=None):
             record['digest'] = hashes['program'] if files.keys() == {'program'} else hashes
             record['generation'] = {label: generation(pending / label) for label in files}
             (pending / 'record.json').write_text(json.dumps(record))
+        if lasting:
+            # Each entry can be dropped on its own. That is only a later miss.
+            (pending / 'CACHEDIR.TAG').write_text(TAG)
         if directory.is_dir():
-            # renamex_np(RENAME_SWAP) leaves the old entry in the scratch
-            # directory so the usual cleanup removes only this cache entry.
-            if _SYSTEM.renamex_np(os.fsencode(pending), os.fsencode(directory), 2):
+            # The old entry ends up in the scratch directory, so the usual
+            # cleanup removes only this cache entry.
+            if not exchange(pending, directory):
                 raise OSError(f'cannot replace cache entry {directory}')
         else:
             pending.rename(directory)
     if hint:
         remember(hint, directory.name)
+    if lasting:
+        account(cache_root(''), directory, turn, remember)
+
+
+def used(directory):
+    # The age of the tag decides what gets cleaned first, both here and in
+    # aigit-disk. Reading an entry does not change any other time.
+    try:
+        os.utime(directory / 'CACHEDIR.TAG')
+    except FileNotFoundError:
+        pass
 
 
 def verified_copy(source, destination, expected, saved):
-    # clonefile takes the exact bytes of its source. An unchanged nonzero
-    # generation after the clone proves it still had the published bytes then.
-    # Ordinary copies and files without this guarantee need a full read.
-    if copy_output(source, destination) and same_contents(saved, generation(source)):
+    # An unchanged generation after a clone proves that it still had the
+    # published bytes then. Everything else is compared by contents.
+    cloned, checksum = copy_output(source, destination)
+    if cloned and same_contents(saved, generation(source)):
         return
-    if digest(destination) != expected:
+    if (checksum or digest(destination)) != expected:
         raise ValueError(f'缓存中的编译文件已变化 {source}')
 
 
 def restore(directory, record, files, prepare=None):
     # Prepare and check the whole set before changing any compiler output.
+    used(directory)
     parent = Path(os.path.commonpath([path.parent for path in files.values()]))
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as name:
@@ -295,17 +278,16 @@ def restore(directory, record, files, prepare=None):
         # output with its local build script and dependencies on the next run.
         for label in files:
             os.utime(pending / label, None)
-        # Only unmodified, privately verified copies can supply an input
-        # digest to another compiler. Rename preserves the file identity.
-        verified = {str(path): [generation(pending / label), hashes[label]]
-                    for label, path in files.items()} if not prepare else {}
         if prepare:
             prepare(pending, record)
         for label, path in files.items():
             if path.parent != parent:
                 path.parent.mkdir(parents=True, exist_ok=True)
             (pending / label).replace(path)
-        return verified
+        # Only unmodified, privately verified copies can supply an input
+        # digest to another compiler. A rename can move ctime, so look last.
+        return {str(path): [generation(path), hashes[label]]
+                for label, path in files.items()} if not prepare else {}
 
 
 CACHE_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,

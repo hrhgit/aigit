@@ -6,6 +6,7 @@ use crate::measure::MeasuredCache;
 use crate::{format_age, format_bytes, now};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// `<缓存>` 的统一 JSON 结构（`du`、`clean`、`clean -n` 共用）。
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +59,35 @@ pub struct CleanedItem {
 pub struct FailedItem {
     pub path: String,
     pub error: String,
+}
+
+/// 中心里同一插件、同一结论的缓存超过这么多块，文字里就合成一行。JSON 总给全部。
+const FOLD_OVER: usize = 5;
+
+/// 按原来的先后分组，要合成一行的放进同一组。`same` 给出插件名和结论，不在中心的给 `None`。
+pub(crate) fn fold<'a, T>(
+    items: &'a [T],
+    same: impl Fn(&'a T) -> Option<(&'a str, Option<&'a str>)>,
+) -> Vec<Vec<&'a T>> {
+    let mut count: HashMap<_, usize> = HashMap::new();
+    for key in items.iter().filter_map(&same) {
+        *count.entry(key).or_default() += 1;
+    }
+    let mut at = HashMap::new();
+    let mut groups: Vec<Vec<&T>> = Vec::new();
+    for item in items {
+        match same(item).filter(|key| count[key] > FOLD_OVER) {
+            Some(key) => {
+                let i = *at.entry(key).or_insert(groups.len());
+                if i == groups.len() {
+                    groups.push(Vec::new());
+                }
+                groups[i].push(item);
+            }
+            None => groups.push(vec![item]),
+        }
+    }
+    groups
 }
 
 /// 一圈清理的最终输出。
@@ -149,8 +179,17 @@ pub fn render_report(r: &SweepReport) -> String {
             format_bytes(c.bytes)
         ));
     }
-    for k in &r.kept {
+    for group in fold(&r.kept, |k| Some((k.owner.as_deref()?, k.reason))) {
+        let k = group[0];
         let mut why = inuse::describe_reason(k.reason);
+        if let (Some(owner), 2..) = (&k.owner, group.len()) {
+            lines.push(format!(
+                "  [留] 中心的 {owner}：{} 块（{}，原因：{why}）",
+                group.len(),
+                format_bytes(group.iter().map(|k| k.bytes).sum()),
+            ));
+            continue;
+        }
         if let Some(example) = &k.private_example {
             why.push_str(&format!("（例如 {example}）"));
         }

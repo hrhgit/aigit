@@ -1,8 +1,25 @@
 #!/bin/sh
 # The repository opts in here. Keep custom compilers and other platforms intact.
+case "$(uname -s)" in
+    Darwin)
+        sha256() { /usr/bin/openssl dgst -sha256 -r; }
+        identifier() { uuidgen; }
+        go_config="$HOME/Library/Application Support/go/env"
+        go_cache=$HOME/Library/Caches/go-build
+        go_tests=1 ;;
+    Linux)
+        sha256() { sha256sum; }
+        identifier() { cat /proc/sys/kernel/random/uuid; }
+        go_config="${XDG_CONFIG_HOME:-$HOME/.config}/go/env"
+        go_cache=${XDG_CACHE_HOME:-$HOME/.cache}/go-build
+        # With cgo in every test program, a hit saves about 0.1 s and each new
+        # program costs 0.25 s more. The programs a test prepares still pay off.
+        go_tests=0 ;;
+    *) exec "$@" ;;
+esac
 if [ "${AIGIT_WARM_BUILD-1}" = 0 ] || [ ! -f .aigit/warm.py ] ||
    [ -n "${RUSTC_WORKSPACE_WRAPPER+x}${CARGO_BUILD_RUSTC_WRAPPER+x}${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x}" ] ||
-   [ "$(uname -s)" != Darwin ] || ! command -v python3 >/dev/null; then
+   ! command -v python3 >/dev/null; then
     exec "$@"
 fi
 
@@ -12,17 +29,18 @@ common_dir() {
     AIGIT_WARM_COMMON=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
     AIGIT_WARM_WORKSPACE=$(pwd -P) || return 1
     export AIGIT_WARM_COMMON AIGIT_WARM_WORKSPACE
+    store=$AIGIT_WARM_COMMON/aigit/warm/v1  # as cache_root in warm.py
 }
 
 find_client() {
     # Reuse the same wrapper path as the initial build. Cargo includes it
     # in the fingerprint of its compiler queries, even when nothing changed.
-    [ -x /usr/bin/openssl ] && [ -f .aigit/warm_client.rs ] || return
-    source_hash=$(/usr/bin/openssl dgst -sha256 -r < .aigit/warm_client.rs) || return
-    client_dir="$AIGIT_WARM_COMMON/aigit-build-cache/v1/rust-client/$(uname -m)/${source_hash%% *}"
+    [ -f .aigit/warm_client.rs ] || return
+    source_hash=$(sha256 < .aigit/warm_client.rs) && [ -n "$source_hash" ] || return
+    client_dir="$store/rust-client/$(uname -m)/${source_hash%% *}"
     [ -x "$client_dir/program" ] && [ -f "$client_dir/checksum" ] || return
     read -r expected < "$client_dir/checksum" || return
-    actual=$(/usr/bin/openssl dgst -sha256 -r < "$client_dir/program") || return
+    actual=$(sha256 < "$client_dir/program") || return
     [ "${actual%% *}" = "$expected" ] || return
     export AIGIT_WARM_CLIENT="$client_dir/program"
 }
@@ -85,6 +103,7 @@ if [ "$1" = go ] && [ "${AIGIT_TEST_REBUILD-0}" = 0 ]; then
             esac
             set -- go build "$@" ;;
         test)
+            [ "$go_tests" = 1 ] || exec "$@"
             # Keep the caller's source names, flags and test-result policy.
             case " $* " in
                 *' -count=1 '*|*' -count 1 '*) ;;
@@ -97,7 +116,7 @@ if [ "$1" = go ] && [ "${AIGIT_TEST_REBUILD-0}" = 0 ]; then
         *) exec "$@" ;;
     esac
     # Respect custom tool and linker flags, including go env -w.
-    config=${GOENV:-"$HOME/Library/Application Support/go/env"}
+    config=${GOENV:-$go_config}
     case "$PWD $* " in
         *\"*|*-toolexec*|*-buildid*|*' -a '*|*' -a='*|*' -gcflags'*) exec "$@" ;;
     esac
@@ -109,7 +128,7 @@ if [ "$1" = go ] && [ "${AIGIT_TEST_REBUILD-0}" = 0 ]; then
     common_dir || exec "$@"
     unset AIGIT_WARM_CLIENT
     find_client
-    cache=${GOCACHE:-$HOME/Library/Caches/go-build}
+    cache=${GOCACHE:-$go_cache}
     case "$AIGIT_WARM_CLIENT" in *\"*) exec "$@" ;; esac
     hook="sh \"$PWD/.aigit/warm-go\""
     if [ "$2" = test ]; then
@@ -127,11 +146,12 @@ if [ "$1" = go ] && [ "${AIGIT_TEST_REBUILD-0}" = 0 ]; then
     set -- go build -toolexec "$hook" -trimpath -buildvcs=false "$@"
     # Go writes trim.txt when closing its disk cache. It is only a scheduling hint.
     if [ ! -f "$cache/trim.txt" ]; then
+        export AIGIT_WARM_GO_CACHE="$cache"
         exec python3 -SB .aigit/warm_go.py "$@"
     fi
 elif { [ "$1" = cargo ] || [ "$1" = cargo-nextest ]; } &&
      [ -x .aigit/warm-rustc ] && [ -f .aigit/warm_rust.py ] && [ -f .aigit/warm_tools.py ] &&
-     [ -f .aigit/warm_symbols.py ] && [ -f .aigit/warm_link.py ] && [ -f .aigit/warm_channel.py ] &&
+     [ -f .aigit/warm_files.py ] && [ -f .aigit/warm_trim.py ] && [ -f .aigit/warm_channel.py ] &&
      [ -z "${RUSTC_WRAPPER+x}${RUSTC+x}${CARGO_BUILD_RUSTC+x}" ] &&
      [ -z "$RUSTFLAGS$CARGO_ENCODED_RUSTFLAGS$CARGO_BUILD_RUSTFLAGS" ]; then
     case " $* " in *' --help '*|*' -h '*|*' --version '*) exec "$@" ;; esac
@@ -143,7 +163,7 @@ elif { [ "$1" = cargo ] || [ "$1" = cargo-nextest ]; } &&
         fi
     fi
     # Scope lazy compiler identification to this one Cargo invocation.
-    AIGIT_WARM_CARGO_RUN=$(uuidgen) && export AIGIT_WARM_CARGO_RUN
+    AIGIT_WARM_CARGO_RUN=$(identifier) && export AIGIT_WARM_CARGO_RUN
     export RUSTC_WRAPPER="$PWD/.aigit/warm-rustc"
     # Unchanged builds and single edits pay no coordinator startup.
     if [ "$1" = cargo ] && { [ "$2" = test ] || [ "$2" = build ]; } && [ -n "$AIGIT_WARM_CARGO_RUN" ] &&

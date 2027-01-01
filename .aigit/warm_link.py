@@ -13,7 +13,7 @@ import tempfile
 from warm import CACHE_ERRORS, digest, generation, key, publish, restore, same_contents, trace
 from warm_channel import request, send
 from warm_symbols import localize
-from warm_tools import defaults
+from warm_apple import defaults
 
 
 class Link:

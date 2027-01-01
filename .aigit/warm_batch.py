@@ -10,7 +10,7 @@ from contextlib import ExitStack, chdir, closing, redirect_stderr
 import hashlib
 import io
 from pathlib import Path
-import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -19,7 +19,7 @@ import tempfile
 from warm import cache_root, digest, publish, share_output, trace, turn
 from warm_channel import receive, request, send
 from warm_rust import Build, RUST_ERRORS, profile_index, remember_libraries
-from warm_tools import apple_tools, compiler_identity, defaults
+from warm_tools import compiler_identity, is_rustc, native
 
 
 def prepare_client(path):
@@ -38,14 +38,15 @@ def prepare_client(path):
         subprocess.run(['rustc', '--crate-name', 'aigit_warm_client', '--edition=2021',
                         '-C', 'strip=symbols', '-o', path, '-'], input=source,
                        stderr=subprocess.PIPE, check=True)
-        publish(directory, {'program': path}, None)
+        # Cargo runs this file directly, so it must not be cleaned under it.
+        publish(directory, {'program': path}, None, lasting=False)
         return str(client)
 
 
 class Batch:
-    def __init__(self, cargo, apple):
+    def __init__(self, cargo, selected):
         self.cargo = cargo
-        self.apple = apple
+        self.native = selected
         self.root = cache_root('rust')
         self.versions = {}
         self.libraries = {}
@@ -60,7 +61,7 @@ class Batch:
             except RUST_ERRORS as error:
                 trace(f'Rust library index: {error}')
 
-    def start(self, stream, queue):
+    def start(self, stream, events):
         with ExitStack() as scope:
             scope.enter_context(stream)
             cwd, parent, args, env = request(stream)
@@ -78,7 +79,7 @@ class Batch:
                             share_output(self.root.parent / 'native', file)
                 send(stream, b'')
                 return
-            if parent != self.cargo or args[0] != 'rustc':
+            if parent != self.cargo or not is_rustc(args[0]):
                 return
             with chdir(cwd), redirect_stderr(io.StringIO()) as messages:
                 if args[1:] in (['-vV'], ['-Vv']):
@@ -101,38 +102,46 @@ class Batch:
             sys.stderr.write(messages.getvalue())
             # The worker compiles with Cargo's file descriptors and reports
             # success on this stream. Keep just its lock and connection alive.
-            fd = stream.fileno()
-            queue.control([select.kevent(fd, flags=select.KQ_EV_ADD)], 0, 0)
             send(stream, b'C' + b'\0'.join(map(os.fsencode, command)))
-            self.pending[fd] = scope.pop_all(), stream, cwd, build
+            events.register(stream, selectors.EVENT_READ)
+            self.pending[stream] = scope.pop_all(), cwd, build
 
-    def finish(self, fd):
-        scope, stream, cwd, build = self.pending.pop(fd)
+    def finish(self, stream, events):
+        events.unregister(stream)
+        scope, cwd, build = self.pending.pop(stream)
         with scope, chdir(cwd):
             messages = receive(stream)
             if messages is not None:
                 build.save(messages)
 
 
-def listen(listener, cargo, apple):
+def listen(listener, cargo, selected):
     # Observe both compiler completions and Cargo itself. No polling, even
     # when there are no compiler invocations or the command is interrupted.
-    changes = [select.kevent(cargo.pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
-                             fflags=select.KQ_NOTE_EXIT),
-               select.kevent(listener.fileno(), flags=select.KQ_EV_ADD)]
-    with closing(select.kqueue()) as queue, closing(Batch(cargo.pid, apple)) as batch:
-        while cargo.poll() is None:
-            event, = queue.control(changes, 1, None)
-            if event.filter == select.KQ_FILTER_PROC:
-                break
-            changes = []
-            try:
-                if event.ident == listener.fileno():
-                    batch.start(listener.accept()[0], queue)
-                else:
-                    batch.finish(event.ident)
-            except RUST_ERRORS as error:
-                trace(f'Rust batch: {error}')
+    alarm, bell = socket.socketpair()
+    with alarm, bell, selectors.DefaultSelector() as events, closing(Batch(cargo.pid, selected)) as batch:
+        alarm.setblocking(False)
+        bell.setblocking(False)
+        # The exit of any child writes one byte. Look at Cargo after each one.
+        signal.set_wakeup_fd(bell.fileno(), warn_on_full_buffer=False)
+        signal.signal(signal.SIGCHLD, lambda signum, frame: None)
+        events.register(alarm, selectors.EVENT_READ)
+        events.register(listener, selectors.EVENT_READ)
+        try:
+            while cargo.poll() is None:
+                for ready, _ in events.select():
+                    if ready.fileobj is alarm:
+                        alarm.recv(4096)
+                        continue
+                    try:
+                        if ready.fileobj is listener:
+                            batch.start(listener.accept()[0], events)
+                        else:
+                            batch.finish(ready.fileobj, events)
+                    except RUST_ERRORS as error:
+                        trace(f'Rust batch: {error}')
+        finally:
+            signal.set_wakeup_fd(-1)
 
 
 def run(args):
@@ -141,20 +150,19 @@ def run(args):
         try:
             listener.bind(path)
             listener.listen()
-            apple = apple_tools(os.environ) if defaults(os.environ) else None
+            selected = native.probe(os.environ)
             client = prepare_client(Path(scratch) / 'client')
         except RUST_ERRORS as error:
             trace(f'Rust batch unavailable: {error}')
             return subprocess.call(args, close_fds=False)
         env = dict(os.environ, AIGIT_WARM_SOCKET=path, AIGIT_WARM_CLIENT=client,
-                   AIGIT_WARM_WORKER=os.environ['RUSTC_WRAPPER'], RUSTC_WRAPPER=client)
-        if apple:
-            env['AIGIT_WARM_CC'], env['AIGIT_WARM_SDK'] = map(str, apple)
+                   AIGIT_WARM_WORKER=os.environ['RUSTC_WRAPPER'], RUSTC_WRAPPER=client,
+                   **native.exports(selected))
         with subprocess.Popen(args, env=env, close_fds=False) as cargo:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):
                 signal.signal(sig, lambda signum, frame: cargo.send_signal(signum))
             try:
-                listen(listener, cargo, apple)
+                listen(listener, cargo, selected)
             except OSError as error:
                 trace(f'Rust batch stopped: {error}')
             finally:

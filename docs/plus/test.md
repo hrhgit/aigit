@@ -4,7 +4,7 @@
 
 ## 工作目录里的单次测试
 
-本仓库在 Mac 上默认[复用测试程序](test-warm.md)。
+本仓库在 Mac 和 Linux 上默认[复用别的目录编好的结果](test-warm.md)。
 
 先用 `aigit test local --plan` 查看受影响的块，`aigit test local` 执行可缩小的范围。已知要跑的命令直接用 `aigit run -- cargo test -p api`，由 [`aigit-run`](run.md) 排队、占好目录、跑完收拾，输出和退出码原样返回。
 
@@ -13,7 +13,7 @@
 - 要测的范围写大了，[自动缩小到改到的包](test-narrow.md)。
 - 每次记下输入，用 `aigit test repeats` [看有多少测试是重复的](test-shadow.md)。
 - 编译完[清掉旧结果](test-trim.md)。
-- Mac 上仓库带着 `.aigit/warm` 时[复用测试程序](test-warm.md)。
+- 仓库带着 `.aigit/warm` 时[复用别的目录编好的结果](test-warm.md)，Windows 除外。
 
 登记和本插件[其余的登记](#命令)一起做，没登记的仓库里命令照原样跑。`aigit test status` 会列出缺了哪一项。
 

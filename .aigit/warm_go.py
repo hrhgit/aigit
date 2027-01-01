@@ -14,13 +14,14 @@ from pathlib import Path
 import subprocess
 import time
 
+from warm_tools import native
 from warm import CACHE_ERRORS, cache_root, check_times, digest, key, publish, restore, trace, turn
 
 
 def go_first_build(args):
     # Only serialize while the standard library cache is empty. Each driver
     # still examines its own checkout and decides which stages it needs.
-    cache = Path(os.getenv('GOCACHE', Path.home() / 'Library/Caches/go-build'))
+    cache = Path(os.environ['AIGIT_WARM_GO_CACHE'])
     result = None
     try:
         with turn(cache_root('go-start') / key(str(cache))):
@@ -56,19 +57,22 @@ def go_action(args):
         if not sources or not all(s.endswith('.go') for s in sources):
             return None
         if len(parts) == 2 and parts[0] and parts[0] == parts[1]:
-            return 'go-compile', 'archive', identifier, list(map(Path, sources))
+            return 'go-compile', 'archive', identifier, list(map(Path, sources)), {}
     else:
         ids = [arg for arg in args if arg.startswith('-buildid=')]
         if len(ids) != 1:
             return None
         parts = ids[0].removeprefix('-buildid=').split('/')
         if len(parts) == 4 and all(parts) and parts[0] == parts[3] and '-importcfg' in args:
-            # External linking can depend on C tools and libraries which
-            # Go's linkActionID does not identify. Only publish pure Go.
-            config = Path(args[args.index('-importcfg') + 1]).read_bytes()
-            if b'packagefile runtime/cgo=' in config or b'packageshlib ' in config:
+            config = Path(args[args.index('-importcfg') + 1]).read_text()
+            if 'packageshlib ' in config:
                 return None
-            return 'go-link', 'program', ids[0], []
+            # Go's linkActionID does not identify C tools and libraries. Keep
+            # them beside the program, which the small client then ignores.
+            record = None
+            if 'packagefile runtime/cgo=' in config:
+                record = {'tools': native.go_link(config, os.environ)}
+            return 'go-link', 'program', ids[0], [], record
     return None
 
 
@@ -109,7 +113,7 @@ def go_tool(args):
         action = None
     if not action:
         os.execvp(args[0], args)
-    namespace, label, identifier, sources = action
+    namespace, label, identifier, sources, details = action
     files = {label: Path(args[2])}
     result = None
     try:
@@ -122,8 +126,10 @@ def go_tool(args):
             check_times(sources, started)
             if directory.is_dir():
                 try:
-                    if sources:
+                    if details is not None:
                         record = json.loads((directory / 'record.json').read_bytes())
+                        if record.get('tools') != details.get('tools'):
+                            raise ValueError('different C tools')
                     else:
                         record = {'digest': (directory / 'checksum').read_text().strip()}
                     restore(directory, record, files)
@@ -138,7 +144,7 @@ def go_tool(args):
                     check_times(sources, started)
                     package = os.getenv('TOOLEXEC_IMPORTPATH')
                     hint = directory.parent / 'last' / key(package) if package and not sources else None
-                    publish(directory, files, {} if sources else None, hint)
+                    publish(directory, files, details, hint, lasting=not sources)
                     trace(f'Go saved {label} {identifier}')
                 except CACHE_ERRORS as error:
                     trace(f'Go save: {error}')

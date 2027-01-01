@@ -330,7 +330,7 @@ def verify_link(shared):
 def repair_links(root, tree, target, source, original, donor, calls, links):
     # Three revisions share a single link. Repair it in another checkout,
     # then restore all references, including the original producer's revision.
-    cache = root / 'src/.git/aigit-build-cache/v1/rust'
+    cache = root / 'src/.git/aigit/warm/v1/rust'
     comment = original + b'\n// 0\n'
     earlier = original + b'\n// after 0\n'
     refs = {}

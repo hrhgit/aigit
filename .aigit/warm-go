@@ -12,17 +12,24 @@ restore_link() {
         esac
     done
     case "$id" in ''|*[!A-Za-z0-9/=_-]*) return 1 ;; esac
-    [ -x /usr/bin/openssl ] || return 1
+    if [ "$(uname -s)" = Darwin ]; then
+        sha256() { /usr/bin/openssl dgst -sha256 -r; }
+        fetch() { /bin/cp -c "$1" "$2"; }
+    else
+        sha256() { sha256sum; }
+        fetch() { cp --reflink=auto "$1" "$2"; }
+    fi
     # Same SHA-256 of a JSON string as warm.key. None of the allowed
     # characters above need escaping. Only Go-validated IDs get published.
-    hash=$(printf '"%s"' "$id" | /usr/bin/openssl dgst -sha256 -r) || return 1
-    directory="$AIGIT_WARM_COMMON/aigit-build-cache/v1/go-link/${hash%% *}"
+    hash=$(printf '"%s"' "$id" | sha256) || return 1
+    directory="$AIGIT_WARM_COMMON/aigit/warm/v1/go-link/${hash%% *}"
     [ -x "$directory/program" ] || return 1
     read -r expected < "$directory/checksum" || return 1
     stage=$(mktemp -d "$3.warm.XXXXXXXX") || return 1
     result=1
-    if /bin/cp -c "$directory/program" "$stage/program" &&
-       [ -x "$stage/program" ] && check=$(/usr/bin/openssl dgst -sha256 -r < "$stage/program") &&
+    touch -c "$directory/CACHEDIR.TAG"
+    if fetch "$directory/program" "$stage/program" &&
+       [ -x "$stage/program" ] && check=$(sha256 < "$stage/program") &&
        [ "${check%% *}" = "$expected" ] && /bin/mv "$stage/program" "$3"; then
         result=0
     else

@@ -1,12 +1,20 @@
 #!/bin/sh
-# cc-rs invokes HOST_CC for native builds. Let Clang identify every header,
-# target flag and compiler input. All cache files stay under this Git common dir.
+# cc-rs invokes HOST_CC for native builds. Let Apple's Clang identify every
+# header, target flag and compiler input. Other compilers go through warm_cc.py.
+# All cache files stay under this Git common dir.
 if [ -z "$AIGIT_WARM_COMMON" ] || [ "$HOST" != "$TARGET" ] ||
-   [ "${AIGIT_WARM_BUILD-1}" = 0 ] || [ ! -x /usr/bin/openssl ]; then
+   [ "${AIGIT_WARM_BUILD-1}" = 0 ]; then
     exec cc "$@"
 fi
 rules="${0%/*}/warm-native"
 [ -r "$rules" ] && . "$rules" || exec cc "$@"
+if [ "$(uname -s)" != Darwin ]; then
+    case " $*" in
+        *' -o '*.o' -c '*.c) exec python3 -SB "${0%/*}/warm_cc.py" "$@" ;;
+    esac
+    exec cc "$@"
+fi
+[ -x /usr/bin/openssl ] || exec cc "$@"
 # Avoid going through xcrun on every compiler probe. Use the pair resolved
 # together for this batch only when the process still has Apple's defaults.
 compiler=$(command -v cc)
@@ -57,7 +65,7 @@ if ! read_identity; then
             mv "$slot.$$" "$slot"
     fi
 fi
-store="$AIGIT_WARM_COMMON/aigit-build-cache/v1/clang/$identity"
+store="$AIGIT_WARM_COMMON/aigit/warm/v1/clang/$identity"
 cache_cc() {
     "$compiler" -fdepscan=inline -Xclang -fcas-path -Xclang "$store" -Xclang -fcache-compile-job "$@"
 }

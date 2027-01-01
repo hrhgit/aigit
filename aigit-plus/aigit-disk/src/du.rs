@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::find::{self, WorktreeScan};
 use crate::inuse::{self, Verdict};
 use crate::measure::{self, MeasuredCache, TreeStats};
-use crate::report::CacheReport;
+use crate::report::{CacheReport, fold};
 use crate::space::SpaceTracker;
 use crate::sweep;
 use crate::trunk;
@@ -335,8 +335,10 @@ pub fn render(json: &Value) -> String {
         format_bytes(center_bytes),
         center_caches.len()
     ));
-    for c in center_caches {
-        lines.push(render_cache_line(c, now_secs));
+    for group in fold(center_caches, |c| {
+        Some((c["owner"].as_str()?, c["reason"].as_str()))
+    }) {
+        lines.push(render_cache_line(&group, now_secs));
     }
 
     let t = &json["totals"];
@@ -411,14 +413,19 @@ fn render_dir_row(d: &Value, now_secs: i64, lines: &mut Vec<String>) {
         format_bytes(untracked),
     ));
     for c in caches {
-        lines.push(render_cache_line(c, now_secs));
+        lines.push(render_cache_line(&[c], now_secs));
     }
 }
 
-fn render_cache_line(c: &Value, now_secs: i64) -> String {
-    let path = c["path"].as_str().unwrap_or("");
-    let bytes = c["bytes"].as_u64().unwrap_or(0);
-    let written = c["written"].as_i64().unwrap_or(0);
+/// 一组缓存的一行。多于一块时是中心里同一插件、同一结论的，给块数和合计。
+fn render_cache_line(group: &[&Value], now_secs: i64) -> String {
+    let c = group[0];
+    let path = match group.len() {
+        1 => c["path"].as_str().unwrap_or("").to_string(),
+        n => format!("{}（{n} 块）", c["owner"].as_str().unwrap_or("")),
+    };
+    let bytes = group.iter().filter_map(|c| c["bytes"].as_u64()).sum();
+    let written = group.iter().filter_map(|c| c["written"].as_i64()).max();
     let verdict = c["verdict"].as_str().unwrap_or("keep");
     let reason = c["reason"].as_str();
     let action = if verdict == Verdict::Clean.verdict_str() {
@@ -429,7 +436,7 @@ fn render_cache_line(c: &Value, now_secs: i64) -> String {
     format!(
         "  缓存 {path}：{}，{}，{action}",
         format_bytes(bytes),
-        format_age(now_secs, written),
+        format_age(now_secs, written.unwrap_or(0)),
     )
 }
 
