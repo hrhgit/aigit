@@ -42,9 +42,10 @@ def levels(size, blocked):
         yield sorted(available ^ sum(1 << i for i in subset) for subset in combinations(other, n))
 
 
-def search(folder, commit, paths, blocked, policy, binary, symbols, result):
+def search(folder, commit, paths, blocked, policy, binary, symbols, result, *,
+           prepare_case=prepare, run=run_go):
     with measure(result, 'prepare'):
-        before, root, versions = prepare(folder, commit, paths)
+        before, root, versions = prepare_case(folder, commit, paths)
     counts = Counter()
     rejected = set()
     result['rejected'] = rejected
@@ -55,10 +56,10 @@ def search(folder, commit, paths, blocked, policy, binary, symbols, result):
         replace(root, versions, choices(paths, mask))
         if screen:
             counts['build'] += 1
-            if not run_go(root, ['build', '-o', os.devnull], ['./' + KIT])['ok']:
+            if not run(root, ['build', '-o', os.devnull], ['./' + KIT])['ok']:
                 return False
         counts['test'] += 1
-        answer = run_go(root, ['test', '-count=1'], ['./' + KIT])
+        answer = run(root, ['test', '-count=1'], ['./' + KIT])
         if answer['ok']:
             counts['passed'] = answer['passed_tests']
         return answer['ok']

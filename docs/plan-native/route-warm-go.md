@@ -23,15 +23,32 @@
 
 本次从现有存档复制独立可写的临时存档，使用临时 Git 仓库。每批固定导出位置，原位切换文件。复用入口使用现有 `.aigit/warm`，临时仓库未复制 Rust 辅助程序，因此走脚本入口。定向构建请求未满足入口支持的参数形式，走普通 Go 构建。命中按 `CACHEDIR.TAG` 的计数增量和新建标记统计。实验期间有其他构建任务，单次轮换对照不足以估计稳定加速比例。
 
+## 使用日常测试的辅助程序
+
+上面的 50 场把找组合和跑测试放在一起计时。另取其中 48 个不同组合，只量日常测试入口保存、取回和运行测试程序的时间。Mac arm64、Go 1.27.5。每批新建临时仓库，复制本机与当前 warm_client.rs 对应的辅助程序并核对校验值，测试程序存档起初为空。沿用 Go 自带的包缓存。每个组合先用普通 Go 跑一次确认通过，再做两对计时。每对普通 Go 和共用入口各跑一次，第二对交换先后，相邻组合也交换先后。每次都指定 -count=1，并核对实际通过的用例清单与该组合的第一次相同。
+
+| 每行 48 个组合 | 总等待秒 | 总 CPU 秒 | 取回 / 新存 | 运行并通过用例 |
+| --- | ---: | ---: | ---: | ---: |
+| 第一对，普通 Go | 19.983 | 26.937 | — | 446 |
+| 第一对，共用入口 | 24.495 | 30.304 | 0 / 48 | 446 |
+| 第二对，普通 Go | 20.348 | 27.238 | — | 446 |
+| 第二对，共用入口 | 19.583 | 23.869 | 48 / 0 | 446 |
+
+首次保存平均多等 94 毫秒，多用 70 毫秒 CPU。取回时 48 次中有 47 次省 CPU，合计省 12.4%。有 37 次等待缩短，平均每次少等 16 毫秒。共用入口先跑的 24 次平均少等 48 毫秒，后跑的 24 次平均多等 16 毫秒。先后顺序足以改变等待时间差的方向。
+
+每个组合保存一次、取回一次，合计等待从 40.33 秒变为 44.08 秒，CPU 都约 54.17 秒。只有后续取回累计省下的时间超过首次保存代价，共用才划算。这个条件要分别用等待和 CPU 估算，见[路线费用比较](routes.md#a-和-b-的成本分界)。本批 Go 优先按需查类型，减少注定编不过的尝试。已有同一程序时可以直接取回。是否为新候选保存程序，还需要实际使用中的重复次数。48 个组合与上面的 50 场重叠，两组收益不能相加。
+
 ## 复查
 
-[逐场数据](trials/testdata/route-warm-go.jsonl)包含每次命令的时间、运行用例数和链接命中。脚本重新汇总并核对四组答案。采集需要保有历史 Git 对象，macOS、Go 和现有复用入口，输出路径必须不存在。
+[逐场数据](trials/testdata/route-warm-go.jsonl)和[辅助程序对照](trials/testdata/route-warm-client.jsonl)包含每次命令的时间、运行用例数和链接命中。前两条 Python 命令从存表核对上轮选出的组合与用例数并汇总。采集需要保有历史 Git 对象，macOS、Go 和现有复用入口，输出路径必须不存在。--client 另需本仓库已生成与当前源码匹配的辅助程序。
 
 ~~~sh
 trial=docs/plan-native/trials
 aigit run -- python3 -B "$trial/route_warm_go.py" "$trial/testdata/route-warm-go.jsonl"
+aigit run -- python3 -B "$trial/route_warm_go.py" "$trial/testdata/route-warm-client.jsonl" --report-client
 out=$(mktemp -d)
 aigit run -- go build -o "$out/types" "$trial/testdata/route_types.go"
 aigit run -- go build -o "$out/symbols" "$trial/testdata/route_symbols.go"
 aigit run -- python3 -B "$trial/route_warm_go.py" "$out/results.jsonl" --collect "$out/types" "$out/symbols"
+aigit run -- python3 -B "$trial/route_warm_go.py" "$out/client.jsonl" --client
 ~~~

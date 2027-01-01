@@ -2,6 +2,7 @@
 status: fixed
 area: aigit-go-kit
 seen: 2027-01-01 claude-code-dev a43f7994
+seen: 2027-01-02 ruihuas-MacBook-Air.local 831282bc0
 ---
 
 # 测试在带 GIT_DIR 的环境里运行会把空提交写进真仓库
@@ -16,6 +17,6 @@ seen: 2027-01-01 claude-code-dev a43f7994
 
 **2027-01-02 核对：** Mac 的 HEAD 记录显示 2027-01-01 19:18:10 UTC 写入 831282bc0。Codex 会话 01a2d24b-7d7d-72d3-8e25-6b57ad1a548c 在 19:17:53 至 19:18:11 运行 route_warm_go.py，脚本把共享 Git 目录作为 GIT_DIR 传给 Go 测试。19:18:27 的修改移除了这项设置。
 
-Mac 真仓库仍登记着 TestDiscoverLocalMatchesGit574735700/001/linked，指向 831282bc0，目录已消失。仓库配置 core.bare 为 false，core.worktree、user.name、user.email 未设置。只读核对，保留登记和提交。
+Mac 真仓库当时还登记着 TestDiscoverLocalMatchesGit574735700/001/linked，指向 831282bc0，目录已消失。核对该登记的索引、HEAD 和日志后，用 git worktree remove 只移除了这条登记。随后 git worktree prune -n -v --expire now 没有列出残留。仓库配置 core.bare 为 false，core.worktree、user.name、user.email 未设置。831282bc0 与父提交的树相同，保留在历史中。正式回放使用独立临时仓库，测试进程清除继承的 Git 定位变量。
 
 **修复：** 共用库五处测试调用统一经 IsolateEnv 清理环境。被测代码的 gitCommand 已通过 cleanEnv 清理仓库定位变量。agent-next 和 multi-kit 的测试已有独立环境。Mac 上用一次性仓库复现了误写和多余登记。修复后同一测试通过，外部仓库的提交、引用、工作树登记、配置和对象数量一致。
