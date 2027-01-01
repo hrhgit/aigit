@@ -159,7 +159,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         tracker.register_path(&repo.data_dir);
     }
     for m in &all_measured {
-        tracker.register_path(&m.candidate.path);
+        tracker.register_cache(m);
     }
     tracker.register_path(&repo.common_dir);
     let fs_before = tracker.snapshots(&cfg);

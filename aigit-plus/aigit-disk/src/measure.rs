@@ -12,6 +12,8 @@ use std::time::UNIX_EPOCH;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasuredCache {
     pub candidate: CacheCandidate,
+    /// 真实缓存根所在卷；软链接、已替换的根和不提供卷号的平台留空。
+    pub root_fs: Option<u64>,
     pub bytes: u64,
     pub files: u64,
     /// 块内所有文件与目录（含根）修改时间的最大值（Unix 秒）。
@@ -127,6 +129,7 @@ pub(crate) fn measure_accounted(
         }
         return Some(MeasuredCache {
             candidate,
+            root_fs: None,
             bytes: 0,
             files: 0,
             written,
@@ -194,6 +197,7 @@ pub(crate) fn measure_accounted(
     }
     Some(MeasuredCache {
         candidate,
+        root_fs,
         bytes: stats.bytes,
         files: stats.files,
         written,

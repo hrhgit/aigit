@@ -168,7 +168,7 @@ fn register_all_filesystems(
         tracker.register_path(&repo.data_dir);
     }
     for s in samples {
-        tracker.register_path(&s.measured.candidate.path);
+        tracker.register_cache(&s.measured);
     }
     tracker.register_path(&repo.common_dir);
     tracker

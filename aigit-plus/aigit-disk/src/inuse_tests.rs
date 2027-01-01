@@ -13,6 +13,7 @@ fn sample_cache(written: i64, is_symlink: bool, has_mount: bool) -> MeasuredCach
             locked: false,
             protection: None,
         },
+        root_fs: None,
         bytes: 4096,
         files: 1,
         written,
