@@ -590,6 +590,9 @@ import AigitFormal
 #print axioms DaemonReuse.invalidated
 #print axioms DaemonReuse.restarted
 #print axioms DaemonReuse.discarded
+#print axioms DaemonReuse.least
+#print axioms DaemonReuse.attained
+#print axioms DaemonReuse.stable
 #print axioms DaemonReuse.sameAnswer
 #print axioms DaemonReuse.ordered_reply
 #print axioms DaemonReuse.early_reply_can_race

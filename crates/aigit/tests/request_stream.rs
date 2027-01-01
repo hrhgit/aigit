@@ -1,6 +1,6 @@
 //! `aigit request` (single and `--stream`) raw passthrough contract:
 //! stamped center/config reopening, no pre-request align/close_gone/notice,
-//! stdout flushed before `finish()`, `done()` after `finish()`, and unified
+//! by default stdout flushed before `finish()`, `done()` after `finish()`, and unified
 //! event cursor registration (`docs/core/commands.md`).
 
 use crate::common;
@@ -213,6 +213,33 @@ fn finished_stream_rereads_included_branch() {
     let fresh = lab.request(json!({"op": "main"})).json;
     assert_eq!(fresh["mirror"]["branch"], "other", "{fresh}");
     assert_eq!(second["mirror"], fresh["mirror"], "{second}");
+    stream.finish();
+}
+
+#[test]
+fn finished_stream_notices_subscriber_in_included_config() {
+    let lab = Lab::new("stream-include-event");
+    install_keeper(&lab, "watch");
+    lab.git(&lab.repo(), &["config", "--unset-all", "aigit.onEvent"]);
+    let config = lab.root.join("events.config");
+    fs::write(&config, "").unwrap();
+    lab.git(
+        &lab.repo(),
+        &["config", "include.path", config.to_str().unwrap()],
+    );
+    let mut stream = StreamProc::start(&lab, &[], &["--after-finish"]);
+    let first = stream.send(json!({"op": "main"}));
+    let main = first["main"].as_str().unwrap();
+    let change = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let ver = helper_version(&lab, change, main, "mid.txt", "mid\n");
+    fs::write(&config, "[aigit]\nonEvent = watch\n").unwrap();
+    let reply = stream.send(json!({"op": "publish", "change": change, "commit": ver}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    lab.wait_until("subscriber in included config receives version", || {
+        kept(&lab, "watch")
+            .iter()
+            .any(|e| e["kind"] == "version" && e["change"] == change)
+    });
     stream.finish();
 }
 

@@ -58,10 +58,10 @@ pub struct CenterSession {
     center: Option<Center>,
     db_id: Option<FileIdentity>,
     cli_db_id: Option<FileIdentity>,
-    config_stamp: Option<Vec<Option<FileStamp>>>,
+    config_stamp: Vec<Option<FileStamp>>,
     on_event_names: Vec<String>,
     align_result: mirror::AlignResult,
-    global_config_paths: Vec<PathBuf>,
+    extra_paths: Vec<PathBuf>,
 }
 
 impl CenterSession {
@@ -73,20 +73,33 @@ impl CenterSession {
             center: None,
             db_id: None,
             cli_db_id: None,
-            config_stamp: None,
+            config_stamp: Vec::new(),
             on_event_names: Vec::new(),
             align_result: mirror::AlignResult::default(),
-            global_config_paths: global_config_paths(),
+            extra_paths: global_config_paths()
+                .into_iter()
+                .chain(
+                    ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"]
+                        .into_iter()
+                        .filter_map(std::env::var_os)
+                        .map(PathBuf::from),
+                )
+                .collect(),
         }
     }
 
     /// Record a center created by `aigit init` so `finish()` handles it uniformly.
     pub fn set_initialized(&mut self, center: Center) -> &Center {
+        self.on_event_names = load_on_event_names(&center);
+        self.remember(center);
+        self.center.as_ref().expect("initialized center")
+    }
+
+    fn remember(&mut self, center: Center) {
         self.db_id = center::kernel_db_identity(&center);
         self.cli_db_id = platform::file_identity(center.cli.path());
-        self.on_event_names = load_on_event_names(&center);
+        self.config_stamp = read_config_stamp(&center, &self.extra_paths);
         self.center = Some(center);
-        self.center.as_ref().expect("initialized center")
     }
 
     /// Open the center and take the latest alignment result (used by `queue run`).
@@ -135,8 +148,19 @@ impl CenterSession {
 
     fn open_center(&mut self) -> Result<&Center> {
         if let Some(center) = self.center.as_ref() {
-            if center::kernel_db_identity(center) != self.db_id {
+            // An include can change the effective branch and subscribers without
+            // touching the top-level files. done() released the last Git snapshot.
+            let changed = center::kernel_db_identity(center) != self.db_id
+                || self.config_stamp != read_config_stamp(center, &self.extra_paths);
+            let reusable = if changed {
+                Ok(false)
+            } else {
+                center.main_branch_current()
+            };
+            if !matches!(reusable, Ok(true)) {
+                // Even on open failure finish() must not schedule work on the old branch.
                 self.reset();
+                reusable?;
             } else {
                 let cur_cli_id = platform::file_identity(center.cli.path());
                 if cur_cli_id != self.cli_db_id {
@@ -147,27 +171,10 @@ impl CenterSession {
         }
         if self.center.is_none() {
             let center = Center::discover(&self.dir)?;
-            self.db_id = center::kernel_db_identity(&center);
-            self.cli_db_id = platform::file_identity(center.cli.path());
-            self.center = Some(center);
-        }
-
-        let center = self.center.as_ref().expect("opened center");
-        let cur_cfg = read_config_stamp(center, &self.global_config_paths);
-        // An include or a conditional include can change the effective branch
-        // and subscribers without touching any top-level config file. done()
-        // released the previous Git snapshot, so use this request's settings.
-        if let Some(previous) = &self.config_stamp
-            && (previous != &cur_cfg || !center.main_branch_current()?)
-        {
-            let reopened = Center::discover(&self.dir)?;
-            self.db_id = center::kernel_db_identity(&reopened);
-            self.cli_db_id = platform::file_identity(reopened.cli.path());
-            self.center = Some(reopened);
+            self.remember(center);
         }
         let center = self.center.as_ref().expect("opened center");
         self.on_event_names = read_on_event_names(center);
-        self.config_stamp = Some(cur_cfg);
         Ok(center)
     }
 
@@ -236,7 +243,7 @@ impl CenterSession {
         self.center = None;
         self.db_id = None;
         self.cli_db_id = None;
-        self.config_stamp = None;
+        self.config_stamp.clear();
         self.on_event_names.clear();
         self.align_result = mirror::AlignResult::default();
     }
@@ -295,8 +302,8 @@ fn global_config_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn read_config_stamp(center: &Center, global_paths: &[PathBuf]) -> Vec<Option<FileStamp>> {
-    let mut stamps = Vec::with_capacity(7 + global_paths.len());
+fn read_config_stamp(center: &Center, extra_paths: &[PathBuf]) -> Vec<Option<FileStamp>> {
+    let mut stamps = Vec::with_capacity(7 + extra_paths.len());
     stamps.push(platform::file_stamp(&center.git.common.join("config")));
     // A cached ancestry result for two unchanged commit IDs can change when
     // a shallow clone is deepened or the local parent overrides change.
@@ -312,7 +319,7 @@ fn read_config_stamp(center: &Center, global_paths: &[PathBuf]) -> Vec<Option<Fi
     stamps.push(platform::file_stamp(
         &center.dir.join("hooks").join(plugin::pre_land::POINT),
     ));
-    for path in global_paths {
+    for path in extra_paths {
         stamps.push(platform::file_stamp(path));
     }
     stamps

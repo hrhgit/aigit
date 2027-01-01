@@ -40,6 +40,57 @@ theorem discarded (pool : Pool) (a : Binding) :
 theorem restarted (a : Binding) : reusable (fun _ => none) a = false := by
   simp [reusable]
 
+-- 一段服务运行期间，每个登记目录独占一条流。抵达 CLI 的每次请求
+-- 都可以新开进程；只有已完成且身份相同的流能省掉这次启动。
+structure Round where
+  target : Binding
+  success : Bool
+
+def nextPool (p : Pool) (r : Round) := finish p r.target r.success
+
+inductive Schedule : Pool → List Round → Nat → Prop where
+  | done : Schedule p [] 0
+  | launch : Schedule (nextPool p r) tail n → Schedule p (r :: tail) (1 + n)
+  | reuse : reusable p r.target = true → Schedule (nextPool p r) tail n →
+      Schedule p (r :: tail) n
+
+def starts : Pool → List Round → Nat
+  | _, [] => 0
+  | p, r :: tail =>
+    (if reusable p r.target then 0 else 1) + starts (nextPool p r) tail
+
+theorem least (h : Schedule p rounds n) : starts p rounds ≤ n := by
+  induction h with
+  | done => simp [starts]
+  | launch _ ih =>
+    rw [starts]
+    exact Nat.add_le_add (by split <;> decide) ih
+  | reuse ok _ ih => simpa [starts, ok] using ih
+
+theorem attained (p : Pool) (rounds : List Round) :
+    Schedule p rounds (starts p rounds) := by
+  induction rounds generalizing p with
+  | nil => exact .done
+  | cons r tail ih =>
+    rw [starts]
+    split
+    · rename_i ok
+      rw [Nat.zero_add]
+      exact .reuse ok (ih _)
+    · exact .launch (ih _)
+
+theorem stable (a : Binding) (extra : Nat) :
+    starts (fun _ => none) (List.replicate (extra + 1) ⟨a, true⟩) = 1 := by
+  have warm (n : Nat) (p : Pool) (ok : reusable p a = true) :
+      starts p (List.replicate n ⟨a, true⟩) = 0 := by
+    induction n generalizing p with
+    | zero => simp [starts]
+    | succ n ih =>
+      rw [List.replicate_succ, starts, ite_eq_left ok, Nat.zero_add]
+      exact ih _ (by simp [reusable, nextPool, finish])
+  rw [List.replicate_succ, starts, ite_eq_right (by simp [restarted])]
+  exact congrArg (1 + ·) (warm extra _ (by simp [reusable, nextPool, finish]))
+
 -- 只保留已读到的完整对象号。引用每轮重新解析，缺失项下轮仍查。
 abbrev Objects := Nat → Option Nat
 def read (cache live : Objects) (id : Nat) := (cache id).orElse (fun _ => live id)

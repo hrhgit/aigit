@@ -53,8 +53,9 @@ pub fn refused(e: &Error) -> Value {
 /// is answered with one line, `ok` true or false, before the next is read.
 /// A line that is not a request is answered with its error (without running
 /// `finish()`), and the stream goes on. Empty lines are skipped. Valid lines
-/// match single-shot `aigit request` order: open center, forward request, write
+/// normally match single-shot `aigit request` order: open center, forward request, write
 /// and flush the JSON line, run `finish()`, then clear per-line caches (`done()`).
+/// With `--after-finish` the line is written and flushed after `done()`.
 pub fn stream(session: &mut CenterSession, after_finish: bool) -> Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
