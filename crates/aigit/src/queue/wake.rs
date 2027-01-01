@@ -91,13 +91,13 @@ fn write_job(dir: &Path, job: Job) -> Result<()> {
     Ok(())
 }
 
-fn handoff(center: &Center, main: &str, walk: WalkNeed, record: bool) -> Result<bool> {
+fn handoff(center: &Center, main: &str, walk: WalkNeed, record_due: Option<i64>) -> Result<bool> {
     let key = serde_json::to_string(&(
         main,
         &center.main_branch,
         center.cli.follow_wake()?,
-        walk == WalkNeed::Spread,
-        record,
+        walk,
+        record_due,
     ))?;
     let dir = center.dir.join("cli/wake-v1");
     fs::create_dir_all(&dir)?;
@@ -131,11 +131,16 @@ fn handoff(center: &Center, main: &str, walk: WalkNeed, record: bool) -> Result<
     Ok(true)
 }
 
-pub(super) fn dispatch(center: &Center, main: &str, walk: WalkNeed, record: bool) -> bool {
+pub(super) fn dispatch(
+    center: &Center,
+    main: &str,
+    walk: WalkNeed,
+    record_due: Option<i64>,
+) -> bool {
     if !aigit_core::git::local_config_unchanged() {
         return kick::spawn_runner(&center.git.common, &center.dir, false);
     }
-    handoff(center, main, walk, record).unwrap_or_else(|error| {
+    handoff(center, main, walk, record_due).unwrap_or_else(|error| {
         complain!("aigit: 无法交接跟进任务：{error}");
         kick::spawn_runner(&center.git.common, &center.dir, false)
     })
@@ -143,7 +148,7 @@ pub(super) fn dispatch(center: &Center, main: &str, walk: WalkNeed, record: bool
 
 /// An older worker finishing late may never withdraw its successor's job.
 /// A killed worker leaves its PID, checked for liveness on the next request.
-pub(super) fn retire(center: &Center) {
+pub(crate) fn retire(center: &Center) {
     if !background::on() {
         return;
     }

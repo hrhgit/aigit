@@ -109,6 +109,12 @@ impl FollowRun {
         // must not turn independent worktree follow into a queue failure.
         let align = mirror::needs_align(center, Some(&main)).unwrap_or(false);
         let Some(pass) = pass else { return Ok(align) };
+        // Unlike directory waits, releasing a branch lock doesn't advance
+        // the wake ID. Yield before the last probe so an unlock immediately
+        // after it can be picked up by a different command.
+        if align && pass.aligned.busy.is_some() {
+            crate::queue::release_follow(center);
+        }
         if align
             && (pass.aligned.main.as_ref() != Some(&main)
                 || pass.aligned.branch != mirror::state::branch_at(center).ok().flatten())

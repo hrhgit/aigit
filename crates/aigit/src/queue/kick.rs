@@ -64,17 +64,17 @@ pub(crate) fn kick_with(center: &Center, info: &MainInfo, queue_work: bool) -> b
     } else {
         follow::walk_need(center, &info.main)
     };
-    let record = super::record_gap::pending(center).unwrap_or_else(|error| {
+    let record_due = super::record_gap::pending(center).unwrap_or_else(|error| {
         complain!("aigit: 无法查询核对进度：{}", error.message);
-        false
+        None
     });
-    if !queue_work && walk == WalkNeed::None && !record {
+    if !queue_work && walk == WalkNeed::None && record_due.is_none() {
         return false;
     }
     let started = if queue_work {
-        spawn_runner(&center.git.common, &center.dir, !record)
+        spawn_runner(&center.git.common, &center.dir, record_due.is_none())
     } else {
-        super::wake::dispatch(center, &info.main, walk, record)
+        super::wake::dispatch(center, &info.main, walk, record_due)
     };
     started && info.wanted == 0 && walk == WalkNeed::Spread
 }

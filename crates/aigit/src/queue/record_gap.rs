@@ -22,11 +22,14 @@ fn interval(center: &Center) -> i64 {
     i64::try_from(center.git.config_secs("aigit.recordAfter", 600).as_secs()).unwrap_or(i64::MAX)
 }
 
-pub(crate) fn pending(center: &Center) -> Result<bool> {
-    Ok(!center.cli.record_inventory_ready()?
-        || center
-            .cli
-            .record_due(now().saturating_sub(interval(center)).max(0))?)
+pub(super) fn pending(center: &Center) -> Result<Option<i64>> {
+    if !center.cli.record_inventory_ready()? {
+        // The first inventory registers all previously unknown dirs at zero.
+        return Ok(Some(0));
+    }
+    center
+        .cli
+        .latest_record_due(now().saturating_sub(interval(center)).max(0))
 }
 
 pub(crate) fn connected(center: &Center, wd: &WorkDir) -> Result<()> {
@@ -60,6 +63,7 @@ pub(super) fn run(center: &Center) -> Result<()> {
     }
     let cutoff = now().saturating_sub(interval(center)).max(0);
     let dirs = center.cli.due_record_dirs(cutoff)?;
+    aigit_core::platform::test_pause("record_selected");
     let workers = dirs.len().min(crate::follow::WORKERS);
     if workers <= 1 {
         return dirs

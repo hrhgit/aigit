@@ -3,6 +3,7 @@ use super::{before_follow_returns, head, plain_worktree, slow_follow};
 use crate::common::{Lab, ReleaseGate};
 use serde_json::{Value, json};
 use std::fs;
+use std::path::Path;
 
 fn ask_main(lab: &Lab, main: &str, count: usize, env: &[(&str, &str)]) {
     let args: &[&str] = if count == 1 {
@@ -18,6 +19,99 @@ fn ask_main(lab: &Lab, main: &str, count: usize, env: &[(&str, &str)]) {
         let reply: Value = serde_json::from_str(line).unwrap();
         assert_eq!(reply["main"], main, "{reply}");
     }
+}
+
+// Pause after the last branch check and after selecting the record checks.
+fn pause_after_selection(lab: &Lab, gate: &Path) {
+    fs::create_dir(gate).unwrap();
+    let pause = format!("record_selected={}", gate.display());
+    ask_main(lab, &lab.main(), 1, &[("AIGIT_TEST_PAUSE", &pause)]);
+    lab.wait_until("runner selected its record checks", || {
+        gate.join("reached").exists()
+    });
+    fs::rename(lab.data().join("queue.log"), lab.data().join("first.log")).unwrap();
+}
+
+#[test]
+fn a_later_record_deadline_can_wake_during_an_earlier_check() {
+    let lab = Lab::new("record-deadline");
+    let first = lab.connect("first");
+    let second = lab.connect("second");
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let db = rusqlite::Connection::open(lab.data().join("cli/state.db")).unwrap();
+    let due = |dir: &Path, checked: i64| {
+        let gitdir = lab.git(dir, &["rev-parse", "--absolute-git-dir"]);
+        let id = fs::read_to_string(Path::new(&gitdir).join("aigit-dir-id")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE record_dir SET checked=?1 WHERE id=?2",
+                rusqlite::params![checked, id.trim()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    due(&first, 1);
+    let gate = lab.root.join("gate");
+    let release = ReleaseGate(&gate);
+    pause_after_selection(&lab, &gate);
+    ask_main(&lab, &lab.main(), 3, &[]);
+    assert!(
+        !lab.data().join("queue.log").exists(),
+        "same checks restarted"
+    );
+
+    due(&second, 2);
+    ask_main(&lab, &lab.main(), 1, &[]);
+    assert!(
+        lab.data().join("queue.log").exists(),
+        "new deadline swallowed"
+    );
+    lab.wait_until("newly due directory checked", || {
+        db.query_row("SELECT min(checked) FROM record_dir", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+            > 2
+    });
+    drop(release);
+    lab.wait_until("first runner resumed", || !gate.join("go").exists());
+}
+
+#[test]
+fn a_branch_unlocked_after_the_last_probe_can_wake_again() {
+    let lab = Lab::new("branch-unlocked");
+    let writer = lab.connect("writer");
+    lab.write(&writer, "new", "new");
+    let published = lab.quiet(&writer, &["publish"]);
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lab.data().join("branch.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let enqueued = lab.request(
+        json!({"op":"enqueue", "change":lab.change(&writer), "version":published["published"]}),
+    );
+    assert_eq!(enqueued.code, 0, "{}", enqueued.out);
+    let main = lab.main();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(head(&lab, &writer), main);
+    assert_ne!(lab.branch_main(), main);
+    let gate = lab.root.join("gate");
+    let release = ReleaseGate(&gate);
+    pause_after_selection(&lab, &gate);
+    drop(lock);
+    ask_main(&lab, &main, 1, &[]);
+    assert!(
+        lab.data().join("queue.log").exists(),
+        "branch unlock swallowed"
+    );
+    lab.wait_until("main checkout caught up", || lab.branch_main() == main);
+    assert_eq!(lab.read(&lab.repo(), "new"), "new");
+    drop(release);
+    lab.wait_until("first runner resumed", || !gate.join("go").exists());
 }
 
 // The first background runner has selected its work but hasn't opened any

@@ -13,7 +13,7 @@ mod wake;
 pub(crate) use checks::{RUNNER_LOCK, has_work};
 pub(crate) use kick::{kick, kick_with, probe_work};
 pub(crate) use ops::{alarms, broken_checks, retry_entry};
-pub(crate) use wake::FollowWait;
+pub(crate) use wake::{FollowWait, retire as release_follow};
 
 use crate::background;
 use crate::center::Center;

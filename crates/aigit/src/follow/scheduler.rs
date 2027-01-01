@@ -72,7 +72,7 @@ pub(super) fn pending(center: &Center, main: &str, probe: bool) -> Result<bool> 
     Ok((probe && wake_ready(center)?) || center.cli.due(&t)?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum WalkNeed {
     None,
     Spread,
