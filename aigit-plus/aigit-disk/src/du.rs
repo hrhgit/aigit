@@ -116,6 +116,7 @@ fn build_dir_row(
 
 fn measure_all_caches(
     discover: &find::DiscoverResult,
+    scan: &mut crate::project::Scan,
 ) -> Result<(DirMap<bool>, Vec<MeasuredCache>)> {
     let mut held_map: DirMap<bool> = DirMap::new();
     let mut all_measured: Vec<MeasuredCache> = Vec::new();
@@ -124,13 +125,13 @@ fn measure_all_caches(
             held_map.insert(wt.path.clone(), inuse::is_worktree_held(&wt.path)?);
         }
         for c in &wt.caches {
-            if let Some(m) = measure::measure_cache(c.clone()) {
+            if let Some(m) = measure::measure_accounted(c.clone(), Some(scan), |_, _| {}) {
                 all_measured.push(m);
             }
         }
     }
     for c in &discover.center_caches {
-        if let Some(m) = measure::measure_cache(c.clone()) {
+        if let Some(m) = measure::measure_accounted(c.clone(), Some(scan), |_, _| {}) {
             all_measured.push(m);
         }
     }
@@ -143,7 +144,8 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     let discover = find::discover_all(repo, &cfg)?;
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
-    let (held_map, all_measured) = measure_all_caches(&discover)?;
+    let mut scan = crate::project::Scan::default();
+    let (held_map, all_measured) = measure_all_caches(&discover, &mut scan)?;
 
     let mut tracker = SpaceTracker::new(true);
     for wt in &discover.worktrees {
@@ -157,7 +159,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     }
     tracker.register_path(&repo.common_dir);
     let fs_before = tracker.snapshots(&cfg);
-    let usage = crate::project::measure(
+    let usage = scan.finish(
         repo,
         discover.worktrees.iter().map(|wt| &wt.path),
         all_measured.iter().map(|m| &m.candidate.path),

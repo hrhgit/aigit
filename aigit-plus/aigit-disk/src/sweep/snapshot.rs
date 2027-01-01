@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::find::{self, CacheCandidate, CacheScope};
 use crate::measure::{self, MeasuredCache};
+use crate::project::Scan;
 use crate::prune_guard::strip_trailing_sep;
 use crate::{Repo, Result, err};
 use aigit_plugin_kit::platform::{self, FileIdentity, FileStamp};
@@ -218,16 +219,16 @@ pub(super) struct Sample {
 
 impl Sample {
     /// 预演只报告测量结果，无需采集删除前用来比对的身份和树指纹。
-    pub fn preview(candidate: CacheCandidate) -> Option<Self> {
+    pub fn preview(candidate: CacheCandidate, scan: Option<&mut Scan>) -> Option<Self> {
         Some(Self {
-            measured: measure::measure_cache(candidate)?,
+            measured: measure::measure_accounted(candidate, scan, |_, _| {})?,
             dir_chain: None,
             wt_guard: None,
             tree: None,
         })
     }
 
-    pub fn take(candidate: CacheCandidate, repo: &Repo) -> Option<Self> {
+    pub fn take(candidate: CacheCandidate, repo: &Repo, scan: Option<&mut Scan>) -> Option<Self> {
         let scope_root = candidate_scope_root(&candidate, repo).map(Path::to_path_buf);
         let chain_before = if !candidate.is_symlink {
             scope_root
@@ -248,7 +249,7 @@ impl Sample {
         let cache_root = candidate.path.clone();
         let mut hasher = DefaultHasher::new();
         let mut complete = true;
-        let measured = measure::measure_observed(candidate, |path, meta| match meta {
+        let measured = measure::measure_accounted(candidate, scan, |path, meta| match meta {
             Some(m) => observe_tree_entry(&mut hasher, &cache_root, path, m),
             None => complete = false,
         })?;
@@ -275,7 +276,7 @@ impl Sample {
         candidate_scope_root(&self.measured.candidate, repo)
     }
 
-    pub fn remeasure_bytes(&self, repo: &Repo) -> u64 {
+    pub fn remeasure_bytes(&self, repo: &Repo, scan: Option<&mut Scan>) -> u64 {
         let c = &self.measured.candidate;
         if !self
             .scope_root(repo)
@@ -284,8 +285,9 @@ impl Sample {
             return 0;
         }
         let mut complete = true;
-        let bytes = measure::measure_observed(c.clone(), |_, meta| complete &= meta.is_some())
-            .map_or(0, |m| m.bytes);
+        let bytes =
+            measure::measure_accounted(c.clone(), scan, |_, meta| complete &= meta.is_some())
+                .map_or(0, |m| m.bytes);
         if complete { bytes } else { 0 }
     }
 
@@ -408,7 +410,7 @@ impl Review {
             }
         }
         if c.has_worktree != find::cache_contains_worktree(&c.path, &roots)
-            || Sample::take(c.clone(), repo).as_ref() != Some(sample)
+            || Sample::take(c.clone(), repo, None).as_ref() != Some(sample)
         {
             return changed(&c.path);
         }

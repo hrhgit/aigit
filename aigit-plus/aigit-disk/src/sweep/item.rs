@@ -75,15 +75,19 @@ pub(super) fn process_one(
         && !tracker.is_filesystem_tight(&m.candidate.path, cfg)
     {
         crate::testhook::pause("before_size_verify");
-        if cfg.max_project_size.is_some() {
+        // 复核只使用此刻重读的计量结果，绝不沿用排序时的数据。
+        let mut scan = cfg
+            .max_project_size
+            .map(|_| crate::project::Scan::default());
+        refresh_total(repo, &sample, all_samples, acc, scan.as_mut());
+        if let Some(scan) = scan {
             let worktrees = repo.worktrees()?;
-            tracker.project = Some(crate::project::measure(
+            tracker.project = Some(scan.finish(
                 repo,
                 worktrees.iter().map(|wt| &wt.path),
                 all_samples.iter().map(|s| &s.measured.candidate.path),
             )?);
         }
-        refresh_total(repo, &sample, all_samples, acc);
     }
     if let Err(error) = checks.review.verify(repo, cfg, &mut sample) {
         let reason = match error.code.as_ref() {
@@ -193,7 +197,13 @@ fn keep(acc: &mut SweepAcc, m: &MeasuredCache, reason: &'static str) -> Result<(
 
 /// Recount bytes once, without treating changes elsewhere as a deletion veto.
 /// Removed blocks contribute zero; unverified paths never authorize deletion.
-fn refresh_total(repo: &Repo, sample: &Sample, all_samples: &[Sample], acc: &mut SweepAcc) {
+fn refresh_total(
+    repo: &Repo,
+    sample: &Sample,
+    all_samples: &[Sample],
+    acc: &mut SweepAcc,
+    mut scan: Option<&mut crate::project::Scan>,
+) {
     let sizes: HashMap<_, _> = all_samples
         .iter()
         .filter(|other| {
@@ -202,10 +212,10 @@ fn refresh_total(repo: &Repo, sample: &Sample, all_samples: &[Sample], acc: &mut
         })
         .map(|other| {
             let m = &other.measured;
-            let bytes = if m.candidate.path == sample.measured.candidate.path {
+            let bytes = if scan.is_none() && m.candidate.path == sample.measured.candidate.path {
                 m.bytes
             } else {
-                other.remeasure_bytes(repo)
+                other.remeasure_bytes(repo, scan.as_deref_mut())
             };
             (m.candidate.path.clone(), bytes)
         })

@@ -114,6 +114,7 @@ struct Plan {
     discover: DiscoverResult,
     filter_dirs: Vec<PathBuf>,
     samples: Vec<Sample>,
+    scan: Option<crate::project::Scan>,
 }
 
 fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
@@ -126,6 +127,9 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     };
     let discover = discover_all(repo, &cfg)?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
+    // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
+    let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
+        .then(crate::project::Scan::default);
     let mut samples: Vec<_> = discover
         .worktrees
         .iter()
@@ -133,9 +137,9 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
         .chain(&discover.center_caches)
         .filter_map(|c| {
             if opts.dry_run {
-                Sample::preview(c.clone())
+                Sample::preview(c.clone(), scan.as_mut())
             } else {
-                Sample::take(c.clone(), repo)
+                Sample::take(c.clone(), repo, scan.as_mut())
             }
         })
         .collect();
@@ -152,6 +156,7 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
         discover,
         filter_dirs,
         samples,
+        scan,
     })
 }
 
@@ -308,15 +313,17 @@ fn execute(
         discover,
         filter_dirs,
         samples,
+        scan,
     } = plan;
     let cfg = &cfg;
     let mut tracker = register_all_filesystems(repo, &discover, &samples, opts.dry_run);
     if cfg.max_project_size.is_some() {
-        tracker.project = Some(crate::project::measure(
-            repo,
-            discover.worktrees.iter().map(|wt| &wt.path),
-            samples.iter().map(|s| &s.measured.candidate.path),
-        )?);
+        let roots = discover.worktrees.iter().map(|wt| &wt.path);
+        let caches = samples.iter().map(|s| &s.measured.candidate.path);
+        tracker.project = Some(match scan {
+            Some(scan) => scan.finish(repo, roots, caches)?,
+            None => crate::project::measure(repo, roots, caches)?,
+        });
     }
     let discovered_paths: HashSet<String> = samples
         .iter()

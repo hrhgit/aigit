@@ -1,4 +1,5 @@
 //! 整仓预算按登记的工作目录和 Git 公共目录核算。缓存只是其中允许回收的一部分。
+use crate::measure::Contents;
 use crate::{Repo, Result, format_bytes};
 use aigit_plugin_kit::platform;
 use serde_json::{Value, json};
@@ -10,21 +11,56 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub(crate) struct Usage {
     pub bytes: u64,
-    caches: HashMap<PathBuf, u64>,
-    shared: Vec<(u64, HashSet<PathBuf>)>,
+    caches: HashMap<PathBuf, Contents>,
+    // 项目内还有非缓存引用的文件不会因清缓存而释放，不进这张表。
+    references: HashMap<(u64, u64), (usize, u64)>,
 }
 
 impl Usage {
-    // 跨块硬链接只有最后一份从项目中消失时才能扣减。
-    pub fn removed(&mut self, path: &Path) {
-        let mut freed = self.caches.remove(path).unwrap_or_default();
-        for (bytes, owners) in &mut self.shared {
-            if owners.remove(path) && owners.is_empty() {
-                freed += *bytes;
+    fn from_parts(fixed: Contents, caches: HashMap<PathBuf, Contents>) -> Self {
+        let mut bytes = fixed.unique + fixed.links.values().sum::<u64>();
+        let mut references = HashMap::new();
+        for cache in caches.values() {
+            bytes += cache.unique;
+            for (id, size) in &cache.links {
+                if fixed.links.contains_key(id) {
+                    continue;
+                }
+                let (count, charged) = references.entry(*id).or_insert((0, *size));
+                if *count == 0 {
+                    bytes += *charged;
+                }
+                *count += 1;
             }
         }
-        self.bytes = self.bytes.saturating_sub(freed);
+        Self {
+            bytes,
+            caches,
+            references,
+        }
     }
+
+    // 只更新本块涉及的硬链接，最后一份从项目中消失时才扣减。
+    pub fn removed(&mut self, path: &Path) {
+        let Some(cache) = self.caches.remove(path) else {
+            return;
+        };
+        self.bytes -= cache.unique;
+        for id in cache.links.keys() {
+            if let Some((count, charged)) = self.references.get_mut(id) {
+                *count -= 1;
+                if *count == 0 {
+                    self.bytes -= *charged;
+                }
+            }
+        }
+    }
+}
+
+/// 只在同一轮采集期间使用，预算复核必须从空表重新读。根目录自身由整仓遍历计量。
+#[derive(Default)]
+pub(crate) struct Scan {
+    measured: HashMap<PathBuf, (platform::FileIdentity, Contents)>,
 }
 
 pub(crate) fn measure<'a>(
@@ -32,72 +68,88 @@ pub(crate) fn measure<'a>(
     worktrees: impl Iterator<Item = &'a PathBuf>,
     caches: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<Usage> {
-    let mut roots = HashSet::new();
-    for root in worktrees.chain(std::iter::once(&repo.common_dir)) {
-        if fs::symlink_metadata(root)?.is_dir() {
-            roots.insert(fs::canonicalize(root)?);
+    Scan::default().finish(repo, worktrees, caches)
+}
+
+impl Scan {
+    pub(crate) fn record(&mut self, path: &Path, id: platform::FileIdentity, contents: Contents) {
+        self.measured.insert(path.to_path_buf(), (id, contents));
+    }
+
+    pub(crate) fn finish<'a>(
+        mut self,
+        repo: &'a Repo,
+        worktrees: impl Iterator<Item = &'a PathBuf>,
+        caches: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<Usage> {
+        let mut roots = HashSet::new();
+        for root in worktrees.chain(std::iter::once(&repo.common_dir)) {
+            if fs::symlink_metadata(root)?.is_dir() {
+                roots.insert(fs::canonicalize(root)?);
+            }
         }
-    }
-    let caches: HashMap<_, _> = caches
-        .map(|path| (crate::prune_guard::lexical_with_canon_parent(path), path))
-        .collect();
-    let mut usage = Usage::default();
-    for path in caches.values() {
-        usage.caches.insert(path.to_path_buf(), 0);
-    }
-    let mut links = HashMap::new();
-    // 嵌套的工作目录和 .git 从各自根部开始，父目录遇到它们就跳过。
-    for root in &roots {
-        let info = platform::file_disk_info(&fs::symlink_metadata(root)?);
-        usage.bytes += info.disk_bytes;
-        let mut stack = vec![(root.clone(), None)];
-        while let Some((dir, owner)) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                other => other?,
-            };
-            for entry in entries {
-                let entry = entry?;
-                let meta = match entry.metadata() {
+        let caches: HashMap<_, _> = caches
+            .map(|path| (crate::prune_guard::lexical_with_canon_parent(path), path))
+            .filter(|(path, _)| !roots.contains(path))
+            .collect();
+        // 有更小的独立计量范围时，不能把子树一股脑归到外层缓存。
+        for path in roots.iter().chain(caches.keys()) {
+            for parent in path.ancestors().skip(1) {
+                if let Some(cache) = caches.get(parent) {
+                    self.measured.remove(*cache);
+                }
+            }
+        }
+        let mut fixed = Contents::default();
+        let mut blocks: HashMap<PathBuf, Contents> = HashMap::new();
+        // 嵌套的工作目录和 .git 从各自根部开始，父目录遇到它们就跳过。
+        for root in &roots {
+            let info = platform::file_disk_info(&fs::symlink_metadata(root)?);
+            let mut stack = vec![(root.clone(), None, info.disk_bytes)];
+            while let Some((dir, mut owner, dir_bytes)) = stack.pop() {
+                if let Some(&cache) = caches.get(&dir) {
+                    if let Some((id, mut measured)) = self.measured.remove(cache)
+                        && platform::file_identity(&dir) == Some(id)
+                    {
+                        measured.unique += dir_bytes;
+                        blocks.insert(cache.clone(), measured);
+                        continue;
+                    }
+                    blocks.insert(cache.clone(), Contents::default());
+                    owner = Some(cache);
+                }
+                let contents = match owner {
+                    Some(cache) => blocks.get_mut(cache).expect("registered cache"),
+                    None => &mut fixed,
+                };
+                contents.unique += dir_bytes;
+                let entries = match fs::read_dir(&dir) {
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     other => other?,
                 };
-                let file = platform::file_disk_info(&meta);
-                let mut block = owner;
-                if meta.is_dir() {
+                for entry in entries {
+                    let entry = entry?;
+                    let meta = match entry.metadata() {
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        other => other?,
+                    };
+                    if !meta.is_dir() {
+                        contents.add_file(&meta);
+                        continue;
+                    }
+                    let file = platform::file_disk_info(&meta);
                     let path = entry.path();
                     if roots.contains(&path)
                         || crate::measure::is_different_fs(info.fs_id, file.fs_id)
                     {
                         continue;
                     }
-                    block = caches.get(path.as_path()).copied().or(owner);
-                    stack.push((path, block));
-                } else if let Some((dev, ino, count)) = file.hardlink
-                    && count > 1
-                {
-                    let (_, owners) = links
-                        .entry((dev, ino))
-                        .or_insert_with(|| (file.disk_bytes, HashSet::new()));
-                    owners.insert(block);
-                    continue;
-                }
-                usage.bytes += file.disk_bytes;
-                if let Some(path) = block {
-                    *usage.caches.get_mut(path).expect("registered cache") += file.disk_bytes;
+                    stack.push((path, owner, file.disk_bytes));
                 }
             }
         }
+        Ok(Usage::from_parts(fixed, blocks))
     }
-    for (bytes, owners) in links.into_values() {
-        usage.bytes += bytes;
-        if !owners.contains(&None) {
-            usage
-                .shared
-                .push((bytes, owners.into_iter().flatten().cloned().collect()));
-        }
-    }
-    Ok(usage)
 }
 
 pub(crate) fn report(bytes: Option<u64>, limit: Option<u64>) -> Value {
@@ -134,7 +186,104 @@ pub(crate) fn render(project: &Value) -> Option<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::find::{CacheCandidate, CacheScope, CacheWhy};
+    use crate::measure::measure_accounted;
     use aigit_test_kit::TestRepo;
+
+    fn sample(scan: &mut Scan, worktree: &Path, cache: &Path) {
+        let candidate = CacheCandidate {
+            path: cache.to_path_buf(),
+            why: CacheWhy::Tag,
+            scope: CacheScope::Worktree(worktree.to_path_buf()),
+            is_symlink: false,
+            has_worktree: false,
+            locked: false,
+            protection: None,
+        };
+        measure_accounted(candidate, Some(scan), |_, _| {}).unwrap();
+        assert!(scan.measured.contains_key(cache));
+    }
+
+    #[test]
+    fn merged_scan_matches_fresh_counts_after_cache_and_non_cache_changes() {
+        let lab = TestRepo::scratch("aigit-disk", "project-scan");
+        fs::create_dir_all(&lab.repo).unwrap();
+        lab.git(&lab.repo, &["init", "-q"]);
+        let repo = Repo::discover(&lab.repo).unwrap();
+        let first = lab.repo.join("target");
+        let second = repo.data_dir.join("test/cache");
+        let ignored = lab.repo.join("ignored");
+        fs::create_dir_all(first.join("debug")).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(lab.repo.join(".gitignore"), "target/\nignored\n").unwrap();
+        let artifact = first.join("debug/artifact");
+        fs::write(&artifact, vec![7; 65536]).unwrap();
+        fs::hard_link(&artifact, first.join("twin")).unwrap();
+        fs::hard_link(&artifact, second.join("other")).unwrap();
+        fs::write(&ignored, vec![5; 65536]).unwrap();
+        fs::hard_link(&ignored, second.join("retained")).unwrap();
+        let compare = || {
+            let roots = [&lab.repo];
+            let caches = [&first, &second];
+            let mut scan = Scan::default();
+            for cache in caches {
+                sample(&mut scan, &lab.repo, cache);
+            }
+            let mut merged = scan
+                .finish(&repo, roots.into_iter(), caches.into_iter())
+                .unwrap();
+            let mut fresh = measure(&repo, roots.into_iter(), caches.into_iter()).unwrap();
+            let before = fresh.bytes;
+            assert_eq!(merged.bytes, before);
+            for cache in [&first, &first, &second] {
+                merged.removed(cache);
+                fresh.removed(cache);
+                assert_eq!(merged.bytes, fresh.bytes);
+            }
+            (before, merged.bytes)
+        };
+        let (small, retained) = compare();
+        let stamp = fs::metadata(&first).unwrap().modified().unwrap();
+        fs::write(&artifact, vec![9; 1024 * 1024]).unwrap();
+        assert_eq!(fs::metadata(&first).unwrap().modified().unwrap(), stamp);
+        let (large, after) = compare();
+        assert!(large > small);
+        assert_eq!(after, retained);
+        fs::remove_file(&ignored).unwrap();
+        assert!(compare().1 < retained);
+    }
+
+    #[test]
+    fn replaced_cache_or_nested_root_requires_independent_accounting() {
+        let lab = TestRepo::scratch("aigit-disk", "project-split");
+        fs::create_dir_all(&lab.repo).unwrap();
+        lab.git(&lab.repo, &["init", "-q"]);
+        let repo = Repo::discover(&lab.repo).unwrap();
+        let cache = lab.repo.join("target");
+        fs::create_dir(&cache).unwrap();
+        let mut scan = Scan::default();
+        sample(&mut scan, &lab.repo, &cache);
+        fs::rename(&cache, lab.root.join("old-cache")).unwrap();
+        let nested = cache.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("pinned"), vec![6; 1024 * 1024]).unwrap();
+        let original = scan
+            .finish(&repo, [&lab.repo].into_iter(), [&cache].into_iter())
+            .unwrap();
+        let mut updated = Scan::default();
+        sample(&mut updated, &lab.repo, &cache);
+        let mut usage = updated
+            .finish(
+                &repo,
+                [&lab.repo, &nested].into_iter(),
+                [&cache].into_iter(),
+            )
+            .unwrap();
+        assert_eq!(usage.bytes, original.bytes);
+        usage.removed(&cache);
+        let retained = platform::file_disk_info(&fs::metadata(nested.join("pinned")).unwrap());
+        assert!(usage.bytes >= retained.disk_bytes);
+    }
 
     #[test]
     fn nested_roots_shared_files_and_external_links() {
