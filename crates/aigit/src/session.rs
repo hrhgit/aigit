@@ -6,8 +6,8 @@
 //! branch, close gone worktree changes) and `finish()` once at exit.
 //! `aigit request` (single and `--stream`) is a raw passthrough to the kernel:
 //! it calls `open(PrepareMode::Request)` (only opening/reopening the center when
-//! `state.db`, `cli/state.db`, or git config/hooks stamps change) and then runs
-//! the same `finish()` after writing and flushing each answer.
+//! database identity, visible history or configuration changes) and then runs
+//! the same `finish()` for each answer.
 use crate::center::{self, Center};
 use crate::{mirror, plugin, queue, workdir};
 use aigit_core::error::Result;
@@ -152,23 +152,23 @@ impl CenterSession {
             self.center = Some(center);
         }
 
-        let cur_cfg = read_config_stamp(
-            self.center.as_ref().expect("opened center"),
-            &self.global_config_paths,
-        );
-        if self.config_stamp.as_ref() != Some(&cur_cfg) {
-            if self.config_stamp.is_some() {
-                let reopened = Center::discover(&self.dir)?;
-                self.db_id = center::kernel_db_identity(&reopened);
-                self.cli_db_id = platform::file_identity(reopened.cli.path());
-                self.center = Some(reopened);
-            }
-            let center = self.center.as_ref().expect("opened center");
-            self.on_event_names = read_on_event_names(center);
-            self.config_stamp = Some(cur_cfg);
+        let center = self.center.as_ref().expect("opened center");
+        let cur_cfg = read_config_stamp(center, &self.global_config_paths);
+        // An include or a conditional include can change the effective branch
+        // and subscribers without touching any top-level config file. done()
+        // released the previous Git snapshot, so use this request's settings.
+        if let Some(previous) = &self.config_stamp
+            && (previous != &cur_cfg || !center.main_branch_current()?)
+        {
+            let reopened = Center::discover(&self.dir)?;
+            self.db_id = center::kernel_db_identity(&reopened);
+            self.cli_db_id = platform::file_identity(reopened.cli.path());
+            self.center = Some(reopened);
         }
-
-        Ok(self.center.as_ref().expect("opened center"))
+        let center = self.center.as_ref().expect("opened center");
+        self.on_event_names = read_on_event_names(center);
+        self.config_stamp = Some(cur_cfg);
+        Ok(center)
     }
 
     /// Clear per-turn CLI and kernel caches after `finish()` on long-lived
@@ -296,8 +296,12 @@ fn global_config_paths() -> Vec<PathBuf> {
 }
 
 fn read_config_stamp(center: &Center, global_paths: &[PathBuf]) -> Vec<Option<FileStamp>> {
-    let mut stamps = Vec::with_capacity(5 + global_paths.len());
+    let mut stamps = Vec::with_capacity(7 + global_paths.len());
     stamps.push(platform::file_stamp(&center.git.common.join("config")));
+    // A cached ancestry result for two unchanged commit IDs can change when
+    // a shallow clone is deepened or the local parent overrides change.
+    stamps.push(platform::file_stamp(&center.git.common.join("shallow")));
+    stamps.push(platform::file_stamp(&center.git.common.join("info/grafts")));
     stamps.push(platform::file_stamp(
         &center.git.common.join("info").join("attributes"),
     ));

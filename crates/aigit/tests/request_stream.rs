@@ -63,9 +63,14 @@ struct StreamProc {
 
 impl StreamProc {
     fn spawn(lab: &Lab, envs: &[(&str, &str)]) -> Self {
+        Self::start(lab, envs, &[])
+    }
+
+    fn start(lab: &Lab, envs: &[(&str, &str)], flags: &[&str]) -> Self {
         let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit"));
         cmd.current_dir(lab.repo())
             .args(["request", "--stream"])
+            .args(flags)
             .env("HOME", &lab.root)
             .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -187,6 +192,48 @@ fn stream_sees_rebuilt_center_on_next_line() {
         machine_fresh.as_str(),
         "next stream line must see rebuilt center: {second}"
     );
+    stream.finish();
+}
+
+#[test]
+fn finished_stream_rereads_included_branch() {
+    let lab = Lab::new("stream-include");
+    let config = lab.root.join("branch.config");
+    fs::write(&config, "[aigit]\nmain = main\n").unwrap();
+    lab.git(
+        &lab.repo(),
+        &["config", "include.path", config.to_str().unwrap()],
+    );
+    lab.git(&lab.repo(), &["branch", "other"]);
+    let mut stream = StreamProc::start(&lab, &[("AIGIT_NO_RUNNER", "1")], &["--after-finish"]);
+    let first = stream.send(json!({"op": "main"}));
+    assert_eq!(first["mirror"]["branch"], "main", "{first}");
+    fs::write(&config, "[aigit]\nmain = other\n").unwrap();
+    let second = stream.send(json!({"op": "main"}));
+    let fresh = lab.request(json!({"op": "main"})).json;
+    assert_eq!(fresh["mirror"]["branch"], "other", "{fresh}");
+    assert_eq!(second["mirror"], fresh["mirror"], "{second}");
+    stream.finish();
+}
+
+#[test]
+fn finished_stream_sees_history_after_deepening() {
+    let lab = Lab::new("stream-deepen");
+    let repo = lab.repo();
+    let parent = lab.main();
+    let tree = lab.git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let next = git_stdin(&lab, &["commit-tree", &tree, "-p", &parent], "next\n");
+    lab.git(&repo, &["update-ref", common::MAIN, &next, &parent]);
+    let shallow = repo.join(".git/shallow");
+    fs::write(&shallow, format!("{next}\n")).unwrap();
+    let mut stream = StreamProc::start(&lab, &[("AIGIT_NO_RUNNER", "1")], &["--after-finish"]);
+    let first = stream.send(json!({"op": "main"}));
+    assert_eq!(first["mirror"]["state"], "apart", "{first}");
+    fs::remove_file(shallow).unwrap();
+    let second = stream.send(json!({"op": "main"}));
+    let fresh = lab.request(json!({"op": "main"})).json;
+    assert_eq!(fresh["mirror"]["state"], "behind", "{fresh}");
+    assert_eq!(second["mirror"], fresh["mirror"], "{second}");
     stream.finish();
 }
 

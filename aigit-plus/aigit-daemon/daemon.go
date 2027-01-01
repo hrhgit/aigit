@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -94,7 +93,7 @@ func loop(home string, watch *kit.ExeWatch) error {
 			w.close()
 		}
 	}()
-	var registered []string
+	var registered map[string]bool
 	wakes := startWakes()
 	defer wakes.close()
 	var next time.Time
@@ -108,9 +107,12 @@ func loop(home string, watch *kit.ExeWatch) error {
 				kit.Log(kit.LevelWarn, kit.AsError(err).Code, err.Error())
 			} else {
 				wakes.update(dirs)
-				registered = dirs
+				registered = make(map[string]bool, len(dirs))
+				for _, dir := range dirs {
+					registered[dir] = true
+				}
 				for dir := range s.Repos {
-					if !slices.Contains(dirs, dir) {
+					if !registered[dir] {
 						delete(s.Repos, dir)
 						changed = true
 					}
@@ -133,13 +135,13 @@ func loop(home string, watch *kit.ExeWatch) error {
 			select {
 			case row := <-w.job:
 				w.job = nil
-				if slices.Contains(registered, dir) {
+				if registered[dir] {
 					s.Repos[dir] = row
 					changed = true
 				}
 			default:
 			}
-			if w.job == nil && (leaving || !slices.Contains(registered, dir)) {
+			if w.job == nil && (leaving || !registered[dir]) {
 				w.close()
 				delete(workers, dir)
 			}
