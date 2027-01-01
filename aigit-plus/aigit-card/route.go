@@ -41,7 +41,7 @@ type target struct {
 	machine string
 }
 
-func (cs *cards) route(app *kit.App, a *action, h *history, note string, unlock func()) (bool, error) {
+func (cs *cards) route(app *kit.App, a *action, h *history, by *caller, note string, unlock func()) (bool, error) {
 	var targets []target
 	var local []*card
 	for _, id := range append([]string{a.id()}, a.also...) {
@@ -50,13 +50,21 @@ func (cs *cards) route(app *kit.App, a *action, h *history, note string, unlock 
 			return false, err
 		}
 		w := cs.worker(c)
+		on := first(w.On, w.machine)
+		// 转发会带上接手机的执行号，先核对报告者自己的执行号。本机 done 由 apply 核对。
+		report := a.name == "stop" && a.op.Blocked != nil || a.name == "done" && on != nil
+		if report && by.execution != nil && w.To != nil {
+			if err = w.expectExecutor(by.execution, by.dir, by.agent); err != nil {
+				return false, err
+			}
+		}
 		if err = w.requireWorker(); err != nil {
 			return false, err
 		}
 		if w.State == closed || c.State == closed {
 			return false, kit.Errorf("closed", "任务卡已关闭")
 		}
-		if on := first(w.On, w.machine); on != nil {
+		if on != nil {
 			targets = append(targets, target{c, *on})
 		} else {
 			local = append(local, c)

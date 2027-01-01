@@ -136,6 +136,98 @@ fn stop_answer(repo: &TestRepo, sent: &Value) -> Value {
 }
 
 #[test]
+fn delivery_golden_old_result() {
+    let traces: Value = serde_json::from_str(GOLDEN).unwrap();
+    let rows = traces["relay"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    let trio = Trio::new("delivery-golden-old-result", &[], true);
+    let (b, c) = (&trio.b, &trio.c);
+    let id = trio.dispatch_to_beta("换机后旧执行者补写结果");
+    let first = claim(b, &id, &b.repo);
+    let old = first.json["card"]["execution"].as_str().unwrap();
+    b.write(&b.repo, "draft.txt", "from beta");
+    b.aigit(&b.repo, &["card", "move", &id, "--on", "gamma"]);
+    sync(b);
+    sync(c);
+    let next = claim(c, &id, &c.repo);
+    let current = next.json["card"]["execution"].as_str().unwrap();
+    assert_ne!(old, current);
+    assert_eq!(
+        fs::read_to_string(c.repo.join("draft.txt")).unwrap(),
+        "from beta"
+    );
+    assert!(next.json["card"]["handoff"]["received"]["version"].is_string());
+    let write = |repo: &TestRepo, token: &str, text: &str| {
+        repo.aigit_raw(
+            &repo.repo,
+            &["card", "done", &id, "--result", text],
+            &[("AIGIT_CARD_EXECUTION", token)],
+            None,
+        )
+    };
+    let good = write(c, current, "current");
+    assert_eq!(good.code, 0, "{good:?}");
+    let mut tokens = vec![old.to_owned(), current.to_owned()];
+    let mut queued = None;
+    for row in rows {
+        match row["op"].as_str().unwrap() {
+            "sync" => {
+                sync(c);
+                sync(b);
+                assert_eq!(show(b, &id)["result"], row["result"]);
+            }
+            "old" => {
+                let late = write(b, old, "stale");
+                assert_eq!(late.json["error"], "changed", "{late:?}");
+                assert!(late.json["request"].is_null(), "{late:?}");
+            }
+            "manual" => {
+                let out = b.aigit(&b.repo, &["card", "done", &id, "--result", "manual"]);
+                queued = Some(out["request"].as_str().unwrap().to_owned());
+            }
+            "restart" => {
+                let before = show(c, &id);
+                let rev = before["dispatch_revision"].as_str().unwrap();
+                let dir = c.repo.to_str().unwrap();
+                let out = c.aigit(
+                    &c.repo,
+                    &["card", "start", &id, "--dir", dir, "--expect", rev],
+                );
+                let token = out["card"]["execution"].as_str().unwrap().to_owned();
+                assert!(!tokens.contains(&token));
+                tokens.push(token);
+            }
+            "deliver" => {
+                relay(b, c, b);
+                if let Some(key) = queued.take() {
+                    let answer = &show(b, &id)["operations"][&key]["response"];
+                    if row["result"] == "manual" {
+                        assert_eq!(answer["ok"], true, "{answer}");
+                    } else {
+                        assert_eq!(answer["error"], "changed", "{answer}");
+                    }
+                }
+            }
+            op => panic!("unknown relay operation {op}"),
+        }
+        let sender = show(b, &id);
+        let pending = sender["operations"].as_object().is_some_and(|ops| {
+            ops.values()
+                .any(|q| q["pending"] == true && q["request"]["operation"]["op"] == "done")
+        });
+        assert_eq!(row["pending"], pending, "{row}: {sender}");
+        let card = show(c, &id);
+        let index = row["execution"].as_u64().unwrap() as usize - 1;
+        assert_eq!(card["execution"], tokens[index], "{row}: {card}");
+        assert_eq!(card["revision"], row["revision"], "{row}: {card}");
+        assert_eq!(card["result"], row["result"], "{row}: {card}");
+        assert_eq!(card["execution_results"][0]["execution"], current);
+        assert_eq!(card["execution_results"][0]["result"], "current");
+        assert!(card["delivery"].is_null());
+    }
+}
+
+#[test]
 fn delivery_golden_stop_while_exiting() {
     let traces: Value = serde_json::from_str(GOLDEN).unwrap();
     let expected = &traces["stop_race"];
