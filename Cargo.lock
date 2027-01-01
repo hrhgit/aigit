@@ -119,6 +119,7 @@ dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
  "clap",
+ "libc",
  "serde",
  "serde_json",
 ]

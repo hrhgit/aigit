@@ -80,6 +80,23 @@
 - `skipped_procs`：不再查进程，固定为 `null`。`prune --json` 里的同名字段也一样。
 - `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置。
 
+## Mac 跨轮计量对账
+
+`aigit disk compare [--rebuild] --json` 返回下表。两遍都量完但有差异时仍返回整份报告，退出码为 1。锁忙（`busy`）、版本不支持（`compare_format`）、读取变化的线程意外退出（`compare_failed`）或无法读取等执行错误用通常的错误对象。
+
+| 字段 | 含义 |
+| --- | --- |
+| `ok`、`difference` | 一致时为 `true`、`null`。不一致时为 `false` 和首个差异。其 `kind` 为 `directory`、`plan`、`cache`、`cache_count` 或 `usage`，前三种附 `path`。目录差异另附两边的目录摘要（缺项为 `null`）和 `reported`，后者表示变化记录或范围缺口要求重查该处 |
+| `generation`、`book_bytes`、`full_first` | 已发布的代数、本轮写入文件的长度和本轮是否先完整计量。未写时保留旧代数，长度和 `save` 为 `null` |
+| `full`、`incremental` | 各有写账前项目 `bytes`、中心文件 `center_bytes`（未单列时为 `null`）、模拟清理后项目 `projected_bytes`、按判断顺序排列的 `plan`。每项是上面的缓存对象，另有 `exclusive` 表示该块单独计入的文件和目录字节，硬链接另算 |
+| 两边的读取量 | `read`、`reused` 是固定内容列举和沿用的目录层数，`shared` 是读到含硬链接的层数。`files_read`、`files_saved` 为对应的非目录项数。另行发现和计量的缓存与中心合并样本不计入这组数 |
+| 两边的变化依据 | `events` 是路径事件数，`alias_ids` 是不同的硬链接文件编号数。`rescan` 每项列 `root` 和整片重读的 `reason`。包括初次建账或强制重建 `cold`、根或历史变动 `root_or_history_changed`、`missing_root`、`unknown_mount`、`no_history`、`incomplete_history`、`stream_gap`、`ambiguous_path` 和 `hardlink` |
+| 耗时 | 每项含经过的 `wall_us` 与处理器时间 `cpu_us`，单位为微秒。整遍计入本进程和已退出的子进程。两边各有 `cost` 及 `phases` 下的发现与缓存计量 `discovery`、变化查询 `journal`、整仓合计 `accounting` 和模拟清理 `planning`。顶层 `incremental_total` 加上读账 `load` 和实际写账 `save`，不含完整对照、两边比对和输出 |
+
+先取得工作目录清单，然后同时发现缓存和查询变化。`discovery` 含取清单和子进程的时间。两个并行步骤分别记各自线程的 CPU，用时有重合，不能把各阶段耗时相加。整遍 `cost` 已含等两边完成的时间。
+
+只有 `compare` 读写 `disk/compare.json`。私有记录含本机绝对路径、目录明细和各根的历史位置。持 `disk/compare.lock` 后读账，同目录临时文件改名替换。可重建，不承诺断电后仍有最新一代。
+
 ## `aigit disk clean [-n] [--now] [<工作目录>…] --json`
 
 正常跑完：

@@ -20,6 +20,7 @@ use crate::space::SpaceTracker;
 use crate::state;
 use crate::{Repo, Result, err, now};
 use aigit_plugin_kit::fsutil::{self, DirMap};
+use aigit_plugin_kit::git::WorktreeInfo;
 use aigit_plugin_kit::platform;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -123,6 +124,7 @@ struct Plan {
 /// 一块工作目录缓存在一次取样中同时提供计量、私密路径和实删所需的树指纹。
 fn discover_worktrees(
     repo: &Repo,
+    worktrees: &[WorktreeInfo],
     cfg: &Config,
     scan: Option<&mut crate::project::Scan>,
     include_generated: bool,
@@ -131,6 +133,7 @@ fn discover_worktrees(
     let mut samples = Vec::new();
     let discover = find::discover(
         repo,
+        worktrees,
         cfg,
         include_generated,
         scan,
@@ -155,10 +158,11 @@ fn discover_worktrees(
 
 pub(crate) fn measure_for_du(
     repo: &Repo,
+    worktrees: &[WorktreeInfo],
     cfg: &Config,
     scan: &mut crate::project::Scan,
 ) -> Result<(DiscoverResult, Vec<MeasuredCache>)> {
-    let (discover, samples) = discover_worktrees(repo, cfg, Some(scan), true, true)?;
+    let (discover, samples) = discover_worktrees(repo, worktrees, cfg, Some(scan), true, true)?;
     let mut measured: Vec<_> = samples.into_iter().map(|s| s.measured).collect();
     measured.extend(
         discover
@@ -180,8 +184,14 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
     let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
         .then(crate::project::Scan::default);
-    let (discover, mut samples) =
-        discover_worktrees(repo, &cfg, scan.as_mut(), false, opts.dry_run)?;
+    let (discover, mut samples) = discover_worktrees(
+        repo,
+        &repo.worktrees()?,
+        &cfg,
+        scan.as_mut(),
+        false,
+        opts.dry_run,
+    )?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
     samples.extend(discover.center_caches.iter().filter_map(|c| {
         if opts.dry_run {

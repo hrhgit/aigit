@@ -8,7 +8,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default)]
+#[cfg(target_os = "macos")]
+pub(crate) mod incremental;
+
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub(crate) struct Usage {
     pub bytes: u64,
     /// du 的中心文件合计，独立于整仓去重，保留模拟删除前的值。
@@ -140,10 +143,22 @@ impl Scan {
     }
 
     pub(crate) fn finish<'a>(
+        self,
+        repo: &'a Repo,
+        worktrees: impl Iterator<Item = &'a PathBuf>,
+        caches: impl Iterator<Item = &'a PathBuf>,
+    ) -> Result<Usage> {
+        self.finish_with(repo, worktrees, caches, |reader, dir| {
+            reader.fold_usage(dir, Directory::add)
+        })
+    }
+
+    fn finish_with<'a>(
         mut self,
         repo: &'a Repo,
         worktrees: impl Iterator<Item = &'a PathBuf>,
         caches: impl Iterator<Item = &'a PathBuf>,
+        mut read: impl FnMut(&mut platform::DiskReader, &Path) -> std::io::Result<Directory>,
     ) -> Result<Usage> {
         let mut roots = HashSet::new();
         for root in worktrees.chain(std::iter::once(&repo.common_dir)) {
@@ -196,8 +211,10 @@ impl Scan {
                 {
                     center_files = self.report_center.then(Contents::default);
                     merged
-                } else {
+                } else if owner.is_some() {
                     reader.fold_usage(&dir, Directory::add)?
+                } else {
+                    read(&mut reader, &dir)?
                 };
                 if let Some(files) = &mut center_files
                     && dir.starts_with(&data)

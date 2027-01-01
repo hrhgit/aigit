@@ -34,6 +34,8 @@ pub mod trunk;
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::git::Git;
 pub use aigit_plugin_kit::{Error, Result, err, format_age, now};
+#[cfg(target_os = "macos")]
+pub use project::incremental::compare_usage;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 

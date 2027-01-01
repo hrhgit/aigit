@@ -1,6 +1,6 @@
 # `aigit-disk`：把工作目录里能还的空间还回去
 
-> 已实现：`install`/`uninstall`、`du`、`clean`（手动与自动）、`prune`（手动回收整个工作目录）、`status` 与两条警报；`dedup` 尚未实现且不留空壳命令。不改内核，只用现有 git 与 aigit 接口。
+> 已实现：`install`/`uninstall`、`du`、Mac 上的 `compare`、`clean`（手动与自动）、`prune`（手动回收整个工作目录）、`status` 与两条警报；`dedup` 尚未实现且不留空壳命令。不改内核，只用现有 git 与 aigit 接口。
 
 并行越多，工作目录越多。git 的工作目录之间只共用 `.git`：检出的文件、装的依赖、构建输出各存各的，也没有谁知道哪个目录已经没人用了。这个插件只管一件事：**把工作目录里不丢东西就能还回去的空间还回去，并让占用看得见。** 不丢东西的还法有三种：能重新生成的，没人用时删掉（`clean`，已做）；整个目录的内容都已经在主干里的，删掉整个目录（`prune`，已做）；内容相同的，只存一份（`dedup`，未做）。
 
@@ -12,7 +12,7 @@
 |---|---|
 | `README.md` | 总览、命令与配置表、现状与决定记录 |
 | `rules.md` | 清什么、缓存使用判断、一圈循环、脱开后台跑、删法、删整个工作目录（`prune`）、未实现项、规则在猜的地方、不做的 |
-| `schema.md` | 状态文件 `state.json`、`du`/`clean`/`prune`/`status` 的固定 JSON 字段、警报与 `reason` 词表 |
+| `schema.md` | 状态文件 `state.json`、`du`/`compare`/`clean`/`prune`/`status` 的固定 JSON 字段、警报与 `reason` 词表 |
 | `perf.md` | 开发机初测、20 工作目录 / 20 万文件重度实测、门槛判断进程数与耗时、要测的情况 |
 
 ## git 缺的，aigit 有的
@@ -35,12 +35,19 @@ git 的邮件列表上提过给忽略规则加一种“忽略但要留着”的�
 
 工作目录可用 [文件分类声明](../files.md) 登记额外的缓存目录和私密文件。块内有声明为私密的文件时整块保留；带缓存标记的目录里没声明的手写文件仍会随之删除，直接跑 `cargo clean` 也会删除构建目录里的手写文件。
 
+## 在 Mac 上核对跨轮计量
+
+运行 `aigit disk compare` 会分别完整计量和尝试沿用上次目录明细，逐项核对两遍的结果。首次两边都完整读取，之后每轮交换先后。只在两边一致时更新本机的 `<数据目录>/disk/compare.json`。这份文件本身也占项目空间，下轮按实际大小计入。程序退出就停止读取系统的变化记录。
+
+对不上时退出码为 1，报告首个差异，保留旧账。若有编译或清理同时写文件，等写入结束再核对。仍有差异时保留 `--json` 输出，运行 `aigit disk compare --rebuild` 从头核对。原记录损坏或格式不支持时，先将该文件移出项目留存再运行。核对会花两遍时间，日常查占用仍用 `du`。清理、写入预留和工作目录回收都不用这份记录。[报告字段](schema.md#mac-跨轮计量对账) · [实测](../../plan-native/cleanup-incremental-mac.md)
+
 ## 命令、`status` 和配置
 
 | 命令 | 做什么 |
 |---|---|
 | `aigit disk install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 和 `aigit.status`、`aigit.daemon.disk`（经 `aigit plugin add disk --on-event --events version --events landed --events closed --events dir_connected --status`），别的不改 |
 | `aigit disk du [--json]` | 现在量一遍各工作目录、缓存与中心数据目录，见“看” |
+| `aigit disk compare [--rebuild] [--json]` | 仅 Mac。核对两种整仓计量和模拟清理结果，写对账记录，不删除文件。`--rebuild` 本轮不沿用旧明细 |
 | `aigit disk clean [-n] [--now] [<工作目录>…] [--json]` | 现在清一圈，规则和自动的一样。`-n`（`--dry-run`）试取现有编译锁，模拟清理，不写状态。`--now` 跳过空间和时间条件，仍保留占位、使用中的锁和内容保护。给 `<工作目录>…` 时只动这些目录里的缓存，别的照量、照报 |
 | `aigit disk prune [-n] [--expire <时间>] [<目录>…] [--json]` | 只手动：回收满足 6 条安全条件的整个工作目录（先清缓存再 `git worktree remove`，不加 `--force`，分支留着并提示可用 `git worktree add` 找回）。`-n` 只列会删哪些、为什么留哪些，不拿锁不动手；`--expire` 收 `now` 或 `7d`/`24h` 等，不给读 `aigit-disk.pruneExpire` |
 | `aigit disk status [--json]` | 严格只读：不扫目录、不建目录、不建锁、不写文件，读上一圈记下的数与共享编译可预留的余额，现算警报与剩余空间 |

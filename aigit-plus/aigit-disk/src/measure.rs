@@ -44,7 +44,7 @@ pub fn mtime_secs(meta: &Metadata) -> i64 {
 }
 
 /// 一个计量范围内，普通文件和目录直接合计，硬链接留下身份供跨范围去重。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub(crate) struct Contents {
     // 中心文件合计只收文件，项目占用和可回收量还要算目录本身。
     pub unique: u64,

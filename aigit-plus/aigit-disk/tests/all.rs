@@ -3,6 +3,8 @@
 mod build_cache;
 mod clean_rules;
 mod common;
+#[cfg(target_os = "macos")]
+mod compare;
 mod edge_and_events;
 mod event_handoff;
 mod file_declarations;

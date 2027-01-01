@@ -118,7 +118,7 @@ fn build_dir_row(
     ))
 }
 
-fn held_worktrees(discover: &find::DiscoverResult) -> Result<DirMap<bool>> {
+pub(crate) fn held_worktrees(discover: &find::DiscoverResult) -> Result<DirMap<bool>> {
     let mut held_map: DirMap<bool> = DirMap::new();
     for wt in &discover.worktrees {
         if !wt.locked && wt.declaration_error.is_none() {
@@ -132,7 +132,8 @@ fn held_worktrees(discover: &find::DiscoverResult) -> Result<DirMap<bool>> {
 pub fn collect(repo: &Repo) -> Result<Value> {
     let cfg = Config::load(repo)?;
     let mut scan = crate::project::Scan::for_du();
-    let (discover, all_measured) = sweep::measure_for_du(repo, &cfg, &mut scan)?;
+    let (discover, all_measured) =
+        sweep::measure_for_du(repo, &repo.worktrees()?, &cfg, &mut scan)?;
     let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let held_map = held_worktrees(&discover)?;

@@ -53,6 +53,13 @@ enum Cmd {
     Settings,
     /// 查看各工作目录、缓存与中心数据目录的占用
     Du,
+    /// 核对整仓增量计量与完整扫描，写对账记录，不清理缓存
+    #[cfg(target_os = "macos")]
+    Compare {
+        /// 放弃复用，核对一致后再替换原有记录
+        #[arg(long)]
+        rebuild: bool,
+    },
     /// 清理旧缓存
     Clean {
         /// 预演，不实际删除、不拿锁、不写状态
@@ -130,6 +137,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let report = du::collect(&repo)?;
             let text = du::render(&report);
             cli.global.say(report, text);
+        }
+        #[cfg(target_os = "macos")]
+        Cmd::Compare { rebuild } => {
+            let result = aigit_disk::compare_usage(&repo, *rebuild)?;
+            let text = result.render();
+            let ok = result.matches();
+            cli.global.say(result.json(), text);
+            if !ok {
+                std::process::exit(1);
+            }
         }
         Cmd::Clean { dry_run, now, dirs } => {
             let resolved_dirs: Vec<PathBuf> = dirs

@@ -17,6 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [[test]]
 name = "all"
 path = "tests/all.rs"

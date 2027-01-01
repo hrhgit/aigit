@@ -155,24 +155,31 @@ pub fn cache_contains_worktree(cache_path: &Path, normalized_worktrees: &[PathBu
 
 /// 统计占用时还要区分生成物和其它忽略项。
 pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
-    discover(repo, cfg, true, None, |wt, rules, matcher, _| {
-        check_private(wt, rules, matcher, None);
-    })
+    discover(
+        repo,
+        &repo.worktrees()?,
+        cfg,
+        true,
+        None,
+        |wt, rules, matcher, _| {
+            check_private(wt, rules, matcher, None);
+        },
+    )
 }
 
 /// 清理只查缓存，du 还需要生成物。整仓计量和发现同在一轮时共用中心样本。
 pub(crate) fn discover(
     repo: &Repo,
+    wts: &[WorktreeInfo],
     cfg: &Config,
     include_generated: bool,
     mut accounting: Option<&mut crate::project::Scan>,
     mut inspect: impl FnMut(&mut WorktreeScan, &Rules, &mut Matcher, Option<&mut crate::project::Scan>),
 ) -> Result<DiscoverResult> {
-    let wts = repo.worktrees()?;
     let wt_norms: Vec<PathBuf> = wts.iter().map(|wt| normalize_path(&wt.path)).collect();
     let mut worktrees = Vec::with_capacity(wts.len());
     let mut matcher = DirectoryMatcher::for_worktrees(wts.len());
-    for wt in &wts {
+    for wt in wts {
         if let Some((mut scan, rules)) = scan(wt, cfg, include_generated, None, &mut matcher)? {
             for c in &mut scan.caches {
                 c.has_worktree = cache_contains_worktree(&c.path, &wt_norms);
