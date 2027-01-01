@@ -1,0 +1,378 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json/v2"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/kittest"
+)
+
+type fields = map[string]any
+
+type scene struct {
+	*kittest.Repo
+	t                    *testing.T
+	repo, session, actor string
+	seq                  int
+	plugin               *exec.Cmd
+	in                   io.WriteCloser
+	out                  *bufio.Reader
+	stderr               bytes.Buffer
+}
+
+func setup(t *testing.T) *scene {
+	r := kittest.New(t)
+	r.Install("aigit-autoland", kittest.Program(t, "aigit-autoland", "aigit-plus/aigit-autoland"))
+	r.Write(filepath.Join(r.Dir, "f"), "seed")
+	r.Git("add", "f")
+	r.Git("commit", "-m", "seed")
+	r.Aigit("init")
+	dir := filepath.Join(r.Root, "a")
+	r.Aigit("connect", dir)
+	s := &scene{Repo: r, t: t, repo: filepath.Join(r.Dir, ".git"), session: "claude/alice"}
+	r.Dir = dir
+	t.Cleanup(s.shutdown)
+	return s
+}
+
+func (s *scene) shutdown() {
+	if s.plugin == nil {
+		return
+	}
+	_ = s.in.Close()
+	if err := s.plugin.Wait(); err != nil {
+		s.t.Errorf("插件退出 %v %s", err, s.stderr.String())
+	}
+	s.plugin = nil
+}
+func (s *scene) begin() {
+	s.plugin = s.Command(s.Dir, "aigit-autoland", "agent-serve")
+	var err error
+	if s.in, err = s.plugin.StdinPipe(); err != nil {
+		s.t.Fatal(err)
+	}
+	out, err := s.plugin.StdoutPipe()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.out = bufio.NewReader(out)
+	s.plugin.Stderr = &s.stderr
+	if err = s.plugin.Start(); err != nil {
+		s.t.Fatal(err)
+	}
+	if err = send(s.in, fields{"hello": fields{"v": 1, "repo": s.repo}}); err != nil {
+		s.t.Fatal(err)
+	}
+}
+func (s *scene) emit(kind string, data fields) string {
+	s.t.Helper()
+	s.seq++
+	if s.plugin == nil {
+		s.begin()
+	}
+	var actor any
+	if s.actor != "" {
+		actor = s.actor
+	}
+	e := fields{"v": 1, "id": fmt.Sprint(s.seq), "seq": s.seq, "session": s.session, "actor": actor, "dir": s.Dir, "repo": s.repo, "type": kind, "data": data}
+	if data["late"] == true {
+		e["late"] = true
+	}
+	if err := send(s.in, fields{"event": e, "n": s.seq, "answer": true}); err != nil {
+		s.t.Fatal(err)
+	}
+	line, err := s.out.ReadString('\n')
+	if err != nil {
+		s.t.Fatal(err, s.stderr.String())
+	}
+	var response struct {
+		N     int `json:"n"`
+		Reply struct {
+			Continue string `json:"continue"`
+		} `json:"reply"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(line), &response); err != nil || response.Error != "" || response.N != s.seq {
+		s.t.Fatalf("%v %s: %s", err, kind, line)
+	}
+	return response.Reply.Continue
+}
+func (s *scene) edit(text string) { s.Write(filepath.Join(s.Dir, "f"), text) }
+func (s *scene) write(text string) {
+	s.edit(text)
+	s.emit("tool.end", fields{"call": "edit", "command": nil, "background": false, "writes": []string{"f"}, "ok": true})
+}
+func (s *scene) stop() string { return s.emit("turn.end", fields{"background": false}) }
+func (s *scene) want(text string, holds int) {
+	s.t.Helper()
+	if got := s.Git("show", "refs/aigit/main:f"); got != text {
+		s.t.Errorf("主干 %q，期望 %q", got, text)
+	}
+	list := s.Aigit("hold", "--list")["holds"].([]any)
+	if len(list) != holds {
+		s.t.Errorf("占位 %v，期望 %d", list, holds)
+	}
+}
+func (s *scene) counts(versions, queued, landed int) {
+	s.t.Helper()
+	got := map[string]int{}
+	for _, event := range s.Aigit("events")["events"].([]any) {
+		got[event.(fields)["kind"].(string)]++
+	}
+	if got["version"] != versions || got["enqueued"] != queued || got["landed"] != landed {
+		s.t.Errorf("中心事件 %v，期望版本/排队/落地 %d/%d/%d", got, versions, queued, landed)
+	}
+}
+func bash(call, cmd string, ok bool) fields {
+	return fields{"call": call, "command": cmd, "commands": [][]string{strings.Fields(cmd)}, "background": false, "writes": nil, "ok": ok}
+}
+func (s *scene) check(cmd string, pass bool) {
+	d := bash("test", cmd, pass)
+	s.emit("tool.start", d)
+	s.emit("tool.end", d)
+}
+
+func TestRecord(t *testing.T) {
+	s := setup(t)
+	s.edit("unreported")
+	s.emit("tool.end", fields{"call": "r", "writes": []string{}, "command": nil, "background": false})
+	s.emit("tool.end", fields{"call": "late", "writes": nil, "late": true, "command": nil, "background": nil})
+	s.counts(0, 0, 0)
+	s.emit("tool.end", bash("failed", "editor", false))
+	s.counts(1, 0, 0)
+	s.write("one")
+	s.counts(2, 0, 0)
+	s.edit("missed")
+	if reply := s.stop(); reply != "" {
+		t.Fatal(reply)
+	}
+	s.stop()
+	s.want("missed", 0)
+	s.counts(3, 1, 1)
+	if title := s.Git("log", "-1", "--format=%s", "refs/aigit/main"); !strings.Contains(title, "f") {
+		t.Fatal(title)
+	}
+}
+func TestChecks(t *testing.T) {
+	s := setup(t)
+	s.write("v1")
+	d := bash("check", "go test ./...", true)
+	s.emit("tool.start", d)
+	s.edit("v2")
+	s.emit("tool.end", d)
+	s.want("seed", 0)
+	s.check("cargo test -p foo", false)
+	s.check("go vet ./...", false)
+	s.stop()
+	s.shutdown()
+	s.session = "claude/bob"
+	s.check("cargo test -p bar", true)
+	s.check("go vet ./...", true)
+	s.stop()
+	s.want("seed", 0)
+	s.check("cargo test --package foo -p bar", true)
+	s.want("v2", 0)
+}
+func TestCommit(t *testing.T) {
+	s := setup(t)
+	s.write("before")
+	s.check("go test ./...", false)
+	d := bash("commit", "git commit -am subject", true)
+	s.emit("tool.start", d)
+	s.want("seed", 1)
+	s.Git("commit", "-am", "first")
+	s.edit("second")
+	s.Git("commit", "-am", "subject")
+	s.edit("after")
+	s.emit("tool.end", d)
+	s.want("after", 0)
+	if got := s.Git("log", "-1", "--format=%B", "refs/aigit/main"); !strings.Contains(got, "subject") || !strings.Contains(got, "first") {
+		t.Fatal(got)
+	}
+}
+func TestWritersAndExternalHold(t *testing.T) {
+	s := setup(t)
+	s.write("a")
+	s.session = "claude/bob"
+	s.write("b")
+	s.stop()
+	s.want("seed", 0)
+	s.Aigit("hold", "external", "--for", "60")
+	s.session = "claude/alice"
+	s.stop()
+	s.want("seed", 1)
+	s.Aigit("hold", "external", "--release")
+	s.stop()
+	s.want("b", 0)
+	s.counts(2, 1, 1)
+}
+func TestChildrenAndTasks(t *testing.T) {
+	s := setup(t)
+	s.write("a")
+	for i, call := range []string{"one", "two"} {
+		d := bash(call, "sleep 1", true)
+		d["background"] = true
+		s.emit("tool.start", d)
+		if i == 0 {
+			s.emit("tool.end", d)
+		}
+		s.emit("task.start", fields{"task": call, "call": call})
+		if i == 1 {
+			s.emit("tool.end", d)
+		}
+	}
+	s.actor = "sub"
+	s.emit("actor.start", fields{})
+	s.write("child")
+	s.actor = ""
+	s.stop()
+	s.want("seed", 3)
+	s.shutdown()
+	for i, call := range []string{"one", "two"} {
+		s.emit("task.end", fields{"task": call, "call": call, "outcome": "normal"})
+		s.want("seed", 2-i)
+	}
+	s.actor = "sub"
+	s.edit("last")
+	s.emit("actor.end", fields{})
+	s.want("last", 0)
+	s.counts(3, 1, 1)
+}
+func TestConflict(t *testing.T) {
+	s := setup(t)
+	s.write("local")
+	dir := s.Dir
+	s.Dir = filepath.Dir(s.repo)
+	peer := filepath.Join(s.Root, "peer")
+	s.Aigit("connect", peer)
+	s.Dir = peer
+	s.edit("other")
+	s.Aigit("land")
+	s.Dir = dir
+	s.check("go test ./...", true)
+	if reply := s.stop(); !strings.Contains(reply, "aigit merge") || !strings.Contains(reply, "f") {
+		t.Fatal(reply)
+	}
+	s.shutdown()
+	if reply := s.stop(); reply != "" {
+		t.Fatal(reply)
+	}
+	s.want("other", 0)
+}
+
+// 在临时中心真实执行命令，在请求发出前或已写入、应答尚未返回时杀掉插件。
+func TestHostRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("故障注入使用 sh 和 kill")
+	}
+	s := setup(t)
+	for name, dir := range map[string]string{"aigit-agent-next": "aigit-plus/aigit-agent-next", "aigit-agent-hook": "aigit-plus/aigit-agent-next/hook"} {
+		s.Install(name, kittest.Program(t, name, dir))
+	}
+	home, err := os.MkdirTemp("", "al")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	proxy := filepath.Join(s.Root, "proxy")
+	s.Write(proxy, `#!/bin/sh
+if [ "$1" = request ]; then
+  IFS= read -r line || exit 1
+  printf '%s\n' "$line" > "$HOME/input"
+  exec < "$HOME/input"
+fi
+if [ -f "$HOME/$1.before" ]; then
+  mv "$HOME/$1.before" "$HOME/seen.before"
+  kill -9 "$PPID"
+  exit 1
+fi
+"$HOME/bin/aigit" "$@" > "$HOME/result"
+status=$?
+if [ -f "$HOME/$1.after" ]; then
+  mv "$HOME/$1.after" "$HOME/seen.$1"
+  kill -9 "$PPID"
+fi
+cat "$HOME/result"
+exit "$status"
+`)
+	if err := os.Chmod(proxy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(s.Root, "plugin")
+	s.Write(launcher, `#!/bin/sh
+export AIGIT_EXE="$HOME/proxy"
+exec "$HOME/bin/aigit-autoland" "$@"
+`)
+	if err := os.Chmod(launcher, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.Env = []string{"AIGIT_AGENT_HOME=" + home}
+	s.Git("config", "aigit.autoland.program", launcher)
+	for range 2 {
+		if o := s.Run(s.Dir, "aigit-autoland", "install"); o.Code != 0 {
+			t.Fatal(o)
+		}
+	}
+	service := s.Command(s.Dir, "aigit-agent-next", "serve")
+	service.Stderr = os.Stderr
+	if err := service.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = service.Process.Kill(); _ = service.Wait() }()
+	hook := func(kind, call string) {
+		f := fields{"session_id": "test", "cwd": s.Dir, "hook_event_name": kind, "prompt_id": call, "prompt": "edit", "tool_use_id": call, "tool_name": "Edit", "tool_input": fields{"file_path": filepath.Join(s.Dir, "f")}, "tool_response": fields{"success": true}, "background_tasks": []string{}}
+		cmd := s.Command(s.Dir, "aigit-agent-hook", "claude")
+		var in bytes.Buffer
+		if err := send(&in, f); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Stdin = &in
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	// 首轮后编辑先记在上一基线，Stop 跟上主干时同一棵树换基线再记一次。
+	for i, point := range []string{"publish.after", "request.before", "request.after"} {
+		hook("UserPromptSubmit", point)
+		s.edit(point)
+		s.Write(filepath.Join(s.Root, point), "")
+		hook("PostToolUse", point)
+		s.counts(max(1, 2*i), i, i)
+		hook("Stop", point)
+		s.want(point, 0)
+		s.counts(2*i+1, i+1, i+1)
+	}
+	seen := map[string]bool{}
+	for _, raw := range s.Aigit("events")["events"].([]any) {
+		e := raw.(fields)
+		if e["kind"] != "version" {
+			continue
+		}
+		d := e["data"].(fields)
+		k := d["base"].(string) + d["tree"].(string)
+		if seen[k] {
+			t.Fatal("同一基线重复记版本", k)
+		}
+		seen[k] = true
+	}
+	for _, name := range []string{"seen.publish", "seen.before", "seen.request"} {
+		if _, err := os.Stat(filepath.Join(s.Root, name)); err != nil {
+			t.Error(err)
+		}
+	}
+	if got := s.Git("rev-list", "--count", "refs/aigit/main"); got != "4" {
+		t.Error(got)
+	}
+	if o := s.Run(s.Dir, "aigit-autoland", "uninstall"); o.Code != 0 {
+		t.Fatal(o)
+	}
+}
