@@ -72,6 +72,39 @@ fn publishing_one_file_starts_only_the_gits_that_read_it() {
     assert!(!gits.iter().any(|cmd| cmd == "write-tree"), "{gits:?}");
 }
 
+// 普通目录第一次跟进只启动收文件、写文件、改暂存、刷新和移动分支这五步。
+#[test]
+fn clean_follow_needs_at_most_five_gits_per_directory() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let lab = Lab::new("speed-follow");
+    let repo = lab.repo();
+    let dirs = [lab.connect("one"), lab.connect("two"), lab.connect("three")];
+    let old = lab.main();
+    lab.write(&repo, "f.txt", "new version\n");
+    lab.quiet(&repo, &["land", "-m", "advance"]);
+    let target = lab.main();
+    assert_ne!(target, old);
+    for dir in &dirs {
+        assert_eq!(lab.git(dir, &["rev-parse", "HEAD"]), old);
+    }
+    let gits = started(&lab, &repo, "trace-follow", &["queue", "run"]);
+    let tree = lab.git(&repo, &["rev-parse", "refs/aigit/main^{tree}"]);
+    for dir in &dirs {
+        assert_eq!(lab.git(dir, &["rev-parse", "HEAD"]), target);
+        assert_eq!(lab.read(dir, "f.txt"), "new version\n");
+        assert_eq!(lab.git(dir, &["write-tree"]), tree);
+    }
+    assert!(!gits.is_empty(), "{gits:?}");
+    assert!(gits.len() <= 5 * dirs.len(), "{gits:?}");
+    assert!(gits.iter().all(|name| matches!(
+        name.as_str(), "add" | "read-tree" | "update-index" | "update-ref"
+    )), "{gits:?}");
+    let idle = started(&lab, &repo, "trace-idle", &["queue", "run"]);
+    assert!(idle.is_empty(), "{idle:?}");
+}
+
 // publish、status 的回答里带着 HEAD 在哪个提交：插件用不着再起一个 git 去问。
 #[test]
 fn a_report_says_where_head_is() {
