@@ -48,7 +48,7 @@ impl CacheWhy {
 pub enum CacheScope {
     Worktree(PathBuf),
     Center { owner: String, owner_dir: PathBuf },
-    Build { lock: PathBuf, evidence: crate::build::Evidence },
+    Build { lock: PathBuf, evidence: crate::build::Evidence, repeated: bool },
 }
 
 impl CacheScope {
@@ -154,7 +154,7 @@ pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
         }
     }
     let mut center_caches = scan_center(&repo.data_dir);
-    crate::build::discover(&repo.common_dir, &mut center_caches);
+    crate::build::discover(repo, &mut center_caches);
     for wt in &mut worktrees {
         for c in &mut wt.caches {
             c.has_worktree = cache_contains_worktree(&c.path, &wt_norms);

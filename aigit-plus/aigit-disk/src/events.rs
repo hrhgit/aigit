@@ -126,6 +126,7 @@ mod tests {
                 top_kept: vec![],
             }),
             project_bytes: None,
+            build_evictions: Default::default(),
             caches: CacheSummary::default(),
             filesystems: vec![],
             failures: Default::default(),

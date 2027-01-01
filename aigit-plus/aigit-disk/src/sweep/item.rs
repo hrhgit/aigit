@@ -142,7 +142,7 @@ pub(super) fn process_one(
         acc.kept.push(CacheReport::from_measured(m, &fresh_verdict));
         return Ok(());
     }
-    if !sample.same_root(repo) {
+    if !sample.same_root(repo) || !crate::build::matches_entry(&m.candidate) {
         return keep(acc, m, inuse::REASON_CHANGED);
     }
     let Some(scope_root) = sample.scope_root(repo) else {
@@ -173,6 +173,9 @@ fn apply_remove_result(
     match rm_res {
         Ok(remove::RemoveMethod::Changed) => return keep(acc, m, inuse::REASON_CHANGED),
         Ok(_) => {
+            if matches!(m.candidate.scope, crate::find::CacheScope::Build { .. }) {
+                acc.evicted.push(path_str.clone());
+            }
             acc.cleaned_paths.insert(path_str.clone());
             acc.cleaned.push(CleanedItem {
                 path: path_str,

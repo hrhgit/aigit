@@ -7,7 +7,7 @@ use aigit_plugin_kit::platform;
 use serde::Deserialize;
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
@@ -63,21 +63,24 @@ pub fn root(common: &Path) -> PathBuf {
     common.join("aigit-build-cache/v1")
 }
 
-pub(crate) fn discover(common: &Path, caches: &mut Vec<CacheCandidate>) {
+pub(crate) fn discover(repo: &crate::Repo, caches: &mut Vec<CacheCandidate>) {
+    let common = repo.common_dir.as_path();
     let base = root(common);
     if ![common, &common.join("aigit-build-cache"), &base].iter()
         .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())) {
         return;
     }
+    let history = crate::state::read(&repo.state_path()).ok().flatten().unwrap_or_default().build_evictions;
     for language in directories(&base) {
         for slot in directories(&language).filter(|p| keyed(p)) {
             let lock = slot.with_extension("lock");
             if !regular(&lock) {
                 continue;
             }
-            let mut add = |path, evidence| caches.push(CacheCandidate {
+            let mut add = |path: PathBuf, evidence| caches.push(CacheCandidate {
+                scope: CacheScope::Build { lock: lock.clone(), evidence,
+                    repeated: history.get(path.to_string_lossy().as_ref()) == Some(&true) },
                 path,
-                scope: CacheScope::Build { lock: lock.clone(), evidence },
                 why: CacheWhy::Tag,
                 is_symlink: false,
                 has_worktree: false,
@@ -143,7 +146,7 @@ fn complete(path: &Path) -> Option<()> {
 /// Probe without creating files even in preview. The live sweep keeps this
 /// handle until the old generation has been detached.
 pub(crate) fn acquire(candidate: &CacheCandidate) -> Result<Option<File>, &'static str> {
-    let CacheScope::Build { lock, evidence } = &candidate.scope else {
+    let CacheScope::Build { lock, .. } = &candidate.scope else {
         return Ok(None);
     };
     if !regular(lock) {
@@ -155,40 +158,104 @@ pub(crate) fn acquire(candidate: &CacheCandidate) -> Result<Option<File>, &'stat
         Err(TryLockError::WouldBlock) => return Err(BUSY),
         Err(_) => return Err(inuse::REASON_CHANGED),
     }
-    if !platform::same_inode(&file, lock).unwrap_or(false)
-        || read_tag(&candidate.path) != Some(*evidence)
-        || complete(&candidate.path).is_none()
-    {
+    if !platform::same_inode(&file, lock).unwrap_or(false) || !matches_entry(candidate) {
         return Err(inuse::REASON_CHANGED);
     }
     Ok(Some(file))
 }
 
-fn value(m: &MeasuredCache) -> Option<u128> {
-    let CacheScope::Build { evidence, .. } = &m.candidate.scope else {
-        return None;
+pub(crate) fn matches_entry(candidate: &CacheCandidate) -> bool {
+    let CacheScope::Build { evidence, .. } = &candidate.scope else {
+        return true;
     };
-    Some(u128::from(evidence.cost_ns?) * (1 + u128::from(evidence.hits)))
+    read_tag(&candidate.path) == Some(*evidence) && complete(&candidate.path).is_some()
 }
 
-fn compare(a: &MeasuredCache, b: &MeasuredCache) -> Ordering {
-    let (x, y) = (value(a).unwrap(), value(b).unwrap());
-    let (p, q) = (u128::from(a.bytes.max(1)), u128::from(b.bytes.max(1)));
-    // Compare exact ratios without overflowing the intermediate products.
-    (x / p).cmp(&(y / q)).then_with(|| ((x % p) * q).cmp(&((y % q) * p)))
+#[derive(Clone, Copy)]
+struct Price {
+    work: u128,
+    bytes: u64,
+    repeated: bool,
+}
+
+impl Price {
+    fn compare(self, other: Self, room: u64) -> Ordering {
+        let retain = |p: Self| p.repeated && p.work > 0 && p.bytes <= room;
+        let (x, y) = (self.work, other.work);
+        let (p, q) = (u128::from(self.bytes.max(1)), u128::from(other.bytes.max(1)));
+        // Compare exact ratios without overflowing the intermediate products.
+        retain(self).cmp(&retain(other))
+            .then_with(|| (x / p).cmp(&(y / q)))
+            .then_with(|| ((x % p) * q).cmp(&((y % q) * p)))
+    }
+}
+
+fn shared_output(m: &MeasuredCache) -> Option<PathBuf> {
+    // An alias has only a tag and a receipt. The linked executable may be
+    // shared by several revisions; charge the bytes and link work only once.
+    if m.files != 2 {
+        return None;
+    }
+    let path = &m.candidate.path;
+    let file = path.join("record.json");
+    if !regular(&file) {
+        return None;
+    }
+    let record: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    let shared = record["shared"].as_str().filter(|name| key(name))?;
+    Some(path.parent()?.join("links").join(shared))
 }
 
 /// Preserve the original positions of unpriced caches. Fill the priced
 /// positions in order of increasing expected rebuild work per byte.
-pub(crate) fn order<T>(items: &mut [T], measured: impl Fn(&T) -> &MeasuredCache) {
+pub(crate) fn order<T>(items: &mut [T], measured: impl Fn(&T) -> &MeasuredCache,
+    cfg: &crate::config::Config, tracker: &crate::space::SpaceTracker) {
     items.sort_by(|left, right| {
         let (a, b) = (measured(left), measured(right));
         a.written.cmp(&b.written).then_with(|| a.candidate.path.cmp(&b.candidate.path))
     });
-    let mut priced: Vec<_> = items.iter().enumerate()
-        .filter(|(_, item)| value(measured(item)).is_some()).map(|(i, _)| i).collect();
-    let slots = priced.clone();
-    priced.sort_by(|&a, &b| compare(measured(&items[a]), measured(&items[b])));
+    let mut prices = HashMap::new();
+    let mut aliases = HashMap::new();
+    let mut slots = Vec::new();
+    let mut total = 0u64;
+    let mut measured_bytes = 0u64;
+    for (index, m) in items.iter().map(&measured).enumerate() {
+        total += m.bytes;
+        let CacheScope::Build { evidence, repeated, .. } = &m.candidate.scope else { continue };
+        let Some(ns) = evidence.cost_ns else { continue };
+        slots.push(index);
+        let path = &m.candidate.path;
+        measured_bytes += m.bytes;
+        prices.insert(path, Price { work: u128::from(ns) * (1 + u128::from(evidence.hits)),
+            bytes: m.bytes, repeated: *repeated });
+        if let Some(link) = shared_output(m) {
+            aliases.insert(path, link);
+        }
+    }
+    if slots.len() < 2 { return; }
+    for (alias, link) in &aliases {
+        let part = prices[alias];
+        if let Some(price) = prices.get_mut(link) {
+            price.work = price.work.saturating_add(part.work);
+            price.bytes += part.bytes;
+            price.repeated |= part.repeated;
+        }
+    }
+    let project_debt = tracker.project.as_ref().zip(cfg.max_project_size)
+        .map_or(0, |(u, max)| u.bytes.saturating_sub(max));
+    let cache_debt = total.saturating_sub(cfg.max_size.unwrap_or(u64::MAX));
+    let room = measured_bytes.saturating_sub(project_debt.max(cache_debt));
+    let mut priced = slots.clone();
+    priced.sort_by_cached_key(|&i| {
+        let path = &measured(&items[i]).candidate.path;
+        aliases.get(path).unwrap_or(path).clone()
+    });
+    let by_price = |i: usize| {
+        let path = &measured(&items[i]).candidate.path;
+        let link = aliases.get(path).unwrap_or(path);
+        prices.get(link).copied().unwrap_or(prices[path])
+    };
+    priced.sort_by(|&a, &b| by_price(a).compare(by_price(b), room));
     let mut positions: Vec<_> = (0..items.len()).collect();
     for (index, slot) in priced.into_iter().zip(slots) {
         positions[index] = slot;

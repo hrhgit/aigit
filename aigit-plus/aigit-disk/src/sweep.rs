@@ -44,7 +44,7 @@ pub fn evaluate_plan(
     now_secs: i64,
 ) -> Vec<(MeasuredCache, Verdict)> {
     let mut items = measured;
-    crate::build::order(&mut items, |m| m);
+    crate::build::order(&mut items, |m| m, cfg, tracker);
     let mut total_cache_bytes: u64 = items.iter().map(|m| m.bytes).sum();
     let mut out = Vec::with_capacity(items.len());
     for m in items {
@@ -88,6 +88,7 @@ pub(super) struct SweepAcc {
     refreshed_sizes: Option<std::collections::HashMap<PathBuf, u64>>,
     pub cleaned: Vec<CleanedItem>,
     pub cleaned_paths: HashSet<String>,
+    pub evicted: Vec<String>,
     pub kept: Vec<CacheReport>,
     pub failed: Vec<FailedItem>,
     pub failed_records: Vec<(String, String, Option<String>, u64)>,
@@ -129,7 +130,7 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     // 手动实删先在锁外取样，不能把旧样本算进锁内的项目总量。
     let mut scan = (cfg.max_project_size.is_some() && (opts.dry_run || !opts.manual))
         .then(crate::project::Scan::default);
-    let mut samples: Vec<_> = discover
+    let samples: Vec<_> = discover
         .worktrees
         .iter()
         .flat_map(|wt| &wt.caches)
@@ -142,7 +143,6 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
             }
         })
         .collect();
-    crate::build::order(&mut samples, |s| &s.measured);
     Ok(Plan {
         credit,
         common_id,
@@ -306,7 +306,7 @@ fn execute(
         cfg,
         discover,
         filter_dirs,
-        samples,
+        mut samples,
         scan,
     } = plan;
     let cfg = &cfg;
@@ -319,6 +319,7 @@ fn execute(
             None => crate::project::measure(repo, roots, caches)?,
         });
     }
+    crate::build::order(&mut samples, |s| &s.measured, cfg, &tracker);
     let discovered_paths: HashSet<String> = samples
         .iter()
         .map(|s| s.measured.candidate.path.to_string_lossy().into_owned())
@@ -328,6 +329,7 @@ fn execute(
         refreshed_sizes: None,
         cleaned: Vec::new(),
         cleaned_paths: HashSet::new(),
+        evicted: Vec::new(),
         kept: Vec::new(),
         failed: Vec::new(),
         failed_records: Vec::new(),

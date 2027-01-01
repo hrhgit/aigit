@@ -20,6 +20,9 @@ pub struct State {
     pub caches: CacheSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_bytes: Option<u64>,
+    /// Shared outputs evicted last round. True if also evicted one round earlier.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_evictions: BTreeMap<String, bool>,
     #[serde(default)]
     pub filesystems: Vec<FsRecord>,
     #[serde(default)]
@@ -240,6 +243,7 @@ mod tests {
                 top_kept: vec![],
             }),
             project_bytes: None,
+            build_evictions: BTreeMap::new(),
             caches: CacheSummary {
                 count: 1,
                 bytes: 1024,

@@ -140,6 +140,9 @@ fn build_next_state(
             top_kept,
         }),
         project_bytes: tracker.project.as_ref().map(|usage| usage.bytes),
+        build_evictions: acc.evicted.iter().map(|p| {
+            (p.clone(), prev.build_evictions.contains_key(p))
+        }).collect(),
         caches: CacheSummary {
             count: remaining_count,
             bytes: acc.total_cache_bytes,
