@@ -1,0 +1,59 @@
+{"candidates": 3, "commit": "d1d92b6480d5784e5da3f9ecc61c5aeec3df5633", "control": 5}
+{"combined": [376.354, 718.947], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "modified", "mask": 121, "ok": true, "old_passed": 3, "passed_tests": 5, "separate": [869.213, 1607.586]}
+{"combined": [582.355, 1393.492], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "modified", "mask": 125, "ok": true, "old_passed": 3, "passed_tests": 5, "separate": [343.418, 667.584]}
+{"combined": [356.297, 699.876], "failed_packages": [], "failed_tests": ["TestMissingEventAndPointFieldsAreUnknown"], "first": "separate", "group": "modified", "mask": 126, "ok": false, "old_passed": 3, "passed_tests": 4, "separate": [578.23, 1373.088]}
+{"candidates": 2, "commit": "858f3a99a195378ee63e9f44d0162bef74d07bb7", "control": 6}
+{"combined": [633.959, 1474.241], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "modified", "mask": 51, "ok": true, "old_passed": 5, "passed_tests": 6, "separate": [380.109, 732.527]}
+{"combined": [364.823, 709.547], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "modified", "mask": 60, "ok": true, "old_passed": 5, "passed_tests": 6, "separate": [601.334, 1415.869]}
+{"candidates": 4, "commit": "36a45ab4ae072ad006f2d907289fcaea143954e2", "control": 7}
+{"combined": [459.976, 1077.623], "failed_packages": ["github.com/hrhgit/aigit/aigit-plus/aigit-go-kit [github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.test]"], "failed_tests": [], "first": "combined", "group": "modified", "mask": 7, "ok": false, "old_passed": 6, "passed_tests": 0, "separate": [311.018, 651.665]}
+{"combined": [433.787, 763.754], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "modified", "mask": 11, "ok": true, "old_passed": 6, "passed_tests": 7, "separate": [985.179, 1749.1]}
+{"combined": [715.643, 1555.18], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "modified", "mask": 12, "ok": true, "old_passed": 6, "passed_tests": 7, "separate": [423.777, 741.542]}
+{"combined": [444.349, 760.096], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "modified", "mask": 13, "ok": true, "old_passed": 6, "passed_tests": 7, "separate": [724.58, 1634.904]}
+{"candidates": 7, "commit": "84f29d584ee39bf8746c04b146b4be9cb9e28e1c", "control": 8}
+{"combined": [102.887, 265.538], "failed_packages": ["github.com/hrhgit/aigit/aigit-plus/aigit-go-kit [github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.test]"], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 15839, "ok": false, "old_passed": 7, "passed_tests": 0, "separate": [581.746, 1261.391]}
+{"combined": [302.2, 465.981], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 16319, "ok": true, "old_passed": 7, "passed_tests": 8, "separate": [927.865, 1924.565]}
+{"combined": [104.885, 257.132], "failed_packages": ["github.com/hrhgit/aigit/aigit-plus/aigit-go-kit [github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.test]"], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 16367, "ok": false, "old_passed": 7, "passed_tests": 0, "separate": [528.408, 1213.947]}
+{"combined": [373.219, 465.204], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 16375, "ok": true, "old_passed": 7, "passed_tests": 8, "separate": [951.058, 1833.373]}
+{"combined": [797.692, 969.27], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 16379, "ok": true, "old_passed": 7, "passed_tests": 8, "separate": [1004.842, 1410.245]}
+{"combined": [307.649, 472.49], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 16381, "ok": true, "old_passed": 7, "passed_tests": 8, "separate": [1228.426, 1885.214]}
+{"combined": [522.679, 998.094], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 16382, "ok": true, "old_passed": 7, "passed_tests": 8, "separate": [795.453, 1471.527]}
+{"candidates": 5, "commit": "825893445ccb2696b9cba6b174fd2a4168b9ba7c", "control": 8}
+{"combined": [315.951, 470.171], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 111, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [491.744, 953.622]}
+{"combined": [474.013, 948.633], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 119, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [306.304, 461.264]}
+{"combined": [291.621, 452.204], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 123, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [479.0, 993.856]}
+{"combined": [439.151, 914.362], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 124, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [279.358, 435.602]}
+{"combined": [329.72, 469.928], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 125, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [454.153, 848.251]}
+{"candidates": 4, "commit": "62a2899c011126ff135d3e20efd7ef243e78b863", "control": 8}
+{"combined": [513.917, 1021.907], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 14, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [306.186, 468.851]}
+{"combined": [293.699, 452.651], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 23, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [478.227, 994.703]}
+{"combined": [460.385, 961.941], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 27, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [297.638, 448.397]}
+{"combined": [297.997, 459.253], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 29, "ok": true, "old_passed": 8, "passed_tests": 8, "separate": [287.917, 443.453]}
+{"candidates": 4, "commit": "e5d86748565f0e739552d76383d334b194902aa3", "control": 11}
+{"combined": [96.381, 255.762], "failed_packages": ["github.com/hrhgit/aigit/aigit-plus/aigit-go-kit [github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.test]"], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 983, "ok": false, "old_passed": 8, "passed_tests": 0, "separate": [545.963, 1169.852]}
+{"combined": [387.322, 535.281], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 1019, "ok": true, "old_passed": 8, "passed_tests": 11, "separate": [1051.972, 2138.357]}
+{"combined": [577.0, 1108.668], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 1021, "ok": true, "old_passed": 8, "passed_tests": 11, "separate": [859.145, 1589.485]}
+{"combined": [376.591, 535.0], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 1022, "ok": true, "old_passed": 8, "passed_tests": 11, "separate": [1171.718, 2105.26]}
+{"candidates": 6, "commit": "a1bb29b5393a1d56b4a10daa8cd2ac3922e3165d", "control": 12}
+{"combined": [577.676, 1099.525], "failed_packages": [], "failed_tests": ["TestRequestStream"], "first": "combined", "group": "added_files", "mask": 0, "ok": false, "old_passed": 11, "passed_tests": 11, "separate": [960.724, 1669.706]}
+{"combined": [109.653, 297.9], "failed_packages": ["github.com/hrhgit/aigit/aigit-plus/aigit-go-kit [github.com/hrhgit/aigit/aigit-plus/aigit-go-kit.test]"], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 16, "ok": false, "old_passed": 11, "passed_tests": 0, "separate": [691.446, 1375.601]}
+{"combined": [725.482, 1308.067], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 119, "ok": true, "old_passed": 11, "passed_tests": 12, "separate": [1439.938, 1958.284]}
+{"combined": [553.706, 673.135], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "added_files", "mask": 123, "ok": true, "old_passed": 11, "passed_tests": 12, "separate": [1548.145, 2664.916]}
+{"combined": [743.534, 1275.61], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "added_files", "mask": 125, "ok": true, "old_passed": 11, "passed_tests": 12, "separate": [1188.411, 1862.679]}
+{"combined": [490.414, 577.813], "failed_packages": [], "failed_tests": ["TestRequestStream"], "first": "separate", "group": "added_files", "mask": 126, "ok": false, "old_passed": 11, "passed_tests": 11, "separate": [1240.217, 2220.727]}
+{"candidates": 8, "commit": "8fd9883b7a32c914c6f50db4270f5980080710ec", "control": 15}
+{"combined": [1596.953, 2697.465], "failed_packages": [], "failed_tests": ["TestSharedReadsAndMovingMain"], "first": "combined", "group": "modified", "mask": 311, "ok": false, "old_passed": 13, "passed_tests": 14, "separate": [1179.042, 1457.518]}
+{"combined": [1344.456, 1521.171], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "modified", "mask": 447, "ok": true, "old_passed": 13, "passed_tests": 15, "separate": [1521.72, 2684.367]}
+{"combined": [1575.347, 2728.618], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "modified", "mask": 479, "ok": true, "old_passed": 13, "passed_tests": 15, "separate": [1142.168, 1418.889]}
+{"combined": [1207.947, 1506.931], "failed_packages": [], "failed_tests": ["TestSharedReadsAndMovingMain"], "first": "separate", "group": "modified", "mask": 495, "ok": false, "old_passed": 13, "passed_tests": 14, "separate": [1634.908, 2737.25]}
+{"combined": [1678.103, 2795.041], "failed_packages": [], "failed_tests": ["TestSharedReadsAndMovingMain"], "first": "combined", "group": "modified", "mask": 499, "ok": false, "old_passed": 13, "passed_tests": 14, "separate": [1319.805, 1589.724]}
+{"combined": [1202.196, 1466.143], "failed_packages": [], "failed_tests": ["TestSharedReadsAndMovingMain"], "first": "separate", "group": "modified", "mask": 503, "ok": false, "old_passed": 13, "passed_tests": 14, "separate": [1757.397, 2896.965]}
+{"combined": [1526.526, 2708.499], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "modified", "mask": 509, "ok": true, "old_passed": 13, "passed_tests": 15, "separate": [1263.949, 1469.12]}
+{"combined": [1185.45, 1467.657], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "modified", "mask": 510, "ok": true, "old_passed": 13, "passed_tests": 15, "separate": [1548.569, 2660.441]}
+{"candidates": 5, "commit": "cd3492c001580112879018e65dc88e5a66fc89be", "control": 16}
+{"combined": [1144.835, 1272.305], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 111, "ok": true, "old_passed": 16, "passed_tests": 16, "separate": [1205.827, 1268.233]}
+{"combined": [1393.176, 1318.547], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 117, "ok": true, "old_passed": 16, "passed_tests": 16, "separate": [1355.021, 1973.314]}
+{"combined": [1764.598, 2210.747], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 123, "ok": true, "old_passed": 16, "passed_tests": 16, "separate": [1196.615, 1328.476]}
+{"combined": [1154.054, 1278.973], "failed_packages": [], "failed_tests": [], "first": "separate", "group": "same", "mask": 125, "ok": true, "old_passed": 16, "passed_tests": 16, "separate": [1499.591, 2073.011]}
+{"combined": [1453.201, 2069.031], "failed_packages": [], "failed_tests": [], "first": "combined", "group": "same", "mask": 126, "ok": true, "old_passed": 16, "passed_tests": 16, "separate": [1589.085, 1460.154]}
+{"build_failed": 5, "cases": 48, "passed": 36, "test_failed": 7}
