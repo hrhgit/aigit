@@ -544,6 +544,24 @@ import AigitFormal
 #print axioms Background.no_fixed_work
 #print axioms Background.break_even
 
+-- Per-worktree Git observations and launches (docs/plan-native/follow-cost.md)
+#print axioms FollowCost.shared
+#print axioms FollowCost.required
+#print axioms FollowCost.least
+#print axioms FollowCost.one_pair
+#print axioms FollowCost.reuse_iff
+#print axioms FollowCost.filter_exact
+#print axioms FollowCost.rule_needed
+#print axioms FollowCost.distinct_indexes
+#print axioms FollowCost.distinct_rules
+#print axioms FollowCost.same_trees_different_decisions
+#print axioms FollowCost.replay
+#print axioms FollowCost.least_launches
+#print axioms FollowCost.read_floor
+#print axioms FollowCost.comparison
+#print axioms FollowCost.sample
+#print axioms FollowCost.cpu_saving
+#print axioms FollowCost.fewer_launches_can_cost_more
 
 -- Whole-project cleanup and rebuild cost (docs/plan-native/cleanup.md)
 #print axioms Cleanup.Block.live_mono
