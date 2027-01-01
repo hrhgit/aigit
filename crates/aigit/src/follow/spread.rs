@@ -434,7 +434,10 @@ pub(super) fn run_pass(center: &Center, skip: &[PathBuf], recheck: bool) -> Resu
     let mut force_rescan =
         target.inventory_round != target.round || (recheck && target.inventory_issues);
     let due = center.cli.due(&target)?;
-    if !due && !recheck && !force_rescan {
+    // A background run can be due solely for record checks. Revisiting
+    // deferred directories then would reissue waits for locks still held.
+    // The normal end-of-pass check still wakes any lock that became free.
+    if !due && !force_rescan && (!recheck || crate::background::on()) {
         return Ok(outcome);
     }
     if !force_rescan && recheck {

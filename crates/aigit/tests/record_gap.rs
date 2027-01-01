@@ -128,6 +128,47 @@ fn normal_versions_restart_the_wait_and_concurrent_runners_backfill_once() {
 }
 
 #[test]
+fn due_record_check_does_not_replace_a_live_follow_wait() {
+    let lab = Lab::new("record-keep-wait");
+    let writer = lab.connect("writer");
+    let busy = lab.connect("busy");
+    let lock = File::options()
+        .write(true)
+        .open(gitdir(&lab, &busy).join("aigit-work.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lab.write(&writer, "new", "new");
+    lab.quiet(&writer, &["land", "--no-wait"]);
+    queue(&lab);
+    let db = rusqlite::Connection::open(lab.data().join("cli/state.db")).unwrap();
+    let wait_id = || -> String {
+        db.query_row(
+            "SELECT wait_id FROM follow_dir WHERE reason='busy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let original = wait_id();
+    age(&lab, 601);
+    let run = lab.run(&lab.repo(), &["queue", "run", "--background"], &[], None);
+    assert_eq!(run.code, 0, "{} {}", run.out, run.err);
+    assert_eq!(
+        wait_id(),
+        original,
+        "checking for unrecorded files restarted follow"
+    );
+    assert_eq!(
+        status(&lab, &writer)["record_dirs"][0]["reason"],
+        "command_busy"
+    );
+    drop(lock);
+    lab.ok(&lab.repo(), &["ls"]);
+    lab.wait_followed(&busy, &lab.main());
+    assert_eq!(lab.read(&busy, "new"), "new");
+}
+
+#[test]
 fn occupied_writer_does_not_stop_other_directories_and_removed_rows_are_pruned() {
     let lab = Lab::new("record-busy");
     let (busy, ready) = (lab.connect("busy"), lab.connect("ready"));
