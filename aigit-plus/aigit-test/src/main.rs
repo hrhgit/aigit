@@ -143,6 +143,8 @@ enum Cmd {
     },
     #[command(name = "_review", hide = true)]
     Review,
+    /// 读入前台检查的命令、版本和输出，判断失败来源
+    Cause,
     /// 判定指定提交的失败条目，读取版本化 JSON 请求
     Judge,
     /// 列出可以设置的项（供 `aigit settings` 调用）
@@ -448,6 +450,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let request = serde_json::from_value(request()?)?;
             let result = aigit_test::fast::review(&discover()?, &request)?;
             (serde_json::to_string(&result)?, String::new(), 0)
+        }
+        Cmd::Cause => {
+            let result = aigit_test::cause::run(&start, &discover()?, request()?)?;
+            (
+                result.to_string(),
+                serde_json::to_string_pretty(&result)?,
+                0,
+            )
         }
         Cmd::Judge => {
             let request = serde_json::from_value(request()?)?;

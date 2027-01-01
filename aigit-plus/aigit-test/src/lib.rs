@@ -7,6 +7,7 @@ pub mod auto;
 pub mod before;
 pub mod bisect;
 pub mod case_store;
+pub mod cause;
 mod changed;
 pub mod compare;
 pub mod config;

@@ -4,6 +4,7 @@ mod auto_blocks;
 mod basics;
 mod bisect_and_notify;
 mod block_evidence;
+mod cause;
 mod common;
 mod compare;
 mod coverage;
