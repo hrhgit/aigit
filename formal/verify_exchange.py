@@ -50,6 +50,57 @@ start = schedule.index(":=", schedule.index("def step ")) + 2
 end = schedule.index("\n\n", start)
 mutants["no_step"] = (schedule[:start] + " s" + schedule[end:], "all_sent")
 
+# Drop one obligation or deliberately choose a worse schedule. A failed
+# build elsewhere (e.g. at an import) does not count as detecting the fault.
+for action, module, before, after, theorem in (
+    ("skip_registration_read", "Wake", "subscribed := true, dirty := true",
+     "subscribed := true, dirty := false", "reconnect"),
+    ("lose_inflight_signal", "Wake", "pending := s.subscribed", "pending := false", "preserves"),
+    ("clear_new_work", "Wake", "then { s with applied := s.observed }",
+     "then { s with applied := s.observed, dirty := false }", "finish_keeps_wake"),
+    ("late_signal", "Latency", "j < i + transit ∧", "j < i + transit + 1 ∧", "deadline"),
+    ("late_apply", "ReadyTight", "t+1 = max n b + 2*n then .serve",
+     "t+1 = max n b + 2*n + 1 then .serve", "timetable"),
+    ("late_poll", "Poll", "d i : Nat) := i * d", "d i : Nat) := i * (d+1)", "periodic_optimal"),
+    ("skip_recheck", "Recheck", "latest l + d ≤ n", "latest l + d < n", "current"),
+    ("ignore_wake", "Recheck", "hint n || decide", "false || decide", "early"),
+    ("accept_stale_slot", "Joint", "⟨t+1, t+d, by omega⟩", "⟨t, t+d, by omega⟩", "cover_iff"),
+    ("jump_queue", "Ready", "waiting ++ Transfer.missing waiting fresh",
+     "Transfer.missing waiting fresh ++ waiting", "fifo"),
+    ("repeat_key", "Ready", "waiting ++ Transfer.missing waiting fresh",
+     "waiting ++ fresh", "unique"),
+    ("two_in_flight", "Pipe", "s.sent = s.acknowledged then", "s.sent ≤ s.acknowledged+1 then", "preserves"),
+    ("receipt_is_use", "Pipe", "acknowledged := s.acknowledged+1",
+     "acknowledged := s.acknowledged+1, consumed := s.verified", "backlog"),
+    ("skip_pending_base", "Pending", "f.verified ∧ f.base = s.target ∧",
+     "f.verified ∧", "reader"),
+    ("lose_grant", "Pending", "(min s.target (s.saved.cursor + width))",
+     "(min s.target s.saved.cursor)", "debt"),
+    ("restart_from_zero", "Pending", "{s with target := s.saved.cursor}",
+     "{s with target := 0}", "recover"),
+    ("work_while_idle", "Pending", "| .idle => s", "| .idle => grant apply journal width s", "debt"),
+    ("one_slot_early", "PendingTight", "(t+1) % n = 0 then .work",
+     "t % n = 0 then .work", "execute"),
+    ("wrong_stream_base", "Echo", "if old = s.tip", "if old = visible s", "mismatch"),
+    ("clear_new_pushes", "Echo", "if x = new then xs", "if x = new then []", "retire"),
+    ("latest_deadline", "Windows", "if w.due ≤ earlier.due", "if earlier.due ≤ w.due", "earliest"),
+    ("ignore_busy", "Windows", "max busyUntil ready + service", "ready + service", "blocking"),
+    ("wrong_sheet_owner", "Snapshots", "o.verified ∧ o.source = owner", "o.verified", "ignored"),
+    ("release_others", "Snapshots", "p.1 ∉ done", "p.1 ∈ done", "last_pin"),
+    ("wrong_frame_base", "Coalesce", " ∧ f.base = s.cursor", "", "rejected"),
+    ("unverified_frame", "Coalesce", "f.verified ∧ ", "", "rejected"),
+    ("reapply_prefix", "Coalesce", ".drop s.cursor).foldl", ").foldl", "prefix_effects"),
+    ("execute_twice", "Evidence", " ∧ k ∉ s.effects", "", "preserves"),
+    ("unsupported_receipt", "Evidence", " ∧ k ∈ s.effects", "", "preserves"),
+    ("send_duplicates", "Transfer", " ∨ x ∈ rest", "", "once"),
+    ("omit_missing", "Transfer", "then rest else x :: rest", "then rest else rest", "required"),
+    ("withdraw_shared", "Yield", "!e.shared && ", "", "admitted"),
+    ("wrong_author", "Yield", "Notice.mk e.author", "Notice.mk ctx.site", "accurate"),
+):
+    model = Path(f"AigitFormal/Multi/{module}.lean").read_text()
+    assert model.count(before) == 1 and action not in mutants, action
+    mutants[action] = (model.replace(before, after, 1), theorem)
+
 with tempfile.TemporaryDirectory() as tmp:
     for action, (mutant, theorem) in mutants.items():
         proof = mutant.index("theorem " + theorem + " ")

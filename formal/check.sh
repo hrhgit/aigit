@@ -16,6 +16,11 @@ diff -u queue-v3-golden.jsonl .lake/queue-v3-golden.jsonl
 python3 -B verify_queue_v3_golden.py queue-v3-golden.jsonl
 lake env lean --run AigitFormal/Multi/Golden.lean > .lake/multi-golden.jsonl
 diff -u multi-golden.jsonl .lake/multi-golden.jsonl
+lake env lean --run AigitFormal/Multi/PrintTrials.lean > .lake/multi-trials.json
+trials=../docs/plan-native/trials
+python3 -B "$trials/multi_report.py" .lake/multi-trials.json \
+  "$trials/multi-mac.jsonl" "$trials/multi-linux.jsonl" \
+  --link "$trials/multi-link.jsonl" > .lake/multi-summary.txt
 lake env lean --run Scenarios.lean
 lake env python3 -B verify_exchange.py
 echo "formal: proofs build and all golden files match the models"

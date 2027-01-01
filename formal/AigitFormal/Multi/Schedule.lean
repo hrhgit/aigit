@@ -152,24 +152,45 @@ theorem retains_initial (work : List Batch) (plan : Nat → Action) (initial : H
   | zero => exact member
   | succ n ih => exact keeps _ _ _ x ih
 
-/-- On any stable suffix of a fair run, every batch has to be visible.
-    In particular, no bound on the number of stale attempts is assumed. -/
+/-- Only missing work needs another usable attempt. The worker may already
+    have read the current tip. Between reading and sending, other writers
+    may win any number of races. A completed batch needs no more ticks. -/
+def WhilePending (work : List Batch) (plan : Nat → Action) (initial : History) : Prop :=
+  ∀ b ∈ work, ∀ n, b.id ∉ (run work plan initial n).line.map Batch.id →
+    ∃ i j, n ≤ i ∧ i ≤ j ∧
+      ((i = n ∧ (run work plan initial n).seen b.id =
+          some (run work plan initial n).line.length) ∨
+        ∃ t ≥ n, i = t+1 ∧ plan t = .read b.id) ∧
+      plan j = .send b ∧ ∀ k, i ≤ k → k < j → plan k ≠ .crash b.id
+
+theorem fair_pending (work : List Batch) (plan : Nat → Action) (initial : History)
+    (fair : Fair work plan) : WhilePending work plan initial := by
+  intro b mem n _
+  obtain ⟨i, j, start, before, read, sent, alive⟩ := fair b mem n
+  exact ⟨i+1, j, Nat.le.step start, before, .inr ⟨i, start, rfl, read⟩, sent, alive⟩
+
+/-- On any stable suffix of a run with opportunities for unfinished work,
+    every batch has to be visible. There is no bound on stale attempts. -/
 theorem all_sent (work : List Batch) (plan : Nat → Action) (initial : History)
-    (fair : Fair work plan) (n : Nat)
+    (fair : WhilePending work plan initial) (n : Nat)
     (fixed : ∀ k ≥ n, (run work plan initial k).line = (run work plan initial n).line)
     (b : Batch) (mem : b ∈ work) :
     b.id ∈ (run work plan initial n).line.map Batch.id := by
   let r := run work plan initial
-  obtain ⟨i, j, start, before, read, sent, alive⟩ := fair b mem n
-  have carry : ∀ k, i < k → k ≤ j → (r k).seen b.id = some (r n).line.length := by
+  apply Decidable.byContradiction
+  intro missingId
+  obtain ⟨i, j, start, before, read, sent, alive⟩ := fair b mem n missingId
+  have carry : ∀ k, i ≤ k → k ≤ j → (r k).seen b.id = some (r n).line.length := by
     intro k after
     induction after with
     | refl =>
       intro _
-      simp only [r, run, read, step, ↓reduceIte, fixed i start]
+      rcases read with ⟨rfl, known⟩ | ⟨t, ht, rfl, got⟩
+      · exact known
+      · simp only [r, run, got, step, ↓reduceIte, fixed t ht]
     | @step k gt ih =>
       intro le
-      have eq : (r k).line = (r n).line := fixed k (Nat.le_trans start (Nat.le_of_lt gt))
+      have eq : (r k).line = (r n).line := fixed k (Nat.le_trans start gt)
       have prev := ih (by omega)
       rw [← eq] at prev ⊢
       exact observed work (r k) (plan k) b.id (alive k gt le) prev
@@ -177,16 +198,14 @@ theorem all_sent (work : List Batch) (plan : Nat → Action) (initial : History)
   have current : (r j).line = (r n).line := fixed j (by omega)
   have after : (step work (r j) (plan j)).line = (r n).line := fixed (j+1) (by omega)
   rw [sent] at after
-  apply Decidable.byContradiction
-  intro missingId
   have fresh : (r n).line.any (fun x => x.id == b.id) = false := by
     simpa [r, List.mem_map] using missingId
   simp only [step, freshRead, ite_eq_left mem, current, published _ _ fresh] at after
   have tooLong := congrArg List.length after
   simp at tooLong
 
-theorem converges (work : List Batch) (plan : Nat → Action) (initial : History)
-    (fair : Fair work plan) :
+theorem converges_pending (work : List Batch) (plan : Nat → Action) (initial : History)
+    (fair : WhilePending work plan initial) :
     ∃ n, ∀ k ≥ n, (run work plan initial k).line = (run work plan initial n).line ∧
       ∀ localLine : History, (∀ b ∈ localLine, b ∈ initial ∨ b ∈ work) →
         follow (run work plan initial k).line localLine = (run work plan initial n).line := by
@@ -205,6 +224,45 @@ theorem converges (work : List Batch) (plan : Nat → Action) (initial : History
   cases owned b mem with
   | inl old => exact ⟨b, retains_initial work plan initial b old n, rfl⟩
   | inr new => exact List.mem_map.mp (all_sent work plan initial fair n fixed b new)
+
+theorem converges (work : List Batch) (plan : Nat → Action) (initial : History)
+    (fair : Fair work plan) :
+    ∃ n, ∀ k ≥ n, (run work plan initial k).line = (run work plan initial n).line ∧
+      ∀ localLine : History, (∀ b ∈ localLine, b ∈ initial ∨ b ∈ work) →
+        follow (run work plan initial k).line localLine = (run work plan initial n).line :=
+  converges_pending work plan initial (fair_pending work plan initial fair)
+
+private def once (b : Batch) : Nat → Action
+  | 0 => .read b.id
+  | 1 => .send b
+  | _ => .idle
+
+/-- One read, one push, then complete silence. The weaker assumption really
+    permits stopping, even for nonempty work. -/
+theorem finite_service (b : Batch) :
+    WhilePending [b] (once b) [] ∧ ¬ Fair [b] (once b) ∧
+      ∀ n ≥ 2, (run [b] (once b) [] n).line = [b] ∧ once b n = .idle := by
+  have silent (n : Nat) (h : 2 ≤ n) : once b n = .idle := by
+    cases n with
+    | zero => omega
+    | succ n => cases n <;> first | rfl | omega
+  have finished (n : Nat) (h : 2 ≤ n) : (run [b] (once b) [] n).line = [b] := by
+    induction h with
+    | refl => simp [run, step, once, push, append]
+    | @step n h ih => simpa only [run, silent n h, step] using ih
+  refine ⟨?_, ?_, fun n h => ⟨finished n h, silent n h⟩⟩
+  · intro x mem n absent
+    obtain rfl : x = b := by simpa using mem
+    match n with
+    | 0 => exact ⟨1, 1, by decide, by decide, .inr ⟨0, by decide, rfl, rfl⟩,
+        rfl, by intros; omega⟩
+    | 1 => exact ⟨1, 1, by decide, by decide, .inl ⟨rfl, by simp [run, once, step]⟩,
+        rfl, by intros; omega⟩
+    | n+2 => simp [finished (n+2) (by omega)] at absent
+  · intro fair
+    obtain ⟨i, _, start, _, read, _⟩ := fair b (by simp) 2
+    rw [silent i start] at read
+    contradiction
 
 /-- Both machines read the same tip. B loses the race, reads the new
     tip, crashes before sending, then retries. A later retries a push

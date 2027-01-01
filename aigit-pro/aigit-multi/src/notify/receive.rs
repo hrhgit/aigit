@@ -210,6 +210,97 @@ mod tests {
     use super::*;
     use aigit_plugin_kit::git::{command, output};
 
+    // Multi.Pipe.backlog 4。每批都等上一份回执，直到读完才允许同步轮取件。
+    // 收件只说明对象已核实，不能用于宣称跟踪引用已更新。
+    #[cfg(unix)]
+    #[test]
+    fn transport_receipts_precede_application() {
+        use std::process::{Command, Stdio};
+
+        let lab = aigit_test_kit::TestRepo::scratch("multi", "receipt-before-sync");
+        lab.git(&lab.root, &["init", "-q", "-b", "objects", "repo"]);
+        lab.append_gitconfig("[user]\nname = tester\nemail = tester@example.invalid\n");
+        let commits: Vec<_> = (10..=14)
+            .map(|n| {
+                lab.git(
+                    &lab.repo,
+                    &["commit", "--allow-empty", "-qm", &n.to_string()],
+                );
+                lab.git(&lab.repo, &["rev-parse", "HEAD"])
+            })
+            .collect();
+        let tracking = refs::local_shared_main_ref("origin", "main");
+        lab.git(&lab.repo, &["update-ref", &tracking, &commits[0]]);
+        let name = "refs/heads/main";
+        let frames = commits.windows(2).map(|pair| {
+            serde_json::json!({
+                "protocol": PROTOCOL, "pack_bytes": 0,
+                "changes": {(name): {"old": pair[0], "new": pair[1]}}
+            })
+            .to_string()
+        });
+        let mut peer = Command::new("sh")
+            .current_dir(&lab.root)
+            .args([
+                "-ec",
+                r#"
+                printf '%s\n' "$1"
+                shift
+                IFS= read -r request
+                for batch do
+                    printf '%s\n' "$batch"
+                    IFS= read -r ack
+                    printf '%s\n' "$ack" >> receipts
+                done
+            "#,
+                "peer",
+            ])
+            .arg(serde_json::json!({"protocol": PROTOCOL, "event": "ready"}).to_string())
+            .args(frames)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = Subscribe {
+            protocol: PROTOCOL,
+            want: Selection {
+                branch: "main".into(),
+                candidate: None,
+                machines: false,
+                facts: false,
+                drafts: false,
+            },
+            have: Tips::from([(name.into(), commits[0].clone())]),
+        };
+        let (sender, updates) = std::sync::mpsc::channel();
+        read(
+            Repo::discover(&lab.repo).unwrap(),
+            peer.stdin.take().unwrap(),
+            peer.stdout.take().unwrap(),
+            request,
+            sender,
+            Arc::new(AtomicI64::new(0)),
+        )
+        .unwrap();
+        assert!(peer.wait().unwrap().success());
+        let receipts = std::fs::read_to_string(lab.root.join("receipts")).unwrap();
+        assert_eq!(receipts.lines().count(), 4);
+        for line in receipts.lines() {
+            let ack: Signal = serde_json::from_str(line).unwrap();
+            assert_eq!(ack.protocol, PROTOCOL);
+            assert!(matches!(ack.event, Event::Received));
+        }
+        assert_eq!(lab.git(&lab.repo, &["rev-parse", &tracking]), commits[0]);
+        for pair in commits.windows(2) {
+            let Message::Update(batch) = updates.recv().unwrap() else {
+                panic!("expected verified update")
+            };
+            assert_eq!(batch.changes[name].old.as_ref(), Some(&pair[0]));
+            assert_eq!(batch.changes[name].new.as_ref(), Some(&pair[1]));
+        }
+        assert!(updates.recv().is_err());
+    }
+
     #[test]
     fn repeated_small_subscription_packs_stay_loose_and_are_verified() {
         let lab = aigit_test_kit::TestRepo::scratch("multi", "packed-batch");

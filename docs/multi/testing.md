@@ -38,7 +38,13 @@ AIGIT_TEST_LONG=1 cargo test -p aigit-multi -- --nocapture
 - 公有历史用追加的批次表示，父位置用历史长度表示。`Schedule.converges` 对任意交错证明，有限批次停止增长后，若每批以后都还有机会在本机中断之间完成读与发送，最终历史稳定且含每批，下一次跟进的机器能追上。允许任意多次抢输，未保证持续增加新工作的各方按时得到推送机会。
 - `Exchange.accounted` 给定切分位置，核对生效的前缀与退回的后缀合起来完整。冲突位置和 Git 合并行为靠真程序重放，主干上的落地记录靠真中心核对。对定局、可达历史和各台归因，仍有旧模型的提交级性质和单独的侧边合并回归。
 - `Exchange.accept` 与 `deliver` 只看一项改动，收到不同来源的单子按序号认新，未到基线等，暂停保留，已在本机关掉的保持关闭。主干检查与测试结论分别绑定候选和测试上下文。永久断网、人工改写、持续拒收、同号重装、进程杀死时磁盘上的中间状态各由对应场景界定。
-- `formal/verify_exchange.py` 改坏 19 处动作或条件，逐条要求 Lean 在指定定理内报错。`formal/multi-golden.jsonl` 保存五种分叉。`formal/check.sh` 核对轨迹并跑变异，默认级 Rust 测试只读轨迹。
+- `formal/multi-golden.jsonl` 保存五种分叉。`formal/check.sh` 核对轨迹并跑变异，默认级 Rust 测试只读轨迹。
+
+### 2027-01-02 的订阅和重连
+
+- `Schedule.converges_pending` 只要求仍未送到的批次能继续尝试。订阅稳定、进度可补读、通知和处理都能轮到时，有限批次在任意有限台机器最终一致。可继续发布时，单机能追到每个给定位置。适用条件和反例见[多机证明](../plan-native/multi-proof.md)。
+- `formal/verify_exchange.py` 改坏 52 处动作或条件，逐条要求 Lean 在指定定理内报错。`formal/check.sh` 还从 Lean 生成五种订阅计划，核对保存的 Mac 和 Linux 结果。重新驱动订阅程序、重放双机数据和复测开销的命令见[实测](../plan-native/multi-measurements.md)。
+- Unix 测试 `notify::receive::tests::transport_receipts_precede_application` 让对端逐批等回执，核对本机还没处理时四批都已收到。它不依赖网络或事先保存的样本。
 
 ## 模拟：真程序，假网络
 

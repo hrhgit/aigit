@@ -123,7 +123,8 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 ## 多机交换与并推（`AigitFormal/Multi/`，2026-12-15）
 
 - `Exchange.lean` 把每个改动投影到现状单序号、最新版本、所需基线和暂停开关。已知位置追上后再应用。另核对测试机、提交、定义与环境，以及是否超时和核实。主干模型把本机一段落地按冲突位置切成生效前缀和退回后缀。检查结果绑定候选及其父位置。
-- `Schedule.lean` 将读、带父位置发送、中断、空转分成动作。固定有限批次，允许任意交错。批次号指代固定的 Git 提交。每次成功追加都减少缺少的批次数，所以远端最终稳定。公平只要求每批在任何时刻之后都还有不被本机中断打断的读和发送机会。在稳定后完成一次这样的尝试，远端必定含有这个批次。之后只含这些批次和初始历史的机器下一次拉取即可跟上。`fair_pair` 给出两方的公平计划，`race_recovery` 核对并推、抢输、中断和重发的具体步骤。
+- `Schedule.lean` 将读、带父位置发送、中断、空转分成动作。固定有限批次，允许任意交错。批次号指代固定的 Git 提交。每次成功追加都减少缺少的批次数，所以远端最终稳定。`converges_pending` 只要求尚缺的批次能用当前读取或重新读取的父位置完成尝试。已发完的可以休眠，见 `finite_service`。保留旧条件下的 `converges` 和两方的 `fair_pair`。`race_recovery` 核对并推、抢输、中断和重发的具体步骤。
+- 2027-01-02 补充 [多机同步的条件和下限](../docs/plan-native/multi-proof.md)。`Progress.replicas` 把并推与各机追平连起来，`Wake`、`Latency`、`Ready` 核对唤醒与调度，`Joint` 与 `Cost` 处理查询、发送和传输量。`Pipe` 分开传输回执和本机处理。`Pending` 证明了按来源只保留一个已核对的目标、再分批处理的条件与等待上限。`Trials` 导出五种订阅计划，`check.sh` 对照[实测记录](../docs/plan-native/multi-measurements.md)复算，结果在 `.lake/multi-summary.txt`。这一步只读仓库里的样本，无需连接其他机器。
 - `Golden.lean` 生成五种分叉，`aigit-pro/aigit-multi/tests/exchange_model.rs` 用真程序重放。每次调整模型后从 `formal/` 运行 `lake env lean --run AigitFormal/Multi/Golden.lean > multi-golden.jsonl`，核对差异，再跑 `./check.sh` 与重放测试。
 - `verify_exchange.py` 逐个替换动作、删除条件，检查 Lean 的结构化错误落在指定定理中。模型的适用范围、尚需真程序验证的部分见 [验证](../docs/multi/testing.md)。旧模型的补请与回目录假设见 [历史复审](../docs/multi/model-findings.md)。
 
