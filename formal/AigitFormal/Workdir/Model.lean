@@ -5,8 +5,10 @@ Projection of workdir/write/{step_verdict,recover_files,finalize}.rs. A tree ent
 stands for an exact (mode, object) pair, or absence. Paths are independent (no
 directory/file aliases). Git supplies the branch and ancestry facts, exact diffs
 and the saved install witness. A guarded write that races is retried from fresh
-facts. We model cuts between durable effects, including a subset of file writes,
-not torn journal bytes or a failure of Git's atomic ref/index replacement.
+facts. We model cuts between durable effects, including a subset of complete
+file writes. Partial.lean refines the case of a single truncated file. We
+assume atomic journal, ref and index replacement, and a trustworthy binding
+between the step and the saved reflog stamp for interrupted fast-forwards.
 -/
 namespace Workdir
 
@@ -38,12 +40,17 @@ structure Tip where
   containsTarget : Bool
   later : List Commit    -- first-parent successors oldest first, [] off that line
 
-/-- `writing` has no ref intent. `pending` names a planned ref update not on
+inductive Reflog where
+  | missing | changed | unchanged
+  deriving DecidableEq
+
+/-- `writing` has no ref intent. `pending` names a planned fast-forward not on
     the recorded ref's first-parent line. `joining` refines this with a verified
     catch-up commit (unchanged tree, exact ordered parents and trailer).
     `applied` includes ordinary commits on top of the exact update. -/
 inductive Log where
-  | clear | writing | pending | joining (parent target : Nat) | applied
+  | clear | writing | pending (stamp : Reflog) (otherFilesMatch : Bool)
+  | joining (parent target : Nat) | applied
   deriving DecidableEq
 
 structure Scene where
@@ -54,7 +61,7 @@ structure Scene where
   joins : List (Nat × Nat) := []  -- recovery commits on top of the original tip
 
 inductive Verdict where
-  | done | received | notStarted | undone | unsettled
+  | done | received | notStarted | resume | undone | unsettled
   deriving DecidableEq, Repr
 
 def containsTarget (p : Plan) (s : Scene) : Bool :=
@@ -84,6 +91,15 @@ def undone (p : Plan) (s : Scene) : Bool :=
     (p.index.paths ++ p.files.paths).all (fun x =>
       s.index x == if p.index.paths.contains x then p.index.before x else s.tip.tree x)
 
+/-- The file comparison is over the entire worktree. OtherFilesMatch
+    summarizes paths outside the diff. The real index need only match on
+    the affected entries, including paths already staged at the target. -/
+def ready (p : Plan) (s : Scene) (stamp : Reflog) (otherFilesMatch : Bool) :=
+  s.tip.sameBranch && s.tip.atStart && stamp == .unchanged && otherFilesMatch && p.installed &&
+    p.files.paths.all (fun x => s.files x == p.files.after x) &&
+    (p.index.paths ++ p.peer.paths).all (fun x =>
+      s.index x == if p.index.paths.contains x then p.index.after x else p.peer.after x)
+
 def verdict (p : Plan) (s : Scene) : Verdict :=
   match s.log with
   | .clear | .applied => .done
@@ -92,7 +108,9 @@ def verdict (p : Plan) (s : Scene) : Verdict :=
     if !s.tip.atStart && s.tip.sameBranch && parent == s.tip.id && target == p.target then
       .received
     else if undone p s then .undone else .unsettled
-  | .pending => if undone p s then .undone else .unsettled
+  | .pending stamp rest =>
+    if ready p s stamp rest then .resume
+    else if undone p s then .undone else .unsettled
 
 /-- Compare each entry with the intended write, not with HEAD. -/
 def undo (d : Change) (now : Tree) : Tree := fun x =>
@@ -111,10 +129,16 @@ def release (s : Scene) : Cut → Scene
   | .finish => { s with log := .clear }
   | _ => s
 
+def resumedTip (p : Plan) : Tip :=
+  ⟨p.target, p.peer.after, false, true, true, [⟨p.peer.before, p.peer.after⟩]⟩
+
 def recover (p : Plan) (s : Scene) (cut : Cut) : Scene :=
   match verdict p s with
   | .unsettled => s
   | .done | .undone => release s cut
+  | .resume => match cut with
+    | .interrupted _ => s
+    | _ => release {s with tip := resumedTip p, log := .applied} cut
   | .notStarted => match cut with
     | .interrupted xs => { s with files := fun x => if x ∈ xs then undo p.files s.files x else s.files x }
     | _ => release (rollback p s) cut

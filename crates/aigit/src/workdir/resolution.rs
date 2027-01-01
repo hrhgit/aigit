@@ -448,7 +448,7 @@ pub(super) fn rollback_tree(
     now: &str,
     step_from: &str,
     step_to: &str,
-    mut partial: impl FnMut(&[u8], &super::write::IndexEntry, &super::write::IndexEntry) -> Result<bool>,
+    mut partial: impl FnMut(&super::write::RawDiffEntry, &super::write::IndexEntry) -> Result<bool>,
 ) -> Result<String> {
     if step_from == step_to {
         return Ok(now.to_string());
@@ -466,10 +466,10 @@ pub(super) fn rollback_tree(
             continue;
         }
         if now_file != diff.dst {
-            let (Some(current), Some(target)) = (&now_file, &diff.dst) else {
+            let Some(current) = &now_file else {
                 continue;
             };
-            if !partial(&diff.path, current, target)? {
+            if !partial(&diff, current)? {
                 continue;
             }
         }

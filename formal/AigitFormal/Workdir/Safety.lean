@@ -61,32 +61,62 @@ theorem undone_requires_both (h : verdict p s = .undone) :
   intro x hx
   simpa [hx] using hu.2.1 x hx
 
+theorem resume_requires_evidence (h : verdict p s = .resume) :
+    s.log = .pending .unchanged true ∧ s.tip.sameBranch = true ∧
+    s.tip.atStart = true ∧ p.installed = true ∧
+    (∀ x ∈ p.files.paths, s.files x = p.files.after x) ∧
+    (∀ x ∈ p.index.paths, s.index x = p.index.after x) ∧
+    (∀ x ∈ p.peer.paths, x ∉ p.index.paths → s.index x = p.peer.after x) := by
+  unfold verdict beforeMove at h
+  split at h <;> repeat' split at h
+  all_goals try contradiction
+  rename_i stamp rest log ok
+  simp [ready, List.all_eq_true] at ok
+  rcases ok with ⟨⟨⟨⟨⟨⟨branch, atStart⟩, unchanged⟩, restMatch⟩, installed⟩, files⟩,
+                  recorded, others⟩
+  refine ⟨by simp [log, unchanged, restMatch], branch, atStart, installed, files, ?_, ?_⟩
+  · intro x hx
+    simpa [hx] using recorded x hx
+  · intro x hx hn
+    simpa [hn] using others x hx
+
+private theorem resume_origin (cut : Cut) (h : verdict p (recover p s cut) = .resume) :
+    verdict p s = .resume := by
+  have pending := (resume_requires_evidence h).1
+  cases hv : verdict p s <;> cases cut <;>
+    simp [recover, hv, release, rollback] at pending h ⊢ <;>
+    simp [verdict, pending] at hv <;> grind
+
 private theorem preserves_cut (p : Plan) (s : Scene) (cut : Cut) (x : Path) :
     let next := recover p s cut
-    next.tip = s.tip ∧
+    (next.tip = s.tip ∨ verdict p s = .resume ∧ next.tip = resumedTip p) ∧
     (s.files x ≠ p.files.after x ∨ x ∉ p.files.paths → next.files x = s.files x) ∧
     (s.index x ≠ p.index.after x ∨ x ∉ p.index.paths ∨ p.installed = false →
       next.index x = s.index x) := by
   cases h : verdict p s <;> cases cut <;>
     simp [recover, h, release, rollback] <;> cases hi : p.installed <;> simp [undo] <;> grind
 
-/-- Latest working bytes and independent staged changes survive separately.
-    Recovery can add a history edge but does not rewrite the user's tip. -/
+/-- Latest complete working files and independent staged changes survive
+    separately. Only a proven pending move can advance the recorded tip. -/
 theorem preserves_edits (p : Plan) (s : Scene) (cuts : List Cut) (x : Path) :
     let next := run p s cuts
-    next.tip = s.tip ∧
+    (next.tip = s.tip ∨ verdict p s = .resume ∧ next.tip = resumedTip p) ∧
     (s.files x ≠ p.files.after x ∨ x ∉ p.files.paths → next.files x = s.files x) ∧
     (s.index x ≠ p.index.after x ∨ x ∉ p.index.paths ∨ p.installed = false →
       next.index x = s.index x) := by
   induction cuts generalizing s with
-  | nil => exact ⟨rfl, fun _ => rfl, fun _ => rfl⟩
+  | nil => exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
   | cons cut cuts ih =>
     have one := preserves_cut p s cut x
     have rest := ih (recover p s cut)
     simp only [run, List.foldl_cons] at rest ⊢
-    exact ⟨rest.1.trans one.1,
+    refine ⟨?_,
       fun hx => (rest.2.1 (by rw [one.2.1 hx]; exact hx)).trans (one.2.1 hx),
       fun hx => (rest.2.2 (by rw [one.2.2 hx]; exact hx)).trans (one.2.2 hx)⟩
+    rcases rest.1 with same | ⟨hr, moved⟩
+    · rw [same]
+      exact one.1
+    · exact Or.inr ⟨resume_origin cut hr, moved⟩
 
 private theorem undo_twice (d : Change) (t : Tree) : undo d (undo d t) = undo d t := by
   funext x
@@ -119,7 +149,7 @@ private theorem retry_step (p : Plan) (s : Scene) (cut : Cut) :
     recover p (recover p s cut) .finish = recover p s .finish := by
   cases h : verdict p s with
   | unsettled => simp [recover, h]
-  | done | undone =>
+  | done | undone | resume =>
     cases cut <;> simp only [recover, h, release] <;> rfl
   | received =>
     cases cut <;> simp only [recover, h, release, retry_join h] <;> rfl
@@ -139,6 +169,14 @@ theorem restart_equivalent (p : Plan) (s : Scene) (cuts : List Cut) :
   | nil => rfl
   | cons cut cuts ih =>
     exact (ih (recover p s cut)).trans (retry_step p s cut)
+
+/-- Restarts before or after the ref update neither rewrite files nor add
+    a synthetic join to a pending fast-forward. -/
+theorem resume_exact (h : verdict p s = .resume) (cuts : List Cut) :
+    recover p (run p s cuts) .finish = {s with tip := resumedTip p, log := .clear} ∧
+    publish p (run p s cuts) = some (p.peer.after, s.files) := by
+  simp only [publish, restart_equivalent]
+  simp [recover, h, release, sample, baseAt, containsTarget, resumedTip]
 
 /-- A leftover checkout entry in an uncommitted step cannot leak into the
     next publish, even if earlier recovery attempts stopped mid-rollback. -/
