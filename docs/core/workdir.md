@@ -106,7 +106,7 @@ HEAD 怎么动：
 
 同一路径的暂存内容与 HEAD 和来路都不同时，自动跟随（`spread`、`mirror::align`、`followCommand`）整步停住。已接入目录的 `catch_up_blocked_*` 会列出路径，`catch_up_blocked_uncommitted` 为 true。`aigit sync` 和 `aigit merge` 按同一合并规则把暂存差异合到新 HEAD 上，能干净合入就保留合好的暂存内容，合不干净就报 `blocked`。定稿时实际要写的提交树若有变化，按原来那份索引重新算。
 
-**和 `git add` 同时写。** 预检保留真实索引的完整副本和原修改时间。`workdir/write/apply.rs` 在同一 git 目录的副本上运行 `git update-index -z --index-info`，先删后写，再刷新文件时间，保留无关路径的标志、冲突恢复信息和分离索引。主检出的 `read-tree -m -u` 负责核对和更新文件，另存它的索引输出。发布快照仍用 `aigit-index`。
+**和 `git add` 同时写。** 预检保留真实索引的完整副本和原修改时间。`workdir/write/apply.rs` 在同一 git 目录的副本上运行 `git update-index -z --index-info`，先删后写，再刷新文件时间，保留无关路径的标志、冲突恢复信息和分离索引。自动跟进时，若普通索引与基线一致且只替换一个已有普通文件，改用一次 `git update-index --cacheinfo <模式>,<对象>,<路径> -q --unmerged --ignore-submodules --refresh`，先写计划中的条目再刷新。[合并条件](../plan-native/follow-write.md)。主检出的 `read-tree -m -u` 负责核对和更新文件，另存它的索引输出。发布快照仍用 `aigit-index`。
 
 普通写入和回退都在安装副本前排他取得 `index.lock`，主检出在 `read-tree -m -u` 之前就取锁。锁内核对原索引的文件身份、时间、权限和全部字节，核对通过后才记录回退条目、原子改名覆盖 `index`。期间索引变过，即使只暂存了无关路径或刚好等于目标值，也按 `busy` 停下，已有的文件写入记录留给下次恢复。`abandon` 同样只放弃预检时看见的暂存内容。
 

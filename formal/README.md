@@ -28,6 +28,8 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 
 [FollowCost.lean](AigitFormal/FollowCost.lean) 证明同一批跟进最少读多少个独立结果，给出两份暂存区按路径筛选忽略规则的条件和反例。对普通跟进的 11 步计算外部 Git 启动下限，见[跟进读取与开销](../docs/plan-native/follow-cost.md)。
 
+[FollowWrite.lean](AigitFormal/FollowWrite.lean) 核对跟进时合并私有暂存写入和刷新所需的条件、并发修改、中断恢复与启动下限。见[写入步骤和对照](../docs/plan-native/follow-write.md)。
+
 ## 整仓清理与重编成本
 
 [Cleanup](AigitFormal/Cleanup.lean) 证明了共享数据的最大可回收量、占位保护和中断恢复的条件、预留写入量时的总上限，以及计量至少要读哪些项。沿用 WarmReuse 的多语言编译成本，给出已知请求时可执行的最优方案，并证明连续按预测选择最多多花多少。[条件、反例和定向检查](../docs/plan-native/cleanup.md)
