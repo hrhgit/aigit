@@ -333,3 +333,102 @@ fn idle_daemon_compacts_repeated_subscription_packs() {
     daemon.kill_and_wait();
     c.stop_and_assert_clean();
 }
+
+/// 首次读取与订阅登记之间发布。之后让一次旧读晚于最后一次发布才返回，
+/// 并断掉只读流。两次发布都关闭事件投递，远端轮询间隔长于测试等待上限。
+#[cfg(unix)]
+#[test]
+fn last_publish_survives_registration_gap_stale_reply_and_stream_restart() {
+    let cluster = Cluster::new("daemon-last-event", &["alpha"]);
+    let a = &cluster.machines[0];
+    a.install_origin();
+    let work = a.connect("draft");
+    a.config_unset("aigit-multi.paused");
+    a.config("aigit-multi.pollInterval", "180");
+    a.config("aigit-multi.idleExit", "0");
+    a.config("aigit-multi.pushInterval", "0");
+    a.config("aigit-multi.notify", "true");
+    let relay = cluster.root.join("center-probe");
+    a.inner.write_exec(
+        &relay,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+root = pathlib.Path(__file__).parent
+args = [os.environ['REAL_CENTER'], *sys.argv[1:]]
+if args[1:] != ['request', '--stream'] or not os.environ.get('AIGIT_NO_RUNNER'):
+    os.execv(args[0], args)
+with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    for line in sys.stdin.buffer:
+        child.stdin.write(line)
+        child.stdin.flush()
+        reply = child.stdout.readline()
+        if not reply:
+            break
+        request = json.loads(line)
+        if request.get('on_disk'):
+            if (root / 'idle-read').exists():
+                (root / 'reopened').touch()
+            for phase in ['startup', 'idle']:
+                gate = root / phase
+                if gate.exists():
+                    temp = root / (phase + '-tmp')
+                    temp.write_bytes(line)
+                    temp.rename(root / (phase + '-read'))
+                    while gate.exists():
+                        time.sleep(.01)
+                    if phase == 'idle':
+                        sys.stdout.buffer.write(reply)
+                        sys.stdout.buffer.flush()
+                        sys.exit(0)
+                    break
+        sys.stdout.buffer.write(reply)
+        sys.stdout.buffer.flush()
+"#,
+    );
+    fs::write(cluster.root.join("startup"), "").unwrap();
+    let mut daemon = spawn_daemon(
+        a,
+        &[
+            ("AIGIT_EXE", relay.to_str().unwrap()),
+            ("REAL_CENTER", a.inner.aigit.to_str().unwrap()),
+        ],
+    );
+    for phase in ["startup", "idle"] {
+        let path = cluster.root.join(format!("{phase}-read"));
+        daemon.wait_for_result("polling stream holds an old result", || path.exists());
+        if phase == "idle" {
+            let request: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(request["op"], "changes");
+            assert_eq!(request["ids"], serde_json::json!([]));
+        }
+        a.write(&work, "message", phase);
+        let published = a.publish(&work);
+        let id = published["status"]["change"]["id"].as_str().unwrap();
+        let commit = published["status"]["version"]["commit"].as_str().unwrap();
+        let version = format!("refs/aigit/v/{id}/{commit}");
+        fs::remove_file(cluster.root.join(phase)).unwrap();
+        daemon.wait_for_result("exact version arrives without on-event", || {
+            cluster.remote_refs().get(&version).map(String::as_str) == Some(commit)
+        });
+        if phase == "startup" {
+            let state = a.data_dir().join("multi/state.json");
+            let mode = || {
+                let bytes = fs::read(&state).unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["notification"].clone()
+            };
+            daemon.wait_for_result("subscription established", || mode() == "listening");
+            a.config("aigit-multi.notify", "false");
+            daemon.wait_for_result("configuration switched to polling", || mode() == "poll");
+            fs::write(cluster.root.join("idle"), "").unwrap();
+        }
+    }
+    assert!(cluster.root.join("reopened").exists());
+    a.stop_sync();
+    assert!(
+        daemon
+            .wait_output("daemon stops", WAIT_LIMIT)
+            .status
+            .success()
+    );
+}

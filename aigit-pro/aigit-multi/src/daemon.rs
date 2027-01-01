@@ -8,7 +8,10 @@
 //! - 起中心流失败时同一原因只记一次日志、写入 `last_round`（错码 `center`）；
 //! - 配置写坏时保留旧配置、记一次日志和 `config` 警报，配置文件再变才重读。
 
+mod local;
 mod pack_maintenance;
+
+use local::{has_unseen_event, poll_center_for_events, recheck_at};
 
 pub use crate::daemon_support::{BackgroundMode, DAEMON_LOG_MAX, trim_log_if_large};
 
@@ -369,41 +372,38 @@ fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
                 woke_by_local: false,
             };
         }
-        if poll_center_for_events(repo, ctx) {
+        // 到期的一轮自带主干和事件序号，不在它前面重复读。重连只登记，
+        // 回到循环后仍要查本机。闲退照常在放锁前后各核对一次。
+        let now = Instant::now();
+        if let NextAction::RunAt(due) = next
+            && now >= due
+        {
+            if ctx.notifications.on_poll(repo, &ctx.cfg) {
+                next = NextAction::RunAt(now + schedule.poll_interval);
+                continue;
+            }
+            return WaitEvent::Run {
+                woke_by_local: false,
+            };
+        }
+        let due = match next {
+            NextAction::RunAt(due) | NextAction::ExitAt(due) => due,
+        };
+        let exiting = matches!(next, NextAction::ExitAt(_)) && now >= due;
+        if poll_center_for_events(repo, ctx, exiting) {
             return WaitEvent::Run {
                 woke_by_local: true,
             };
         }
-
-        let now_inst = Instant::now();
-        let due = match next {
-            NextAction::RunAt(d) => {
-                if now_inst >= d {
-                    // 重连首批就会补齐变化；连接失败也会唤醒，届时再普通拉取。
-                    if ctx.notifications.on_poll(repo, &ctx.cfg) {
-                        next = NextAction::RunAt(now_inst + schedule.poll_interval);
-                        continue;
-                    }
-                    return WaitEvent::Run {
-                        woke_by_local: false,
-                    };
-                }
-                d
-            }
-            NextAction::ExitAt(d) => {
-                if now_inst >= d {
-                    return WaitEvent::IdleExit;
-                }
-                d
-            }
-        };
+        if exiting {
+            return WaitEvent::IdleExit;
+        }
 
         ctx.pack_maintenance.idle(repo);
-        let sleep_for = due
-            .saturating_duration_since(now_inst)
-            .min(MIN_WAKE_STEP)
-            .max(Duration::from_millis(10));
-        std::thread::sleep(sleep_for);
+        // 一次睡眠兼顾本机复查、配置和订阅检查、到期工作。维护所用的时间也算在内。
+        let now = Instant::now();
+        let wake = due.min(ctx.next_center_check).min(now + MIN_WAKE_STEP);
+        std::thread::sleep(wake.saturating_duration_since(now));
     }
 }
 
@@ -467,43 +467,6 @@ fn check_config_reload(
     }
 }
 
-fn poll_center_for_events(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
-    let now_inst = Instant::now();
-    if now_inst < ctx.next_center_check {
-        return false;
-    }
-    match ctx.poll_center.main_info(true) {
-        Ok(info) => {
-            let recovered = ctx.last_center_error.take().is_some();
-            ctx.stream_backoff = Duration::ZERO;
-            if info.last_event > ctx.cursor {
-                ctx.cursor = info.last_event;
-                true
-            } else {
-                recovered
-            }
-        }
-        Err(e) => {
-            ctx.note_center_error(repo, &e.message, true);
-            // 中心流断了退避着重开（200ms -> 400ms -> ... -> 30s），不每 100ms 狂刷。
-            let next_wait = if ctx.stream_backoff.is_zero() {
-                Duration::from_millis(200)
-            } else {
-                (ctx.stream_backoff * 2).min(Duration::from_secs(30))
-            };
-            ctx.stream_backoff = next_wait;
-            ctx.next_center_check = now_inst + next_wait;
-            false
-        }
-    }
-}
-
-fn has_unseen_event(ctx: &mut DaemonCtx) -> bool {
-    ctx.poll_center
-        .main_info(true)
-        .is_ok_and(|info| info.last_event > ctx.cursor)
-}
-
 fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
     let _round_lock = match acquire_round_lock(repo) {
         Ok(l) => l,
@@ -539,6 +502,7 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
     // 防止它 finish() 时拉起的后台 `aigit` 子进程长期挂成 `[aigit] <defunct>` 僵尸。
     let mut round_center = CenterConn::new(&repo.common_dir);
     let round_repo = ctx.notifications.for_round(repo);
+    let before_round_read = Instant::now();
     let res = round::run_one(
         &round_repo,
         &ctx.cfg,
@@ -558,7 +522,12 @@ fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
         Ok(outcome) => {
             ctx.notifications.pushed(repo, &outcome);
             ctx.last_center_error = None;
-            ctx.cursor = ctx.cursor.max(outcome.start_event);
+            // 到期工作与本机发布同时发生时，轮首读到的新事件也要计入闲退时间。
+            if outcome.start_event > ctx.cursor {
+                ctx.last_local_activity = before_round_read;
+                ctx.cursor = outcome.start_event;
+            }
+            ctx.next_center_check = recheck_at(before_round_read, ctx);
             ctx.last_round_ok = true;
             ctx.consecutive_errors = 0;
             ctx.push_deferred = outcome.push_deferred || outcome.needs_retry;
