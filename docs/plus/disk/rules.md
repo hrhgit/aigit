@@ -85,7 +85,9 @@ Ubuntu WSL2 上要同时确认 VHDX 已启用 sparse，并且 `fstrim.timer` 真
 - 空间够（对状态文件里记着的各文件系统现问剩余空间；项目和缓存合计用上次统计值与各自上限比较）→ 退出 0。设了 `maxProjectSize`、`maxSize` 或收到 `dir_connected` 时，光看剩余空间不够，每隔 `interval` 仍跑一圈重新量；
 - 空间紧 → 收到 `closed` 或 `landed`、上一圈清出过东西（`cleaned > 0`）、或离上一圈开始满 `interval` 时该跑，否则退出 0。
 
-该跑时，`on-event` 不直接扫盘。先探 `disk/lock`，忙时创建单个 `disk/pending` 标记再探一次，锁空闲时拉起脱开的 `aigit-disk sweep`。直接运行的 `sweep` 遇忙也留标记再试。持锁的 `sweep` 在开始采样前删除标记，放锁后再次查看，有标记就继续跑一圈。手动 `clean` 或 `prune` 放锁后遇到标记，会交给一次完整自动清理。通过门槛的多个事件可以合并，跑完退出，无定时补扫。脱开启动清除 Git 定位及 hook 上下文变量，细节见 [插件环境](../../plugins/environment.md)。
+通过门槛的事件先留下一个 `disk/pending` 标记。清理锁 `disk/lock` 空闲时，`on-event` 拉起脱开的 `aigit-disk sweep`。锁忙时由持锁程序交接，多条事件合成一轮。直接运行的 `sweep` 遇忙也留标记再试。手动 `clean` 或 `prune` 放锁后遇到标记，会交给一次完整自动清理。
+
+自动清理拿锁后写下 `disk/sweeping`，取走 `pending` 再开始计量。正常收尾时清掉 `sweeping`，放锁后有新的 `pending` 就再跑一圈。清理期间未通过门槛的事件和后台定时检查 `_tick` 都会直接返回。锁空闲时若仍有 `sweeping` 或 `pending`，下一次事件或定时检查会接续未完成的清理。脱开启动清除 Git 定位及 hook 上下文变量，细节见 [插件环境](../../plugins/environment.md)。
 
 ## 怎么删与不说话
 

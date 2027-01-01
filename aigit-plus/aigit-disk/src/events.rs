@@ -85,18 +85,24 @@ pub fn handle(repo: &Repo, input: &[u8]) -> Result<()> {
         .as_ref()
         .is_some_and(|st| is_state_tight_now(&cfg, st));
 
-    if !crate::pending::due(repo)
-        && !should_trigger(
-            &cfg,
-            state.as_ref(),
-            now(),
-            tight_now,
-            cfg.max_size.is_some()
-                || cfg.max_project_size.is_some()
-                || has_event(input, &["dir_connected"]),
-            has_event(input, &["closed", "landed"]),
-        )
-    {
+    if !should_trigger(
+        &cfg,
+        state.as_ref(),
+        now(),
+        tight_now,
+        cfg.max_size.is_some()
+            || cfg.max_project_size.is_some()
+            || has_event(input, &["dir_connected"]),
+        has_event(input, &["closed", "landed"]),
+    ) {
+        // 只接续无人处理的旧任务。正常清理持锁期间也有 sweeping，
+        // 它可能刚好在探锁前清掉标记并退出，所以看到锁空闲后再核实。
+        if crate::pending::due(repo)
+            && !fsutil::probe_lock_busy(&repo.lock_path())?
+            && crate::pending::due(repo)
+        {
+            return crate::pending::spawn(repo, "event");
+        }
         return Ok(());
     }
 
