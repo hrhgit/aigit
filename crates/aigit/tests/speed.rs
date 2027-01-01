@@ -98,9 +98,13 @@ fn clean_follow_needs_at_most_five_gits_per_directory() {
     }
     assert!(!gits.is_empty(), "{gits:?}");
     assert!(gits.len() <= 5 * dirs.len(), "{gits:?}");
-    assert!(gits.iter().all(|name| matches!(
-        name.as_str(), "add" | "read-tree" | "update-index" | "update-ref"
-    )), "{gits:?}");
+    assert!(
+        gits.iter().all(|name| matches!(
+            name.as_str(),
+            "add" | "read-tree" | "update-index" | "update-ref"
+        )),
+        "{gits:?}"
+    );
     let idle = started(&lab, &repo, "trace-idle", &["queue", "run"]);
     assert!(idle.is_empty(), "{idle:?}");
 }
