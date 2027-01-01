@@ -11,7 +11,7 @@ pub use crate::yield_msg::{
 use crate::{CenterConn, Error, Repo, Result, err, short_id};
 use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// 队列里排着的一条本机让路退回条目（供冲突判断与 `status` 共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,21 +294,41 @@ fn choose_rollback_target(
         return Ok(Some(base.to_string()));
     }
 
-    // 在本机自己的落地里找改到冲突文件的（相对第一父提交），取最早的一个，退到它的第一父。
-    for c in &segment.commits {
-        if !matches!(c.kind, SegmentCommitKind::OwnLanding { .. }) {
-            continue;
-        }
-        let Some(parent) = c.first_parent.as_deref() else {
-            continue;
+    let versions: Vec<_> = segment
+        .commits
+        .iter()
+        .filter_map(|c| {
+            if matches!(c.kind, SegmentCommitKind::OwnLanding { .. }) {
+                c.first_parent
+                    .as_deref()
+                    .map(|parent| (c.sha.as_str(), parent))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let paths = ConflictPaths::new(conflicts);
+    let mut remaining = versions.as_slice();
+    let mut width = 1;
+    // 从旧到新查，首笔命中仍只读一笔。往后每批翻倍，避免长前缀逐笔起 Git。
+    while !remaining.is_empty() {
+        let (batch, rest) = remaining.split_at(width.min(remaining.len()));
+        let diffs = match repo.diff_names_batch(batch, None) {
+            Ok(diffs) => diffs,
+            Err(_) if batch.len() > 1 => {
+                // 未到达的提交若读不出，仍要先按旧顺序检查它之前有无命中。
+                width = batch.len() / 2;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        let touched = touched_files(repo, parent, &c.sha)?;
-        if touched
-            .iter()
-            .any(|p| conflicts.iter().any(|cf| paths_overlap(p, cf)))
-        {
-            return Ok(Some(parent.to_string()));
+        for ((_, parent), (files, _)) in batch.iter().zip(diffs) {
+            if files.iter().any(|p| paths.overlaps(p)) {
+                return Ok(Some((*parent).to_owned()));
+            }
         }
+        remaining = rest;
+        width = width.saturating_mul(2);
     }
     Ok(Some(base.to_string()))
 }
@@ -388,37 +408,28 @@ fn parse_landing_trailers(message: &str) -> Option<(String, String)> {
     Some((changes.into_iter().last()?, versions.into_iter().last()?))
 }
 
-fn touched_files(repo: &Repo, parent: &str, commit: &str) -> Result<Vec<String>> {
-    let out = repo.run(&[
-        "diff-tree",
-        "--no-commit-id",
-        "--name-only",
-        "--no-renames",
-        "-r",
-        "-z",
-        parent,
-        commit,
-    ])?;
-    if out.code != 0 {
-        return err(
-            "git",
-            format!("读取提交 {commit} 改动文件失败：{}", out.stderr.trim()),
-        );
-    }
-    Ok(out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect())
+struct ConflictPaths<'a> {
+    exact: HashSet<&'a str>,
+    parents: HashSet<&'a str>,
 }
 
-fn paths_overlap(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
+impl<'a> ConflictPaths<'a> {
+    fn new(paths: &'a [String]) -> Self {
+        Self {
+            exact: paths.iter().map(String::as_str).collect(),
+            parents: paths.iter().flat_map(|p| parent_paths(p)).collect(),
+        }
     }
-    a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
-        || b.strip_prefix(a).is_some_and(|r| r.starts_with('/'))
+
+    fn overlaps(&self, path: &str) -> bool {
+        self.exact.contains(path)
+            || self.parents.contains(path)
+            || parent_paths(path).any(|p| self.exact.contains(p))
+    }
+}
+
+fn parent_paths(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(i, _)| &path[..i])
 }
 
 fn format_main_conflict(branch: &str, conflicts: &[String], others: &[&SegmentCommit]) -> String {
@@ -456,15 +467,4 @@ fn format_main_conflict(branch: &str, conflicts: &[String], others: &[&SegmentCo
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_overlap_handles_exact_and_dir_file_conflicts() {
-        assert!(paths_overlap("a/b.txt", "a/b.txt"));
-        assert!(paths_overlap("a/b.txt", "a"));
-        assert!(paths_overlap("a", "a/b.txt"));
-        assert!(!paths_overlap("a/b.txt", "a/b"));
-        assert!(!paths_overlap("ab.txt", "a"));
-    }
-}
+mod tests;

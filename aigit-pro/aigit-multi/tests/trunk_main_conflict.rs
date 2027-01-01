@@ -44,6 +44,17 @@ fn scenario4_manual_commit_conflict_alarms_keeps_versions_flowing_and_recovers()
         .as_str()
         .unwrap()
         .to_string();
+    let (sender, recipient) = (a.machine_id(), b.machine_id());
+    a.config("aigit-multi.fact.message", "v1:publish");
+    b.config("aigit-multi.fact.message", "v1:receive");
+    crate::facts::receiver(b, "message", 1);
+    let id = format!("{sender}:1");
+    let message = json!({"format": 1, "clock": 1, "messages": { (&id): {
+        "id": id, "clock": 1, "body": "parallel message", "from_machine": sender,
+        "to_machine": recipient, "from_agent": null, "to_agent": null, "to_session": null
+    }}});
+    let message = serde_json::to_vec(&message).unwrap();
+    let oid = crate::facts::write_fact(a, "message", &message);
     a.run_once_ok();
 
     // 乙跑一轮：停下报 main_conflict，不退回任何提交，不推主干，但版本照推照收。
@@ -66,6 +77,13 @@ fn scenario4_manual_commit_conflict_alarms_keeps_versions_flowing_and_recovers()
 
     // 核对 main_conflict 警报内容：无插件名、列冲突文件、列手工提交、只给 git revert 一种办法。
     assert_main_conflict_alarm_and_versions(b, &cluster, &manual_sha, &ca, &cb);
+    assert_eq!(crate::facts::read(b, "message")["sources"][&sender], oid);
+    assert_eq!(
+        b.inner
+            .git(b.repo(), &["cat-file", "blob", &oid])
+            .as_bytes(),
+        message
+    );
 
     // 人照警报指引在 main 上 git revert 该手工提交并推进主干，下一轮自动合并并清掉警报。
     b.inner.git(b.repo(), &["revert", "--no-edit", &manual_sha]);
@@ -84,6 +102,86 @@ fn scenario4_manual_commit_conflict_alarms_keeps_versions_flowing_and_recovers()
             .iter()
             .any(|x| x["kind"] == "main_conflict"),
         "main_conflict alarm must clear after merge"
+    );
+}
+
+#[test]
+fn merge_after_first_conflicting_landing_blocks_yield() {
+    let cluster = Cluster::new("s4-merge", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let base = b.main_commit();
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "alpha\nbase line 2\n");
+    a.land(&wa);
+    a.run_once_ok();
+
+    let wb = b.connect("wb");
+    b.write(&wb, "shared.txt", "beta\nbase line 2\n");
+    b.land(&wb);
+    let owned = b.main_commit();
+    let git = |args: &[&str]| b.inner.git(b.repo(), args);
+    let side = git(&[
+        "commit-tree",
+        &format!("{base}^{{tree}}"),
+        "-p",
+        &base,
+        "-m",
+        "side",
+    ]);
+    let merge = git(&[
+        "commit-tree",
+        &format!("{owned}^{{tree}}"),
+        "-p",
+        &owned,
+        "-p",
+        &side,
+        "-m",
+        "merge side",
+    ]);
+    assert_eq!(
+        b.request(&json!({"op":"advance", "commit":merge}))["ok"],
+        true
+    );
+    assert_yield_blocked(b, &merge);
+}
+
+#[test]
+fn locally_landed_peer_version_blocks_yield() {
+    let cluster = Cluster::new("s4-peer-landing", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "peer draft\nbase line 2\n");
+    let draft = a.publish(&wa);
+    let cid = draft["status"]["change"]["id"].as_str().unwrap();
+    let version = draft["status"]["version"]["commit"].as_str().unwrap();
+    a.run_once_ok();
+    b.run_once_ok();
+    assert!(
+        b.open_changes()
+            .iter()
+            .any(|ch| ch["id"] == cid && ch["dir"]["machine"] == a.machine_id())
+    );
+    let landing = crate::regressions_f06_f09::enqueue_and_land(b, cid, version);
+    a.manual_commit_on_main("shared.txt", "alpha main\nbase line 2\n", "competing main");
+    assert_eq!(a.run_once_ok()["pushed_main"], true);
+    assert_yield_blocked(b, &landing);
+}
+
+fn assert_yield_blocked(b: &crate::common::Machine, tip: &str) {
+    let result = b.run_once_ok();
+    assert_eq!(result["yielded"], false, "{result}");
+    assert_eq!(result["pushed_main"], false, "{result}");
+    assert_eq!(b.main_commit(), tip);
+    let status = b.status_json();
+    assert!(
+        status["alarms"].as_array().unwrap().iter().any(|alarm| {
+            alarm["kind"] == "main_conflict" && alarm["text"].as_str().unwrap().contains(&tip[..8])
+        }),
+        "{status}"
     );
 }
 

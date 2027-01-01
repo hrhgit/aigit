@@ -3,7 +3,7 @@
 use crate::common::{Cluster, Machine, PausedRun};
 use serde_json::json;
 
-fn enqueue_and_land(m: &Machine, cid: &str, ver: &str) -> String {
+pub(super) fn enqueue_and_land(m: &Machine, cid: &str, ver: &str) -> String {
     let ans = m.request(&json!({"op": "enqueue", "change": cid, "version": ver}));
     assert_eq!(ans["ok"], true, "enqueue {cid}: {ans}");
     let q = m.inner.aigit_raw(

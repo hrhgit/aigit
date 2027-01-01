@@ -399,6 +399,56 @@ fn scenario3_partial_yield_keeps_earlier_non_conflicting_landing() {
     );
 }
 
+/// 共享过的落地也改过冲突文件，但它已经是共同起点；只撤本机末尾的那笔。
+#[test]
+fn last_conflict_keeps_shared_landing_and_local_prefix() {
+    let cluster = Cluster::new("s3-last", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let wb = b.connect("wb");
+    b.write(&wb, "shared.txt", "already shared\nbase line 2\n");
+    b.land(&wb);
+    let shared_base = b.main_commit();
+    assert_eq!(b.run_once_ok()["pushed_main"], true);
+    a.run_once_ok();
+    assert_eq!(a.main_commit(), shared_base);
+
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "alpha\nbase line 2\n");
+    a.land(&wa);
+    a.run_once_ok();
+
+    b.write(&wb, "shared.txt.keep", "similarly named\n");
+    b.land(&wb);
+    let keep = b.main_commit();
+    b.write(&wb, "shared.txt", "beta\nbase line 2\n");
+    b.land(&wb);
+    let withdrawn = b.main_commit();
+
+    assert_eq!(b.run_once_ok()["yielded"], true);
+    let rollback = b.main_commit();
+    let git = |args: &[&str]| b.inner.git(b.repo(), args);
+    let msg = git(&["show", "-s", "--format=%B", &rollback]);
+    use aigit_plugin_kit::git::trailers;
+    assert_eq!(trailers(&msg, "Aigit-Rollback"), [keep.clone()]);
+    assert_eq!(trailers(&msg, "Aigit-Revert"), [withdrawn.clone()]);
+    assert_eq!(git(&["rev-parse", &format!("{rollback}^1")]), withdrawn);
+    assert_eq!(
+        git(&["rev-parse", &format!("{rollback}^{{tree}}")]),
+        git(&["rev-parse", &format!("{keep}^{{tree}}")])
+    );
+    assert_eq!(b.run_once_ok()["merged_main"], true);
+    let final_main = b.main_commit();
+    for ancestor in [&shared_base, &keep, &withdrawn, &rollback] {
+        git(&["merge-base", "--is-ancestor", ancestor, &final_main]);
+    }
+    assert_eq!(
+        git(&["show", &format!("{final_main}:shared.txt.keep")]),
+        "similarly named"
+    );
+}
+
 /// 场景 3 补充：第一轮只退到 L1 后若共有主干又在 L1 改的文件上新增冲突，
 /// 第二轮自动直接退到 merge-base，第三轮干净合入。
 #[test]

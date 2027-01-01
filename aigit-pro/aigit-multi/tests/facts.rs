@@ -7,7 +7,7 @@ use std::fs;
 mod latest;
 mod transfer;
 
-fn write_fact(m: &Machine, name: &str, body: &[u8]) -> String {
+pub(super) fn write_fact(m: &Machine, name: &str, body: &[u8]) -> String {
     let file = m.inner.root.join("data");
     fs::write(&file, body).unwrap();
     let oid = m
@@ -20,7 +20,7 @@ fn write_fact(m: &Machine, name: &str, body: &[u8]) -> String {
     oid
 }
 
-fn receiver(m: &Machine, name: &str, protocol: u32) {
+pub(super) fn receiver(m: &Machine, name: &str, protocol: u32) {
     let bin = m.inner.bin_dir.join(format!("aigit-{name}"));
     let reply = json!({"protocol":protocol,"op":"receive","ok":true,"result":{}});
     m.inner.write_exec(
@@ -37,7 +37,7 @@ printf '%s\n' '{reply}'
     );
 }
 
-fn read(m: &Machine, name: &str) -> Value {
+pub(super) fn read(m: &Machine, name: &str) -> Value {
     let path = m.inner.bin_dir.join(format!("aigit-{name}.input"));
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
