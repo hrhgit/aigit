@@ -34,6 +34,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     }
 
     let alarms = compute_alarms(&cfg, st.as_ref(), &free);
+    let mut project = crate::project::report(
+        st.as_ref().and_then(|s| s.project_bytes),
+        cfg.max_project_size,
+    );
+    if let Some(limit) = cfg.max_project_size {
+        project["build_remaining"] = json!(crate::budget::available(&repo.state_dir, limit)?);
+    }
 
     let last_json = st.as_ref().and_then(|s| s.last.as_ref()).map(|l| {
         json!({
@@ -68,7 +75,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "on": auto_on,
             "why": auto_why,
         },
-        "project": crate::project::report(st.as_ref().and_then(|s| s.project_bytes), cfg.max_project_size),
+        "project": project,
         "last": last_json,
         "caches": caches_json,
         "free": free_json,

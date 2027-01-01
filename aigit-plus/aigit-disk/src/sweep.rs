@@ -108,6 +108,7 @@ impl SweepAcc {
 }
 
 struct Plan {
+    credit: Option<crate::budget::Credit>,
     common_id: Option<platform::FileIdentity>,
     cfg: Config,
     discover: DiscoverResult,
@@ -118,6 +119,11 @@ struct Plan {
 fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
     let common_id = platform::file_identity(&repo.common_dir);
     let cfg = Config::load(repo)?;
+    let credit = if opts.dry_run {
+        None
+    } else {
+        crate::budget::before_scan(&repo.state_dir)?
+    };
     let discover = discover_all(repo, &cfg)?;
     let filter_dirs = validate_filter_dirs(&discover, &opts.filter_dirs)?;
     let mut samples: Vec<_> = discover
@@ -140,6 +146,7 @@ fn prepare(repo: &Repo, opts: &SweepOptions) -> Result<Plan> {
             .then_with(|| a.measured.candidate.path.cmp(&b.measured.candidate.path))
     });
     Ok(Plan {
+        credit,
         common_id,
         cfg,
         discover,
@@ -295,6 +302,7 @@ fn execute(
     started_at: i64,
 ) -> Result<SweepOutcome> {
     let Plan {
+        credit,
         common_id,
         cfg,
         discover,
@@ -359,7 +367,7 @@ fn execute(
         interrupted_at = Some(samples.len());
     }
 
-    finish_execute(
+    let outcome = finish_execute(
         opts,
         cfg,
         &filter_dirs,
@@ -370,7 +378,18 @@ fn execute(
         &discovered_paths,
         acc,
         started_at,
-    )
+    )?;
+    if let Some(disk) = disk
+        && matches!(outcome, SweepOutcome::Done(_))
+    {
+        let project = tracker
+            .project
+            .as_ref()
+            .map(|u| u.bytes)
+            .zip(cfg.max_project_size);
+        crate::budget::reconcile(disk.state_dir(), credit, project)?;
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]

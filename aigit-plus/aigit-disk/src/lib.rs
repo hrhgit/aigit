@@ -2,6 +2,7 @@
 //!
 //! 和 aigit 只经命令、事件和 `--json` 来往，不依赖内核的代码。
 
+mod budget;
 pub mod config;
 pub mod du;
 pub mod events;
