@@ -568,6 +568,9 @@ import AigitFormal
 #print axioms Cleanup.SinglePass.least
 #print axioms Cleanup.SinglePass.saving_iff
 #print axioms Cleanup.SinglePass.shared_scopes
+#print axioms Cleanup.Statistics.unordered
+#print axioms Cleanup.Statistics.batches
+#print axioms Cleanup.Statistics.unstable_link
 #print axioms Cleanup.Offline.choices_spec
 #print axioms Cleanup.Offline.attainable
 #print axioms Cleanup.Offline.least
