@@ -106,6 +106,7 @@ impl Scan {
         }
         let mut fixed = Contents::default();
         let mut blocks: HashMap<PathBuf, Contents> = HashMap::new();
+        let mut reader = platform::DiskReader::default();
         // 嵌套的工作目录和 .git 从各自根部开始，父目录遇到它们就跳过。
         for root in &roots {
             let info = platform::file_disk_info(&fs::symlink_metadata(root)?);
@@ -127,22 +128,22 @@ impl Scan {
                     None => &mut fixed,
                 };
                 contents.unique += dir_bytes;
-                let entries = match fs::read_dir(&dir) {
+                let entries = match reader.read_dir(&dir) {
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     other => other?,
                 };
                 for entry in entries {
                     let entry = entry?;
-                    let meta = match entry.metadata() {
+                    let meta = match entry.metadata {
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         other => other?,
                     };
                     if !meta.is_dir() {
-                        contents.add_file(&meta);
+                        contents.add_file(meta.disk);
                         continue;
                     }
-                    let file = platform::file_disk_info(&meta);
-                    let path = entry.path();
+                    let file = meta.disk;
+                    let path = dir.join(entry.name);
                     if roots.contains(&path)
                         || crate::measure::is_different_fs(info.fs_id, file.fs_id)
                     {

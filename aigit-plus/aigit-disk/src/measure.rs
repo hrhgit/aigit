@@ -2,7 +2,7 @@
 //! 记下所有文件和目录（含根）修改时间的最大值，检测内部是否挂载了别的文件系统。
 
 use crate::find::CacheCandidate;
-use aigit_plugin_kit::platform;
+use aigit_plugin_kit::platform::{self, DiskMetadata, DiskReader, EntryType, FileDiskInfo};
 use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
@@ -51,8 +51,7 @@ pub(crate) struct Contents {
 
 impl Contents {
     /// 返回这个文件给本范围新增的字节数，供只计文件的缓存报告使用。
-    pub fn add_file(&mut self, meta: &Metadata) -> u64 {
-        let info = platform::file_disk_info(meta);
+    pub fn add_file(&mut self, info: FileDiskInfo) -> u64 {
         if let Some((dev, ino, count)) = info.hardlink
             && count > 1
         {
@@ -66,9 +65,9 @@ impl Contents {
     }
 }
 
-fn add_file_usage(meta: &Metadata, contents: &mut Contents, stats: &mut TreeStats) {
+fn add_file_usage(info: FileDiskInfo, contents: &mut Contents, stats: &mut TreeStats) {
     stats.files += 1;
-    stats.bytes = stats.bytes.saturating_add(contents.add_file(meta));
+    stats.bytes = stats.bytes.saturating_add(contents.add_file(info));
 }
 
 /// 回收工作目录时只需检查缓存内的挂载点。普通文件不参与判断，软链接不跟随。
@@ -106,7 +105,7 @@ pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
 /// 清理时在同一趟遍历中留下复核依据。读不全时通知调用方，不能据此批准删除。
 pub(crate) fn measure_observed(
     candidate: CacheCandidate,
-    observe: impl FnMut(&Path, Option<&Metadata>),
+    observe: impl FnMut(&Path, Option<&DiskMetadata>),
 ) -> Option<MeasuredCache> {
     measure_accounted(candidate, None, observe)
 }
@@ -115,14 +114,14 @@ pub(crate) fn measure_observed(
 pub(crate) fn measure_accounted(
     mut candidate: CacheCandidate,
     scan: Option<&mut crate::project::Scan>,
-    mut observe: impl FnMut(&Path, Option<&Metadata>),
+    mut observe: impl FnMut(&Path, Option<&DiskMetadata>),
 ) -> Option<MeasuredCache> {
-    let root_meta = fs::symlink_metadata(&candidate.path).ok()?;
+    let root_meta = DiskMetadata::from(&fs::symlink_metadata(&candidate.path).ok()?);
     observe(&candidate.path, Some(&root_meta));
-    let mut written = mtime_secs(&root_meta);
+    let mut written = root_meta.modified.as_secs();
 
     // 根是软链接则不跟随。若被替换成普通文件，另标记为不可核实。
-    candidate.is_symlink |= root_meta.is_symlink();
+    candidate.is_symlink |= root_meta.kind == EntryType::Symlink;
     if candidate.is_symlink || !root_meta.is_dir() {
         if !candidate.is_symlink {
             observe(&candidate.path, None);
@@ -132,57 +131,53 @@ pub(crate) fn measure_accounted(
             root_fs: None,
             bytes: 0,
             files: 0,
-            written,
+            written: i64::try_from(written).unwrap_or(i64::MAX),
             has_mount: false,
         });
     }
 
-    let root_fs = platform::file_disk_info(&root_meta).fs_id;
+    let root_fs = root_meta.disk.fs_id;
     let mut stats = TreeStats::default();
     let mut contents = Contents::default();
     let id = scan
         .as_ref()
         .and_then(|_| platform::file_identity(&candidate.path));
     let mut complete = true;
-    let mut observe = |path: &Path, meta: Option<&Metadata>| {
+    let mut observe = |path: &Path, meta: Option<&DiskMetadata>| {
         complete &= meta.is_some();
         observe(path, meta);
     };
     let mut has_mount = false;
 
+    let mut reader = DiskReader::default();
     let mut stack = vec![candidate.path.clone()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(entries) = reader.read_sorted(&dir) else {
             observe(&dir, None);
             continue;
         };
-        let mut entries = Vec::new();
-        for entry in rd {
-            match entry {
-                Ok(entry) => entries.push(entry.file_name()),
-                Err(_) => observe(&dir, None),
-            }
-        }
-        entries.sort_unstable();
         let mut subdirs = Vec::new();
-        for name in entries {
-            let path = dir.join(name);
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                observe(&dir, None);
+                continue;
+            };
+            let path = dir.join(entry.name);
+            let Ok(meta) = entry.metadata else {
                 observe(&path, None);
                 continue;
             };
             observe(&path, Some(&meta));
-            written = written.max(mtime_secs(&meta));
+            written = written.max(meta.modified.as_secs());
             if meta.is_dir() {
-                let info = platform::file_disk_info(&meta);
-                if is_different_fs(root_fs, info.fs_id) {
+                if is_different_fs(root_fs, meta.disk.fs_id) {
                     has_mount = true;
                     continue;
                 }
-                contents.unique += info.disk_bytes;
+                contents.unique += meta.disk.disk_bytes;
                 subdirs.push(path);
             } else {
-                add_file_usage(&meta, &mut contents, &mut stats);
+                add_file_usage(meta.disk, &mut contents, &mut stats);
             }
         }
         stack.extend(subdirs.into_iter().rev());
@@ -200,7 +195,7 @@ pub(crate) fn measure_accounted(
         root_fs,
         bytes: stats.bytes,
         files: stats.files,
-        written,
+        written: i64::try_from(written).unwrap_or(i64::MAX),
         has_mount,
     })
 }
@@ -213,7 +208,7 @@ pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStat
     let mut stats = TreeStats::default();
     let mut seen = Contents::default();
     if !root_meta.file_type().is_dir() {
-        add_file_usage(&root_meta, &mut seen, &mut stats);
+        add_file_usage(platform::file_disk_info(&root_meta), &mut seen, &mut stats);
         return stats;
     }
     let root_fs = platform::file_disk_info(&root_meta).fs_id;
@@ -240,7 +235,7 @@ pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStat
                 }
                 stack.push(p);
             } else {
-                add_file_usage(&meta, &mut seen, &mut stats);
+                add_file_usage(platform::file_disk_info(&meta), &mut seen, &mut stats);
             }
         }
     }
@@ -257,7 +252,7 @@ pub fn measure_rel_files(root: &Path, rels: &[String]) -> TreeStats {
             continue;
         };
         if !meta.file_type().is_dir() {
-            add_file_usage(&meta, &mut seen, &mut stats);
+            add_file_usage(platform::file_disk_info(&meta), &mut seen, &mut stats);
         }
     }
     stats

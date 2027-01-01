@@ -429,6 +429,63 @@ fn hostname_and_shell_command_work() {
 }
 
 #[test]
+fn disk_entries_match_individual_metadata_across_batches() {
+    use std::collections::BTreeMap;
+    let root = temp_root("disk-entries");
+    let dir = root.join("目录");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("item");
+    fs::write(&file, vec![3; 8193]).unwrap();
+    fs::hard_link(&file, root.join("twin")).unwrap();
+    let sparse = fs::File::create(root.join("sparse")).unwrap();
+    sparse.set_len(16 * 1024 * 1024).unwrap();
+    drop(sparse);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+    }
+    // Even a single directory can take several bulk reads. A second pass
+    // through the same reader must see a rewrite inside an existing file.
+    for n in 0..800 {
+        fs::write(root.join(format!("empty-{n:04}")), []).unwrap();
+    }
+    let mut reader = platform::DiskReader::default();
+    for path in [&root, &dir, &root, &dir] {
+        let expected: BTreeMap<_, _> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let meta = fs::symlink_metadata(entry.path()).unwrap();
+                (entry.file_name(), platform::DiskMetadata::from(&meta))
+            })
+            .collect();
+        let mut observed = BTreeMap::new();
+        for entry in reader.read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                observed
+                    .insert(entry.name, entry.metadata.unwrap())
+                    .is_none()
+            );
+        }
+        let mut sorted = reader.read_sorted(path).unwrap();
+        assert_eq!(observed.len(), expected.len());
+        for (name, meta) in expected {
+            assert_eq!(observed.get(&name), Some(&meta), "{name:?}");
+            let entry = sorted.next().unwrap().unwrap();
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.metadata.unwrap(), meta, "{name:?}");
+        }
+        assert!(sorted.next().is_none());
+        if path == &dir {
+            fs::write(&file, b"new").unwrap();
+        }
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn fs_space_and_file_disk_info_report_usage_and_hardlinks() {
     let root = temp_root("space");
     let sp = platform::fs_space(&root).expect("fs_space on temp dir");

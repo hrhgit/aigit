@@ -2,6 +2,7 @@
 status: open
 area: aigit-plugin-kit
 seen: 2026-12-31 claude-code-dev 5baf1f31
+seen: 2027-01-01 ruihuas-MacBook-Air.local eb446184
 ---
 
 # clippy 带 `-D warnings` 时在 aigit-plugin-kit 报两处错

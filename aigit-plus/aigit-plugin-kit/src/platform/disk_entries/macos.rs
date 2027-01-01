@@ -1,0 +1,131 @@
+//! Darwin returns variable records with 4-byte field alignment. A directory
+//! must be fully decoded before its entries can be counted by the caller.
+use super::{DiskEntry, DiskMetadata, EntryType, FileDiskInfo};
+use std::ffi::OsString;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+// sys/attr.h. Request entry errors explicitly: without this bit inaccessible
+// entries can be omitted from a successful bulk read.
+const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
+    | libc::ATTR_CMN_NAME
+    | libc::ATTR_CMN_DEVID
+    | libc::ATTR_CMN_OBJTYPE
+    | libc::ATTR_CMN_MODTIME
+    | libc::ATTR_CMN_FILEID;
+const FILE: u32 =
+    libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
+
+pub(super) fn read(dir: &Path, buffer: &mut Vec<u8>) -> Option<Vec<DiskEntry>> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .ok()?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: COMMON | ATTR_CMN_ERROR,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: FILE,
+        forkattr: 0,
+    };
+    buffer.resize(64 * 1024, 0);
+    let mut entries = Vec::new();
+    loop {
+        // SAFETY: file is open and both writable buffers live through the call.
+        let count = unsafe {
+            libc::getattrlistbulk(
+                file.as_raw_fd(),
+                std::ptr::from_mut(&mut attrs).cast(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+            )
+        };
+        if count < 0 {
+            return None;
+        }
+        if count == 0 {
+            return Some(entries);
+        }
+        let mut rest = buffer.as_slice();
+        for _ in 0..count {
+            let size = word(rest, 0)? as usize;
+            let (record, tail) = rest.split_at_checked(size)?;
+            entries.push(decode(dir, record)?);
+            rest = tail;
+        }
+    }
+}
+
+fn word(record: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(*record.get(offset..)?.first_chunk()?))
+}
+
+fn wide(record: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_ne_bytes(*record.get(offset..)?.first_chunk()?))
+}
+
+fn decode(dir: &Path, record: &[u8]) -> Option<DiskEntry> {
+    // Length, five returned bitmaps, name reference. An error bit or a
+    // missing common field changes the layout: use read_dir for this directory.
+    if word(record, 4)? != COMMON {
+        return None;
+    }
+    let offset = 24 + word(record, 24)? as usize;
+    let length = word(record, 28)? as usize;
+    let raw = record.get(offset..)?.get(..length)?.strip_suffix(&[0])?;
+    let name = OsString::from_vec(raw.to_vec());
+    // Only use bulk sizes for VREG (sys/vnode.h). APFS directory link counts
+    // differ from lstat, and a mount reports its covered directory's device.
+    if word(record, 36)? != 1 || word(record, 16)? != FILE {
+        return Some(DiskEntry::from_name(dir, name));
+    }
+    // Common attributes in bit order: device, type, timespec, file ID.
+    // File attributes: link count, allocated size, length of the data fork.
+    let dev = word(record, 32)? as i32 as u64;
+    let seconds = wide(record, 40)? as i64;
+    let nanos = u32::try_from(wide(record, 48)?).ok()?;
+    let modified = if seconds < 0 {
+        Duration::ZERO
+    } else {
+        Duration::new(seconds as u64, nanos)
+    };
+    let disk = FileDiskInfo {
+        disk_bytes: wide(record, 68)?,
+        hardlink: Some((dev, wide(record, 56)?, u64::from(word(record, 64)?))),
+        fs_id: Some(dev),
+    };
+    let metadata = DiskMetadata {
+        kind: EntryType::File,
+        disk,
+        len: wide(record, 76)?,
+        modified,
+    };
+    Some(DiskEntry {
+        name,
+        metadata: Ok(metadata),
+    })
+}
+
+#[test]
+fn bulk_read_counts_the_resource_fork_but_reports_the_data_length() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fork");
+    fs::write(&file, b"abc").unwrap();
+    fs::write(file.join("..namedfork/rsrc"), [7; 8193]).unwrap();
+    let expected = DiskMetadata::from(&fs::symlink_metadata(&file).unwrap());
+    let mut entries = read(dir.path(), &mut Vec::new()).expect("macOS bulk read");
+    assert_eq!(entries.len(), 1);
+    let entry = entries.pop().unwrap();
+    assert_eq!(entry.name, "fork");
+    assert_eq!(entry.metadata.unwrap(), expected);
+}

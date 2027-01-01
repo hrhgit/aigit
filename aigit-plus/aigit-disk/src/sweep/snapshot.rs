@@ -12,7 +12,6 @@ use std::fs::{self, Metadata};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ComponentStamp {
@@ -162,31 +161,28 @@ impl WorktreeGuard {
     }
 }
 
-fn observe_tree_entry(hasher: &mut DefaultHasher, root: &Path, path: &Path, meta: &Metadata) {
+fn observe_tree_entry(
+    hasher: &mut DefaultHasher,
+    root: &Path,
+    path: &Path,
+    meta: &platform::DiskMetadata,
+) {
+    use platform::EntryType;
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.hash(hasher);
-    let ft = meta.file_type();
-    let kind: u8 = if ft.is_symlink() {
-        1
-    } else if ft.is_dir() {
-        2
-    } else if ft.is_file() {
-        3
-    } else {
-        4
+    let kind = match meta.kind {
+        EntryType::Symlink => 1,
+        EntryType::Dir => 2,
+        EntryType::File => 3,
+        EntryType::Other => 4,
     };
     hasher.write_u8(kind);
-    if ft.is_symlink() {
+    if meta.kind == EntryType::Symlink {
         fs::read_link(path).ok().hash(hasher);
     }
-    hasher.write_u64(meta.len());
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    hasher.write_u128(mtime_ns);
-    if let Some((dev, ino, _)) = platform::file_disk_info(meta).hardlink {
+    hasher.write_u64(meta.len);
+    hasher.write_u128(meta.modified.as_nanos());
+    if let Some((dev, ino, _)) = meta.disk.hardlink {
         hasher.write_u64(dev);
         hasher.write_u64(ino);
     }
