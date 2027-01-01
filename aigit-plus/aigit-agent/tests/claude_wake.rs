@@ -672,3 +672,52 @@ fn subagent_stop_after_idle_keeps_idle_and_still_wakes() {
     assert!(st["idle"].is_null(), "{st}");
     assert_eq!(st["held"], json!([]), "{st}");
 }
+
+#[test]
+fn compaction_while_idle_keeps_idle_and_still_wakes() {
+    let scene = Scene::new("cw-compact", &["a"]);
+    let fake = FakeClaude::start();
+    let messaging = Some((fake.path.as_path(), "tok-compact"));
+    let compact = || {
+        let mut start = common::base(&scene.dir("a"), "sess-compact", "SessionStart");
+        start["source"] = json!("compact");
+        claude_hook_env(&scene, "SessionStart", &start, messaging)
+    };
+    let pid = 5008;
+    write_claude_session(
+        &scene,
+        pid,
+        "sess-compact",
+        &fake.path,
+        "idle",
+        &scene.dir("a"),
+    );
+    claude_session_start(&scene, "a", "sess-compact", messaging);
+    let mut prompt = common::base(&scene.dir("a"), "sess-compact", "UserPromptSubmit");
+    prompt["prompt"] = json!("dispatch work");
+    claude_hook_env(&scene, "UserPromptSubmit", &prompt, messaging);
+
+    compact();
+    let st = scene.agent_status("a");
+    assert!(st["idle"].is_null(), "回合中途压缩仍在忙：{st}");
+
+    assert!(claude_stop(&scene, "a", "sess-compact", 0, messaging).is_null());
+    compact();
+    let st = scene.agent_status("a");
+    assert!(st["idle"].is_u64(), "空闲时压缩仍是空闲：{st}");
+
+    let words = [
+        "--key",
+        "done",
+        "--todo",
+        "--to",
+        "sess-compact",
+        "--text",
+        "派工完成",
+    ];
+    let (code, told) = tell_cmd(&scene, "a", &words);
+    assert_eq!(code, 0, "{told}");
+    let conns = fake.take();
+    assert_eq!(conns.len(), 1, "{conns:?}");
+    assert_eq!(conns[0][1]["message"]["content"], "aigit 转交：派工完成");
+}
