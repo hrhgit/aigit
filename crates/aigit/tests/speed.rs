@@ -72,9 +72,9 @@ fn publishing_one_file_starts_only_the_gits_that_read_it() {
     assert!(!gits.iter().any(|cmd| cmd == "write-tree"), "{gits:?}");
 }
 
-// 普通目录第一次跟进只启动收文件、写文件、改暂存、刷新和移动分支这五步。
+// 单个普通文件的替换把改暂存和刷新合在一次 Git 调用中。
 #[test]
-fn clean_follow_needs_at_most_five_gits_per_directory() {
+fn clean_follow_needs_at_most_four_gits_per_directory() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
         return;
     }
@@ -96,15 +96,14 @@ fn clean_follow_needs_at_most_five_gits_per_directory() {
         assert_eq!(lab.read(dir, "f.txt"), "new version\n");
         assert_eq!(lab.git(dir, &["write-tree"]), tree);
     }
-    assert!(!gits.is_empty(), "{gits:?}");
-    assert!(gits.len() <= 5 * dirs.len(), "{gits:?}");
-    assert!(
-        gits.iter().all(|name| matches!(
-            name.as_str(),
-            "add" | "read-tree" | "update-index" | "update-ref"
-        )),
-        "{gits:?}"
-    );
+    assert_eq!(gits.len(), 4 * dirs.len(), "{gits:?}");
+    for command in ["add", "read-tree", "update-index", "update-ref"] {
+        assert_eq!(
+            gits.iter().filter(|name| *name == command).count(),
+            dirs.len(),
+            "{gits:?}"
+        );
+    }
     let idle = started(&lab, &repo, "trace-idle", &["queue", "run"]);
     assert!(idle.is_empty(), "{idle:?}");
 }

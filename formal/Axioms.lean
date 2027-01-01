@@ -604,6 +604,27 @@ import AigitFormal
 #print axioms FollowCost.sample
 #print axioms FollowCost.cpu_saving
 #print axioms FollowCost.fewer_launches_can_cost_more
+#print axioms FollowWrite.private_cut
+#print axioms FollowWrite.same_result
+#print axioms FollowWrite.same_continuation
+#print axioms FollowWrite.whole_step
+#print axioms FollowWrite.failed_edit
+#print axioms FollowWrite.installed_before_ref
+#print axioms FollowWrite.dirty_never_staged
+#print axioms FollowWrite.concurrent_stage
+#print axioms FollowWrite.concurrent_head
+#print axioms FollowWrite.keep_user
+#print axioms FollowWrite.before_install
+#print axioms FollowWrite.restore_installed
+#print axioms FollowWrite.recover_failed_edit
+#print axioms FollowWrite.recovery_repeat
+#print axioms FollowWrite.files_need_intent
+#print axioms FollowWrite.snapshot_not_index
+#print axioms FollowWrite.ref_needs_install
+#print axioms FollowWrite.least
+#print axioms FollowWrite.attained
+#print axioms FollowWrite.total
+#print axioms FollowWrite.cpu
 
 -- Whole-project cleanup and rebuild cost (docs/plan-native/cleanup.md)
 #print axioms Cleanup.Block.live_mono

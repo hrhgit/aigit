@@ -186,7 +186,7 @@ impl WorkDir {
         let Ok(copy) = IndexCopy::new(self) else {
             return;
         };
-        let Ok(true) = copy.refresh_copy(self, false) else {
+        let Ok(true) = copy.refresh_copy(self, false, None) else {
             return;
         };
         let Ok(Some(lock)) = IndexLock::try_take(&self.gitdir) else {
@@ -459,23 +459,23 @@ impl IndexCopy {
 
     /// Refresh stat cache on this copy and keep split-index layout when active.
     /// Returns whether `self.path` has changes to install onto `<gitdir>/index`.
-    fn refresh_copy(&self, wd: &WorkDir, entries_written: bool) -> Result<bool> {
+    fn refresh_copy(
+        &self,
+        wd: &WorkDir,
+        entries_written: bool,
+        replacement: Option<&str>,
+    ) -> Result<bool> {
         if !entries_written && self.original.is_none() {
             return Ok(false);
         }
         let env = self.env()?;
         // Fill stat data as in git checkout. Dirty files may fail to refresh.
-        let refresh = wd.git.exec(
-            &[
-                "update-index",
-                "-q",
-                "--unmerged",
-                "--ignore-submodules",
-                "--refresh",
-            ],
-            &env,
-            None,
-        )?;
+        let mut args = vec!["update-index"];
+        if let Some(entry) = replacement {
+            args.extend(["--cacheinfo", entry]);
+        }
+        args.extend(["-q", "--unmerged", "--ignore-submodules", "--refresh"]);
+        let refresh = wd.git.exec(&args, &env, None)?;
         if !matches!(refresh.code, 0 | 1) {
             return err(
                 "git",
@@ -525,7 +525,7 @@ impl IndexCopy {
                 return err("git", format!("无法更新暂存区副本：{}", out.stderr.trim()));
             }
         }
-        self.refresh_copy(wd, !records.is_empty())
+        self.refresh_copy(wd, !records.is_empty(), None)
     }
 
     pub(super) fn edit(
@@ -534,13 +534,27 @@ impl IndexCopy {
         records: &[IndexPathRecord],
         hash_len: usize,
         journal: Option<&Path>,
+        replace: bool,
     ) -> Result<()> {
         if journal.is_none() {
             // A previous aborted step has been settled; this forward move
             // has no journal and must not inherit its unused preparation.
             wd.clear_index_install()?;
         }
-        let changed = self.update(wd, records, hash_len)?;
+        // --index-info must be last. For one existing regular file, --cacheinfo
+        // takes the exact mode and object before --refresh reads the worktree.
+        // No --add or --replace: the checked copy must already have this path.
+        let changed = if replace
+            && let [record] = records
+            && record.before.is_some()
+            && let Some(after) = &record.after
+            && matches!(after.mode.as_str(), "100644" | "100755")
+        {
+            let entry = format!("{},{},{}", after.mode, after.oid, record.path);
+            self.refresh_copy(wd, true, Some(&entry))?
+        } else {
+            self.update(wd, records, hash_len)?
+        };
         test_pause("before_index_write");
         self.install(wd, IndexLock::take(&wd.gitdir)?, journal, records, changed)
     }

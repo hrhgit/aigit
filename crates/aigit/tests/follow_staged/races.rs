@@ -100,6 +100,33 @@ fn concurrent_unrelated_add_survives_sync_and_retry() {
 }
 
 #[test]
+fn editing_after_file_write_never_stages_the_new_worktree_bytes() {
+    let (lab, a, _) = pending_sync("dirty-before-refresh");
+    let repo = lab.repo();
+    lab.quiet(&lab.root.join("b"), &["sync"]);
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    let result = at_pause(
+        &lab,
+        &repo,
+        &["queue", "run"],
+        "catch_up_before_finalize",
+        "",
+        || {
+            assert_eq!(lab.line(&a, "f.txt", 1), "peer");
+            lab.write(&a, "f.txt", "new local edit\n");
+        },
+    );
+    assert_eq!(result.code, 0, "{} {}", result.out, result.err);
+    assert_eq!(head(&lab, &a), lab.main());
+    assert_eq!(
+        staged(&lab, &a, "f.txt"),
+        lab.git(&a, &["show", "HEAD:f.txt"])
+    );
+    assert_eq!(lab.read(&a, "f.txt"), "new local edit\n");
+    assert_eq!(lab.status(&a), " M f.txt");
+}
+
+#[test]
 fn automatic_follow_rechecks_the_preflight_snapshot_after_writing_files() {
     let (lab, a, gd) = pending_sync("follow-add-after-files");
     let repo = lab.repo();

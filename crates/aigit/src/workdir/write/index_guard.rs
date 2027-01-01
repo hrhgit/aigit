@@ -50,7 +50,10 @@ pub(crate) struct IndexWrite {
 
 impl IndexWrite {
     pub(super) fn apply(&self, wd: &WorkDir, journal: Option<&Path>) -> Result<()> {
-        self.copy.edit(wd, &self.records, self.to.len(), journal)
+        let replace =
+            self.mode == IndexMove::Follow && self.copy.plain_tree.as_deref() == Some(&self.from);
+        self.copy
+            .edit(wd, &self.records, self.to.len(), journal, replace)
     }
 
     /// Checkout files and install the prepared index under `index.lock`,
