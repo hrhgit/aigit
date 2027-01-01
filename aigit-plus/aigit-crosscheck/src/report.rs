@@ -5,9 +5,10 @@
 //! 不嵌套调用 `aigit test status`。
 
 use crate::git::{MAIN_REF, MainCommit, Repo};
-use crate::state::{self, HeldNotice, Hit};
+use crate::state::{self, Hit};
 use crate::{Result, check, short_id};
 use aigit_plugin_kit::aigit::RegistrationReport;
+use aigit_plugin_kit::fix::{self, HeldNotice};
 use aigit_plugin_kit::{notes, snapshot};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -105,7 +106,8 @@ pub struct Status {
 pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
     let inputs = snapshot::Inputs {
         refs: &[MAIN_REF, notes::NOTES_REF],
-        files: vec![state::path(repo)],
+        // fix 独立重试，跟进状态变化也要让快照失效。
+        files: vec![state::path(repo), repo.data_dir.join("fix/state.json")],
         locks: vec![],
     };
     snapshot::answer(repo, &repo.state_dir, inputs, || {
@@ -188,7 +190,7 @@ pub fn collect(repo: &Repo) -> Result<Status> {
         rules: rules.into_iter().map(|r| r.name).collect(),
         problems,
         alarms,
-        held: st.held,
+        held: fix::held(repo, "crosscheck")?,
         summary: s,
         hits,
     })

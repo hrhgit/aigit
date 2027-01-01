@@ -3,13 +3,13 @@
 //! 附注按文件拆键（`aigit-bigfile:notice:<路径>`）并按 `(路径, 类别)` 判重，避免行数小幅波动刷屏；
 //! 远端工作目录（`dir_remote`）只计热度、不污染本机 `held`。
 
+use crate::Result;
 use crate::aigit;
 use crate::config::Config;
 use crate::files::{is_regular, line_counts, lines_on, should_count};
 use crate::git::Repo;
 use crate::live;
 use crate::state::{ChangeRec, Notice};
-use crate::{Result, now};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -125,43 +125,6 @@ fn resolve_dir(
     }
 }
 
-fn send_notice(
-    repo: &Repo,
-    dir: std::result::Result<&str, &'static str>,
-    key: &str,
-    todo: bool,
-    paths: Vec<String>,
-    text: String,
-    kind: Option<&str>,
-) -> Notice {
-    let (sent, reason) = match dir {
-        Err(why) => (false, Some(why.to_string())),
-        Ok(dir) => match aigit::tell(repo, dir, key, todo, &paths, &text) {
-            Ok(()) => (true, None),
-            Err(why) => (false, Some(why.to_string())),
-        },
-    };
-    Notice {
-        text,
-        todo,
-        paths,
-        sent,
-        reason,
-        since: now(),
-        kind: kind.map(str::to_string),
-    }
-}
-
-/// 撤掉一条按文件的附注（如已交过则发 `--clear`）。
-pub fn clear_notice(repo: &Repo, rec: &mut ChangeRec, path: &str) {
-    if let Some(old) = rec.notices.remove(path)
-        && old.sent
-        && let Some(dir) = rec.dir.as_deref()
-    {
-        aigit::clear(repo, dir, &aigit::notice_key(path));
-    }
-}
-
 /// 按最新的一版并核对文件此刻的内容更新每个文件的附注：
 /// 核对后已不超限/不再变长的不发话并撤掉已挂着的附注和拆分待办；同文件同类别已送达时不因行数波动重发。
 pub fn update(
@@ -189,109 +152,40 @@ pub fn update(
     let (live_crossed, desired) = live::live_desired(repo, cfg, live_dir, &rec.version, look);
     rec.crossed = live_crossed;
 
-    let gone_splits: Vec<String> = rec
-        .live_splits()
-        .filter(|(p, _)| !desired.contains_key(*p))
-        .filter(|(p, _)| !live::still_over_now(repo, cfg, live_dir, Some(&rec.version), p))
-        .map(|(p, _)| p.clone())
-        .collect();
-
-    // 不再需要提醒的文件逐个撤掉。
-    let stale: Vec<String> = rec
-        .notices
-        .keys()
-        .filter(|p| !desired.contains_key(*p))
-        .cloned()
-        .collect();
-    for path in stale {
-        clear_notice(repo, rec, &path);
-    }
-
-    let to_send = collect_notices_to_send(rec, desired);
-    if !to_send.is_empty() {
-        let dir_res = dir_res.unwrap_or_else(|| resolve_dir(repo, change, rec, dirs));
-        send_file_notices(repo, rec, dir_res, to_send);
-    }
-
-    for path in gone_splits {
-        clear_split(repo, rec, &path, None);
-    }
-}
-
-fn collect_notices_to_send(
-    rec: &ChangeRec,
-    desired: BTreeMap<String, (&'static str, String)>,
-) -> Vec<(String, &'static str, String)> {
-    desired
+    rec.notices = desired
         .into_iter()
-        .filter(|(path, (kind, _))| {
-            let Some(old) = rec.notices.get(path) else {
-                return true;
-            };
-            if !old.sent {
-                return true;
-            }
-            // 同文件同类别（或已经按更重的 crossed 提醒过）不再因行数波动重复刷屏。
-            !matches!(
-                (old.kind.as_deref(), *kind),
-                (Some("crossed"), "crossed" | "grown") | (Some("grown"), "grown")
+        .map(|(path, (kind, text))| {
+            (
+                path,
+                Notice {
+                    text,
+                    todo: false,
+                    kind: Some(kind.into()),
+                    reason: None,
+                },
             )
         })
-        .map(|(path, (kind, text))| (path, kind, text))
-        .collect()
+        .collect();
 }
 
-fn send_file_notices(
-    repo: &Repo,
-    rec: &mut ChangeRec,
-    dir_res: std::result::Result<String, &'static str>,
-    to_send: Vec<(String, &'static str, String)>,
-) {
-    if dir_res == Err("dir_remote") {
-        return;
-    }
-    let dir_ref = dir_res.as_deref().map_err(|e| *e);
-    for (path, kind, text) in to_send {
-        let prev = rec.notices.get(&path);
-        let mut next = send_notice(
-            repo,
-            dir_ref,
-            &aigit::notice_key(&path),
-            false,
-            vec![path.clone()],
-            text,
-            Some(kind),
-        );
-        if !next.sent
-            && let Some(old) = prev
-            && !old.sent
-            && old.kind == next.kind
-            && old.reason == next.reason
-        {
-            next.since = old.since;
+pub fn issues(changes: &BTreeMap<String, ChangeRec>) -> Vec<serde_json::Value> {
+    let mut issues = vec![];
+    for (id, rec) in changes {
+        for (path, n) in rec.notices.iter().chain(rec.live_splits()) {
+            issues.push(serde_json::json!({
+                "key":if n.todo {aigit::split_key(path)} else {aigit::notice_key(path)},
+                "about":{"change":id},"paths":[path],"text":n.text,
+                "need":if n.todo {"act"} else {"know"},
+                "level":if n.kind.as_deref()==Some("crossed") {2} else {1},
+            }));
         }
-        rec.notices.insert(path, next);
     }
+    issues
 }
 
-/// 撤掉为撑过上限插的话：`replay_cleared` 为 `Some` 时处于历史静默重放模式，仅记下待清理键不立即外呼。
-pub fn clear_split(
-    repo: &Repo,
-    rec: &mut ChangeRec,
-    path: &str,
-    replay_cleared: Option<&mut BTreeSet<(String, String)>>,
-) {
-    if let Some(n) = rec.splits.get_mut(path) {
-        if let (Some(dir), true) = (rec.dir.as_deref(), n.sent) {
-            let key = aigit::split_key(path);
-            if let Some(bag) = replay_cleared {
-                bag.insert((dir.to_string(), key));
-            } else {
-                aigit::clear(repo, dir, &key);
-            }
-        }
-        n.sent = false;
-        n.reason = Some("cleared".to_string());
+pub fn resolved(rec: &mut ChangeRec, path: &str) {
+    if let Some(split) = rec.splits.get_mut(path) {
+        split.reason = Some("cleared".into());
     }
 }
 
@@ -306,7 +200,6 @@ pub fn split_done_elsewhere(
     base: &str,
     version: &str,
     paths: &BTreeSet<String>,
-    mut replay_cleared: Option<&mut BTreeSet<(String, String)>>,
 ) {
     for (_, rec) in recs.iter_mut().filter(|(id, _)| id.as_str() != change) {
         let done: Vec<String> = rec
@@ -316,7 +209,7 @@ pub fn split_done_elsewhere(
             .map(|(p, _)| p.clone())
             .collect();
         for path in done {
-            clear_split(repo, rec, &path, replay_cleared.as_deref_mut());
+            resolved(rec, &path);
         }
     }
 }
@@ -330,7 +223,6 @@ pub fn split_done_on_main(
     landed_change: Option<&str>,
     prev: Option<&str>,
     main: &str,
-    mut replay_cleared: Option<&mut BTreeSet<(String, String)>>,
 ) {
     if !recs.values().any(|r| r.live_splits().next().is_some()) {
         return;
@@ -354,7 +246,7 @@ pub fn split_done_on_main(
             .map(|(p, _)| p.clone())
             .collect();
         for path in done {
-            clear_split(repo, rec, &path, replay_cleared.as_deref_mut());
+            resolved(rec, &path);
         }
     }
 }
@@ -402,7 +294,6 @@ pub fn split_on_land(
         .ok()
         .map(Path::new)
         .filter(|d| d.is_dir());
-    let dir_ref = dir_res.as_deref().map_err(|e| *e);
 
     for (path, &(snap_lines, snap_max)) in crossed {
         let (lines, max) = if silent {
@@ -413,64 +304,15 @@ pub fn split_on_land(
             pair
         } else {
             rec.crossed.remove(path);
-            clear_notice(repo, rec, path);
-            clear_split(repo, rec, path, None);
+            rec.notices.remove(path);
+            resolved(rec, path);
             continue;
         };
-        let needs_send = match rec.splits.get(path) {
-            None => true,
-            Some(n) => !n.sent && n.reason.as_deref() != Some("cleared"),
-        };
-        if !needs_send {
-            continue;
-        }
-        let text = split_text(path, lines, max);
-        let prev = rec.splits.get(path);
-        let mut n = if silent {
-            let (sent, reason) = match dir_ref {
-                Ok(_) => (true, None),
-                Err(why) => (false, Some(why.to_string())),
-            };
-            Notice {
-                text,
-                todo: true,
-                paths: vec![path.clone()],
-                sent,
-                reason,
-                since: now(),
-                kind: None,
-            }
-        } else {
-            send_notice(
-                repo,
-                dir_ref,
-                &aigit::split_key(path),
-                true,
-                vec![path.clone()],
-                text,
-                None,
-            )
-        };
-        if !n.sent
-            && let Some(old) = prev
-            && !old.sent
-            && old.reason == n.reason
-        {
-            n.since = old.since;
-        }
-        rec.splits.insert(path.clone(), n);
-    }
-}
-
-/// 改动结束：撤掉所有按文件的附注。
-/// 为撑过上限插的话留着：文件进了主干还超，正该由刚写它的这个 agent 收尾前拆开。
-pub fn closed(repo: &Repo, rec: &ChangeRec) {
-    let Some(dir) = rec.dir.as_deref() else {
-        return;
-    };
-    for (path, n) in &rec.notices {
-        if n.sent {
-            aigit::clear(repo, dir, &aigit::notice_key(path));
-        }
+        rec.splits.entry(path.clone()).or_insert_with(|| Notice {
+            text: split_text(path, lines, max),
+            todo: true,
+            kind: None,
+            reason: None,
+        });
     }
 }

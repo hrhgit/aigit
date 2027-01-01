@@ -1,11 +1,8 @@
-//! 运行 aigit：列出还开着的改动、它们的最新版本和工作目录，经 `aigit agent tell` 说话。
+//! 运行 aigit：列出还开着的改动、它们的最新版本和工作目录。
 
 use crate::Result;
 use crate::git::Repo;
-use crate::locks;
 use aigit_plugin_kit::aigit;
-use serde_json::Value;
-use std::path::Path;
 
 /// 一个还开着、发过版本的改动。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,67 +73,4 @@ pub(crate) fn snapshot(repo: &Repo) -> Result<(Option<String>, Vec<OpenChange>)>
         });
     }
     Ok((main.as_str().map(str::to_owned), res))
-}
-
-/// 同目录合并成一次调用，逐项区分未安装、缺路径、调用失败。
-/// 调用方传入当前实际持有的锁路径，经 AIGIT_LOCKS 传给子进程。
-pub fn tell_batch(
-    repo: &Repo,
-    held_locks: &[&Path],
-    dir: &str,
-    items: &[(&str, aigit::TellAction<'_>)],
-) -> Vec<Option<&'static str>> {
-    let Ok(child_locks) = locks::child_locks_env(held_locks) else {
-        return vec![Some("tell_failed"); items.len()];
-    };
-    aigit_plugin_kit::tell::send_batch_with(&repo.common_dir, dir, items, |_, args, input| {
-        let mut cmd = aigit::command(&repo.common_dir);
-        if let Some(env) = &child_locks {
-            cmd.env("AIGIT_LOCKS", env);
-        }
-        let out =
-            aigit::output(cmd.args(args), input).ok_or_else(|| "没能运行 aigit".to_string())?;
-        Ok(aigit::TellExec {
-            ok: out.status.success(),
-            stdout: out.stdout,
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
-    })
-    .iter()
-    .map(|outcome| outcome.held_reason())
-    .collect()
-}
-
-/// 查 `aigit agent status --json` 里仍挂着本插件键的 `(dir, key)` 列表，供状态文件损坏恢复时清理孤儿 `--todo`。
-pub fn agent_held_keys(repo: &Repo, held_locks: &[&Path], prefix: &str) -> Vec<(String, String)> {
-    let Ok(mut cmd) = locks::command_with_locks(repo, held_locks) else {
-        return vec![];
-    };
-    let Some(v) = aigit::output(cmd.args(["agent", "status", "--summary", "--json"]), None)
-        .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
-    else {
-        return vec![];
-    };
-    let matches_key = |k: &str| k.starts_with(prefix);
-    let mut found = Vec::new();
-    let collect = |items: Option<&Vec<Value>>, fallback_dir: Option<&str>, out: &mut Vec<_>| {
-        for h in items.into_iter().flatten() {
-            let Some(key) = h["key"].as_str().filter(|k| matches_key(k)) else {
-                continue;
-            };
-            let Some(dir) = h["dir"].as_str().or(fallback_dir) else {
-                continue;
-            };
-            let pair = (dir.to_string(), key.to_string());
-            if !out.contains(&pair) {
-                out.push(pair);
-            }
-        }
-    };
-    collect(v["held"].as_array(), None, &mut found);
-    for d in v["dirs"].as_array().into_iter().flatten() {
-        collect(d["held"].as_array(), d["dir"].as_str(), &mut found);
-    }
-    found
 }

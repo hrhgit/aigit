@@ -28,6 +28,9 @@ func (s *service) merge(source string, r report) error {
 				id = it.About.Landing
 			}
 		}
+		if it.About.Change != "" {
+			id += "@" + it.About.Change
+		}
 		if it.About.Dir != "" {
 			id += "@" + it.About.Dir
 		}
@@ -36,6 +39,13 @@ func (s *service) merge(source string, r report) error {
 	for id, j := range s.state.Jobs {
 		if j.Source != source {
 			continue
+		}
+		if j.ReplayClear {
+			if r.Recovery != "replay" {
+				delete(s.state.Jobs, id)
+				continue
+			}
+			j.ReplayClear = false
 		}
 		if _, ok := groups[id]; !ok && j.Handoff == nil {
 			j.Resolved = true
@@ -53,6 +63,9 @@ func (s *service) merge(source string, r report) error {
 		}
 		if j.Source != source {
 			return kit.Errorf("source", "落地已由另一个来源报告")
+		}
+		if it.Version != "" || it.Level == 0 && j.isNotice() && !reflect.DeepEqual(j.Items, items) {
+			j.State = "waiting"
 		}
 		j.Resolved = false
 		j.Main = s.main
@@ -83,12 +96,13 @@ func (s *service) status(app *kit.App, source string) error {
 	var alarms, notes, held []reply
 	var lines []string
 	jobs := map[string]*job{}
+	told := map[string][]string{}
 	for _, id := range slices.Sorted(maps.Keys(s.state.Jobs)) {
 		j := s.state.Jobs[id]
 		if source != "" && j.Source != source {
 			continue
 		}
-		if j.Resolved && j.TellDir == nil {
+		if j.ReplayClear || j.Resolved && j.TellDir == nil {
 			continue
 		}
 		jobs[id] = j
@@ -108,22 +122,33 @@ func (s *service) status(app *kit.App, source string) error {
 			alarms = append(alarms, reply{"kind": kind, "text": text + "（" + id + "）", "since": since, "dir": j.TellDir})
 			lines = append(lines, text)
 		}
+		if j.TellDir != nil {
+			dir := *j.TellDir
+			told[dir] = append(told[dir], j.SentKey)
+		}
 		for _, it := range j.Items {
 			n := reply{
-				"tell_key": it.Key, "block_key": it.Block, "display_name": it.Display,
+				"change": j.Target.Change, "key": it.Key, "sent": j.State == "told", "tell_key": it.Key, "block_key": it.Block, "display_name": it.Display,
 				"culprit_commit": j.Origin, "culprit_change": j.Target.Change,
 				"dir": j.Target.Dir, "paths": it.Paths, "text": it.Text,
 				"reason": j.Reason, "since": j.Since, "todo": it.Need != "know",
+			}
+			if j.Target.Reason == "dir_gone" {
+				n["dir"] = nil
 			}
 			if j.TellDir != nil {
 				n["target_dir"] = *j.TellDir
 				n["confirmed_main"] = j.Confirmed
 				notes = append(notes, n)
-			} else if j.State == "stuck" {
+			}
+			if j.State == "stuck" && !j.Resolved {
 				held = append(held, n)
 			}
 		}
 	}
-	app.Say(reply{"ok": true, "installed": reg.Complete, "registration": reg, "jobs": jobs, "notifications": notes, "held": held, "alarms": alarms}, strings.Join(lines, "\n"))
+	for _, keys := range told {
+		slices.Sort(keys)
+	}
+	app.Say(reply{"seq": s.state.Seq[source], "told_keys": told, "ok": true, "installed": reg.Complete, "registration": reg, "jobs": jobs, "notifications": notes, "held": held, "alarms": alarms}, strings.Join(lines, "\n"))
 	return nil
 }

@@ -29,7 +29,20 @@ fn small_limits(lab: &Lab) {
 
 fn read_state_json(lab: &Lab) -> Value {
     let raw = fs::read_to_string(lab.data_dir().join("bigfile/state.json")).unwrap();
-    serde_json::from_str(&raw).unwrap()
+    let mut state: Value = serde_json::from_str(&raw).unwrap();
+    let progress = lab.aigit(
+        &lab.repo(),
+        &["--json", "fix", "status", "--source", "bigfile"],
+    );
+    for note in progress["notifications"].as_array().unwrap() {
+        if note["todo"] == true {
+            let change = note["culprit_change"].as_str().unwrap();
+            let path = note["paths"][0].as_str().unwrap();
+            state["changes"][change]["splits"][path]["sent"] =
+                Value::Bool(note["sent"].as_bool().unwrap());
+        }
+    }
+    state
 }
 
 #[cfg(unix)]

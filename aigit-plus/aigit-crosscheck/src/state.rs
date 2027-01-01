@@ -5,11 +5,11 @@
 //! 已经不在的旧命中和“第一次看到”的时间。
 
 use crate::git::Repo;
-use crate::locks::{self, DirLock};
+use crate::locks;
 use crate::{Result, now};
 use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
 const FORMAT: u32 = 2;
@@ -87,19 +87,6 @@ impl Hit {
     }
 }
 
-/// 没能经 `aigit agent tell` 交出去的一条提醒。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldNotice {
-    pub change: String,
-    pub dir: Option<String>,
-    pub key: String,
-    pub todo: bool,
-    pub paths: Vec<String>,
-    pub text: String,
-    pub reason: String,
-    pub since: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     pub format: u32,
@@ -107,10 +94,6 @@ pub struct State {
     /// 上一次检查时的主干。
     pub checked_main: Option<String>,
     pub checked_at: Option<i64>,
-    /// 经 `aigit agent tell` 记过话、还没撤掉的键：目录 → 键集合。
-    pub told_keys: BTreeMap<String, BTreeSet<String>>,
-    /// 上一次检查没能送出的提醒（不含远端目录 `dir_remote`）。
-    pub held: Vec<HeldNotice>,
     /// 上一次检查遇到的规则问题（配置写错之类）。
     pub problems: Vec<String>,
     /// 每条规则问题首次看到的时间（Unix 秒），供 `status` 输出稳定的 `alarm.since`。
@@ -126,8 +109,6 @@ impl Default for State {
             hits: vec![],
             checked_main: None,
             checked_at: None,
-            told_keys: BTreeMap::new(),
-            held: vec![],
             problems: vec![],
             problem_since: BTreeMap::new(),
             recovered: false,
@@ -208,7 +189,7 @@ pub fn load(repo: &Repo, do_quarantine: bool) -> Result<(State, bool)> {
     }
 }
 
-/// 持有全局 `check.lock` 的写者，只负责短临界区内的状态、代数与目录序号提交。
+/// 持有全局 `check.lock` 的写者，只负责短临界区内的状态、代数与报告序号提交。
 pub struct Writer<'a> {
     pub repo: &'a Repo,
     _guard: fsutil::FileLock,
@@ -216,7 +197,7 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    /// 通知之前和记回执时都要落盘并同步父目录。
+    /// 提交检查结果时落盘并同步父目录。
     pub fn save(&self, state: &State) -> Result<()> {
         fsutil::write_atomic(
             &path(self.repo),
@@ -225,25 +206,6 @@ impl Writer<'_> {
             true,
         )?;
         Ok(())
-    }
-
-    /// 读取目录当前已提交的投递计划序号。
-    pub fn dir_seq(&self, lock_key: &str) -> Result<u64> {
-        locks::read_dir_seq(self.repo, lock_key)
-    }
-
-    /// 为本目录推进一次投递计划序号，使早先尚未完成或迟到回执的同目录计划失效。
-    pub fn advance_dir_seq(&self, lock_key: &str) -> Result<u64> {
-        let next = locks::read_dir_seq(self.repo, lock_key)?
-            .checked_add(1)
-            .ok_or_else(|| crate::Error::new("state", "目录投递序号溢出"))?;
-        locks::write_dir_seq(self.repo, lock_key, next)?;
-        Ok(next)
-    }
-
-    /// 持 `check.lock` 时非阻塞试拿目录投递锁，避免在放开 `check.lock` 与拿目录锁之间产生窗口。
-    pub(crate) fn try_lock_dir(&self, lock_key: &str) -> Result<Option<DirLock>> {
-        locks::try_lock_dir(self.repo, lock_key)
     }
 
     /// 让卸载前已开始、尚未提交或正在投递的检查在复核时失效。

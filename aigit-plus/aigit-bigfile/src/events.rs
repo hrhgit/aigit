@@ -67,7 +67,7 @@ impl Event {
 struct BatchCache {
     versions: HashMap<String, Option<(String, String)>>,
     dirs: DirCache,
-    looks: HashMap<(String, String), Look>,
+    looks: HashMap<(String, String), Option<Look>>,
 }
 
 fn clone_look(look: &Look) -> Look {
@@ -94,17 +94,17 @@ impl BatchCache {
             let key = (base.to_string(), version.to_string());
             self.looks
                 .entry(key)
-                .or_insert_with(|| remind::look(repo, cfg, base, version).unwrap_or_default());
+                .or_insert_with(|| remind::look(repo, cfg, base, version).ok());
         }
     }
 
-    fn look(&mut self, repo: &Repo, cfg: &Config, base: &str, version: &str) -> Look {
+    fn look(&mut self, repo: &Repo, cfg: &Config, base: &str, version: &str) -> Option<Look> {
         let key = (base.to_string(), version.to_string());
         let cached = self
             .looks
             .entry(key)
-            .or_insert_with(|| remind::look(repo, cfg, base, version).unwrap_or_default());
-        clone_look(cached)
+            .or_insert_with(|| remind::look(repo, cfg, base, version).ok());
+        cached.as_ref().map(clone_look)
     }
 
     fn change_version(&mut self, repo: &Repo, change: &str) -> Option<(String, String)> {
@@ -151,10 +151,12 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
             &mut cache,
             &mut today,
             false,
-            None,
         ) {
             processed += 1;
-            if processed.is_multiple_of(CHECKPOINT_EVERY) && latest.is_empty() {
+            if !locked.quarantined
+                && processed.is_multiple_of(CHECKPOINT_EVERY)
+                && latest.is_empty()
+            {
                 locked.save()?;
             }
         }
@@ -166,15 +168,34 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
         &mut latest,
         &mut cache,
     );
-    live::reconcile_live(repo, &cfg, &mut locked.state.changes, None);
+    let main = repo.main_commit()?.unwrap_or_default();
+    live::reconcile_live(repo, &cfg, &mut locked.state.changes, Some(&main));
     if today > 0 {
         locked.state.prune(today, KEEP_DAYS.max(cfg.days as i64));
     }
-    locked.save()
+    let report = aigit_plugin_kit::fix::Report::prepare(
+        repo,
+        "bigfile",
+        &main,
+        remind::issues(&locked.state.changes),
+        locked.quarantined.then_some("replay"),
+    )?;
+    // 恢复时先交完整快照，进程中断后仍能从隔离标记重新重放。
+    if locked.quarantined {
+        if let Some(report) = report {
+            report.send(aigit_plugin_kit::aigit::command(&repo.common_dir))?;
+        }
+        return locked.save();
+    }
+    locked.save()?;
+    drop(locked);
+    if let Some(report) = report {
+        report.send(aigit_plugin_kit::aigit::command(&repo.common_dir))?;
+    }
+    Ok(())
 }
 
-/// 状态文件损坏后从中心历史事件静默重放：重建拆分待办与热度，不重发历史 `--text`，
-/// 并对已缩回或消失的文件补发 `--clear` 避免孤儿 `--todo`。
+/// 先从历史事件恢复热度和拆分条件。收到的新事件一起处理完再报告当前问题。
 fn replay_history(
     repo: &Repo,
     cfg: &Config,
@@ -185,8 +206,6 @@ fn replay_history(
     let mut since = locked.state.seq;
     let mut latest: BTreeMap<String, Look> = BTreeMap::new();
     let mut today = 0;
-    let mut replay_cleared: BTreeSet<(String, String)> = BTreeSet::new();
-    // 完整历史重放完成并做完幂等 `--clear` 之前不写 `state.json`，避免中途退出留下空/半成品。
     loop {
         let Some(page) = aigit::events_since(repo, since, REPLAY_PAGE) else {
             return crate::err("aigit", "无法从中心读取历史事件以重建状态");
@@ -217,53 +236,20 @@ fn replay_history(
                 cache,
                 &mut today,
                 true,
-                Some(&mut replay_cleared),
             );
         }
         if hit_stop || !full {
             break;
         }
     }
+    flush_all(repo, cfg, &mut locked.state.changes, &mut latest, cache);
     if let Ok(Some(main)) = repo.main_or_head() {
-        remind::split_done_on_main(
-            repo,
-            cfg,
-            &mut locked.state.changes,
-            None,
-            None,
-            &main,
-            Some(&mut replay_cleared),
-        );
-    }
-    live::reconcile_live(
-        repo,
-        cfg,
-        &mut locked.state.changes,
-        Some(&mut replay_cleared),
-    );
-    // 仍挂着的拆分待办不撤，其余在历史重放里已经缩回的补发一次幂等 `--clear`。
-    let still_live: BTreeSet<(String, String)> = locked
-        .state
-        .changes
-        .values()
-        .filter_map(|rec| {
-            let dir = rec.dir.as_deref()?;
-            Some(
-                rec.live_splits()
-                    .map(move |(p, _)| (dir.to_string(), aigit::split_key(p))),
-            )
-        })
-        .flatten()
-        .collect();
-    for (dir, key) in replay_cleared {
-        if !still_live.contains(&(dir.clone(), key.clone())) {
-            aigit::clear(repo, &dir, &key);
-        }
+        remind::split_done_on_main(repo, cfg, &mut locked.state.changes, None, None, &main);
     }
     if today > 0 {
         locked.state.prune(today, KEEP_DAYS.max(cfg.days as i64));
     }
-    locked.save()
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,7 +262,6 @@ fn apply_event(
     cache: &mut BatchCache,
     today: &mut i64,
     silent: bool,
-    replay_cleared: Option<&mut BTreeSet<(String, String)>>,
 ) -> bool {
     if event.seq <= st.seq {
         return false;
@@ -288,18 +273,7 @@ fn apply_event(
     let change = ev["change"].as_str().unwrap_or("").to_string();
     let data = &ev["data"];
     match ev["kind"].as_str().unwrap_or("") {
-        "version" => handle_version(
-            repo,
-            cfg,
-            st,
-            &change,
-            data,
-            day,
-            latest,
-            cache,
-            silent,
-            replay_cleared,
-        ),
+        "version" => handle_version(repo, cfg, st, &change, data, day, latest, cache),
         "conflict_found" => hot::conflict_found(
             repo,
             cfg,
@@ -331,7 +305,6 @@ fn apply_event(
                     Some(change.as_str()),
                     None,
                     main,
-                    replay_cleared,
                 );
             }
         }
@@ -344,11 +317,10 @@ fn apply_event(
                     None,
                     data["from"].as_str(),
                     main,
-                    replay_cleared,
                 );
             }
         }
-        "closed" => handle_closed(repo, cfg, st, &change, ev, latest, silent),
+        "closed" => handle_closed(st, &change, ev, latest),
         _ => {}
     }
     true
@@ -364,14 +336,14 @@ fn handle_version(
     day: i64,
     latest: &mut BTreeMap<String, Look>,
     cache: &mut BatchCache,
-    silent: bool,
-    replay_cleared: Option<&mut BTreeSet<(String, String)>>,
 ) {
     let (Some(version), Some(base)) = (data["version"].as_str(), data["base"].as_str()) else {
         return;
     };
     // 读不出来的版本（对象没了）不挡后面的事件，只是这一版不提醒。
-    let look = cache.look(repo, cfg, base, version);
+    let Some(look) = cache.look(repo, cfg, base, version) else {
+        return;
+    };
     let rec = st.changes.entry(change.to_string()).or_default();
     rec.closed = None;
     rec.version = version.to_string();
@@ -379,66 +351,18 @@ fn handle_version(
     rec.paths = look.paths.clone();
     rec.crossed = look.crossed.clone();
     let paths = look.paths.clone();
-    remind::split_done_elsewhere(
-        repo,
-        cfg,
-        &mut st.changes,
-        change,
-        base,
-        version,
-        &paths,
-        replay_cleared,
-    );
-    if !silent {
-        latest.insert(change.to_string(), look);
-    }
+    remind::split_done_elsewhere(repo, cfg, &mut st.changes, change, base, version, &paths);
+    latest.insert(change.to_string(), look);
     hot::count_busy(st, &paths, day);
 }
 
-fn handle_closed(
-    repo: &Repo,
-    cfg: &Config,
-    st: &mut State,
-    change: &str,
-    ev: &Value,
-    latest: &mut BTreeMap<String, Look>,
-    silent: bool,
-) {
+fn handle_closed(st: &mut State, change: &str, ev: &Value, latest: &mut BTreeMap<String, Look>) {
     latest.remove(change);
     if let Some(rec) = st.changes.get_mut(change) {
-        if !silent {
-            remind::closed(repo, rec);
-        }
         rec.notices.clear();
         rec.paths.clear();
         rec.crossed.clear();
         rec.closed = Some(ev["time"].as_i64().unwrap_or_else(crate::now));
-        if !silent && rec.live_splits().next().is_some() {
-            let main = repo.main_or_head().ok().flatten();
-            let live_dir = rec
-                .dir
-                .as_deref()
-                .map(std::path::Path::new)
-                .filter(|d| d.is_dir())
-                .map(std::path::Path::to_path_buf);
-            let done: Vec<String> = rec
-                .live_splits()
-                .filter(|(p, _)| {
-                    !live::split_still_valid(
-                        repo,
-                        cfg,
-                        rec,
-                        live_dir.as_deref(),
-                        main.as_deref(),
-                        p,
-                    )
-                })
-                .map(|(p, _)| p.clone())
-                .collect();
-            for path in done {
-                remind::clear_split(repo, rec, &path, None);
-            }
-        }
         if rec.live_splits().next().is_none() {
             st.changes.remove(change);
         }
@@ -512,7 +436,9 @@ fn handle_enqueued(
                 .or_else(|| repo.commit(&format!("{version}^1")).ok().flatten());
             let crossed = match base {
                 Some(base) => {
-                    let look = cache.look(repo, cfg, &base, version);
+                    let Some(look) = cache.look(repo, cfg, &base, version) else {
+                        return;
+                    };
                     let crossed = look.crossed.clone();
                     let should_update = if st.changes.contains_key(change) {
                         is_latest

@@ -3,13 +3,12 @@
 //! 已不再超限（如 `git checkout` 回原样或删掉）就不发话，并撤掉已挂着的附注和拆分待办。
 
 use crate::Result;
-use crate::aigit;
 use crate::config::Config;
 use crate::files::{lines_in_workdir, lines_on};
 use crate::git::Repo;
-use crate::remind::{self, Look, clear_notice, clear_split, still_over};
+use crate::remind::{self, Look, still_over};
 use crate::state::{ChangeRec, Notice};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub type DesiredMap = BTreeMap<String, (&'static str, String)>;
@@ -180,7 +179,7 @@ pub fn reconcile_live(
     repo: &Repo,
     cfg: &Config,
     recs: &mut BTreeMap<String, ChangeRec>,
-    mut replay_cleared: Option<&mut BTreeSet<(String, String)>>,
+    main: Option<&str>,
 ) {
     let has_any = recs
         .values()
@@ -188,7 +187,6 @@ pub fn reconcile_live(
     if !has_any {
         return;
     }
-    let main = repo.main_or_head().ok().flatten();
     for rec in recs.values_mut() {
         let live_dir = rec
             .dir
@@ -204,26 +202,15 @@ pub fn reconcile_live(
             .collect();
         for path in stale_notices {
             rec.crossed.remove(&path);
-            if let Some(bag) = replay_cleared.as_deref_mut() {
-                if let Some(old) = rec.notices.remove(&path)
-                    && old.sent
-                    && let Some(dir) = rec.dir.as_deref()
-                {
-                    bag.insert((dir.to_string(), aigit::notice_key(&path)));
-                }
-            } else {
-                clear_notice(repo, rec, &path);
-            }
+            rec.notices.remove(&path);
         }
         let stale_splits: Vec<String> = rec
             .live_splits()
-            .filter(|(p, _)| {
-                !split_still_valid(repo, cfg, rec, live_dir.as_deref(), main.as_deref(), p)
-            })
+            .filter(|(p, _)| !split_still_valid(repo, cfg, rec, live_dir.as_deref(), main, p))
             .map(|(p, _)| p.clone())
             .collect();
         for path in stale_splits {
-            clear_split(repo, rec, &path, replay_cleared.as_deref_mut());
+            remind::resolved(rec, &path);
         }
     }
     recs.retain(|_, r| r.closed.is_none() || r.live_splits().next().is_some());

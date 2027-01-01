@@ -179,15 +179,20 @@ fn stale_plan_skips_remaining_calls_and_late_failure_receipt_cannot_overwrite_ne
     lab.settle();
 
     // 旧计划在发送后还要撤掉上次的键。批量发送阻塞时新计划接手，旧计划不可再撤。
-    let path = lab.data_dir().join("crosscheck/state.json");
-    let mut before = aigit_crosscheck::state::State::default();
-    before
-        .told_keys
-        .entry(wire_path(&user))
-        .or_default()
-        .insert("aigit-crosscheck:note:src/old.rs".into());
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, serde_json::to_vec(&before).unwrap()).unwrap();
+    lab.install_mock_agent();
+    let main = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
+    let seed = json!({"version":1,"seq":0,"main":main,"items":[{
+        "about":{"dir":wire_path(&user)},"need":"know","paths":["src/old.rs"],
+        "key":"aigit-crosscheck:note:src/old.rs","text":"old"
+    }]});
+    let result = lab.aigit_raw(
+        &lab.repo(),
+        &["fix", "sync", "--source", "crosscheck"],
+        &[],
+        Some(seed.to_string().as_bytes()),
+    );
+    assert_eq!(result.code, 0, "{}", result.out);
+    fs::remove_file(lab.root.join("agent.log")).unwrap();
     lab.mock_agent_with_hook(
         r#"printf 'tag=%s args=%s stdin=%s\n' "${CALL_TAG:-new}" "$*" "$stdin" >> "$HOME/agent.log"
 if test "$CALL_TAG" = old; then

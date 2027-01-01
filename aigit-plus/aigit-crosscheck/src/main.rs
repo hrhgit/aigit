@@ -1,13 +1,13 @@
 //! `aigit-crosscheck` 的命令行。
 
 use aigit_crosscheck::git::Repo;
-use aigit_crosscheck::{NAME, REGISTER_POINTS, Result, aigit, check, locks, report, state, tell};
+use aigit_crosscheck::{NAME, REGISTER_POINTS, Result, check, locks, report, state};
 use aigit_plugin_kit::Global;
 use aigit_plugin_kit::aigit::format_point_keys;
+use aigit_plugin_kit::fix::Report;
 use aigit_plugin_kit::settings;
 use clap::{Parser, Subcommand};
 use std::io::Read;
-use std::path::Path;
 
 fn install_about() -> String {
     format!(
@@ -93,9 +93,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
             // 先撤清全部已发提醒，再撤掉登记：若清理中断仍保留登记与重试入口；
             // 期间由 uninstall.lock 阻止新事件与手动检查提交。
             let uninstall = locks::lock_uninstall(&repo)?;
-            let held_locks = uninstall.held_paths();
-            if let Some(plan) = commit_uninstall(&repo, &held_locks)? {
-                tell::deliver(&repo, &plan, &held_locks)?;
+            if let Some(plan) = commit_uninstall(&repo)? {
+                plan.send(locks::command_with_locks(&repo, &uninstall.held_paths())?)?;
             }
             let out = repo.set_registered_points(NAME, REGISTER_POINTS, false)?;
             drop(uninstall);
@@ -131,47 +130,21 @@ fn dispatch(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// 持 `manage.lock` + `uninstall.lock` 时短持 `check.lock` 推进卸载代数并登记清理计划，
-/// 放开 `check.lock` 后再按目录等在途投递结束并执行 `--clear`，最后在 `check.lock` 外撤登记。
-fn commit_uninstall(repo: &Repo, held_locks: &[&Path]) -> Result<Option<tell::DeliveryPlan>> {
-    let mut orphans: Option<Vec<(String, String)>> = None;
-    loop {
-        if orphans.is_none() && matches!(state::inspect(repo)?, state::Loaded::Corrupt(_)) {
-            orphans = Some(aigit::agent_held_keys(repo, held_locks, tell::KEY_PREFIX));
-        }
-        let mut writer = state::lock(repo)?;
-        let loaded = state::inspect(repo)?;
-        if matches!(loaded, state::Loaded::Corrupt(_)) && orphans.is_none() {
-            drop(writer);
-            continue;
-        }
-        writer.advance_generation()?;
-        let (mut st, corrupt_why) = match loaded {
-            state::Loaded::Missing => return Ok(None),
-            state::Loaded::Valid(st) => (st, None),
-            state::Loaded::Corrupt(why) => (
-                state::State {
-                    recovered: true,
-                    ..state::State::default()
-                },
-                Some(why),
-            ),
-        };
-        let orphan_slice = corrupt_why
-            .as_ref()
-            .map(|_| orphans.as_deref().unwrap_or(&[]));
-        let draft = tell::Draft::prepare(&st, &[], orphan_slice);
-        if let Some(why) = corrupt_why.as_deref() {
-            state::quarantine(repo, why);
-        }
-        let plan = tell::commit(
-            &writer,
-            &mut st,
-            draft,
-            orphan_slice,
-            false,
-            corrupt_why.is_some(),
-        )?;
-        return Ok(Some(plan));
+fn commit_uninstall(repo: &Repo) -> Result<Option<Report>> {
+    let mut writer = state::lock(repo)?;
+    let (st, recovered) = state::load(repo, true)?;
+    writer.advance_generation()?;
+    if recovered {
+        writer.save(&st)?;
     }
+    let Some(main) = repo.main_commit()? else {
+        return Ok(None);
+    };
+    Report::prepare(
+        repo,
+        "crosscheck",
+        &main,
+        vec![],
+        recovered.then_some("scan"),
+    )
 }

@@ -12,6 +12,7 @@ pub mod cli;
 pub mod daemon;
 pub mod fact_store;
 pub mod fileclass;
+pub mod fix;
 pub mod fsutil;
 pub mod git;
 pub mod glob;

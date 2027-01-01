@@ -27,7 +27,7 @@ pub struct State {
     pub format: u32,
     /// 处理到的事件序号；同一个事件再给一次时认出来跳过。
     pub seq: i64,
-    /// 在途的改动。改动关掉（`closed`）就拿掉，除非还有没交出去的插话（最多留 `KEEP_CLOSED` 个）。
+    /// 在途的改动。改动关掉（`closed`）就拿掉，除非还有文件需要拆分（最多留 `KEEP_CLOSED` 个）。
     pub changes: BTreeMap<String, ChangeRec>,
     /// 正撞着的两边（`pair_key`）和撞上的文件，用来把两边各发的一次算成一次。
     pub pairs: BTreeMap<String, BTreeSet<String>>,
@@ -44,29 +44,24 @@ pub struct ChangeRec {
     pub base: String,
     /// 这一版相对基线改过的文件。
     pub paths: BTreeSet<String>,
-    /// 上次找到的工作目录。
+    /// 用来复查当前文件的工作目录。
     pub dir: Option<String>,
     /// 按文件独立键（`aigit-bigfile:notice:<path>`）的附注，避免一行波动刷屏与跨文件重发。
     pub notices: BTreeMap<String, Notice>,
     /// 撑过上限的文件：路径 → 行数和上限。
     pub crossed: BTreeMap<String, (u64, u64)>,
-    /// 为撑过上限插过话的文件（每个文件只插一次），和插的话。
+    /// 本次改动入队时越过上限的文件。
     pub splits: BTreeMap<String, Notice>,
-    /// 改动关掉的时间。关掉的只为还挂着的插话才还记着：文件降到上限以内时撤掉它，没交出去的给 `status` 看。
+    /// 改动关掉的时间。保留仍需拆分的文件，直到行数降回上限内。
     pub closed: Option<i64>,
 }
 
 impl ChangeRec {
-    /// 还挂着（交了或没交出去、没撤掉）的插话。
+    /// 仍需拆分的文件。
     pub fn live_splits(&self) -> impl Iterator<Item = (&String, &Notice)> {
         self.splits
             .iter()
             .filter(|(_, n)| n.reason.as_deref() != Some("cleared"))
-    }
-
-    /// 还有没交出去、也没撤掉的插话。
-    pub fn kept_splits(&self) -> impl Iterator<Item = (&String, &Notice)> {
-        self.live_splits().filter(|(_, n)| !n.sent)
     }
 }
 
@@ -74,12 +69,8 @@ impl ChangeRec {
 pub struct Notice {
     pub text: String,
     pub todo: bool,
-    pub paths: Vec<String>,
-    /// 交给了 `aigit agent tell`。
-    pub sent: bool,
-    /// 没交出去的原因：`dir_gone`、`dir_unknown`、`no_agent`、`tell_failed` 或已撤回的 `cleared`。
+    /// 同次改动已经降回上限内的拆分项标为 cleared，迟到的入队事件不能重新触发。
     pub reason: Option<String>,
-    pub since: i64,
     /// 附注类别（`"crossed"` / `"grown"`），用于按 `(path, kind)` 判重；拆分任务为 `None`。
     pub kind: Option<String>,
 }

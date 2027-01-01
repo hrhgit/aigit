@@ -15,6 +15,7 @@ import (
 var guardPoint = kit.ConfigEntry{Key: "aigit-dispatch.guard.fix", Value: "v1"}
 
 type service struct {
+	recovery  string
 	git       *kit.Git
 	root      string
 	state     snapshot
@@ -173,6 +174,7 @@ func (s *service) execute(cmd string, args []string, source, by, base, candidate
 		if report.Main != s.main {
 			return reply{"stale": true}, nil
 		}
+		s.recovery = report.Recovery
 		if err = s.merge(source, report); err != nil {
 			return nil, err
 		}
@@ -223,6 +225,7 @@ func (s *service) load() error {
 		return err
 	}
 	s.persisted = data
+	s.state = snapshot{}
 	if err = kit.Decode(data, &s.state); err != nil {
 		return err
 	}

@@ -1,17 +1,14 @@
 //! 跨进程锁与重入保护（`AIGIT_LOCKS`）：
 //! - `manage.lock`：串行化 `install` / `uninstall`；
 //! - `uninstall.lock`：仅由 `uninstall` 在持 `manage.lock` 期间持有，供 `check.lock` 内非阻塞探测；
-//! - `check.lock`：短暂保护 `state.json`、`check.generation` 与 `tell-locks/<hash>.seq`；
-//! - `tell-locks/<hash>.lock`：按规范化目录身份串行化单个工作目录的外部 `tell` / `--clear`。
-//!
-//! 锁顺序严格单向：`manage.lock` → `uninstall.lock` → `check.lock` → 非阻塞 `try_lock(tell-locks/<hash>.lock)`。
-//! `check` / `on-event` 仅在已串行的 `check.lock` 内非阻塞探测 `uninstall.lock`，绝不反向阻塞等待，
-//! 也不与普通并发检查或 `install` 互斥。
+//! - check.lock 保护检查结果、卸载代数和报告序号。检查时只探测卸载锁。
+//! - 回调继承 fix 的目录锁，禁止等待正在送话的调用方。
 
 use crate::Result;
 use crate::git::Repo;
 use aigit_plugin_kit::{aigit, fsutil, hash, platform};
 use serde_json::{Value, json};
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,18 +34,6 @@ fn uninstall_lock_path(repo: &Repo) -> PathBuf {
 pub fn dir_lock_key(dir: &str) -> String {
     let canon = fsutil::dir_key(Path::new(dir));
     hash::sha256_hex(canon.as_os_str().as_encoded_bytes())
-}
-
-fn dir_lock_path(repo: &Repo, lock_key: &str) -> PathBuf {
-    repo.state_dir
-        .join(TELL_LOCKS_DIR)
-        .join(format!("{lock_key}.lock"))
-}
-
-fn dir_seq_path(repo: &Repo, lock_key: &str) -> PathBuf {
-    repo.state_dir
-        .join(TELL_LOCKS_DIR)
-        .join(format!("{lock_key}.seq"))
 }
 
 fn parse_env_locks() -> Result<Vec<Value>> {
@@ -91,7 +76,8 @@ pub(crate) fn check_no_reentry(repo: &Repo) -> Result<()> {
         if let Some(held) = item["path"].as_str()
             && let Some(pid) = item["pid"].as_u64().and_then(|p| u32::try_from(p).ok())
             && platform::is_process_alive(pid)
-            && is_repo_lock(&repo.state_dir, Path::new(held))
+            && (is_repo_lock(&repo.state_dir, Path::new(held))
+                || is_repo_lock(&repo.data_dir.join("fix"), Path::new(held)))
         {
             return crate::err(
                 "nested",
@@ -117,7 +103,7 @@ pub(crate) fn child_locks_env(extra_paths: &[&Path]) -> Result<Option<String>> {
 }
 
 /// 准备一条带当前持锁清单的 `aigit` 命令。
-pub(crate) fn command_with_locks(repo: &Repo, extra_paths: &[&Path]) -> Result<Command> {
+pub fn command_with_locks(repo: &Repo, extra_paths: &[&Path]) -> Result<Command> {
     let mut cmd = aigit::command(&repo.common_dir);
     if let Some(env) = child_locks_env(extra_paths)? {
         cmd.env("AIGIT_LOCKS", env);
@@ -171,64 +157,6 @@ pub fn lock_uninstall(repo: &Repo) -> Result<UninstallLock> {
 /// 且因 `check.lock` 已串行化所有检查者而不会出现并发检查互相误判）。
 pub(crate) fn is_uninstalling(repo: &Repo) -> Result<bool> {
     Ok(fsutil::probe_lock_busy(&uninstall_lock_path(repo))?)
-}
-
-/// 单个工作目录的外部 `tell` / `--clear` 排他锁。
-pub(crate) struct DirLock {
-    path: PathBuf,
-    _guard: fsutil::FileLock,
-}
-
-impl DirLock {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-/// 非阻塞试拿目录投递锁（供持 `check.lock` 时原子获取，永不阻塞 `check.lock`）。
-pub(crate) fn try_lock_dir(repo: &Repo, lock_key: &str) -> Result<Option<DirLock>> {
-    check_no_reentry(repo)?;
-    let path = dir_lock_path(repo, lock_key);
-    Ok(fsutil::try_lock_exclusive(&path)?.map(|guard| DirLock {
-        path,
-        _guard: guard,
-    }))
-}
-
-/// 在不持 `check.lock` 时阻塞等待前一个同目录外部调用释放目录锁，醒来后立刻释放以便重新持 `check.lock` 复核。
-pub(crate) fn wait_dir_free(repo: &Repo, lock_key: &str) -> Result<()> {
-    check_no_reentry(repo)?;
-    let _guard = fsutil::lock_exclusive(&dir_lock_path(repo, lock_key))?;
-    Ok(())
-}
-
-/// 读取目录当前已提交的投递计划序号（须在持 `check.lock` 时调用）。
-pub(crate) fn read_dir_seq(repo: &Repo, lock_key: &str) -> Result<u64> {
-    let path = dir_seq_path(repo, lock_key);
-    match fsutil::retry_on_sharing_violation(|| fs::read(&path)) {
-        Ok(bytes) => std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| {
-                crate::Error::new(
-                    "state",
-                    format!("crosscheck/tell-locks/{lock_key}.seq 损坏"),
-                )
-            }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// 原子写入目录的新投递计划序号（须在持 `check.lock` 时调用）。
-pub(crate) fn write_dir_seq(repo: &Repo, lock_key: &str, seq: u64) -> Result<()> {
-    fsutil::write_atomic(
-        &dir_seq_path(repo, lock_key),
-        seq.to_string().as_bytes(),
-        true,
-        true,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

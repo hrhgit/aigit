@@ -36,12 +36,20 @@ impl Lab {
     pub fn new(name: &str) -> Self {
         let inner = TestRepo::new("aigit-bigfile-it", name, bigfile_bin());
         inner.link_bin(bigfile_bin(), "aigit-bigfile");
+        static FIX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        inner.link_bin(
+            FIX.get_or_init(|| {
+                aigit_test_kit::build_bin(Path::new(bigfile_bin()), "aigit-fix", "aigit-fix")
+            }),
+            "aigit-fix",
+        );
         let lab = Self { inner };
         let repo = lab.repo();
         lab.write(&repo, "README.md", "# demo\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
         lab.init_aigit();
+        lab.config("aigit-dispatch.guard.fix", "v1");
         let r = lab.bigfile(&["install", "--json"]);
         assert_eq!(r.json["changed"], true, "{} {}", r.out, r.err);
         lab
@@ -181,7 +189,7 @@ impl Lab {
     pub fn mock_agent(&self) {
         let path = self.bin_dir.join("aigit-agent");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nstdin=$(cat)\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; if [ -n \"$stdin\" ]; then printf 'stdin=%s\\037' \"$stdin\"; fi; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
+            "#!/bin/sh\nif test \"$1\" = whoami; then echo '{{\"ok\":true,\"agent\":null}}'; exit 0; fi\nprintf '%s\\n' \"$PWD\" >> '{}'\nstdin=$(cat)\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; if [ -n \"$stdin\" ]; then printf 'stdin=%s\\037' \"$stdin\"; fi; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
             self.root.join("agent.cwd").display(),
             self.root.join("agent.log").display()
         );

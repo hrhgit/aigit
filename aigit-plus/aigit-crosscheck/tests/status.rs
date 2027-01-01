@@ -331,6 +331,25 @@ fn comments_strings_and_docs_do_not_trigger_tell_alerts() {
 }
 
 #[test]
+fn fix_retries_without_another_check_and_updates_status() {
+    let lab = Lab::new("retry-without-check");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.write(&a, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&a);
+    lab.write(&b, "src/use.rs", "fn call() { old_helper(); }\n");
+    lab.publish(&b);
+    lab.check();
+    assert_eq!(lab.status()["held"][0]["reason"], "no_agent");
+    lab.install_mock_agent();
+    for _ in 0..2 {
+        lab.aigit(&lab.repo(), &["fix", "_tick"]);
+    }
+    assert_eq!(lab.agent_log().matches("--text").count(), 1);
+    assert_eq!(lab.status()["held"], serde_json::json!([]));
+}
+
+#[test]
 fn failed_tell_does_not_clear_prior_reminder() {
     let lab = Lab::new("status-tell-fail");
     lab.install_mock_agent();

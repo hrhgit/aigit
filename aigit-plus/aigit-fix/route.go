@@ -127,10 +127,20 @@ func (j *job) clear() error {
 }
 
 func (s *service) process(source string) error {
+	notices := map[string]*job{}
 	active := map[string]*job{}
 	lookup := map[string]*job{}
 	for id, j := range s.state.Jobs {
 		if source != "" && j.Source != source {
+			continue
+		}
+		if j.isNotice() {
+			if !j.ReplayClear && (j.Resolved || j.Main == s.main) {
+				notices[id] = j
+				if !j.Resolved {
+					lookup[id] = j
+				}
+			}
 			continue
 		}
 		if j.Resolved {
@@ -176,7 +186,7 @@ func (s *service) process(source string) error {
 			j.stuck(code)
 		}
 	}
-	return s.save()
+	return s.deliverNotices(source, notices)
 }
 
 func (s *service) route(id string, j *job) error {

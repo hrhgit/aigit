@@ -1,4 +1,4 @@
-//! 跑 aigit（共用的 `aigit_plugin_kit::aigit`）：找改动的工作目录、列在途改动、经 `aigit agent tell` 交话。
+//! 跑 aigit（共用的 `aigit_plugin_kit::aigit`）：找改动的工作目录、列在途改动。
 
 use crate::git::Repo;
 use aigit_plugin_kit::aigit;
@@ -76,46 +76,4 @@ pub fn events_since(repo: &Repo, since: i64, limit: usize) -> Option<Vec<Value>>
 /// 改动的工作目录：区分本机目录、`dir_gone`、`dir_remote`、`dir_unknown`。
 pub fn dir_of(repo: &Repo, change: &str) -> std::result::Result<String, &'static str> {
     aigit::change_dir(&repo.common_dir, change)
-}
-
-/// 交一句话（路径经 `--paths-from -` 标准输入传入）；失败时区分 `no_agent`、`no_paths` 与 `tell_failed`。
-pub fn tell(
-    repo: &Repo,
-    dir: &str,
-    key: &str,
-    todo: bool,
-    paths: &[String],
-    text: &str,
-) -> std::result::Result<(), &'static str> {
-    let report = aigit::send_tell(
-        &repo.common_dir,
-        &aigit::TellReq {
-            target: aigit::TellTarget::LocalDir(dir),
-            key,
-            action: aigit::TellAction::Say {
-                to: aigit_plugin_kit::tell::TellRecipient::Responsible,
-                text,
-                todo,
-                paths,
-                version: None,
-                main: None,
-            },
-        },
-    );
-    match report.outcome.held_reason() {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
-}
-
-/// 撤掉一句话。没装 aigit-agent 时没什么可撤的，不管结果。
-pub fn clear(repo: &Repo, dir: &str, key: &str) {
-    let _ = aigit::send_tell(
-        &repo.common_dir,
-        &aigit::TellReq {
-            target: aigit::TellTarget::LocalDir(dir),
-            key,
-            action: aigit::TellAction::Clear,
-        },
-    );
 }

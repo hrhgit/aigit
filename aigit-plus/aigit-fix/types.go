@@ -9,10 +9,11 @@ type snapshot struct {
 }
 
 type report struct {
-	Version int    `json:"version"`
-	Seq     uint64 `json:"seq"`
-	Main    string `json:"main"`
-	Items   []item `json:"items"`
+	Recovery string `json:"recovery" kit:"optional"`
+	Version  int    `json:"version"`
+	Seq      uint64 `json:"seq"`
+	Main     string `json:"main"`
+	Items    []item `json:"items"`
 }
 
 type about struct {
@@ -22,6 +23,8 @@ type about struct {
 }
 
 type item struct {
+	Version  string           `json:"version" kit:"optional"`
+	Level    int              `json:"level" kit:"optional"`
 	Key      string           `json:"key"`
 	About    about            `json:"about"`
 	Need     string           `json:"need"`
@@ -39,6 +42,8 @@ type item struct {
 }
 
 type job struct {
+	SentLevel    int              `json:"sent_level" kit:"optional"`
+	ReplayClear  bool             `json:"replay_clear" kit:"optional"`
 	Source       string           `json:"source"`
 	Origin       string           `json:"origin"`
 	Items        []item           `json:"items"`

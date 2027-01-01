@@ -34,6 +34,13 @@ impl Lab {
     pub fn new(name: &str) -> Self {
         let inner = TestRepo::new("aigit-crosscheck-it", name, crosscheck_bin());
         inner.link_bin(crosscheck_bin(), "aigit-crosscheck");
+        static FIX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        inner.link_bin(
+            FIX.get_or_init(|| {
+                aigit_test_kit::build_bin(Path::new(crosscheck_bin()), "aigit-fix", "aigit-fix")
+            }),
+            "aigit-fix",
+        );
         let lab = Self { inner };
         let repo = lab.repo();
         lab.write(
@@ -47,6 +54,7 @@ impl Lab {
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
         lab.init_aigit();
+        lab.config("aigit-dispatch.guard.fix", "v1");
         lab
     }
 
@@ -192,7 +200,7 @@ echo ']}'
 "#;
         self.write_exec(
             self.bin_dir.join("aigit-agent"),
-            &format!("#!/bin/sh\nstdin=$(tr '\\n' ',')\n{hook}\n{success}"),
+            &format!("#!/bin/sh\nif test \"$1\" = whoami; then echo '{{\"ok\":true,\"agent\":null}}'; exit 0; fi\nstdin=$(tr '\\n' ',')\n{hook}\n{success}"),
         );
     }
 
@@ -315,26 +323,26 @@ pub mod barrier {
         let key = dir_lock_key(dir.to_str().unwrap());
         probe_lock_busy(
             &lab.data_dir()
-                .join("crosscheck/tell-locks")
+                .join("fix/tell-locks")
                 .join(format!("{key}.lock")),
         )
         .unwrap()
     }
 
-    pub fn dir_seq(lab: &Lab, dir: &Path) -> u64 {
-        let key = dir_lock_key(dir.to_str().unwrap());
-        fs::read_to_string(
-            lab.data_dir()
-                .join("crosscheck/tell-locks")
-                .join(format!("{key}.seq")),
-        )
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    pub fn dir_seq(lab: &Lab, _dir: &Path) -> u64 {
+        lab.aigit(&lab.repo(), &["fix", "status", "--source", "crosscheck"])["seq"]
+            .as_u64()
+            .unwrap_or(0)
     }
 
     pub fn state(lab: &Lab) -> Value {
-        serde_json::from_slice(&fs::read(lab.data_dir().join("crosscheck/state.json")).unwrap())
-            .unwrap()
+        let mut st: Value = serde_json::from_slice(
+            &fs::read(lab.data_dir().join("crosscheck/state.json")).unwrap(),
+        )
+        .unwrap();
+        let progress = lab.aigit(&lab.repo(), &["fix", "status", "--source", "crosscheck"]);
+        st["told_keys"] = progress["told_keys"].clone();
+        st["held"] = progress["held"].clone();
+        st
     }
 }

@@ -277,37 +277,29 @@ pub fn answer(repo: &Repo, summary: bool) -> Result<Value> {
         || state
             .changes
             .values()
-            .any(|c| c.closed.is_some() && c.kept_splits().next().is_some());
+            .any(|c| c.closed.is_some() && c.live_splits().next().is_some());
     let main = if needs_main {
         repo.main_or_head()?
     } else {
         None
     };
-    let mut held = Vec::new();
-    for (id, c) in &state.changes {
-        let live_dir = c.dir.as_deref().map(Path::new).filter(|d| d.is_dir());
-        let per_file = c
-            .notices
-            .iter()
-            .filter(|(p, n)| !n.sent && live::notice_still_valid(repo, &cfg, c, live_dir, p, n))
-            .map(|(p, n)| (aigit::notice_key(p), n));
-        let splits = c
-            .kept_splits()
-            .filter(|(p, _)| live::split_still_valid(repo, &cfg, c, live_dir, main.as_deref(), p))
-            .map(|(p, n)| (aigit::split_key(p), n));
-        for (key, n) in per_file.chain(splits) {
-            held.push(json!({
-                "change": id,
-                "dir": c.dir,
-                "key": key,
-                "todo": n.todo,
-                "paths": n.paths,
-                "text": n.text,
-                "reason": n.reason,
-                "since": n.since,
-            }));
+    let mut held = aigit_plugin_kit::fix::held(repo, "bigfile")?;
+    held.retain(|n| {
+        let Some(c) = state.changes.get(&n.change) else {
+            return false;
+        };
+        let Some(path) = n.paths.first() else {
+            return false;
+        };
+        let dir = c.dir.as_deref().map(Path::new);
+        if n.todo {
+            live::split_still_valid(repo, &cfg, c, dir, main.as_deref(), path)
+        } else {
+            c.notices
+                .get(path)
+                .is_some_and(|notice| live::notice_still_valid(repo, &cfg, c, dir, path, notice))
         }
-    }
+    });
     let mut report = json!({
         "ok": true,
         "installed": reg.complete,

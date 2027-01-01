@@ -140,15 +140,14 @@ fn dir_busy(lab: &Lab, dir: &Path) -> bool {
     let key = dir_lock_key(dir.to_str().unwrap());
     probe_lock_busy(
         &lab.data_dir()
-            .join("crosscheck/tell-locks")
+            .join("fix/tell-locks")
             .join(format!("{key}.lock")),
     )
     .unwrap()
 }
 
 fn state(lab: &Lab) -> Value {
-    serde_json::from_slice(&fs::read(lab.data_dir().join("crosscheck/state.json")).unwrap())
-        .unwrap()
+    crate::common::barrier::state(lab)
 }
 
 #[test]
