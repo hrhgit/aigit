@@ -297,7 +297,7 @@ done
 test -f started-sessions && test -f started-status && test -f started-turns || exit 3
 case "$*" in
   "agent sessions --json") echo '{"ok":true,"sessions":[]}' ;;
-  "agent status --summary --json") echo '{"ok":true,"dirs":[]}' ;;
+  "agent status --live --json") echo '{"ok":true,"dirs":[]}' ;;
   "agent turns --since "*" --json")
     echo "$4" > query-since
     cat turn-reply.json

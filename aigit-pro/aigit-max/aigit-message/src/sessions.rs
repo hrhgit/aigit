@@ -119,7 +119,7 @@ pub fn directory(git: &Git) -> Result<Directory> {
 }
 
 pub fn live(start: &Path) -> Vec<AgentSession> {
-    live_rows(start, &["agent", "status", "--summary", "--json"])
+    live_rows(start, &["agent", "status", "--live", "--json"])
         .into_iter()
         .filter(|row| row.get("session_ended").is_none_or(Value::is_null))
         .filter_map(|row| entry(&row))

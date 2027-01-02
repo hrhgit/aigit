@@ -77,8 +77,8 @@ pub fn text(command: Option<&str>) -> String {
         Some("tell") => crate::core::TELL_USAGE.into(),
         Some("context") => crate::core::CONTEXT_USAGE.into(),
         Some("status") => {
-            "用法：aigit agent status [--json] [--summary | --path <路径>...]\n\
-             查看会话状态、没送的话、警报和读写路径。--summary 只查状态摘要。--path 只列读过或改过这些路径的目录。"
+            "用法：aigit agent status [--json] [--live | --summary | --path <路径>...]\n\
+             查看会话状态、没送的话、警报和读写路径。--live 只查各目录当前会话和忙闲。--summary 只查状态摘要。--path 只列读过或改过这些路径的目录。"
                 .into()
         }
         Some("wake-token") => {

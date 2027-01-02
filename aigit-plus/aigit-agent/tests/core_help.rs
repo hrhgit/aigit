@@ -118,6 +118,7 @@ fn leading_json_and_human_error_contract() {
         &["--json", "agent", "install"][..],
         &["--json", "agent", "status"],
         &["agent", "status", "--summary", "--json"],
+        &["agent", "status", "--live", "--json"],
         &["--json", "agent", "wake-token"],
         &[
             "--json", "agent", "tell", "--key", "k1", "--todo", "--to", "s1", "--text", "fix",
@@ -158,6 +159,8 @@ fn leading_json_and_human_error_contract() {
     for args in [
         &["--json", "agent", "status", "--bogus"][..],
         &["agent", "status", "--path", "f.txt", "--summary", "--json"],
+        &["agent", "status", "--live", "--summary", "--json"],
+        &["agent", "status", "--path", "f.txt", "--live", "--json"],
     ] {
         let bad = run_aigit(&scene, &a, args);
         assert!(!bad.status.success(), "{args:?}");

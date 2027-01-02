@@ -57,6 +57,49 @@ fn git_commands(trace_dir: &Path) -> Vec<String> {
     gits
 }
 
+#[cfg(unix)]
+#[test]
+fn live_status_reads_session_addresses_and_idle_times_without_querying_the_center() {
+    let scene = Scene::new("status-live", &["busy", "idle", "ended"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.edit("busy", "busy-id", "file.txt", "a change\n");
+    scene.session_start("idle", "idle-id");
+    scene.stop("idle", "idle-id", Some(0), false);
+    scene.session_start("ended", "ended-id");
+    scene.session_end("ended", "ended-id");
+    let summary = scene.agent(&scene.repo, &["status", "--summary", "--json"]);
+    let expected: Vec<_> = summary["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["session"].is_string() && d["session_ended"].is_null())
+        .map(|d| {
+            serde_json::json!({
+                "dir":d["dir"], "agent":d["agent"], "session":d["session"], "idle":d["idle"]
+            })
+        })
+        .collect();
+    assert_eq!(expected.len(), 2, "{summary}");
+    assert_eq!(expected[0]["session"], "busy-id");
+    assert!(expected[0]["idle"].is_null());
+    assert_eq!(expected[1]["session"], "idle-id");
+    assert!(expected[1]["idle"].is_u64());
+
+    let log = scene.root.join("live-commands");
+    let mut cmd = Command::new(aigit_test_kit::cargo_bin!("aigit-agent"));
+    scene.env(&mut cmd);
+    let output = cmd
+        .env("AIGIT_EXE", common::make_aigit_logger(&scene.root, &log))
+        .args(["status", "--live", "--json"])
+        .current_dir(&scene.repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let live: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(live["dirs"], serde_json::json!(expected));
+    assert!(!log.exists(), "{:?}", fs::read_to_string(log));
+}
+
 #[test]
 fn plugin_status_stays_fast_and_constant_work_across_15_stirred_workdirs() {
     let names: Vec<String> = (0..15).map(|i| format!("w{i}")).collect();

@@ -8,7 +8,7 @@ fn activity_requests_one_batch_per_host_and_keeps_previous_entries_on_partial_fa
 case "$*" in
   "agent sessions --json") echo '{"ok":true,"sessions":[],"recent_batch":true}' ;;
   "agent turns --since "*" --json") echo '{"ok":true,"turns":[]}' ;;
-  "agent status --summary --json")
+  "agent status --live --json")
     echo '{"ok":true,"dirs":[{"agent":"alpha","session":"s1","dir":"a"},{"agent":"alpha","session":"s2","dir":"b"},{"agent":"beta","session":"s3","dir":"c","idle":20},{"agent":"alpha","session":"gone","dir":"d","session_ended":2}]}' ;;
   "agent recent alpha --batch --json")
     cat >> alpha.requests

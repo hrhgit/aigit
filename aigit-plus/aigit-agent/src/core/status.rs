@@ -27,13 +27,24 @@ use std::path::Path;
 /// The generic `aigit status` hook needs the same report as `--summary`.
 const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
 
-fn status_args(place: &Place, args: &[String]) -> Result<(bool, Vec<String>), String> {
+enum Query {
+    Live,
+    Summary,
+    Full(Vec<String>),
+}
+
+fn status_args(place: &Place, args: &[String]) -> Result<Query, String> {
+    let mut live = false;
     let mut summary = false;
     let mut wanted = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let path = match arg.as_str() {
             "--json" => continue,
+            "--live" => {
+                live = true;
+                continue;
+            }
             "--summary" => {
                 summary = true;
                 continue;
@@ -45,10 +56,31 @@ fn status_args(place: &Place, args: &[String]) -> Result<(bool, Vec<String>), St
         };
         wanted.push(footprint::relative_path(place, path)?);
     }
-    if summary && !wanted.is_empty() {
-        return Err("--summary 和 --path 请选择一个".into());
+    match (live, summary, wanted.is_empty()) {
+        (true, false, true) => Ok(Query::Live),
+        (false, true, true) => Ok(Query::Summary),
+        (false, false, _) => Ok(Query::Full(wanted)),
+        _ => Err("--live、--summary 和 --path 请选择一个".into()),
     }
-    Ok((summary, wanted))
+}
+
+/// Same current session as the top-level fields of each status row. Reading
+/// an address needs no landing, alarm, hook or pending-delivery checks.
+fn live(data: &Path) -> Value {
+    let dirs: Vec<_> = scan_states(data)
+        .states
+        .into_iter()
+        .filter(|s| s.session.ended.is_none())
+        .filter_map(|s| {
+            Some(json!({
+                "dir": s.dir,
+                "agent": s.session.host.as_deref()?,
+                "session": s.session.id.as_deref()?,
+                "idle": s.session.idle.since(),
+            }))
+        })
+        .collect();
+    json!({"ok": true, "live": true, "dirs": dirs})
 }
 
 pub fn status(cwd: &Path, args: &[String]) -> Value {
@@ -56,7 +88,9 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         return failure("not_aigit", "这里不是用着 aigit 的仓库");
     };
     let (summary, wanted) = match status_args(&place, args) {
-        Ok(args) => args,
+        Ok(Query::Live) => return live(&place.data()),
+        Ok(Query::Summary) => (true, Vec::new()),
+        Ok(Query::Full(wanted)) => (false, wanted),
         Err(e) => return failure("usage", e),
     };
     let registration = match aigit_plugin_kit::aigit::check_points_in_dirs(
@@ -434,8 +468,32 @@ fn dir_json(
     }
 }
 
+fn live_text(value: &Value) -> String {
+    let mut lines = Vec::new();
+    for dir in value["dirs"].as_array().into_iter().flatten() {
+        let state = if dir["idle"].is_null() {
+            "忙碌"
+        } else {
+            "空闲"
+        };
+        lines.push(format!(
+            "{}/{}  {state}  {}",
+            dir["agent"].as_str().unwrap_or_default(),
+            dir["session"].as_str().unwrap_or_default(),
+            dir["dir"].as_str().unwrap_or_default()
+        ));
+    }
+    if lines.is_empty() {
+        return "当前没有在线会话".into();
+    }
+    lines.join("\n")
+}
+
 /// The same, for people.
 pub fn text(value: &Value) -> String {
+    if value["live"] == true {
+        return live_text(value);
+    }
     let mut lines = Vec::new();
     if value["installed"] != true
         && let Some(reg) =

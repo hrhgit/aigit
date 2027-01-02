@@ -88,7 +88,7 @@ git config --local --add aigit-agent.host.codex.historyRoot '\\wsl.localhost\Ubu
 
 `message recent` 读取对方刷新时从活跃会话收集的近期对话和工具调用，`snapshot_at` 给出快照时间。两次刷新之间就结束的任务也能从请求记录查看原话和回复。`--last` 从现有记录里分别取最近几条对话和工具调用。
 
-采集时用 `agent status --summary` 读取当前会话。请求和空闲时间都没变化的闲置会话直接沿用记录。`agent sessions --json` 声明 `recent_batch: true` 时，同一宿主的待查会话用一次 `agent recent <宿主名> --batch` 查询。某个会话读取失败时只保留该会话原有的活动。
+采集和投递时用 `agent status --live` 读取当前会话的地址和忙闲。投递结果不确定时，重发前用完整的 `agent status` 核对当前目录、空闲确认和待送消息。请求和空闲时间都没变化的闲置会话直接沿用记录。`agent sessions --json` 声明 `recent_batch: true` 时，同一宿主的待查会话用一次 `agent recent <宿主名> --batch` 查询。某个会话读取失败时只保留该会话原有的活动。
 
 发给已有会话时，`--path` 可多次填写，收件机将留言挂到这些文件上，目标会话下次处理文件时提醒。`--todo` 按本机待办规则投递。这两种操作都使用现有会话，离线时等待它重新活跃。文件留言使用 `@note:v1:` 前缀的会话地址和 `note_v1`，旧程序会等待匹配地址，升级后由新版处理。
 
