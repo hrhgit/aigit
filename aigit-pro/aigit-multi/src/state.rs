@@ -8,12 +8,12 @@ use crate::sources::SourceStatus;
 pub use aigit_multi_kit::versions::{AppliedPeer, PeerError};
 use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// 一轮开头全部输入的指纹（完整结束一轮才写入；下一轮相同且无定时任务/欠推/错误即空转跳过）。
+/// 完整轮的输入指纹。本机单号随换单回执更新，其他项保留轮首值。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundFingerprint {
     #[serde(default)]
@@ -37,6 +37,9 @@ pub struct RoundFingerprint {
     pub check: Option<String>,
     #[serde(default)]
     pub facts: BTreeMap<String, String>,
+    /// 交接固定和释放的版本可单独变化，不一定有中心事件。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub draft_pins: BTreeSet<String>,
     #[serde(default)]
     pub providers: BTreeMap<String, crate::facts::Capability>,
     /// 收件方换了本机配置，原来的单子也要按新条件再交一次。
@@ -97,7 +100,7 @@ pub struct State {
     pub notification: crate::notify::Mode,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subscriptions: BTreeMap<String, crate::notify::ConnectionStatus>,
-    /// 上一次完整一轮开头读到的输入指纹。
+    /// 上一次完整同步的输入指纹。
     #[serde(default)]
     pub fingerprint: Option<RoundFingerprint>,
     /// 仅当完整输入指纹仍匹配时复用，避免空转轮逐张解析所有现状单。

@@ -135,6 +135,7 @@ fn run_one_body(
 
     let machine_name = cfg.effective_machine_name(&main_info.machine);
     let self_site = repo.site();
+    let (facts, draft_pins) = crate::facts::outgoing(repo, cfg)?;
     let fingerprint = RoundFingerprint {
         manifest_format: crate::MANIFEST_FORMAT,
         last_event: main_info.last_event,
@@ -151,7 +152,8 @@ fn run_one_body(
         also: cfg.also.clone(),
         drafts: cfg.drafts.clone(),
         check: cfg.check.clone(),
-        facts: crate::facts::outgoing(repo, cfg)?,
+        facts,
+        draft_pins,
         providers: cfg.facts.clone(),
         receiver_config: crate::facts::receiver_config(repo, cfg),
     };
@@ -372,7 +374,7 @@ fn run_active_steps(
     // 7. 每日孤儿引用清扫（versions 开着、本轮没延推、到点或 state.json 丢失时执行）。
     let swept_refs = step7_sweep(ctx, center, &own_plan, &push_res, st)?;
 
-    let counts = step2.count_machines(ctx.remote_refs, push_res.pushed_manifest);
+    let counts = step2.count_machines(ctx.remote_refs, push_res.pushed_manifest.is_some());
     finish_round(
         ctx,
         FinishSummary {
@@ -570,9 +572,16 @@ fn finish_round(
     record_applied(st, s.theirs_res.applied_updates);
     s.peer_errors.extend(s.theirs_res.peer_errors);
 
-    // 只有这一轮完整做完（无延推、无对端报错、主干无待续步）才把开头算的指纹记下。
+    // 下一轮只见本机换单的回声就能空转。其余输入保留轮首值，避免吞掉并发发布，
+    // 也让共有主干变化后再按新位置判断一次哪些已落地版本还要保留。
     if !s.push_res.deferred && s.peer_errors.is_empty() && !s.trunk_needs_retry {
-        st.fingerprint = Some(ctx.fingerprint.clone());
+        let mut fingerprint = ctx.fingerprint.clone();
+        if let Some(oid) = &s.push_res.pushed_manifest {
+            fingerprint
+                .remote_machines
+                .insert(ctx.main_info.machine.clone(), oid.clone());
+        }
+        st.fingerprint = Some(fingerprint);
     } else {
         st.fingerprint = None;
     }
@@ -597,7 +606,7 @@ fn finish_round(
         advanced_main: s.advanced_main,
         merged_main: s.push_res.merged_main,
         yielded: s.yielded,
-        pushed_manifest: s.push_res.pushed_manifest,
+        pushed_manifest: s.push_res.pushed_manifest.is_some(),
         pushed_versions: s.push_res.pushed_versions,
         deleted_refs: s.push_res.deleted_refs,
         push_deferred: s.push_res.deferred,

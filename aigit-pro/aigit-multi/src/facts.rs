@@ -12,7 +12,7 @@ use aigit_plugin_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,20 +113,33 @@ pub(crate) fn receiver_config(
         .collect()
 }
 
-pub(crate) fn outgoing(repo: &Repo, cfg: &Config) -> Result<BTreeMap<String, String>> {
-    if !cfg.versions || !cfg.facts.values().any(|cap| *cap != Capability::Receive) {
-        return Ok(BTreeMap::new());
+pub(crate) fn outgoing(
+    repo: &Repo,
+    cfg: &Config,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    const FACTS: &str = "refs/aigit/facts/";
+    let mut prefixes = Vec::new();
+    if cfg.versions && cfg.facts.values().any(|cap| *cap != Capability::Receive) {
+        prefixes.push(FACTS);
     }
-    let local = repo.list_refs("refs/aigit/facts/")?;
-    let mut result = BTreeMap::new();
-    for (name, cap) in &cfg.facts {
-        if *cap != Capability::Receive
-            && let Some(oid) = local.get(&format!("refs/aigit/facts/{name}"))
-        {
-            result.insert(name.clone(), oid.clone());
+    if cfg.versions && cfg.drafts.is_some() {
+        prefixes.push(crate::refs::DRAFT_PINS_PREFIX);
+    }
+    let mut facts = BTreeMap::new();
+    let mut pins = BTreeSet::new();
+    for (reference, oid) in repo.list_refs_many(&prefixes)? {
+        if let Some(name) = reference.strip_prefix(FACTS) {
+            if matches!(
+                cfg.facts.get(name),
+                Some(Capability::Publish | Capability::Both)
+            ) {
+                facts.insert(name.to_string(), oid);
+            }
+        } else if reference.starts_with(crate::refs::DRAFT_PINS_PREFIX) {
+            pins.insert(oid);
         }
     }
-    Ok(result)
+    Ok((facts, pins))
 }
 
 #[derive(Deserialize)]

@@ -422,6 +422,28 @@ fn remote_replaced_with_empty_repo_recovers_all_refs_without_closing() {
 }
 
 #[test]
+fn draft_pin_changes_alone_wake_an_idle_round() {
+    let cluster = Cluster::new("pin-event", &["alpha"]);
+    let a = &cluster.machines[0];
+    a.install_origin();
+    let work = a.connect("edit");
+    a.write(&work, "file", "version");
+    let published = a.publish(&work);
+    let version = published["status"]["version"]["commit"].as_str().unwrap();
+    assert_eq!(a.run_once_ok()["pushed_manifest"], true);
+    assert_eq!(a.run_once_ok()["noop"], true);
+
+    let remote = format!("refs/aigit/v/pin-{}/{version}", a.machine_id());
+    let pin = "refs/aigit/draft-pins/card/1";
+    a.inner.git(a.repo(), &["update-ref", pin, version]);
+    assert_eq!(a.run_once_ok()["pushed_manifest"], true);
+    assert_eq!(cluster.remote_refs()[&remote], version);
+    a.inner.git(a.repo(), &["update-ref", "-d", pin]);
+    assert_eq!(a.run_once_ok()["deleted_refs"], 1);
+    assert!(!cluster.remote_refs().contains_key(&remote));
+}
+
+#[test]
 fn shared_handoff_version_survives_pause_offline_and_late_release() {
     let cluster = Cluster::new("shared-pin", &["alpha", "beta", "gamma"]);
     let [a, b, c] = cluster.machines.as_slice() else {

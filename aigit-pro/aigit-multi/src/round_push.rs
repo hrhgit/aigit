@@ -23,7 +23,8 @@ pub struct Step5Outcome {
     pub pushed_main: bool,
     pub merged_main: bool,
     pub advanced_main: bool,
-    pub pushed_manifest: bool,
+    /// 换单回执和两份本机抄本都已确认的提交号。
+    pub pushed_manifest: Option<String>,
     pub pushed_versions: usize,
     pub deleted_refs: usize,
     pub deferred: bool,
@@ -293,7 +294,6 @@ fn step2_replace_manifest(
 
     match report.status_of(&own_ref) {
         Some(PushItemStatus::Ok) => {
-            out.pushed_manifest = true;
             let machine = &ctx.main_info.machine;
             let copy = refs::local_remote_machine_ref(ctx.remote_name, machine);
             let seen = refs::local_seen_machine_ref(ctx.remote_name, machine);
@@ -301,6 +301,7 @@ fn step2_replace_manifest(
             ctx.repo
                 .run_input(&["update-ref", "--stdin"], Some(updates.as_bytes()))?
                 .checked(|| "更新已确认的本机现状单抄本".into())?;
+            out.pushed_manifest = Some(oid);
             Ok(())
         }
         Some(PushItemStatus::Rejected {
