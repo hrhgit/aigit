@@ -2,7 +2,7 @@
 
 2027-01-02 · `aigit-plus/aigit-agent/` 已接入默认安装，见[实施顺序](move.md#先后)。Claude Code、Codex、`agy` 和 `dsh` 共用[送话](messages.md)、[脚本规则](scripts.md#规则)、[长开的插件](interface.md#长开的程序怎样说话)、[会话操作和查询](interface.md#会话)。三家已实测启动、停下与续开，Claude Code 等有登录时补测，见[实测记录](hosts.md#启动和查询实测)。[审查流程](scripts.md#流程)已用两个真实 Codex 会话跑完，审查期间重启服务，审查者只启动一次。[定时](interface.md#事件和定时)支持补发或跳过。[第七步验收](move.md#怎样算做完)记录了适用范围和未达标项。
 
-2027-01-02，[七种通知](../plan-local/aigit-autoland.md#通知的复测)已在四家核对。第 7 步仍要按[切换条件](move.md#换过去的条件)汇合验收，确认各家缺少的能力。
+2027-01-02，[七种通知](../plan-local/aigit-autoland.md#通知的复测)已在四家核对。第 7 步已完成代码切换和[临时仓库汇合验证](move.md#汇合复测)。[真实机器](../plus/agent/README.md#真实机器切换)要等旧会话完成当前轮次，换包后由使用者重新信任 Codex 的十一项通知。
 
 **负责人已定：**
 

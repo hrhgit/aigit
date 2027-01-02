@@ -54,7 +54,7 @@
 | 任务卡 | 本机问 `aigit card ls --all --summary --json`，带上次的 `revision` 核对是否需要重算。暂时查不到时保留上次的卡并显示报错。裸站点读每台机器的 `fact-card` |
 | 本机的请求 | `aigit agent turns --since N`，按 UTC 整天计算起点，换日重新取数 |
 | 别的机器的请求和会话标题 | `aigit message turns --skip-local-turns`，保留各机上报的会话标题 |
-| 本机的会话标题 | `aigit agent sessions`，60 秒问一次 |
+| 本机的会话标题 | 和目录忙闲共用一次 `aigit agent sessions`，读取 `tags.title` |
 | 改动、冲突、落地 | 中心的事件，只读新的 |
 | 落地的标题和文件、主干差几次 | git，读过的留着 |
 

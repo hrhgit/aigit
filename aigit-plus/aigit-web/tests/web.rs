@@ -211,7 +211,7 @@ fn web_reads_the_agent_status() {
         r#"#!/bin/sh
 case "$1 $2" in
   'status --json')
-    echo '{"ok":true,"installed":true,"dirs":[],"alarms":[],"held":[]}' ;;
+    echo '{"ok":true,"installed":true,"messages":[],"alarms":[]}' ;;
   'status '*)
     echo '{"ok":false,"error":"usage","message":"底座 status 不支持附加参数"}'
     exit 1 ;;

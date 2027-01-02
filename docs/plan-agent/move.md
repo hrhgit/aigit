@@ -14,7 +14,7 @@
 | 4（已做完） | 脚本规则、长开的插件 | [scripts.md](scripts.md) 的规则例子照原文能跑，`why` 能说清每次结果的来由。另写了一个长开的 Go 插件和一个 shell 插件，在 [`examples/agent-plugins/`](../../examples/agent-plugins/)，只用公开接口。[速度](service.md#规则和长开的插件)已在 Linux 上量过 |
 | 5（已做完） | 启动、续开、停下，查记录、模型、额度 | [会话和查询](interface.md#会话)四家过同一套测试。三家真实会话停下后同号续开，Claude Code 未登录。四家模型和额度已与旧版[逐项对照](hosts.md#启动和查询实测) |
 | 6（已做完） | 流程、定时 | [审查例子](scripts.md#流程)在两个真实 Codex 会话上走完，审查中途重启服务，只有一次审查启动。见[第 6 步实测](#第-6-步实测) |
-| 7 | 换过去，删旧的 | [验收记录](#怎样算做完)，含未达标项 |
+| 7（已换代码） | 换过去，删旧的 | [验收记录](#怎样算做完)，含未达标项 |
 
 负责人 2026-12-31 定：第 1 步在有 Claude 登录的机器上做，做完就把另外三家的适配派出去。原先排在第 5 步，提前以后，各家的差异在送话和规则动工之前就看得清楚。
 
@@ -57,7 +57,7 @@
 
 撤回时按落地记录中的作者和收件人分别生成提示。原作者离开后，其他人碰到相关文件只收到一次中性提示。原作者回来仍收到给自己的那条。两种先后顺序都要核对，并复跑 `no_prose_match`。[旧底座按提示文字判断收件场景的问题](../issues/2027-01-02-agent-revert-prose.md)
 
-换的时候一次换完。安装程序还要给底座[登记内核事件](interface.md#内核事件)，否则没落上和被撤回都没人说。
+同机一次换完。安装程序已给底座[登记五种内核事件](interface.md#内核事件)，`setup --check` 核对是否齐全。
 
 1. 用到旧命令的插件改成新操作。查到的有 `card`、`web`、`test`、`dispatch`、`message`、`crosscheck`，以及经共用库使用的 `bigfile`、`multi`、`server`、`park`、`issue`。先改 Go 和 Rust 两份共用库，再改各插件。
 2. 四家的安装包换成新的 hook 命令。Codex 要重新信任一次。
@@ -76,6 +76,15 @@
 | 经得起中断 | `TestKilledAtEveryStep`、`TestAckLeftInAFile`、`TestNoticesSurvive`（收下前后、回答前后、确认前后）、`TestNoticesUnwritten`、`TestNoticesLateAck`、`TestReviewFlow`、`TestTimerRestart` 均通过。`TestDaemonRestart` 从 .git 调 _tick 恢复服务，并核对卸载。结果不明的外部操作仍要核实，见[回执](messages.md)。 |
 | 旧问题 | 下表逐项核对。撤回两种先后顺序在四家 `TestNotices` 中通过，`no_prose_match` 2 项通过。 |
 | 速度 | [双机各 220 次](service.md#第-7-步复测)。Mac 单会话、200 KiB、十会话分别为 3.58、5.15、11.07 毫秒，Linux 为 5.21、9.07、37.93 毫秒。两机并发、Linux 单会话超标。Windows 待测。 |
+
+### 汇合复测
+
+2027-01-02，主持卡 `3df1e978`。Mac 隔离仓库实跑打包、离线安装、升级、退回和卸载。升级和退回用同批程序打两个版本号，检查程序的增减和入口切换。Windows amd64 的 Go 程序交叉编译通过。两台日用机器的旧队列另列私有清单，换装前要重新读取。
+
+- [真实通知](../plan-local/aigit-autoland.md#通知的复测)和[空闲叫醒](hosts.md#四家怎样从外面送话)已在 Linux Claude 与 Mac 另外三家核对。四家各多一轮，核对了送达方式和第二轮实际回复。
+- 全仓 Go 测试、vet、errcheck 和 exhaustive 通过。[取消命令的子进程回收](../issues/2027-01-02-run-cancel-child-visible.md)曾失败一次，整组复跑通过。Rust 按组复跑，命令行插件 143 项，任务卡 36 项、跨机事实 11 项、等待 8 项、派工 57 项、停放 48 项、测试调度 207 项、留底 7 项、网页 52 项、多机消息 18 项、大文件 54 项和交叉检查 105 项通过。
+- 复测了命令改完文件后补开卡、子会话分别收到自己的待办、交回修复时主干推进、真实消息在网页按目录展示。网页只列本仓库发出的消息，收件人换了目录时跟随收件人。
+- Rust 全仓未全绿。[双机设置登记](../issues/2026-12-30-setup-five-tests-red-on-main.md)、[跨机编译来源](../issues/2026-12-30-multi-compiler-review-empty-origin.md)、[重启后结果对照](../issues/2027-01-02-card-restart-golden-result.md)仍失败。速度和 Windows 实测见上表。
 
 ### 功能对应表的回归入口
 

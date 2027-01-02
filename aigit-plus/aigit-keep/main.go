@@ -56,12 +56,13 @@ func main() {
 	if err != nil {
 		app.Fail(err)
 	}
-	if cmd != "agent-event" {
+	// 轮末只订阅事件。直接带 --json 复跑时保留逐目录的保存和同步结果。
+	if cmd != "agent-event" || app.JSON {
 		app.Say(result, text)
 	}
 	if result["ok"] == false {
 		// 轮末调用方只转发失败命令的标准错误。
-		if cmd == "agent-event" && app.JSON {
+		if cmd == "agent-event" {
 			fmt.Fprintln(os.Stderr, text)
 		}
 		os.Exit(1)

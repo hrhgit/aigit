@@ -161,3 +161,17 @@ func TestClosedLandingAndWho(t *testing.T) {
 		t.Error(other)
 	}
 }
+
+func TestBlockedHistoryIsOnlyAStatisticWhileConflictMarksStuck(t *testing.T) {
+	row := object{"dir": "a"}
+	dir := object{"session": "s1", "idle": 95, "blocked": 3, "held": []object{{"todo": false}}}
+	addAgent(row, dir)
+	if row["state"] != "idle" || obj(row["agent"])["blocked"] != 3 {
+		t.Fatal(row)
+	}
+	dir["main_conflict"] = object{"count": 1}
+	addAgent(row, dir)
+	if row["state"] != "stuck" {
+		t.Fatal(row)
+	}
+}

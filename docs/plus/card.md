@@ -32,7 +32,7 @@ aigit card install / uninstall / status [--all-machines]
 
 给同一个会话排下一件事，用 `aigit card new --append c81f --goal "补上刚才的回归测试"`。可以提前排，也可以做完再加。连续指定同一卡号时，按已看到的顺序接到队尾。新卡有自己的目标、步骤、边界和结果。用 `card show` 看新卡，`append` 是紧挨着的前一张卡，`waiting_for` 列出还在等的卡。可以再写 `--after` 加其他前置任务。
 
-新开卡、请求开头的 `agent-turn-start` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
+新开卡、接收底座通知的 `agent-event` 和省略卡号的 `edit`、`done`、`stop`、`drop` 要在工作目录里运行，否则报 `not_a_worktree`。其他命令也能在公共 Git 目录（通常是 `.git`）里运行。在那里按卡号操作时，忽略环境里的 `AIGIT_AGENT`。
 
 `aigit card ls --all --json` 附带 `revision`。加 `--summary` 省去各卡的 `requests`、`reply` 和 `turns_available`，仍保留从最后回复提取的结果。摘要与详情各用自己的版本号。反复查同一仓库的程序可以把上次的值传给 `--if-revision`。卡、会话记录、主干和有关改动都对得上时，返回 `unchanged: true`，程序继续使用上一次的 `cards`。仅有排队等无关事件时推进查询位置。有变化时返回所选列表和新的 `revision`。派工状态用 `aigit card status --json` 的 `sent`，直接读取本机保存的派工卡。
 
@@ -101,7 +101,7 @@ aigit card install / uninstall / status [--all-machines]
 
 - **这张卡实际改了什么。** 同一会话、版本时间从开卡起，到写完结果后这个会话的下一次请求之前，改动都算它的。写结果常常早于这一轮的落地，所以不在写结果那一刻截止。没有会话标识的版本，同目录只有一张开着的卡（或写完结果后同一轮才落地的原卡）时归它，分不清时不归任何卡，不能算到已结束的旧卡。查询、收场和放行都用这一处结果。
 - **没写结果的卡。** 被替换等未写结果的卡在查询时用请求记录里最后一次停下时说的话展示，标 `result_from: "reply"`。派出去的卡正常退出却没写结果时记为 `paused/blocked`，把最后一句话写进原因，不算完成也不放行后续卡。
-- **没写卡时的自动兜底。** 登记了 `aigit-agent.onWrite.card = v1` 后，AI 写文件前（`BeforeTool`）或通过 shell 实际改完文件时（`AfterTool`），若当前会话还没有开着的卡，会自动生成并落盘一张 `auto: true` 的任务卡（目标取当前请求原话首行，没有原话时取修改路径，预计文件填本次路径），并在上下文里告知卡号和重合提醒；后续 `aigit card edit` 补充计划会转为正式手写卡。对于更早未走 hook 的遗留改动，查询时仍按请求临时兜底为自动卡。
+- **没写卡时的自动兜底。** 登记了 `aigit-agent.on.card` 后，AI 写文件前（`tool.start`）或命令改完文件并记下版本时（`autoland.recorded`），若当前会话还没有开着的卡，会自动生成并落盘一张 `auto: true` 的任务卡（目标取当前请求原话首行，没有原话时取修改路径，预计文件填本次路径），并在上下文里告知卡号和重合提醒；后续 `aigit card edit` 补充计划会转为正式手写卡。对于更早未走 hook 的遗留改动，查询时仍按请求临时兜底为自动卡。
 
 ## 写完卡当场告诉它
 
@@ -193,7 +193,7 @@ aigit card new --goal "复核扫描结果" --model sol --effort xhigh
 
 ## 登记
 
-`install` 登记 `aigit.status`、`aigit-agent.turnStart.card`、`aigit-agent.onWrite.card` 和 `aigit-agent.origin.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着、暂停和排着几张。JSON 里的 `overdue` 保留，总是空的。
+`install` 登记 `aigit.status`、`aigit-agent.on.card` 和 `aigit-agent.origin.card`，以及下文的两项多机配置。`uninstall` 撤掉登记，卡的文件留着。`status` 报开着、暂停和排着几张。JSON 里的 `overdue` 保留，总是空的。
 
 不装 `aigit-agent` 时命令照常能用，只是没有开头那句话，会话要靠 `AIGIT_AGENT`。
 

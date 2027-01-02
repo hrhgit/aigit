@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 按子命令各答一个文件的假插件；改文件就是改它的回答。
-fn answers(lab: &Lab, name: &str, replies: &[(&str, Value)]) -> PathBuf {
+pub(super) fn answers(lab: &Lab, name: &str, replies: &[(&str, Value)]) -> PathBuf {
     let dir = lab.root.join(format!("{name}-replies"));
     fs::create_dir_all(&dir).unwrap();
     for (sub, reply) in replies {
@@ -37,11 +37,11 @@ fn a_request_its_landing_and_its_end_reach_the_page() {
         &[
             (
                 "status",
-                json!({"ok": true, "installed": true, "dirs": [], "alarms": []}),
+                json!({"ok": true, "installed": true, "messages": [], "alarms": []}),
             ),
             (
                 "sessions",
-                json!({"ok": true, "sessions": [{"session": "codex/s1", "dir": "/w", "title": "修一处"}]}),
+                json!({"ok": true, "sessions": [{"session": "codex/s1", "dir": "/w", "phase":"busy", "last":now*1000, "tags":{"title": "修一处"}}]}),
             ),
             (
                 "turns",
@@ -107,7 +107,8 @@ fn work_reuses_card_rows_until_the_card_revision_changes() {
         &lab,
         "agent",
         &[
-            ("status", json!({"ok":true,"installed":true,"dirs":[]})),
+            ("status", json!({"ok":true,"installed":true,"messages":[]})),
+            ("sessions", json!({"ok":true,"sessions":[]})),
             (
                 "turns",
                 json!({"ok":true,"turns":[turn(now - 60, Value::Null, "running", "任务")]}),
@@ -198,7 +199,7 @@ fn work_reuses_unchanged_turns_and_replaces_full_text_even_when_preview_matches(
         &format!(
             r#"#!/bin/sh
 case "$1" in
-  status) echo '{{"ok":true,"installed":true,"dirs":[]}}' ;;
+  status) echo '{{"ok":true,"installed":true,"messages":[]}}' ;;
   turns)
     if [ "$4 $5" = "--if-revision first" ] && grep -q '"revision":"first"' '{}'; then
       touch '{}'
@@ -305,7 +306,33 @@ fn same_cards_on_web_and_bare_site() {
     assert_eq!(opened.json["card"]["agent"], "codex/s1", "{opened:?}");
     lab.aigit(&dir, &["message", "setup"]);
     lab.aigit(&dir, &["multi", "run", "--once"]);
-    let web = get_json(lab.start(), "/api/work");
+    lab.aigit(
+        &dir,
+        &[
+            "agent",
+            "say",
+            "--to",
+            "codex/s1",
+            "--text",
+            "复核扫描",
+            "--need",
+            "act",
+            "--key",
+            "scan",
+        ],
+    );
+    let addr = lab.start();
+    let state = get_json(addr, "/api/state");
+    let note = state["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["key"] == "scan")
+        .unwrap_or_else(|| panic!("{state}"));
+    assert_eq!(note["dir"], json!(dir));
+    assert_eq!(note["todo"], true);
+    assert_eq!(note["text"], "复核扫描");
+    let web = get_json(addr, "/api/work");
     let site = lab.exec(
         lab.bin_dir
             .join(format!("aigit-site{}", std::env::consts::EXE_SUFFIX)),

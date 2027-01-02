@@ -5,7 +5,6 @@ import (
 	"maps"
 	"strings"
 	"sync"
-	"time"
 
 	webkit "github.com/hrhgit/aigit/aigit-plus/aigit-web-kit"
 )
@@ -136,8 +135,6 @@ type workCache struct {
 	history
 	turns, cards, reported revisionRows
 	since                  int64
-	titles                 []object
-	titlesAt               time.Time
 	commits, distance      map[string]object
 }
 
@@ -163,18 +160,6 @@ func (s source) workSnapshot(cache *workCache, r *raw, state object, now, from i
 		errs[2] = cache.cards.load(s, locator.Find("card") != "", "cards", "card", "ls", "--all", "--summary")
 	})
 	group.Go(func() { errs[3] = cache.read(s, from, events) })
-	if time.Since(cache.titlesAt) >= time.Minute {
-		if !hasAgent {
-			cache.titles = nil
-		} else if res := s.query("", "agent", "sessions"); res.err == nil {
-			cache.titles = rows(res.value["sessions"])
-			for _, row := range cache.titles {
-				host, id, _ := strings.Cut(str(row["session"]), "/")
-				row["agent"], row["session"] = host, id
-			}
-			cache.titlesAt = time.Now()
-		}
-	}
 	group.Wait()
 	var errors []object
 	for i, what := range []string{"agent turns", "message turns", "card ls", "events"} {
@@ -188,7 +173,7 @@ func (s source) workSnapshot(cache *workCache, r *raw, state object, now, from i
 	in := webkit.WorkInput{
 		Now: now, Since: since, Repo: state["repo"], Decisions: state["decisions"],
 		Errors: append(errors, rows(state["errors"])...), Local: r.machine,
-		Turns: cache.turns.value, Titles: cache.titles, Cards: cache.cards.value,
+		Turns: cache.turns.value, Titles: rows(r.plugins["agent"].value["titles"]), Cards: cache.cards.value,
 		Reported: cache.reported.value, Machines: rows(multi["machines"]),
 		Names: object{}, Changes: cache.changes, Commits: cache.commits, Shared: shared,
 	}

@@ -10,6 +10,11 @@ fn project(name: &str) -> TestRepo {
     repo
 }
 
+fn turn_end(r: &TestRepo, dir: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({"v":1, "type":"turn.end", "id":"end", "seq":1, "session":"demo/one",
+        "actor":null,"dir":dir, "repo":r.repo.join(".git"), "at":1, "data":null})
+}
+
 #[test]
 fn ignored_before_first_snapshot_and_saved_only_on_change() {
     let r = project("local");
@@ -42,15 +47,16 @@ fn ignored_before_first_snapshot_and_saved_only_on_change() {
     r.git(&dir, &["commit", "-qm", "regular"]);
     assert!(r.git(&dir, &["ls-tree", "HEAD", "notes"]).is_empty());
     let end = || {
-        let input =
-            serde_json::json!({"protocol":1, "agent":"demo", "session":"one", "dir":dir, "at":1});
-        let out = r.aigit_raw(
+        let input = turn_end(&r, &dir);
+        let out = r.exec(
+            "aigit-keep",
             &dir,
-            &["keep", "agent-turn-end"],
+            &["agent-event"],
             &[],
             Some(input.to_string().as_bytes()),
         );
         assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+        assert!(out.out.trim().is_empty(), "{}", out.out);
     };
     end();
     end();
@@ -317,11 +323,9 @@ fi
 exec git-receive-pack "$KEEP_SERVER/$repo"
 "#,
     );
-    for (op, action) in [("fetch", "save"), ("push", "agent-turn-end")] {
+    for (op, action) in [("fetch", "save"), ("push", "agent-event")] {
         fs::write(server.join(op), "").unwrap();
-        let event =
-            serde_json::json!({"protocol":1, "agent":"demo", "session":"one", "dir":dir, "at":1})
-                .to_string();
+        let event = turn_end(&r, &dir).to_string();
         let mut cmd = r.command("aigit-keep", &dir);
         cmd.args([action, "--json"]);
         let start = Instant::now();

@@ -204,7 +204,8 @@ func (w *worker) finishGuard() (bool, error) {
 				return false, err
 			}
 			return false, kit.Errorf("repair_abandoned", "已经放弃交回这项修复")
-		case r.State == "verifying":
+		// 放回复验通过的版本恰好会推进主干，原判定失效时要等新的交回结果。
+		case r.State == "verifying", r.State == "moved" && h != nil:
 		case r.State == "broken" && h != nil:
 			if !slices.Contains(h.Joined, w.dir) || len(h.Waiting) > 0 {
 				return false, nil

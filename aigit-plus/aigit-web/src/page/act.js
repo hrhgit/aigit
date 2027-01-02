@@ -110,7 +110,7 @@ const PLANS = {
   }),
   tell: (ds) => ({
     title: "给这个目录挂一句话",
-    body: `<p>挂在 <span class="mono">${esc(ds.dir || short(ds.change))}</span> 上，由 aigit-agent 在合适的时候交给那里的 agent，不打断它（<code>aigit agent tell</code>）。</p>
+    body: `<p>挂在 <span class="mono">${esc(ds.dir || short(ds.change))}</span> 上，由 aigit-agent 在合适的时候交给那里的 agent，不打断它（<code>aigit agent say</code>）。</p>
       <p><input type="text" id="tell-to" placeholder="接收者编号（不填文件时必填）"></p>
       <p><textarea id="tell-text" rows="4" placeholder="要说的话"></textarea></p>
       <p><label><input type="checkbox" id="tell-todo" checked> 要它办的事（不挂文件时这一轮做完时交）</label></p>
