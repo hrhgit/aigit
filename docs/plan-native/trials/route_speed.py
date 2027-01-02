@@ -15,6 +15,7 @@ from posterior_go import replace, run_go, snapshot
 from route_collect import KIT, batches
 from route_expand import extra_paths
 from route_hints import inspect, risk
+from route_sources import read_pair, write_files
 from route_types import checker
 
 
@@ -22,12 +23,23 @@ FIELDS = ('commit index trial pos policy mask stops build test passed checked re
           'prep_wall prep_cpu wall cpu').split()
 
 
-# These ten historical packages read shared samples from the Rust kit. Keep
-# Go's module files and these fixtures on both routes, with the same old tests.
-def prepare(folder, commit, paths):
+# These ten historical packages read shared samples from the Rust kit.
+INPUTS = (KIT, 'go.mod', 'go.sum', 'aigit-plus/aigit-plugin-kit/samples')
+
+
+def read_sources(program, commit):
+    return read_pair(program, commit, [KIT], INPUTS) if program else None
+
+
+def prepare(folder, commit, paths, *, sources=None):
     before, root = folder / 'before', folder / 'new'
-    extract(commit, root, KIT, 'go.mod', 'go.sum', 'aigit-plus/aigit-plugin-kit/samples')
-    extract(commit + '^', before, KIT)
+    if sources is None:
+        extract(commit, root, *INPUTS)
+        extract(commit + '^', before, KIT)
+    else:
+        old, new = sources
+        write_files(before, old)
+        write_files(root, new)
     for test in (root / KIT).glob('*_test.go'):
         test.unlink()
     for test in (before / KIT).glob('*_test.go'):

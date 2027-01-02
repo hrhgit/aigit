@@ -100,14 +100,15 @@ def execute(root, args, packages, warm, calls):
                 tests=sorted(e['Test'] for e in events if e['Action'] == 'pass' and 'Test' in e))
 
 
-def client_pairs(output):
+def client_pairs(output, program=None):
     # Fix the selected source combinations and pay Go's initial package cost
     # before timing either runner. Swap order for both the first and repeat pair.
     number = 0
     with output.open('x', buffering=1) as stream:
         for commit, paths, winners, _, _ in route_speed.validate(route_speed.read(BASELINE)):
             with TemporaryDirectory() as tmp:
-                _, root, versions = route_speed.prepare(Path(tmp).resolve(), commit, paths)
+                sources = route_speed.read_sources(program, commit)
+                _, root, versions = route_speed.prepare(Path(tmp).resolve(), commit, paths, sources=sources)
                 setup(root, client=True)
                 for mask, expected in sorted(winners.items()):
                     replace(root, versions, choices(paths, mask))
@@ -148,19 +149,24 @@ def report_client(output):
         emit(pair=i // 2 + 1, warm=bool(i % 2), **{k: round(v, 3) for k, v in stat.items()})
 
 
-def collect(output, binary, symbols):
+def collect(output, binary, symbols, *, program=None, client=False):
     with TemporaryDirectory() as temp, output.open('x', newline='', buffering=1) as stream:
         folder = Path(temp).resolve()
         root = folder / 'new'
-        setup(root)
+        setup(root, client=client)
 
         def prepare(_, commit, paths):
             clear_fixture(root)
             shutil.rmtree(folder / 'before', ignore_errors=True)
-            return route_speed.prepare(folder, commit, paths)
+            return route_speed.prepare(folder, commit, paths, sources=sources)
 
         for commit, original in batches():
             paths = original + [p for p, _ in extra_paths(commit)]
+            timing = {}
+            with measure(timing, 'read_ms'):
+                sources = route_speed.read_sources(program, commit)
+            if sources:
+                emit(commit=commit, **timing)
             # Prepare the ordinary Go cache for this historical package.
             _, _, versions = prepare(folder, commit, paths)
             replace(root, versions, choices(paths, (1 << len(paths)) - 1))
@@ -241,15 +247,17 @@ if __name__ == '__main__':
         raise RuntimeError('assertions required')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--sources', type=Path, help='read each pair once with route_sources')
+    parser.add_argument('--clean-store', action='store_true', help='start collection with only the warm client')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--collect', nargs=2, type=Path)
     action.add_argument('--client', action='store_true', help='collect paired test-program timings')
     action.add_argument('--report-client', action='store_true', help='summarize paired timings')
     args = parser.parse_args()
     if args.collect:
-        collect(args.output, *(p.resolve() for p in args.collect))
+        collect(args.output, *(p.resolve() for p in args.collect), program=args.sources, client=args.clean_store)
     if args.client:
-        client_pairs(args.output)
+        client_pairs(args.output, args.sources)
     if args.client or args.report_client:
         report_client(args.output)
     else:

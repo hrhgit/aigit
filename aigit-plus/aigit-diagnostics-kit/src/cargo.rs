@@ -73,6 +73,8 @@ struct Node {
 #[derive(Serialize, Deserialize)]
 enum Source {
     InRepo(PathBuf),
+    // The package directory is known, but some targets read sources outside it.
+    OutOfPackage(PathBuf),
     ExternalPath,
     Remote,
 }
@@ -105,16 +107,17 @@ pub fn resolve(root: &Path, output: &[u8]) -> Option<Resolution> {
         let source = if let Ok(manifest) = package.manifest_path.strip_prefix(root) {
             manifests.insert(manifest.to_owned());
             let dir = manifest.parent()?;
+            let mut location = Source::InRepo(dir.to_owned());
             for target in package.targets {
                 let source = git::normalize_repo_path(target.src_path);
                 let path = source.strip_prefix(root).ok()?;
                 if target.kind.iter().any(|kind| kind == "custom-build") {
                     build_scripts.insert(path.to_path_buf());
                 } else if !path.starts_with(dir) {
-                    return None;
+                    location = Source::OutOfPackage(dir.to_owned());
                 }
             }
-            Source::InRepo(dir.to_path_buf())
+            location
         } else if package.source.is_some() {
             Source::Remote
         } else {
@@ -172,7 +175,7 @@ impl Graph {
                 Source::InRepo(dir) => {
                     affected.insert(dir.as_path());
                 }
-                Source::ExternalPath => return None,
+                Source::OutOfPackage(_) | Source::ExternalPath => return None,
                 Source::Remote => {}
             }
             pending.extend(package.dependencies.iter().map(String::as_str));
@@ -181,7 +184,7 @@ impl Graph {
             .packages
             .values()
             .filter_map(|p| match &p.source {
-                Source::InRepo(dir) => Some(dir.as_path()),
+                Source::InRepo(dir) | Source::OutOfPackage(dir) => Some(dir.as_path()),
                 _ => None,
             })
             .collect();
@@ -195,5 +198,57 @@ impl Graph {
             }
         }
         Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn out_of_package_tests_only_affect_their_dependents() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let mut packages = vec![];
+        let mut nodes = vec![];
+        for (name, file, deps) in [
+            ("kit", "other/tests/main.rs", vec![]),
+            ("app", "app/src/lib.rs", vec!["kit"]),
+            ("core", "core/src/lib.rs", vec!["store"]),
+            ("store", "store/src/lib.rs", vec![]),
+            ("other", "other/src/lib.rs", vec![]),
+        ] {
+            let kind = if name == "kit" { "test" } else { "lib" };
+            packages.push(json!({
+                "id": name, "manifest_path": root.join(name).join("Cargo.toml"),
+                "targets": [{"kind": [kind], "src_path": root.join(file)}]
+            }));
+            nodes.push(json!({"id": name, "dependencies": deps}));
+        }
+        let metadata = json!({
+            "workspace_root": root, "packages": packages, "resolve": {"nodes": nodes}
+        });
+        let resolved = resolve(&root, &serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let graph: Graph =
+            serde_json::from_slice(&serde_json::to_vec(&resolved.graph).unwrap()).unwrap();
+        let core = [String::from("core")];
+        assert_eq!(
+            graph.disjoint(&core, &["other/src/lib.rs".into()]),
+            Some(true)
+        );
+        assert_eq!(
+            graph.disjoint(&core, &["store/src/lib.rs".into()]),
+            Some(false)
+        );
+        assert_eq!(graph.disjoint(&core, &["unknown/src/lib.rs".into()]), None);
+        for failed in [vec!["kit".into()], vec!["core".into(), "app".into()]] {
+            for path in [
+                "other/tests/main.rs",
+                "other/tests/helper.rs",
+                "kit/src/lib.rs",
+            ] {
+                assert_eq!(graph.disjoint(&failed, &[path.into()]), None);
+            }
+        }
     }
 }

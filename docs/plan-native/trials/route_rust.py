@@ -14,6 +14,8 @@ import tarfile
 import tempfile
 import time
 
+from route_sources import read_pair, write_files
+
 NEW = "c1c2fb5ee617396492b3c67bd65be2b8a640c013"
 TEST = "git_write_tree::the_library_writes_the_tree_git_writes"
 SUITE = "crates/aigit-core/tests/git_write_tree.rs"
@@ -44,15 +46,9 @@ def extract(revision, root):
             raise RuntimeError("git archive failed")
 
 
-def update(root, revision, paths):
+def git_files(revision, paths):
     present = set(git("ls-tree", "--name-only", revision, "--", *paths).decode().splitlines())
-    for path in paths:
-        destination = root / path
-        if path not in present:
-            destination.unlink(missing_ok=True)
-            continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(git("show", revision + ":" + path))
+    return {path: git("show", revision + ":" + path) for path in present}
 
 
 def environment():
@@ -116,7 +112,22 @@ def verify(result, expected):
     return counts
 
 
-def check(root, target, store, expected):
+def diagnose(program, tree, output, paths):
+    # Probe a dependency, a downstream package, a shared input and an unowned file.
+    expected = dict.fromkeys(paths, False)
+    expected.update({"crates/aigit-store/src/lib.rs": False, "crates/aigit/src/main.rs": True,
+                     "Cargo.lock": None, "README.md": None})
+    start = clock()
+    data = subprocess.check_output([program, *expected], cwd=tree, env=environment(),
+                                   input=output, text=True)
+    cost = elapsed(start)
+    disjoint = json.loads(data)
+    if disjoint != expected:
+        raise RuntimeError((expected, disjoint))
+    return dict(disjoint=disjoint, diagnosis=cost)
+
+
+def check(root, target, store, expected, diagnostics, paths):
     env = dict(environment(), CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true")
     command = ["cargo", "test", "--locked", "--offline", "-p", "aigit-core",
                "--test", "all", "--message-format=json", TEST, "--", "--exact", "--nocapture"]
@@ -127,6 +138,8 @@ def check(root, target, store, expected):
     result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
     run = elapsed(start)
     counts = verify(result, expected)
+    if diagnostics and expected == "E0599":
+        counts.update(diagnose(diagnostics, root, result.stdout, paths))
     hits = restored(store, before) if store is not None else {}
     return dict(run=run, **counts, **hits)
 
@@ -140,7 +153,11 @@ def compare_trees(root, other):
     return root / ".git/aigit-build-cache/v1/rust"
 
 
-def stages(root, other, old, paths, compare):
+def stages(root, other, old, paths, compare, revisions):
+    def update(tree, revision, selected):
+        files = git_files(revision, selected) if revisions is None else revisions[revision]
+        write_files(tree, files, selected)
+
     yield "new_cold", root, "ok"
     update(root, old, paths)
     yield "old_update", root, "ok"
@@ -172,7 +189,7 @@ def stages(root, other, old, paths, compare):
     yield "repaired", other, "ok"
 
 
-def replay(old, paths, compare, trial):
+def replay(old, paths, compare, trial, sources, diagnostics):
     with tempfile.TemporaryDirectory(prefix="aigit-rust-", dir="/tmp") as folder:
         base = Path(folder).resolve()
         root, other = base / "source", base / "other"
@@ -180,16 +197,23 @@ def replay(old, paths, compare, trial):
         start = clock()
         extract(NEW, root)
         print(json.dumps(dict(trial=trial, stage="export", **elapsed(start))), flush=True)
+        revisions = None
+        if sources:
+            start = clock()
+            before, after = read_pair(sources, NEW, paths, paths)
+            revisions = {old: before, NEW: after}
+            print(json.dumps(dict(trial=trial, stage="read_pair", **elapsed(start))), flush=True)
+
         runs = [("cargo", None)]
         if compare:
             runs.append(("warm", compare_trees(root, other)))
         if trial == 2:
             runs.reverse()
         start = clock()
-        for name, tree, expected in stages(root, other, old, paths, compare):
+        for name, tree, expected in stages(root, other, old, paths, compare, revisions):
             prep = elapsed(start)
             for runner, store in runs:
-                counts = check(tree, tree / ("target-" + runner), store, expected)
+                counts = check(tree, tree / ("target-" + runner), store, expected, diagnostics, paths)
                 row = dict(trial=trial, stage=name, runner=runner, prepare=prep, **counts)
                 print(json.dumps(row), flush=True)
             runs.reverse()
@@ -199,12 +223,17 @@ def replay(old, paths, compare, trial):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare", action="store_true", help="also run the repository's build cache")
+    parser.add_argument("--sources", type=Path, help="read both revisions once with route_sources")
+    parser.add_argument("--diagnose", type=Path, help="check failed packages with route_diagnose in --compare")
     args = parser.parse_args()
+    if args.diagnose and not args.compare:
+        parser.error("--diagnose requires --compare")
+    diagnostics = args.diagnose.resolve() if args.diagnose else None
     old = git("rev-parse", NEW + "^").decode().strip()
     paths = git("diff", "--name-only", "--no-renames", old, NEW).decode().splitlines()
-    replay(old, paths, args.compare, 1)
+    replay(old, paths, args.compare, 1, args.sources, diagnostics)
     if args.compare:
-        replay(old, paths, True, 2)
+        replay(old, paths, True, 2, args.sources, diagnostics)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from posterior import choices, emit, extract, git, measure
 from posterior_go import replace, run_go
 from route_collect import KIT
-from route_speed import prepare, read, validate
+from route_speed import prepare, read, read_sources, validate
 from route_types import checker
 
 COMMIT = 'a3c0940a45e5ad4de2da35ec15fb568273138fb8'
@@ -86,15 +86,24 @@ def compare(root, old, new, mask, expected, order):
     return current
 
 
-def incoming(groups):
+def test_files(files):
+    return {Path(p).name: data for p, data in files.items()
+            if Path(p).parent == Path(KIT) and p.endswith('_test.go')}
+
+
+def incoming(groups, program=None):
     totals = Counter()
     for commit, paths, winners, _, _ in groups:
         with TemporaryDirectory() as tmp:
-            parent, root, versions = prepare(Path(tmp), commit, paths)
-            current = Path(tmp) / 'current'
-            extract(commit, current, KIT)
-            tests = {p.name: p.read_bytes() for p in (current / KIT).glob('*_test.go')}
-            old = {p.name: p.read_bytes() for p in (parent / KIT).glob('*_test.go')}
+            sources = read_sources(program, commit)
+            parent, root, versions = prepare(Path(tmp), commit, paths, sources=sources)
+            if sources is None:
+                current = Path(tmp) / 'current'
+                extract(commit, current, KIT)
+                tests = {p.name: p.read_bytes() for p in (current / KIT).glob('*_test.go')}
+                old = {p.name: p.read_bytes() for p in (parent / KIT).glob('*_test.go')}
+            else:
+                old, tests = map(test_files, sources)
             for name in old.keys() - tests.keys():
                 (root / KIT / name).unlink()
             for name, body in tests.items():
@@ -126,9 +135,10 @@ if __name__ == '__main__':
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--binary', type=Path)
     action.add_argument('--winners', type=Path)
+    parser.add_argument('--sources', type=Path, help='read each pair once for --winners with route_sources')
     args = parser.parse_args()
     if args.winners:
-        incoming(validate(read(args.winners)))
+        incoming(validate(read(args.winners)), args.sources)
     else:
         with TemporaryDirectory() as tmp:
             replay(args.binary.resolve(), Path(tmp))

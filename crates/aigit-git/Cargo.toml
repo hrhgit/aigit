@@ -11,3 +11,10 @@ index = ["read", "gix/index", "dep:filetime", "dep:aigit-fs"]
 aigit-fs = { workspace = true, optional = true }
 gix = { workspace = true, optional = true }
 filetime = { version = "0.2", optional = true }
+
+[dev-dependencies]
+tar = { version = "0.4", default-features = false }
+
+[[example]]
+name = "route_sources"
+required-features = ["read"]
