@@ -1,9 +1,10 @@
 //! Compare the files visible in this worktree with a single, resolved Git base.
+use crate::languages::Lang;
 use crate::{
     facts::{self, Function},
     languages,
 };
-use aigit_graph::{Lang, Repo, UnknownReason};
+use aigit_graph::{Repo, UnknownReason};
 use aigit_plugin_kit::{
     Error, Result, err,
     git::{self, RepoDirs},

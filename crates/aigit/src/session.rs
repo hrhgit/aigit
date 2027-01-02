@@ -76,7 +76,7 @@ impl CenterSession {
             config_stamp: Vec::new(),
             on_event_names: Vec::new(),
             align_result: mirror::AlignResult::default(),
-            extra_paths: global_config_paths()
+            extra_paths: aigit_git::global_config_paths(platform::home_dir, true)
                 .into_iter()
                 .chain(
                     ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"]
@@ -277,29 +277,6 @@ fn load_on_event_names(center: &Center) -> Vec<String> {
             Vec::new()
         }
     }
-}
-
-fn global_config_paths() -> Vec<PathBuf> {
-    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if global.is_empty() {
-            return Vec::new();
-        }
-        return vec![PathBuf::from(global)];
-    }
-    let mut paths = Vec::new();
-    let home = platform::home_dir();
-    if let Some(h) = &home {
-        paths.push(h.join(".gitconfig"));
-    }
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".config")));
-    if let Some(xdg) = xdg {
-        paths.push(xdg.join("git").join("config"));
-        paths.push(xdg.join("git").join("attributes"));
-    }
-    paths
 }
 
 fn read_config_stamp(center: &Center, extra_paths: &[PathBuf]) -> Vec<Option<FileStamp>> {

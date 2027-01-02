@@ -214,20 +214,11 @@ fn collect_watched_paths(dirs: &RepoDirs, entries: &[ConfigOriginEntry]) -> Vec<
 
     set.insert(dirs.common_dir.join("config"));
     set.insert(dirs.git_dir.join("config.worktree"));
-    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if !global.is_empty() && global != "/dev/null" {
-            set.insert(PathBuf::from(global));
-        }
-    } else if let Some(home) = platform::home_dir() {
-        let xdg = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("git")
-            .join("config");
-        set.insert(xdg);
-        set.insert(home.join(".gitconfig"));
-    }
+    set.extend(
+        kit_git::global_config_paths()
+            .into_iter()
+            .filter(|path| path != Path::new("/dev/null")),
+    );
     let no_sys = std::env::var_os("GIT_CONFIG_NOSYSTEM")
         .and_then(|v| parse_bool(&v.to_string_lossy()))
         .unwrap_or(false);

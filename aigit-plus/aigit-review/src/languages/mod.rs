@@ -1,6 +1,7 @@
 //! The only layer that reads syntax. A grammar describes spellings and
 //! boundaries. The shared walkers lower one graph parse into owned facts.
 mod conditions;
+mod go;
 mod names;
 mod python;
 mod rust;
@@ -9,35 +10,65 @@ mod tree;
 mod typescript;
 
 use crate::facts::{Call, Function, Types};
-use aigit_graph::{Lang, Ref, RefForm, RefKind, UnknownReason, parse::parse_with_tree};
+use aigit_graph::{
+    Lang as GraphLang, Ref, RefForm, RefKind, UnknownReason, parse::parse_with_tree,
+};
 use aigit_plugin_kit::{Result, err};
 use conditions::comparison;
 use std::collections::{BTreeMap, BTreeSet};
 use tree::*;
 use tree_sitter::{Node, Parser};
 
+// Keep the set of review languages independent from the dependency graph.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lang {
+    Graph(GraphLang),
+    Go,
+}
+
+impl Lang {
+    pub fn family(self) -> Self {
+        match self {
+            Self::Graph(lang) => Self::Graph(lang.family()),
+            Self::Go => Self::Go,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Graph(lang) => lang.as_str(),
+            Self::Go => "go",
+        }
+    }
+}
+
 fn grammar(lang: Lang) -> &'static dyn Grammar {
     match lang {
-        Lang::Rust => &rust::Rust,
-        Lang::Python => &python::Python,
-        Lang::TypeScript | Lang::Tsx => &typescript::TypeScript,
+        Lang::Go => &go::Go,
+        Lang::Graph(GraphLang::Rust) => &rust::Rust,
+        Lang::Graph(GraphLang::Python) => &python::Python,
+        Lang::Graph(GraphLang::TypeScript | GraphLang::Tsx) => &typescript::TypeScript,
     }
 }
 
 pub fn family(name: &str) -> Result<Lang> {
     match name {
-        "rust" => Ok(Lang::Rust),
-        "python" => Ok(Lang::Python),
-        "typescript" | "javascript" => Ok(Lang::TypeScript),
+        "go" => Ok(Lang::Go),
+        "rust" => Ok(Lang::Graph(GraphLang::Rust)),
+        "python" => Ok(Lang::Graph(GraphLang::Python)),
+        "typescript" | "javascript" => Ok(Lang::Graph(GraphLang::TypeScript)),
         _ => err(
             "unknown_language",
-            format!("不支持的语言 {name}。可用 rust、python、typescript（含 javascript）"),
+            format!("不支持的语言 {name}。可用 go、rust、python、typescript（含 javascript）"),
         ),
     }
 }
 
 pub fn for_path(path: &str) -> Option<Lang> {
-    let lang = Lang::from_path(path)?;
+    let lang = if path.ends_with(".go") {
+        Lang::Go
+    } else {
+        Lang::Graph(GraphLang::from_path(path)?)
+    };
     let name = path.rsplit('/').next()?;
     if path.split('/').any(|d| matches!(d, "tests" | "testing"))
         || grammar(lang).skip_file(path, name)
@@ -154,7 +185,13 @@ impl Reader {
         path: &str,
         bytes: &[u8],
     ) -> std::result::Result<Vec<Function>, UnknownReason> {
-        let (tree, graph) = parse_with_tree(&mut self.parser, lang, bytes)?;
+        let (tree, refs) = match lang {
+            Lang::Graph(lang) => {
+                let (tree, graph) = parse_with_tree(&mut self.parser, lang, bytes)?;
+                (tree, graph.refs)
+            }
+            Lang::Go => (go::parse(&mut self.parser, bytes)?, Vec::new()),
+        };
         if tree.root_node().has_error() {
             return Err(UnknownReason::ParseError);
         }
@@ -163,7 +200,7 @@ impl Reader {
         let mut items = Vec::new();
         grammar.definitions(tree.root_node(), src, &mut items);
         let mut calls = BTreeMap::<usize, Vec<&Ref>>::new();
-        for r in &graph.refs {
+        for r in &refs {
             if r.kind == RefKind::Call {
                 for &l in &r.lines {
                     calls.entry(l as usize).or_default().push(r);
@@ -182,6 +219,9 @@ impl Reader {
                         };
                         sites.entry(call).or_default().insert(l);
                     }
+                }
+                if lang == Lang::Go {
+                    go::calls(&item, src, &mut sites);
                 }
                 Function {
                     path: path.to_owned(),

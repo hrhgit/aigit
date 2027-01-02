@@ -86,25 +86,6 @@ impl<T> ConfigWatch<T> {
     }
 }
 
-/// 全局与 XDG 的 git 配置文件路径（照内核 `crates/aigit/src/center.rs`，不含 attributes）。
-pub(crate) fn global_config_paths() -> Vec<PathBuf> {
-    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if global.is_empty() {
-            return Vec::new();
-        }
-        return vec![PathBuf::from(global)];
-    }
-    let mut paths = Vec::new();
-    let home = platform::home_dir();
-    if let Some(h) = &home {
-        paths.push(h.join(".gitconfig"));
-    }
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".config")));
-    if let Some(xdg) = xdg {
-        paths.push(xdg.join("git").join("config"));
-    }
-    paths
+pub fn global_config_paths() -> Vec<PathBuf> {
+    aigit_git::global_config_paths(platform::home_dir, false)
 }

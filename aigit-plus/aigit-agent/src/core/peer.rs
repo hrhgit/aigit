@@ -155,87 +155,26 @@ pub fn inspect(
 /// commit AND every commit in it is already in `my_head` (either as a direct
 /// ancestor or matched by `git cherry` patch-id).
 fn commits_in_head(place: &Place, my_head: Option<&str>, latest: &Value) -> bool {
-    let Some(my_head) = my_head.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if !latest.is_object() {
-        return false;
-    }
-    let ver_commit = latest["commit"].as_str().filter(|s| !s.is_empty());
-    let ver_tree = latest["tree"].as_str().filter(|s| !s.is_empty());
-    let other_base = latest["base"].as_str().filter(|s| !s.is_empty());
-    let other_head = latest["head"].as_str().filter(|s| !s.is_empty());
-
-    let Some(head) = other_head else {
-        let Some(commit) = ver_commit else {
-            return false;
-        };
-        if other_base == Some(commit) {
-            return false;
-        }
-        return place.is_ancestor(commit, my_head);
-    };
-
-    // Fast path: no local commits beyond base means all edits are uncommitted.
-    if other_base == Some(head) {
-        return false;
-    }
-    let Some(expected_tree) = ver_tree else {
-        return false;
-    };
-    if !place.tree_equals(head, expected_tree) {
-        return false;
-    }
-    if place.is_ancestor(head, my_head) {
-        return true;
-    }
-    all_commits_cherry_matched(place, my_head, head, other_base)
-}
-
-fn all_commits_cherry_matched(
-    place: &Place,
-    my_head: &str,
-    other_head: &str,
-    other_base: Option<&str>,
-) -> bool {
-    let mut args = vec!["cherry", my_head, other_head];
-    if let Some(base) = other_base {
-        let expr = format!("{base}^{{commit}}");
-        if place
-            .git_code(&["rev-parse", "--verify", "--quiet", &expr])
-            .is_ok_and(|(code, _)| code == 0)
-        {
-            args.push(base);
-        }
-    }
-    match place.git(&args) {
-        Ok(out) => parse_cherry_all_present(&out),
-        Err(e) => {
-            aigit_plugin_kit::warn!("aigit-agent: 检查对方提交是否已并入失败：{e}");
-            false
-        }
-    }
-}
-
-/// True iff `git cherry` output lists at least one equivalent (`- `) commit and
-/// zero missing (`+ `) commits.
-pub(crate) fn parse_cherry_all_present(stdout: &str) -> bool {
-    let mut saw_minus = false;
-    for line in stdout.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("+ ") {
-            return false;
-        }
-        if line.starts_with("- ") {
-            saw_minus = true;
-        } else {
-            return false;
-        }
-    }
-    saw_minus
+    aigit_plugin_kit::git::containment::contains(
+        my_head,
+        |key| latest[key].as_str(),
+        |a, b| place.is_ancestor(a, b),
+        |head, tree| place.tree_equals(head, tree),
+        |base| {
+            let expr = format!("{base}^{{commit}}");
+            place
+                .git_code(&["rev-parse", "--verify", "--quiet", &expr])
+                .is_ok_and(|(code, _)| code == 0)
+        },
+        |args| {
+            place
+                .git(args)
+                .map_err(|e| {
+                    aigit_plugin_kit::warn!("aigit-agent: 检查对方提交是否已并入失败：{e}");
+                })
+                .ok()
+        },
+    )
 }
 
 fn read_peer_state(data: &Path, peer_dir: &str) -> Result<ReadResult, String> {
@@ -366,23 +305,4 @@ pub fn group_peer_hits(
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cherry_parser_matches_only_when_all_commits_present() {
-        assert!(!parse_cherry_all_present(""));
-        assert!(parse_cherry_all_present(
-            "- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-        ));
-        assert!(!parse_cherry_all_present(
-            "- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n+ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
-        ));
-        assert!(!parse_cherry_all_present(
-            "+ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
-        ));
-    }
 }

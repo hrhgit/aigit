@@ -38,7 +38,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
 | `aigit-platform` | 查看本机系统与 Git 文件设置 | 不用装：发行包里带着，没有要登记的东西 | `platform.md` |
 | `aigit-graph` | 共用代码依赖图 | 不用装：包里带着，没有要登记的东西，库编进用它的插件，命令 `aigit graph` 直接能用 | `graph.md` |
-| `aigit-review` | 从本次改动找全仓相似的 Rust、Python、TypeScript 和 JavaScript 判断、语句及字段更新 | 无需登记，直接运行 `aigit review` | [review.md](review.md) |
+| `aigit-review` | 从本次改动找全仓相似的 Go、Rust、Python、TypeScript 和 JavaScript 判断、语句及字段更新 | 无需登记，直接运行 `aigit review` | [review.md](review.md) |
 | `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |
 | `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
 | `aigit-settings` | 看和改设置，归仓库的改一次各机都采用 | 和 `aigit-setup` 同一个包，就是 `aigit settings` 这条命令 | `settings.md` |

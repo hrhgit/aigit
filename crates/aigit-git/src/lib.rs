@@ -2,6 +2,7 @@
 //! The default build contains only environment checks and data formats.
 //! An inconclusive in-process answer is returned as None for the caller
 //! to rerun the original Git command with its own environment and policy.
+pub mod containment;
 mod env;
 pub use env::local_config_unchanged;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,35 @@ pub fn command(program: &Path) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
     cmd
+}
+
+/// Candidate global configuration files, including paths that may appear later.
+pub fn global_config_paths(
+    home: impl FnOnce() -> Option<PathBuf>,
+    include_attributes: bool,
+) -> Vec<PathBuf> {
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if global.is_empty() {
+            return Vec::new();
+        }
+        return vec![PathBuf::from(global)];
+    }
+    let mut paths = Vec::new();
+    let home = home();
+    if let Some(h) = &home {
+        paths.push(h.join(".gitconfig"));
+    }
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".config")));
+    if let Some(xdg) = xdg {
+        paths.push(xdg.join("git").join("config"));
+        if include_attributes {
+            paths.push(xdg.join("git").join("attributes"));
+        }
+    }
+    paths
 }
 
 /// A full object id, as opposed to a name that may point somewhere else later.

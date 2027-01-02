@@ -18,6 +18,7 @@ aigit review
 aigit review --json
 aigit review --base HEAD^
 aigit review --all --json
+aigit review --language go --all
 aigit review --language python --all
 aigit review --language typescript
 aigit -C /path/to/repo review
@@ -29,11 +30,11 @@ aigit -C /path/to/repo review
   以及没被 Git 忽略的新文件。对照范围是当前整个仓库，包括同一文件里的其他函数。
 - `--base <提交>` 直接指定起点。比如已提交后可以用 `--base HEAD^` 检查上次提交及之后的改动。
 - `--all` 直接扫描当前整个工作目录，包含旧线索，不与历史比较。它和 `--base` 只能选一个。
-- 默认扫描 Rust、Python、TypeScript 和 JavaScript。`--language` 可以只选一个语言组：
-  `rust`、`python` 或 `typescript`。JavaScript、JSX 和 TSX 归入 `typescript` 组。
+- 默认扫描 Go、Rust、Python、TypeScript 和 JavaScript。`--language` 可以只选一个语言组：
+  `go`、`rust`、`python` 或 `typescript`。JavaScript、JSX 和 TSX 归入 `typescript` 组。
 - 混合扫描时只在同一语言组内比较。不会把 Python 的条件和 Rust 的条件直接当成同一条规则。
 
-在源码目录可单独构建并试用。运行时无需另装 Python、Node.js 或 `aigit-graph` 程序。
+在源码目录可单独构建并试用。运行时无需另装 Go、Python、Node.js 或 `aigit-graph` 程序。
 
 ```sh
 cargo build --locked --release -p aigit-review
@@ -52,10 +53,10 @@ PATH="$PWD/target/release:$PATH" aigit review --json
 建议智能体先看改变了哪些条件，再读两边的调用处和相关测试。只有能说清以后为什么要一起改时，
 才考虑复用现成函数或提取共同部分。不同入口需要的例外留在调用处。报告有线索时命令仍正常退出。
 
-`--json` 输出一个对象。成功时有 `ok`、`mode`（`changes` 或 `all`）、`language`（`rust`）、
+`--json` 输出一个对象。成功时有 `ok`、`mode`（`changes` 或 `all`）、`language`、
 `base`、`stats`、`skipped` 和 `findings`。找不到指定提交等运行错误返回非零退出码和 `error`。
 
-- `language` 表示本次结果的语言组。单组扫描时是 `rust`、`python` 或 `typescript`，混合扫描时是
+- `language` 表示本次结果的语言组。单组扫描时是 `go`、`rust`、`python` 或 `typescript`，混合扫描时是
   `mixed`，没有可读文件时是 `none`。`languages` 列出实际参与扫描的组。
 - `stats` 中的 `files` 和 `functions` 是实际解析数。没有相关改动时可以直接返回零。
   `changed_functions` 统计新增或源码有变的函数，`groups` 统计最后展示的线索组数。
@@ -67,7 +68,7 @@ PATH="$PWD/target/release:$PATH" aigit review --json
 - `changed` 指这处匹配的判断或片段有变。只改函数旁边的日志、平移行号通常不会触发。
   全仓模式下 `changed`、`changed_functions` 和 `base` 都是 `null`。
 - `shared_calls` 给出可能的共同调用。已有返回 `bool` 的判断函数还会在 `callers` 里列出可能调用它的函数，
-  方便找可复用的实现。调用关系复用 [graph](graph.md) 的分析，按名字和调用方式寻找唯一目标，
+  方便找可复用的实现。Go 从源码语法树提取调用，其他语言复用 [graph](graph.md) 的分析，按名字和调用方式寻找唯一目标，
   排除常用容器操作等容易混淆的调用。重名、外部库和方法所属类型仍可能造成错连或漏连。
 
 ## 范围和限制
@@ -76,9 +77,12 @@ PATH="$PWD/target/release:$PATH" aigit review --json
 
 | 语言组 | 文件 | 跳过的常见测试文件 |
 |---|---|---|
+| `go` | `.go` | `tests/`、`testing/`、`testdata/`、`vendor/`、`*_test.go` |
 | `rust` | `.rs` | `tests/`、`testing/`、`tests.rs`、`*_tests.rs`、`test_*.rs`、能识别的测试属性 |
 | `python` | `.py` | `tests/`、`testing/`、`tests.py`、`test_*.py`、`*_test.py`、`conftest.py`、`.pyi` |
 | `typescript` | `.ts`、`.mts`、`.cts`、`.tsx`、`.js`、`.mjs`、`.cjs`、`.jsx` | `tests/`、`testing/`、`*.test.*`、`*.spec.*`、`__tests__/`、`test/`、`types.d.ts` |
+
+Go 检查具名函数和方法，方法名带接收者类型。支持短变量声明、提前返回、逐条字段赋值和递增递减。匿名函数不单独分析，包名和方法接收者的类型可能无法区分。
 
 解析失败或二进制内容在 `skipped` 里列出路径、版本和原因。不同语言的语法差异仍由各自的
 读取器处理，新增语言只需要增加一个读取器并把结果接到统一事实上，不需要重写查找层。

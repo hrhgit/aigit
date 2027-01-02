@@ -1,121 +1,6 @@
 use super::*;
 use crate::attribution::Owners;
-use std::{collections::BTreeMap, path::PathBuf, process::Command};
-
-fn build_input(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == ".cargo")
-        || path
-            .file_name()
-            .and_then(|p| p.to_str())
-            .is_some_and(|name| {
-                matches!(
-                    name,
-                    "Cargo.toml"
-                        | "Cargo.lock"
-                        | "build.rs"
-                        | "rust-toolchain"
-                        | "rust-toolchain.toml"
-                        | "clippy.toml"
-                        | ".clippy.toml"
-                )
-            })
-}
-
-#[derive(Deserialize)]
-struct Metadata {
-    workspace_root: PathBuf,
-    packages: Vec<CargoPackage>,
-    resolve: Resolve,
-}
-
-#[derive(Deserialize)]
-struct CargoPackage {
-    id: String,
-    manifest_path: PathBuf,
-    source: Option<String>,
-    targets: Vec<Target>,
-}
-
-#[derive(Deserialize)]
-struct Target {
-    kind: Vec<String>,
-    src_path: PathBuf,
-}
-
-#[derive(Deserialize)]
-struct Resolve {
-    nodes: Vec<Node>,
-}
-
-#[derive(Deserialize)]
-struct Node {
-    id: String,
-    dependencies: Vec<String>,
-}
-
-enum Source {
-    InRepo(PathBuf),
-    ExternalPath,
-    Remote,
-}
-
-struct Package {
-    source: Source,
-    dependencies: Vec<String>,
-}
-
-struct Graph {
-    packages: BTreeMap<String, Package>,
-    build_scripts: BTreeSet<PathBuf>,
-}
-
-impl Graph {
-    /// `None` means an error or a dependency could not be tied to this graph.
-    fn disjoint(&self, failed: &[String], changed: &[String]) -> Option<bool> {
-        let mut pending = Vec::new();
-        for id in failed {
-            let package = self.packages.get(id)?;
-            if !matches!(package.source, Source::InRepo(_)) {
-                return None;
-            }
-            pending.push(id.as_str());
-        }
-        let mut seen = BTreeSet::new();
-        let mut affected = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let package = self.packages.get(id)?;
-            match &package.source {
-                Source::InRepo(dir) => {
-                    affected.insert(dir.as_path());
-                }
-                Source::ExternalPath => return None,
-                Source::Remote => {}
-            }
-            pending.extend(package.dependencies.iter().map(String::as_str));
-        }
-        let package_dirs: BTreeSet<_> = self
-            .packages
-            .values()
-            .filter_map(|p| match &p.source {
-                Source::InRepo(dir) => Some(dir.as_path()),
-                _ => None,
-            })
-            .collect();
-        for path in changed.iter().map(Path::new) {
-            if self.build_scripts.contains(path) {
-                return Some(false);
-            }
-            let dir = path.ancestors().find(|dir| package_dirs.contains(dir))?;
-            if affected.contains(dir) {
-                return Some(false);
-            }
-        }
-        Some(true)
-    }
-}
+use aigit_diagnostics_kit::cargo::{build_input, metadata_command, resolve};
 
 pub(super) fn disjoint(
     repo: &Repo,
@@ -127,47 +12,13 @@ pub(super) fn disjoint(
     if changed.iter().any(|path| build_input(Path::new(path))) {
         return None;
     }
-    let out = Command::new("cargo")
-        .args([
-            "metadata",
-            "--format-version=1",
-            "--all-features",
-            "--locked",
-            "--offline",
-        ])
-        .current_dir(root)
-        .output()
-        .ok()?;
+    let out = metadata_command(root).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let metadata: Metadata = serde_json::from_slice(&out.stdout).ok()?;
-    let workspace = metadata.workspace_root.strip_prefix(root).ok()?;
-    let mut inputs = BTreeSet::from([workspace.join("Cargo.lock")]);
-    let mut sources = BTreeMap::new();
-    let mut build_scripts = BTreeSet::new();
-    for package in metadata.packages {
-        let source = if let Ok(manifest) = package.manifest_path.strip_prefix(root) {
-            inputs.insert(manifest.to_owned());
-            let dir = manifest.parent()?;
-            for target in package.targets {
-                let source = git::normalize_repo_path(target.src_path);
-                let path = source.strip_prefix(root).ok()?;
-                if target.kind.iter().any(|kind| kind == "custom-build") {
-                    inputs.insert(path.to_owned());
-                    build_scripts.insert(path.to_path_buf());
-                } else if !path.starts_with(dir) {
-                    return None;
-                }
-            }
-            Source::InRepo(dir.to_path_buf())
-        } else if package.source.is_some() {
-            Source::Remote
-        } else {
-            Source::ExternalPath
-        };
-        sources.insert(package.id, source);
-    }
+    let resolved = resolve(root, &out.stdout)?;
+    let mut inputs = resolved.manifests;
+    inputs.extend(resolved.graph.build_scripts().iter().cloned());
     // Only ask Git for the build inputs identified by metadata.
     let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", base, "--"];
     for path in &inputs {
@@ -181,26 +32,7 @@ pub(super) fn disjoint(
     {
         return None;
     }
-    let packages = metadata
-        .resolve
-        .nodes
-        .into_iter()
-        .map(|node| {
-            let source = sources.remove(&node.id)?;
-            Some((
-                node.id,
-                Package {
-                    source,
-                    dependencies: node.dependencies,
-                },
-            ))
-        })
-        .collect::<Option<_>>()?;
-    Graph {
-        packages,
-        build_scripts,
-    }
-    .disjoint(failed, changed)
+    resolved.graph.disjoint(failed, changed)
 }
 
 // rustc E0061 links the call to the declaration in a child span. Check the exact

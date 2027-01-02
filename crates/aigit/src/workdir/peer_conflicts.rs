@@ -78,111 +78,25 @@ pub fn peer_conflict_hints(center: &Center, report: &Value) -> Result<HashMap<St
 /// commit AND every commit of that version is already in `my_head` (either as a
 /// direct ancestor or matched by `git cherry` patch-id).
 fn peer_commits_in_head(center: &Center, my_head: &str, latest: &Value) -> bool {
-    if my_head.is_empty() || !latest.is_object() {
-        return false;
-    }
-    let ver_commit = latest["commit"].as_str().filter(|s| !s.is_empty());
-    let ver_tree = latest["tree"].as_str().filter(|s| !s.is_empty());
-    let other_base = latest["base"].as_str().filter(|s| !s.is_empty());
-    let other_head = latest["head"].as_str().filter(|s| !s.is_empty());
-
-    let Some(head) = other_head else {
-        let Some(commit) = ver_commit else {
-            return false;
-        };
-        if other_base == Some(commit) {
-            return false;
-        }
-        return center.git.is_ancestor(commit, my_head).unwrap_or(false);
-    };
-
-    if other_base == Some(head) {
-        return false;
-    }
-    let Some(expected_tree) = ver_tree else {
-        return false;
-    };
-    let Ok(Some(_)) = center.git.rev(head) else {
-        return false;
-    };
-    let Ok(head_tree) = center.git.tree_of(head) else {
-        return false;
-    };
-    if head_tree != expected_tree {
-        return false;
-    }
-    if center.git.is_ancestor(head, my_head).unwrap_or(false) {
-        return true;
-    }
-    all_commits_cherry_matched(center, my_head, head, other_base)
-}
-
-fn all_commits_cherry_matched(
-    center: &Center,
-    my_head: &str,
-    other_head: &str,
-    other_base: Option<&str>,
-) -> bool {
-    let mut args = vec!["cherry", my_head, other_head];
-    if let Some(base) = other_base
-        && center.git.rev(base).ok().flatten().is_some()
-    {
-        args.push(base);
-    }
-    match center.git.exec(&args, &[], None) {
-        Ok(out) if out.code == 0 => parse_cherry_all_present(&out.stdout),
-        Ok(out) => {
-            complain!("aigit: 检查对方提交是否已并入失败：{}", out.stderr.trim());
-            false
-        }
-        Err(e) => {
-            complain!("aigit: 检查对方提交是否已并入失败：{}", e.message);
-            false
-        }
-    }
-}
-
-/// True iff `git cherry` output lists at least one equivalent (`- `) commit and
-/// zero missing (`+ `) commits.
-pub(crate) fn parse_cherry_all_present(stdout: &str) -> bool {
-    let mut saw_minus = false;
-    for line in stdout.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("+ ") {
-            return false;
-        }
-        if line.starts_with("- ") {
-            saw_minus = true;
-        } else {
-            return false;
-        }
-    }
-    saw_minus
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_cherry_all_present;
-
-    #[test]
-    fn cherry_output_requires_at_least_one_minus_and_no_plus() {
-        assert!(!parse_cherry_all_present(""));
-        assert!(!parse_cherry_all_present("\n"));
-        assert!(parse_cherry_all_present(
-            "- 1111111111111111111111111111111111111111\n"
-        ));
-        assert!(parse_cherry_all_present(
-            "- 1111111111111111111111111111111111111111\r\n- 2222222222222222222222222222222222222222\r\n"
-        ));
-        assert!(!parse_cherry_all_present(
-            "- 1111111111111111111111111111111111111111\n+ 2222222222222222222222222222222222222222\n"
-        ));
-        assert!(!parse_cherry_all_present(
-            "+ 1111111111111111111111111111111111111111\n"
-        ));
-        assert!(!parse_cherry_all_present("unexpected output\n"));
-    }
+    aigit_git::containment::contains(
+        Some(my_head),
+        |key| latest[key].as_str(),
+        |a, b| center.git.is_ancestor(a, b).unwrap_or(false),
+        |head, tree| {
+            center.git.rev(head).ok().flatten().is_some()
+                && center.git.tree_of(head).is_ok_and(|id| id == tree)
+        },
+        |base| center.git.rev(base).ok().flatten().is_some(),
+        |args| match center.git.exec(args, &[], None) {
+            Ok(out) if out.code == 0 => Some(out.stdout),
+            Ok(out) => {
+                complain!("aigit: 检查对方提交是否已并入失败：{}", out.stderr.trim());
+                None
+            }
+            Err(e) => {
+                complain!("aigit: 检查对方提交是否已并入失败：{}", e.message);
+                None
+            }
+        },
+    )
 }

@@ -68,7 +68,7 @@ pub fn call_name(
         return Some(format!("{}()", text(callee, s)));
     }
     let name = member(callee, s)?;
-    let receiver = field(callee, "object")?;
+    let receiver = field(callee, "object").or_else(|| field(callee, "operand"))?;
     match member(receiver, s) {
         Some(slot) => Some(format!(".{slot}.{name}()")),
         None => Some(format!(".{name}()")),

@@ -78,7 +78,7 @@ impl CompilerHint {
         changed.extend(landed_paths(call)?);
         if changed
             .iter()
-            .any(|path| cargo_graph::build_input(Path::new(path)))
+            .any(|path| aigit_diagnostics_kit::cargo::build_input(Path::new(path)))
         {
             return None;
         }

@@ -12,7 +12,7 @@ use clap::Parser;
 #[command(
     name = "aigit-review",
     version,
-    about = "从本次改动找全仓重复判断、语句和字段更新。支持 Rust、Python、TypeScript 和 JavaScript"
+    about = "从本次改动找全仓重复判断、语句和字段更新。支持 Go、Rust、Python、TypeScript 和 JavaScript"
 )]
 struct Cli {
     #[command(flatten)]
@@ -23,7 +23,7 @@ struct Cli {
     /// 指定比较起点。默认用 HEAD 与 AIGit 主干的共同祖先，普通 Git 仓库用 HEAD
     #[arg(long, value_name = "提交")]
     base: Option<String>,
-    /// 只检查一个语言组，可选 rust、python、typescript（含 javascript 和 JSX）
+    /// 只检查一个语言组，可选 go、rust、python、typescript（含 javascript 和 JSX）
     #[arg(long, value_name = "语言")]
     language: Option<String>,
 }

@@ -9,6 +9,7 @@ mod ops;
 mod read;
 mod watch;
 
+pub use aigit_git::containment;
 pub use aigit_git::{ConfigOriginEntry, LOCATION_VARS, local_config_unchanged, split_log_records};
 pub(crate) use config::config_regexp_in_dirs;
 pub use config::{clear_queries, config_regexp_in, drop_cleared, parse_bool};
@@ -21,7 +22,7 @@ pub use discover::{
     lookup_packed_ref, normalize_repo_path, resolve_ref_fast,
 };
 pub use ignored::filter_leaf_entries;
-pub use watch::ConfigWatch;
+pub use watch::{ConfigWatch, global_config_paths};
 
 use crate::{Error, Result, err, platform};
 use std::path::{Path, PathBuf};

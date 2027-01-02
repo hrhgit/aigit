@@ -1,5 +1,6 @@
 //! Machine-readable compiler facts shared through the local test plugin's JSON.
 pub mod build;
+pub mod cargo;
 pub mod review;
 
 use serde::{Deserialize, Serialize};
