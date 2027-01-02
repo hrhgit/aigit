@@ -192,6 +192,9 @@ fn said(ok: bool, now: impl std::fmt::Display) -> Result<(), String> {
 #[test]
 fn two_machines_follow_one_repository_and_see_each_other() {
     let env = installed("plugins-two", None, &[("aigit-test.cmd", "true")]);
+    // The first machine runs the tests. Both machines need the command runner.
+    let runner = build_bin(Path::new(setup_bin()), "aigit-run", "aigit-run");
+    env.repo.link_bin(runner, "aigit-run");
     env.link_multi();
     let other = Env::empty("plugins-two-b");
     other.repo.link_bin(settings_bin(), "aigit-settings");

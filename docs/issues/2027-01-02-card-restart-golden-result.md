@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-card
 seen: 2027-01-02 ruihuas-MacBook-Air.local cd2ed297c
 ---
@@ -13,3 +13,5 @@ seen: 2027-01-02 ruihuas-MacBook-Air.local cd2ed297c
 **影响：** 交接测试在重启处停下，后面的过期请求送达和新请求生效没有跑到。
 
 **已知原因：** cd2ed297c 修复派工卡重启丢结果的问题，见 2027-01-01-dispatch-restart-clears-result.md。dispatch.go 的 start 按计划版本保留结果，符合 docs/plus/dispatch.md 的续做规则。formal/AigitFormal/Delivery/Relay.lean 第 71 行仍在 restart 时无条件把结果置空，formal/delivery-golden.json 的 relay 对照沿用该预期。
+
+**处理：** 按计划版本不变时保留结果的规则修改 Relay 模型并重新生成对照数据。三项交接重放通过，旧请求被拒，基于新执行号的请求生效。

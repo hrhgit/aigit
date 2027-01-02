@@ -152,7 +152,10 @@ func Run(home wire.Home, idle time.Duration) error {
 	s.closeRepos()
 	s.mail.Close()
 	s.table.Close()
-	return os.Remove(home.Path("run.json"))
+	if err := os.Remove(home.Path("run.json")); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func fileSize(path string) int64 {
@@ -178,6 +181,11 @@ func (s *Service) watch(listener net.Listener) {
 		case <-tick.C:
 		}
 		s.guard("watch", func() {
+			// 清理临时仓库时服务目录也会被删。旧锁已经失效，不能继续写。
+			if _, err := os.Stat(string(s.home)); errors.Is(err, os.ErrNotExist) {
+				s.stop()
+				return
+			}
 			s.sweep()
 			s.sweepMail()
 			if !refused && exe.Changed() {

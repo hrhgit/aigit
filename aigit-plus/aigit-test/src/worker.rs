@@ -36,7 +36,7 @@ pub fn tick(repo: &Repo) -> Result<()> {
     wake(repo, true)
 }
 
-fn wake(repo: &Repo, refresh: bool) -> Result<()> {
+pub fn wake(repo: &Repo, refresh: bool) -> Result<()> {
     match Config::load(repo) {
         Err(e) => aigit_plugin_kit::warn!(code = e.code, "aigit-test: {}", e.message),
         Ok(config) => {

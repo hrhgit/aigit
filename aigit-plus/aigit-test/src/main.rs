@@ -352,6 +352,11 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 said["changed"] = serde_json::json!(true);
             }
             if install {
+                // Setup may adopt the new runner after the landing worker has
+                // finished with the old settings. Recheck the current main.
+                if changed && sharing.is_none() {
+                    worker::wake(&repo, true)?;
+                }
                 said["preserved"] = serde_json::json!(preserved);
                 if !preserved.is_empty() {
                     said["changed"] = serde_json::json!(true);

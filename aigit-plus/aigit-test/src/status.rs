@@ -39,6 +39,7 @@ pub fn answer(repo: &Repo) -> Result<serde_json::Value> {
         "received/state.db",
         "received/state.db-wal",
         "fast/results.json",
+        "shared.json",
         "../fix/state.json",
     ];
     let inputs = snapshot::Inputs {
@@ -125,7 +126,11 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         None
     };
 
-    let registration = crate::registration(repo)?;
+    let mut registration = crate::registration(repo)?;
+    if registration.any && crate::shared::behind(repo, &config)? {
+        registration.complete = false;
+        registration.missing.push("测试结果收发登记".into());
+    }
     Ok(StatusReport {
         fast,
         ok: true,

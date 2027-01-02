@@ -14,6 +14,9 @@ fn compiler_review_prefers_verified_remote_evidence_before_and_after_local_fallb
     for m in [ci, early, late] {
         m.config("aigit-test.cmd", CHECK);
         m.config("aigit-test.fastCmd", CHECK);
+        // Fast checks strip inherited launcher logging, then apply explicit
+        // build settings. Keep that input equal across both kinds of check.
+        m.config("aigit-test.env", "RUST_LOG=off");
     }
 
     // All three repositories use the same tooling on this machine. Override
@@ -110,6 +113,7 @@ fn compiler_review_prefers_verified_remote_evidence_before_and_after_local_fallb
         &[
             ("PATH".into(), path.into()),
             ("RUSTFLAGS".into(), flags.into()),
+            ("RUST_LOG".into(), "off".into()),
         ],
         CHECK,
     );

@@ -68,7 +68,8 @@ def step (policy : Policy) (s : State) : Action → State
       match s.pending with
       | none => s
       | some q => { receive s q with pending := none }
-  | .restart => { s with worker.execution := s.worker.execution.map (· + 1), result := none }
+  -- Restarting the same plan changes the execution stamp and keeps its result.
+  | .restart => { s with worker.execution := s.worker.execution.map (· + 1) }
 
 def run (policy : Policy) (xs : List Action) := xs.foldl (step policy) initial
 
@@ -93,7 +94,7 @@ theorem safe_step (s : State) (a : Action) (h : Safe s) : Safe (step .checked s 
   obtain ⟨hr, hp⟩ := h
   cases a with
   | sync => exact ⟨hr, hp⟩
-  | restart => exact ⟨by simp [step], hp⟩
+  | restart => exact ⟨hr, hp⟩
   | send caller =>
     cases caller <;> simp [Safe, step, hr]
     · split <;> simp [hr]
@@ -126,7 +127,7 @@ def scenario : List Action := witness ++
 /-- An operator's first request is stale after a restart. The next one,
     based on the new state, must still reach the destination. -/
 theorem manual_control :
-    (run .checked (scenario.take 6)).result = none ∧
+    (run .checked (scenario.take 6)).result = some .current ∧
     (run .checked scenario).result = some .manual := by decide
 
 end Delivery.Relay
