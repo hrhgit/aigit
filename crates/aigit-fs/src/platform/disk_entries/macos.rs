@@ -1,6 +1,6 @@
 //! Darwin returns variable records with 4-byte field alignment. A directory
 //! must be fully decoded before its entries can be counted by the caller.
-use super::{DiskEntry, DiskMetadata, EntryType, FileDiskInfo};
+use super::{DiskEntry, DiskMetadata, EntryType, FileDiskInfo, FileStat};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
@@ -62,12 +62,58 @@ pub(super) fn lengths<T: Default>(
     })
 }
 
+pub(super) fn stats(
+    dir: &Path,
+    buffer: &mut Vec<u8>,
+    mut visit: impl FnMut(&OsStr, Option<FileStat>) -> Option<()>,
+) -> Option<()> {
+    let common = COMMON
+        | libc::ATTR_CMN_CHGTIME
+        | libc::ATTR_CMN_OWNERID
+        | libc::ATTR_CMN_GRPID
+        | libc::ATTR_CMN_ACCESSMASK;
+    records(
+        dir,
+        buffer,
+        common,
+        libc::ATTR_FILE_DATALENGTH,
+        |(), record| {
+            // An error changes the offset of the name reference.
+            if word(record, 4)? != common {
+                return None;
+            }
+            let sample =
+                if word(record, 36)? == 1 && word(record, 16)? == libc::ATTR_FILE_DATALENGTH {
+                    // Fixed fields in attribute order, with 4-byte alignment.
+                    let time = |offset| {
+                        let secs = u64::try_from(wide(record, offset)? as i64).ok()?;
+                        let nanos = u32::try_from(wide(record, offset + 8)?).ok()?;
+                        std::time::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+                    };
+                    Some(FileStat {
+                        dev: word(record, 32)? as i32 as u64,
+                        modified: time(40)?,
+                        changed: time(56)?,
+                        uid: word(record, 72)?,
+                        gid: word(record, 76)?,
+                        owner_execute: word(record, 80)? & u32::from(libc::S_IXUSR) != 0,
+                        ino: wide(record, 84)?,
+                        len: wide(record, 92)?,
+                    })
+                } else {
+                    None
+                };
+            visit(name(record)?, sample)
+        },
+    )
+}
+
 fn records<T: Default>(
     dir: &Path,
     buffer: &mut Vec<u8>,
     common: u32,
     file_attrs: u32,
-    add: impl Fn(&mut T, &[u8]) -> Option<()>,
+    mut add: impl FnMut(&mut T, &[u8]) -> Option<()>,
 ) -> Option<T> {
     let file = File::options()
         .read(true)
@@ -162,6 +208,66 @@ fn decode<'a>(dir: &Path, record: &'a [u8]) -> Option<(&'a OsStr, io::Result<Dis
         modified,
     };
     Some((name, Ok(metadata)))
+}
+
+#[test]
+fn bulk_stats_match_individual_reads_across_batches() {
+    use std::collections::HashSet;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for i in 0..800 {
+        fs::write(dir.join(format!("file-{i}")), []).unwrap();
+    }
+    let file = dir.join("file-0");
+    fs::hard_link(&file, dir.join("twin")).unwrap();
+    fs::write(file.join("..namedfork/rsrc"), [7; 8193]).unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    symlink(&file, dir.join("link")).unwrap();
+    symlink("missing", dir.join("dangling")).unwrap();
+    let mut reader = super::DiskReader::default();
+    // A writer can still have the file open while another worktree advances.
+    let writer = File::options().write(true).open(&file).unwrap();
+    for (mode, len) in [(0o651, 3), (0o744, (1_u64 << 32) + 3)] {
+        writer.set_len(len).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let mut names: HashSet<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        reader
+            .visit_stats(dir, |name, stat| {
+                assert!(names.remove(name));
+                let m = fs::symlink_metadata(dir.join(name)).unwrap();
+                assert_eq!(stat.is_some(), m.is_file(), "{name:?}");
+                if let Some(s) = stat {
+                    assert_eq!(
+                        (s.dev, s.ino, s.uid, s.gid),
+                        (m.dev(), m.ino(), m.uid(), m.gid())
+                    );
+                    assert_eq!((s.len, s.owner_execute), (m.len(), m.mode() & 0o100 != 0));
+                    assert_eq!(s.modified, m.modified().unwrap());
+                    assert_eq!(
+                        s.changed,
+                        std::time::UNIX_EPOCH
+                            + Duration::new(m.ctime() as u64, m.ctime_nsec() as u32)
+                    );
+                }
+                Some(())
+            })
+            .unwrap();
+        assert!(names.is_empty());
+    }
+    let mut count = 0;
+    assert!(
+        reader
+            .visit_stats(dir, |_, _| {
+                count += 1;
+                (count < 2).then_some(())
+            })
+            .is_none()
+    );
+    assert_eq!(count, 2);
 }
 
 #[test]

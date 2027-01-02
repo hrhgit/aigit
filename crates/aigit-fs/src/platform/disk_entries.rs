@@ -1,13 +1,27 @@
 //! One directory's names and disk usage, without following symbolic links.
 use crate::{EntryType, FileDiskInfo, file_disk_info};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 mod macos;
+
+/// A regular file's identity, permissions and timestamps, without following
+/// links. The change time is the inode change time, not the birth time.
+#[derive(Debug, Clone, Copy)]
+pub struct FileStat {
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub owner_execute: bool,
+    pub len: u64,
+    pub modified: SystemTime,
+    pub changed: SystemTime,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskMetadata {
@@ -68,6 +82,31 @@ pub struct DiskReader {
 }
 
 impl DiskReader {
+    /// Visit each name with optional bulk metadata for regular files.
+    /// Without a sample the caller must inspect the path as usual. A failed
+    /// visit invalidates the entire scan, never replay a partial directory.
+    pub fn visit_stats(
+        &mut self,
+        dir: &Path,
+        mut visit: impl FnMut(&OsStr, Option<FileStat>) -> Option<()>,
+    ) -> Option<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut started = false;
+            let result = macos::stats(dir, &mut self.buffer, |name, stat| {
+                started = true;
+                visit(name, stat)
+            });
+            if started || result.is_some() {
+                return result;
+            }
+        }
+        for entry in fs::read_dir(dir).ok()? {
+            visit(&entry.ok()?.file_name(), None)?;
+        }
+        Some(())
+    }
+
     /// Read names and data lengths in batches where supported. An unavailable
     /// attribute or a rejected record discards the partial result. Callers
     /// must keep all partial work in the supplied accumulator.

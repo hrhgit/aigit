@@ -141,7 +141,7 @@ def compare(base, args, order, samples, warm):
         print(label, round(cost, 4), round(elapsed, 4), dict(calls), "idle", dict(empty), flush=True)
         if not args.no_lib:
             assert not empty
-            if label == "new":
+            if label == "new" or args.old_inside:
                 assert calls == ({"var": 1} if args.implicit else {})
             else:
                 updates = 2 if args.mixed or args.old_separate_refresh else 1
@@ -162,7 +162,10 @@ def main():
     parser.add_argument("--implicit", action="store_true", help="Let Git supply the email")
     parser.add_argument("--fresh", action="store_true", help="Recreate the peers each round")
     parser.add_argument("--no-lib", action="store_true")
-    parser.add_argument("--old-separate-refresh", action="store_true",
+    old = parser.add_mutually_exclusive_group()
+    old.add_argument("--old-inside", action="store_true",
+                     help="Both versions already run the ordinary checkout inside aigit")
+    old.add_argument("--old-separate-refresh", action="store_true",
                         help="The old binary runs update-index and refresh separately even for one file")
     args = parser.parse_args()
     args.old, args.new = args.old.resolve(), args.new.resolve()

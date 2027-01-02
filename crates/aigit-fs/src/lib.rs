@@ -4,7 +4,8 @@ mod platform;
 mod walk;
 
 pub use platform::{
-    DiskEntry, DiskMetadata, DiskReader, FileDiskInfo, FsSpace, file_disk_info, fs_space, watch,
+    DiskEntry, DiskMetadata, DiskReader, FileDiskInfo, FileStat, FsSpace, file_disk_info, fs_space,
+    watch,
 };
 pub use walk::{has_mount, is_different_fs, visit_files};
 
