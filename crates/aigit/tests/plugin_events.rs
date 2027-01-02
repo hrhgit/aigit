@@ -251,7 +251,7 @@ fn the_example_plugin_leaves_a_note_where_changes_collide() {
     lab.ok(&a, &["publish", "--title", "the first"]);
     let version = lab.ok(&b, &["publish"])["status"]["version"]["commit"].clone();
     hand_over(&lab);
-    let note = "aigit_bin()-CONFLICT.txt";
+    let note = "AIGIT-CONFLICT.txt";
     let (of_a, of_b) = (lab.read(&a, note), lab.read(&b, note));
     assert!(
         of_a.contains("f.txt") && of_a.contains(&lab.change(&b)[..8]),
