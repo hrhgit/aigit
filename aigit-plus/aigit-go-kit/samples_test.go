@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo"
 )
 
 // 和 Rust 版共用库对同一批样例，见 ../aigit-plugin-kit/samples/README.md。
@@ -47,7 +49,7 @@ func plain(t *testing.T, value any) (out any) {
 
 type cases struct {
 	Version []struct {
-		versionInfo
+		buildinfo.Info
 		Text string `json:"text"`
 	} `json:"version"`
 	AsksVersion []struct {
@@ -139,15 +141,15 @@ func TestFormatsMatchTheSamples(t *testing.T) {
 	var all cases
 	readSample(t, "cases.json", &all)
 	for _, c := range all.Version {
-		equal(t, c.text(), c.Text)
+		equal(t, c.String(), c.Text)
 		var said map[string]any
-		if err := json.Unmarshal([]byte(c.json()), &said); err != nil {
+		if err := json.Unmarshal([]byte(c.JSON()), &said); err != nil {
 			t.Fatal(err)
 		}
 		equal(t, said, map[string]any{"ok": true, "name": c.Name, "version": c.Version, "commit": c.Commit, "dirty": c.Dirty})
 	}
 	for _, c := range all.AsksVersion {
-		asked, asJSON := asksVersion(c.Args)
+		asked, asJSON := buildinfo.Asked(c.Args)
 		equal(t, asked, c.JSON != nil)
 		equal(t, asJSON, Says(c.JSON))
 	}

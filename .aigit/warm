@@ -77,7 +77,7 @@ needs_batch() {
 version_flags() {
     # The Rust fixture only sets the three version fields. Extra linker
     # options can select other tools or require additional output files.
-    kit=github.com/hrhgit/aigit/aigit-plus/aigit-go-kit
+    kit=github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo
     set -f
     set -- $1
     set +f

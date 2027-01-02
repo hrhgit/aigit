@@ -499,7 +499,7 @@ BIN_OUT_DIR="$TARGET_DIR/$TARGET/release"
 if [ "${#GO_BINS[@]}" -gt 0 ]; then
     echo "==> 编译 Go 程序（${GO_OS}/${GO_ARCH}，${#GO_BINS[@]} 个）..."
     mkdir -p "$BIN_OUT_DIR"
-    GO_KIT="github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
+    GO_KIT="github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo"
     # 链接选项和 crates/aigit/src/pkg/dev.rs 的 go_build_bins 一致。
     for i in "${!GO_BINS[@]}"; do
         (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS="$GO_OS" GOARCH="$GO_ARCH" go build -trimpath \

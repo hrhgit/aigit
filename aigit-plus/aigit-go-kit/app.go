@@ -8,14 +8,15 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo"
 	"github.com/spf13/pflag"
 )
 
-// 打包和安装时由链接器填入，见 release/README.md。平时 go build 出来的是 unknown。
+// 保留插件读取构建信息的入口。
 var (
-	Version = "unknown"
-	Commit  = "unknown"
-	Dirty   = "0"
+	Version = buildinfo.Version
+	Commit  = buildinfo.Commit
+	Dirty   = buildinfo.Dirty
 )
 
 // App 是一个插件程序：名字、命令行，以及每个插件命令都有的 -C 和 --json。
@@ -35,13 +36,8 @@ type App struct {
 // usage 是用法那一行，about 说这个命令做什么。
 func Start(name, usage, about string) *App {
 	args := os.Args[1:]
-	if asked, asJSON := asksVersion(args); asked {
-		info := versionInfo{Name: name, Version: Version, Commit: Commit, Dirty: Dirty == "1"}
-		if asJSON {
-			Line(info.json())
-		} else {
-			Line(info.text())
-		}
+	if line, ok := buildinfo.Reply(name, args); ok {
+		Line(line)
 		exitPlugin(0)
 	}
 	beginLog(name, args)
@@ -171,48 +167,6 @@ func (a *App) Recover() {
 		complain("%s 崩溃了：%v\n%s", a.Name, cause, debug.Stack())
 		os.Exit(2)
 	}
-}
-
-type versionInfo struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	Commit  string `json:"commit"`
-	Dirty   bool   `json:"dirty"`
-}
-
-func (v versionInfo) text() string {
-	dirty := ""
-	if v.Dirty {
-		dirty = ", dirty"
-	}
-	return fmt.Sprintf("%s %s (%s%s)", v.Name, v.Version, v.Commit, dirty)
-}
-
-func (v versionInfo) json() string {
-	line, _ := compact(map[string]any{
-		"ok": true, "name": v.Name, "version": v.Version, "commit": v.Commit, "dirty": v.Dirty,
-	})
-	return line
-}
-
-// asksVersion 看命令行是不是只有 --version 或 -V，可带 --json 和 -C。
-func asksVersion(args []string) (asked, asJSON bool) {
-	for i := 0; i < len(args); i++ {
-		switch arg := args[i]; {
-		case arg == "--version" || arg == "-V":
-			asked = true
-		case arg == "--json":
-			asJSON = true
-		case arg == "-C":
-			if i++; i == len(args) {
-				return false, false
-			}
-		case strings.HasPrefix(arg, "-C"):
-		default:
-			return false, false
-		}
-	}
-	return asked, asJSON
 }
 
 // wantsJSON 在命令行读不通时看有没有要 JSON。跳过 -C 的目录，遇到 -- 停下。

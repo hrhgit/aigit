@@ -64,7 +64,7 @@ pub(super) fn go_build(dir: &Path, exe: &Path, bin: &str, go_dir: &str) {
         std::process::id(),
         std::env::consts::EXE_SUFFIX
     ));
-    let kit = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit";
+    let kit = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo";
     let flags = format!(
         "-X {kit}.Version={} -X {kit}.Commit={} -X {kit}.Dirty={}",
         env!("CARGO_PKG_VERSION"),
@@ -111,8 +111,14 @@ pub(super) fn is_go_bin_fresh(exe: &Path, workspace_root: &Path, go_dir: &str) -
     if let Some(t) = mtime(&workspace_root.join("go.sum")) {
         newest = newest.max(t);
     }
+    // 同一插件的多个入口还会引用旁边的包，例如 hook 读 wire，scripts 读 script。
+    let source = if go_dir.starts_with("aigit-plus/aigit-agent/") {
+        "aigit-plus/aigit-agent"
+    } else {
+        go_dir
+    };
     let mut inputs = vec![
-        workspace_root.join(go_dir),
+        workspace_root.join(source),
         workspace_root.join("aigit-plus/aigit-go-kit"),
     ];
     if go_dir.starts_with("aigit-pro/") {

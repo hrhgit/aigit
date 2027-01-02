@@ -310,7 +310,7 @@ def go_packages(root, folder, cache):
     if files[1].read_bytes() != original:
         raise ValueError('use matching exports')
     replacement = f'Version = "{folder.name}"'.encode()
-    changed = original.replace(b'Version = "unknown"', replacement)
+    changed = original.replace(b'Version = buildinfo.Version', replacement)
     if changed == original:
         raise ValueError('missing package edit site')
     calls = folder / 'python3.compiles'

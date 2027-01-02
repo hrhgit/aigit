@@ -16,7 +16,7 @@ import time
 RUST = ['cargo', 'test', '--locked', '-p', 'aigit-disk', '--test', 'all',
         'version::plugin_version_text_and_json_match_spec']
 GO = ['./aigit-plus/aigit-logs']
-KIT = 'github.com/hrhgit/aigit/aigit-plus/aigit-go-kit'
+KIT = 'github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo'
 
 
 def cpu():
@@ -175,7 +175,7 @@ def changed_library(root, rounds):
         raise ValueError('use matching exports')
     try:
         for n in range(rounds):
-            data = original.replace(b'Version = "unknown"', f'Version = "build0{n}"'.encode())
+            data = original.replace(b'Version = buildinfo.Version', f'Version = "build0{n}"'.encode())
             if data == original:
                 raise ValueError('missing edit site')
             for file in files:
@@ -200,7 +200,7 @@ def package_builds(root, rounds):
     with tempfile.TemporaryDirectory(dir=root) as name:
         try:
             for n in range(rounds + 1):
-                data = original.replace(b'Version = "unknown"', f'Version = "change{n}"'.encode())
+                data = original.replace(b'Version = buildinfo.Version', f'Version = "change{n}"'.encode())
                 if data == original:
                     raise ValueError('missing edit site')
                 for file in files:

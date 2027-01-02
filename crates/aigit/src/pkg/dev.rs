@@ -368,7 +368,7 @@ fn go_build_bins(
         return Ok(());
     }
     fs::create_dir_all(out)?;
-    const KIT: &str = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit";
+    const KIT: &str = "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo";
     let version = build
         .cargo_version
         .as_ref()
