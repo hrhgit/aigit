@@ -64,7 +64,13 @@ func TestDiskFull(t *testing.T) {
 	s.plugin("note", askBash, `say {"text":"收到"}`)
 	has(t, s.bash("again", "ls"), "收到")
 	events := s.events()
-	if last := events[len(events)-1]; last.Data["call"] != "again" {
+	var last *seen
+	for i := range events {
+		if events[i].Type == "tool.start" {
+			last = &events[i]
+		}
+	}
+	if last == nil || last.Data["call"] != "again" {
 		t.Errorf("恢复后没记上：%+v", last)
 	}
 }

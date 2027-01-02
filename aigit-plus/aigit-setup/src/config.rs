@@ -69,6 +69,7 @@ pub enum Plugin {
     Run,
     Autoland,
     Notice,
+    Delivery,
     Who,
     Crosscheck,
     Bigfile,
@@ -99,11 +100,12 @@ pub enum Plugin {
 
 impl Plugin {
     /// 按安装先后排：派工和网页要用任务卡，停放要用测试和底座，各排在后面。
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Agent,
         Self::Run,
         Self::Autoland,
         Self::Notice,
+        Self::Delivery,
         Self::Who,
         Self::Crosscheck,
         Self::Bigfile,
@@ -129,6 +131,7 @@ impl Plugin {
             Self::Run => "run",
             Self::Autoland => "autoland",
             Self::Notice => "notice",
+            Self::Delivery => "delivery",
             Self::Who => "who",
             Self::Crosscheck => "crosscheck",
             Self::Bigfile => "bigfile",
@@ -156,6 +159,7 @@ impl Plugin {
             Self::Run => "aigit-run",
             Self::Autoland => "aigit-autoland",
             Self::Notice => "aigit-notice",
+            Self::Delivery => "aigit-delivery",
             Self::Who => "aigit-who",
             Self::Crosscheck => "aigit-crosscheck",
             Self::Bigfile => "aigit-bigfile",

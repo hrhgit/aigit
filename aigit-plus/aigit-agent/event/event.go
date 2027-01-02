@@ -42,6 +42,7 @@ const (
 	MessageUnsure    Type = "message.unsure"
 	MessageDropped   Type = "message.dropped"
 	MessageCheck     Type = "message.check"
+	HookReplied      Type = "hook.replied"
 )
 
 // 当场能给的回答，也是 Event.Can 里的值。
@@ -211,13 +212,24 @@ const (
 
 // Said 是一句话走到了哪一步。内容不在里面，用 messages 查。
 type Said struct {
-	Message string  `json:"message" doc:"这句话的编号"`
-	From    string  `json:"from" doc:"谁送的"`
-	Key     *string `json:"key"`
-	Need    string  `json:"need" doc:"read 或 act"`
-	State   string  `json:"state" doc:"waiting、sending、delivered、unsure 或 dropped"`
-	Via     *string `json:"via" doc:"从哪条路送的：text 附话，continue 接着做，wake 叫醒，interrupt 停下再说"`
-	Reason  *string `json:"reason" doc:"为什么丢弃或没送成，固定代码"`
+	Message   string  `json:"message" doc:"这句话的编号"`
+	From      string  `json:"from" doc:"谁送的"`
+	Key       *string `json:"key"`
+	Need      string  `json:"need" doc:"read 或 act"`
+	State     string  `json:"state" doc:"waiting、sending、delivered、unsure 或 dropped"`
+	Via       *string `json:"via" doc:"从哪条路送的：text 附话，continue 接着做，wake 叫醒，interrupt 停下再说"`
+	Reason    *string `json:"reason" doc:"为什么丢弃或没送成，固定代码"`
+	Attempt   string  `json:"attempt,omitzero" doc:"宿主收下的是哪次发送"`
+	Offered   int64   `json:"offered_at,omitzero" doc:"当次开始发送的 Unix 毫秒"`
+	Recipient string  `json:"recipient_repo,omitzero" doc:"收话一侧的公共 git 目录"`
+}
+
+// Replied 是插件直接附在 hook 答复里的话，正文仍从触发事件的 why 里查。
+type Replied struct {
+	Hook     string   `json:"hook" doc:"宿主的回调名"`
+	Via      string   `json:"via" doc:"text 附话或 continue 接着做"`
+	Offered  int64    `json:"offered_at" doc:"开始交给宿主的 Unix 毫秒"`
+	Triggers []uint64 `json:"triggers" doc:"贡献附话的事件编号"`
 }
 
 // Checked 是送之前问发送者的。
@@ -265,6 +277,7 @@ var All = []Info{
 	{MessageUnsure, "送出去没有回音", Said{}},
 	{MessageDropped, "不送了", Said{}},
 	{MessageCheck, "马上要送，还要不要。只问说话的那一家", Checked{}},
+	{HookReplied, "写给宿主的 hook 答复里有插件当场附的话", Replied{}},
 }
 
 // Known 看是不是底座自己的事件名。

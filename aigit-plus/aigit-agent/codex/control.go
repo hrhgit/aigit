@@ -78,38 +78,40 @@ func transcript(t host.Target) string {
 }
 
 func (Host) Recent(t host.Target, n int) ([]host.Item, error) {
-	return host.Tail(transcript(t), n, func(raw []byte) []host.Item {
-		var row struct {
+	return host.Tail(transcript(t), n, recentRow)
+}
+
+func (Host) Outputs(t host.Target, q host.OutputQuery) (host.OutputPage, error) {
+	return host.ReadOutputs(transcript(t), q, recentRow, recorded)
+}
+
+func recentRow(raw []byte) host.HistoryRow {
+	var row struct {
+		Type    string `json:"type"`
+		At      string `json:"timestamp"`
+		Payload struct {
 			Type    string `json:"type"`
-			At      string `json:"timestamp"`
-			Payload struct {
-				Type    string `json:"type"`
-				Role    string `json:"role"`
-				Content any    `json:"content"`
-				Name    string `json:"name"`
-				Args    any    `json:"arguments"`
-				Input   any    `json:"input"`
-			} `json:"payload"`
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+			Name    string `json:"name"`
+			Args    any    `json:"arguments"`
+			Input   any    `json:"input"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(raw, &row) != nil || row.Type != "response_item" {
+		return host.HistoryRow{}
+	}
+	p := row.Payload
+	h := host.HistoryRow{At: host.Clock(row.At)}
+	switch p.Type {
+	case "message":
+		if p.Role == "user" || p.Role == "assistant" {
+			h.Items = host.Content(h.Seconds(), map[string]string{"user": "user", "assistant": "agent"}[p.Role], p.Content)
 		}
-		if json.Unmarshal(raw, &row) != nil || row.Type != "response_item" {
-			return nil
-		}
-		p := row.Payload
-		at := host.Seconds(row.At)
-		switch p.Type {
-		case "message":
-			if p.Role == "user" || p.Role == "assistant" {
-				return host.Content(at, map[string]string{"user": "user", "assistant": "agent"}[p.Role], p.Content)
-			}
-		case "function_call", "custom_tool_call":
-			args := p.Args
-			if args == nil {
-				args = p.Input
-			}
-			return []host.Item{{At: at, Who: "tool", Tool: p.Name, Args: args}}
-		}
-		return nil
-	})
+	case "function_call", "custom_tool_call":
+		h.Items = []host.Item{{At: h.Seconds(), Who: "tool", Tool: p.Name, Args: cmp.Or(p.Args, p.Input)}}
+	}
+	return h
 }
 
 type config struct {

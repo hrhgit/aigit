@@ -116,6 +116,13 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 	if err != nil {
 		return nil, err
 	}
+	if len(out) > 0 && t.direct != nil {
+		if err := t.saveDirect(); err != nil {
+			s.book.Add(crash.Crash{Kind: crash.Data, Error: err.Error(), Dirs: []string{place.Dir}})
+		} else {
+			t.ack = true
+		}
+	}
 	s.record(adapter, r.Session, raw, h.Env)
 	f.out = wire.HookReply{Out: string(out), Ack: t.ack}
 	die("hook.answered")
@@ -149,6 +156,7 @@ type turn struct {
 	skipped []string // 因为是补记的，没问到的插件
 	again   bool     // 断开前已经问完，状态也往前走过了
 	ack     bool     // 回答里带了要确认送到的话
+	direct  *event.Replied
 }
 
 // run 先存盘，再去问，问完按结果接着走。
@@ -186,6 +194,7 @@ func (t *turn) run() (host.Answer, error) {
 		}
 	}
 	var all host.Answer
+	var textTriggers []uint64
 	speaks := false
 	for _, e := range asks {
 		result := t.ask(repo, registry, e)
@@ -201,6 +210,9 @@ func (t *turn) run() (host.Answer, error) {
 		}
 		all.Deny, all.Continue = result.Deny, clip(result.Continue, e)
 		if slices.Contains(e.Can, event.CanContinue) {
+			if all.Continue != "" {
+				t.direct = &event.Replied{Via: string(message.Continue), Triggers: []uint64{e.Seq}}
+			}
 			text, err := t.offer(message.Continue, all.Continue)
 			if err != nil {
 				return none, err
@@ -214,8 +226,15 @@ func (t *turn) run() (host.Answer, error) {
 			return none, err
 		}
 		all.Text = join(all.Text, result.Text)
+		if result.Text != "" {
+			textTriggers = append(textTriggers, e.Seq)
+		}
 		if next != nil {
-			all.Text, e = join(all.Text, t.ask(repo, registry, next).Text), next
+			text := t.ask(repo, registry, next).Text
+			if text != "" {
+				textTriggers = append(textTriggers, next.Seq)
+			}
+			all.Text, e = join(all.Text, text), next
 			if err := t.ripen([]*event.Event{e}); err != nil {
 				return none, err
 			}
@@ -224,6 +243,9 @@ func (t *turn) run() (host.Answer, error) {
 		speaks = result.Deny == "" && slices.Contains(e.Can, event.CanText)
 	}
 	if speaks {
+		if all.Continue == "" && all.Text != "" {
+			t.direct = &event.Replied{Via: string(message.Text), Triggers: textTriggers}
+		}
 		text, err := t.offer(message.Text, all.Text)
 		if err != nil {
 			return none, err

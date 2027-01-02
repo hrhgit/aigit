@@ -110,6 +110,7 @@ fn every_switch_is_on_by_default_unless_listed_here() {
         "agent",
         "issue",
         "sample",
+        "delivery",
         "crosscheck",
         "multi",
         "board",

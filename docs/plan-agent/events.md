@@ -22,6 +22,7 @@
 | `user.wait` | 会话停在那里等人批准或回答 | |
 | `message.sent`、`message.waiting`、`message.delivered`、`message.unsure`、`message.dropped` | [一句话](messages.md)走到了哪一步。不带正文，`waiting` 是没送成、接着等 | |
 | `message.check` | 马上要送，还要不要。[只问说话的那一家](messages.md#会过时的话)，不进事件记录 | |
+| `hook.replied` | 带插件直接附话的答复已经写给宿主，带上触发附话的事件编号 | |
 | `timer.fired` | 定的时间到了 | |
 
 “等”表示 agent 会停在那里等回答，这时才能附话、拦下或改写。其余的只能听。

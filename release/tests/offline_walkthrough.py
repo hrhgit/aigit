@@ -36,7 +36,7 @@ OLD_VER = "0.4.0-dev.1+11111111"
 CUR_VER = "0.4.0-dev.2+22222222"
 BASE_BINS = (
     "aigit", "aigit-agent", "aigit-agent-hook", "aigit-agent-scripts",
-    "aigit-autoland", "aigit-run", "aigit-notice", "aigit-bigfile", "aigit-card",
+    "aigit-autoland", "aigit-run", "aigit-notice", "aigit-delivery", "aigit-bigfile", "aigit-card",
     "aigit-issue", "aigit-sample", "aigit-dispatch", "aigit-fix", "aigit-line", "aigit-files",
     "aigit-keep", "aigit-daemon", "aigit-park", "aigit-crosscheck", "aigit-disk", "aigit-graph",
     "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
@@ -423,7 +423,7 @@ def stage_two_workdirs_and_skills(root: Path, env: dict[str, str]) -> tuple[Path
     agent = [p["events"] for p in points["plugins"] if p["name"] == "agent" and p["point"] == "on-event"]
     check(len(agent) == 1 and sorted(agent[0]) == ["canceled", "landed", "noop", "rejected", "reverted"],
           f"默认安装应登记五种内核事件：{agent}")
-    for name in ("agent", "autoland", "notice", "run", "who"):
+    for name in ("agent", "autoland", "notice", "delivery", "run", "who"):
         _, status = run_json(["aigit", name, "status", "--json"], repo, env)
         check(status.get("installed") is True, f"默认安装缺少 {name}：{status}")
     exclude_text = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8") if (repo / ".git" / "info" / "exclude").is_file() else ""

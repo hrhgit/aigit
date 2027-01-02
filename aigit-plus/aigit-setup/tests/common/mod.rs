@@ -17,11 +17,12 @@ pub fn setup_bin() -> &'static str {
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 23] = [
+const REAL_PLUGINS: [(&str, &str); 24] = [
     ("aigit-agent", "aigit-agent-hook"),
     ("aigit-agent", "aigit-agent-scripts"),
     ("aigit-autoland", "aigit-autoland"),
     ("aigit-notice", "aigit-notice"),
+    ("aigit-delivery", "aigit-delivery"),
     ("aigit-who", "aigit-who"),
     ("aigit-agent", "aigit-agent"),
     ("aigit-crosscheck", "aigit-crosscheck"),

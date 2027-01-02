@@ -139,12 +139,15 @@ aigit-agent stop codex/会话号 --end
 |---|---|
 | `turns` | 每次请求的原话、起止和结果 |
 | `recent` | 会话最近说了什么、调了什么工具，读宿主自己的记录 |
+| `output-window` | 读会话某个送话位置前后的 AI 文字，可以接着上次的位置往后读 |
 | `files` | 哪个会话读过、写过哪些文件，什么时候，从事件算出 |
 | `tasks` | 还开着的工具和后台任务 |
 | `messages` | 一句话走到哪了 |
 | `hosts`、`models`、`quota`、`stop-reason` | 各家的能力、模型、额度、停下的原因 |
 
 `turns [宿主/会话号]` 按开始时间排列，可按 `--dir`、`--since`（Unix 秒）、`--last` 筛选。每个会话单独保存请求和结果，事件记录里不带原话。`recent 宿主/会话号 --last 5` 从宿主记录读文字和工具调用。`files` 默认只列还在的会话，指定地址或加 `--all` 可以查已结束会话留在事件里的记录，`--since` 用事件编号。
+
+`output-window 宿主/会话号 --at <Unix 毫秒> --count <条数>` 用会话记录中的时间划分前后。给了 `--mark` 时，从指定时间起找宿主收到的记号，以它在会话记录里的位置为界。先返回 `before`、`after` 和划分点 `anchor_at`；仍有后续内容可读时返回 `cursor`，下次原样传回，只补读 `after`。还在等记号时，`anchor_at` 为空，找到记号的那次才返回 `before`。宿主的 `output_window` 能力说明它实现了这个入口。
 
 `models` 可指定一家，`quota 宿主` 可加 `--model`。`stop-reason 宿主/会话号` 默认查最后一轮，也可用 `--turn` 或 `--start`（Unix 秒）指定一轮。`hosts` 列出能力。没有读数时看 `supported` 和 `reason`，额度和停止原因各自独立。
 

@@ -62,6 +62,14 @@ func (Host) Models(dir string) (host.Catalog, error) {
 }
 
 func (Host) Recent(t host.Target, n int) ([]host.Item, error) {
+	return host.Tail(transcript(t), n, recentRow)
+}
+
+func (Host) Outputs(t host.Target, q host.OutputQuery) (host.OutputPage, error) {
+	return host.ReadOutputs(transcript(t), q, recentRow, recorded)
+}
+
+func transcript(t host.Target) string {
 	path := t.Address["transcript"]
 	if path == "" {
 		for _, app := range []string{"antigravity-cli", "antigravity"} {
@@ -71,28 +79,31 @@ func (Host) Recent(t host.Target, n int) ([]host.Item, error) {
 			}
 		}
 	}
-	return host.Tail(path, n, func(raw []byte) []host.Item {
-		var row struct {
-			Type    string `json:"type"`
-			At      string `json:"created_at"`
-			Content string `json:"content"`
-			Calls   []struct {
-				Name string `json:"name"`
-				Args any    `json:"args"`
-			} `json:"tool_calls"`
-		}
-		if json.Unmarshal(raw, &row) != nil {
-			return nil
-		}
-		who := map[string]string{"USER_INPUT": "user", "PLANNER_RESPONSE": "agent"}[row.Type]
-		if who == "" {
-			return nil
-		}
-		at := host.Seconds(row.At)
-		items := host.Content(at, who, row.Content)
-		for _, call := range row.Calls {
-			items = append(items, host.Item{Who: "tool", Tool: call.Name, Args: call.Args, At: at})
-		}
-		return items
-	})
+	return path
+}
+
+func recentRow(raw []byte) host.HistoryRow {
+	var row struct {
+		Type    string `json:"type"`
+		At      string `json:"created_at"`
+		Content string `json:"content"`
+		Calls   []struct {
+			Name string `json:"name"`
+			Args any    `json:"args"`
+		} `json:"tool_calls"`
+	}
+	if json.Unmarshal(raw, &row) != nil {
+		return host.HistoryRow{}
+	}
+	h := host.HistoryRow{At: host.Clock(row.At)}
+	who := map[string]string{"USER_INPUT": "user", "PLANNER_RESPONSE": "agent"}[row.Type]
+	if who == "" {
+		return h
+	}
+	at := h.Seconds()
+	h.Items = host.Content(at, who, row.Content)
+	for _, call := range row.Calls {
+		h.Items = append(h.Items, host.Item{Who: "tool", Tool: call.Name, Args: call.Args, At: at})
+	}
+	return h
 }

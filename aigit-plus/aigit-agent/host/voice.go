@@ -87,6 +87,9 @@ func Abilities(h Host) []string {
 	if _, ok := h.(Controller); ok {
 		can = append(can, "start", "resume", "stop", "identify", "models", "recent")
 	}
+	if _, ok := h.(OutputReader); ok {
+		can = append(can, "output_window")
+	}
 	if _, ok := h.(Meter); ok {
 		can = append(can, "quota")
 	}
@@ -98,8 +101,9 @@ func Abilities(h Host) []string {
 
 // Line 是会话记录里的一行说明了什么。
 type Line struct {
-	At    time.Time // 没写时间是零值
-	Heard []string  // 送进会话的话，不含 agent 自己说的和工具的输出
+	At     time.Time // 没写时间是零值
+	Heard  []string  // 送进会话的话，不含 agent 自己说的和工具的输出
+	Queued bool      // 只进了宿主队列，还没进入模型的上下文
 	// Asked 是这一行说明又要调用模型了，此前送进去的都已经在记录里。
 	Asked bool
 }
@@ -133,6 +137,10 @@ func Backwards(path string, each func([]byte) bool) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	return backwards(f, func(_ int64, line []byte) bool { return each(line) })
+}
+
+func backwards(f *os.File, each func(int64, []byte) bool) error {
 	end, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
@@ -153,14 +161,14 @@ func Backwards(path string, each func([]byte) bool) error {
 			}
 			line := tail[i+1:]
 			tail = tail[:i]
-			if whole && len(line) > 0 && !each(line) {
+			if whole && len(line) > 0 && !each(end+int64(i)+1, line) {
 				return nil
 			}
 			whole = true
 		}
 	}
 	if whole && len(tail) > 0 {
-		each(tail)
+		each(0, tail)
 	}
 	return nil
 }

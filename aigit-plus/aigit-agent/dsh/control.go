@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent/host"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -80,7 +81,18 @@ func (Host) Recent(t host.Target, n int) ([]host.Item, error) {
 	return host.Tail(path, n, historyItems)
 }
 
-func historyItems(raw []byte) []host.Item {
+func (Host) Outputs(t host.Target, q host.OutputQuery) (host.OutputPage, error) {
+	path, err := history(t)
+	if err != nil {
+		return host.OutputPage{}, kit.Errorf("no_history", "%v", err)
+	}
+	if strings.HasSuffix(path, ".zstd") {
+		return packedOutputs(path, q)
+	}
+	return host.ReadOutputs(path, q, historyItems, recorded)
+}
+
+func historyItems(raw []byte) host.HistoryRow {
 	var row struct {
 		Type string `json:"type"`
 		Time int64  `json:"time"`
@@ -95,15 +107,19 @@ func historyItems(raw []byte) []host.Item {
 		} `json:"data"`
 	}
 	if json.Unmarshal(raw, &row) != nil || (row.Data.Source.Kind == bridge || row.Data.Source.Kind == "aigit" || row.Data.Source.Kind == "runtime-context") {
-		return nil
+		return host.HistoryRow{}
+	}
+	h := host.HistoryRow{}
+	if row.Time != 0 {
+		h.At = time.UnixMilli(row.Time)
 	}
 	switch row.Type {
 	case "user/message":
-		return host.Content(row.Time/1000, "user", row.Data.Content)
+		h.Items = host.Content(row.Time/1000, "user", row.Data.Content)
 	case "assistant/message":
-		return host.Content(row.Time/1000, "agent", row.Data.Message.Content)
+		h.Items = host.Content(row.Time/1000, "agent", row.Data.Message.Content)
 	}
-	return nil
+	return h
 }
 
 func (Host) Models(dir string) (host.Catalog, error) {

@@ -139,6 +139,15 @@ func table() []Op {
 			Params: []Param{{"ids", "list", "只看这几句，给出全文"}, {"to", "string", "只看送给这个会话的"}, {"all", "bool", "送完和丢弃的也列出来"}},
 		},
 		{
+			Name: "output-window", About: "读取会话内一个时刻前后的 AI 文字", Run: outputWindow, Inside: true,
+			Args: []string{"session"},
+			Params: []Param{
+				{"session", "string", "宿主/会话号"}, {"actor", "string", "子 agent 的编号"},
+				{"at", "int", "开始找送话位置的时间，Unix 毫秒"}, {"count", "int", "前后各取多少条"},
+				{"mark", "string", "以宿主收到的这条记号为界"}, {"cursor", "json", "上次返回的游标"},
+			},
+		},
+		{
 			Name: "recall", About: "撤回还没送出的话", Run: recall, Text: saidText, Inside: true, Writes: true,
 			Params: []Param{
 				{"ids", "list", "话的编号"}, {"from", "string", "谁说的，和 key 一起用"},

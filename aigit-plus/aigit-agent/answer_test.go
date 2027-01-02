@@ -36,8 +36,14 @@ func TestSeveralAnswersAreMerged(t *testing.T) {
 	out := s.bash("c1", "ls")
 	has(t, out, `[aa] 甲的话\n\n[bb] 乙的话`, `"command":"echo new"`, `"timeout":9`)
 	events := s.events()
-	if last := events[len(events)-1]; last.Data["command"] != "echo new" || last.Data["asked"] != "ls" {
-		t.Errorf("tool.start 应当是改写后的：%v", last.Data)
+	var last *seen
+	for i := range events {
+		if events[i].Type == "tool.start" {
+			last = &events[i]
+		}
+	}
+	if last == nil || last.Data["command"] != "echo new" || last.Data["asked"] != "ls" {
+		t.Errorf("tool.start 应当是改写后的：%v", last)
 	}
 
 	s.plugin("cc", askBash, `say {"rewrite":{"command":"echo other"}}`)
@@ -102,7 +108,7 @@ func TestContinueKeepsTheTurnOpen(t *testing.T) {
 	for _, e := range s.events() {
 		types += " " + e.Type
 	}
-	if types != " session.start turn.start turn.end turn.end session.idle" {
+	if types != " session.start turn.start turn.end hook.replied turn.end session.idle" {
 		t.Errorf("顺序不对：%s", types)
 	}
 }

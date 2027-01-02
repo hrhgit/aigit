@@ -32,6 +32,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-agent` | 接各家宿主，管理会话和送话 | 装 | [会话](agent/README.md) |
 | `aigit-autoland` | 记版本、占目录、选择落地时机 | 装 | [自动落地](../plan-local/aigit-autoland.md) |
 | `aigit-notice` | 对照文件、版本和冲突，说明改动来源 | 装 | [通知](../plan-local/notice-rules.md) |
+| `aigit-delivery` | 保存自动送话前后的 AI 文字，供诊断送话时机和收益 | 装 | [送话采样](delivery.md) |
 | `aigit-who` | 按文件查写入记录 | 装 | [写入记录](agent/who.md) |
 | `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
 | `aigit-run` | 机器忙时决定哪条耗资源的命令先跑，占好目录、分好 CPU、收拾干净 | 装，自动排队 | [run.md](run.md) |

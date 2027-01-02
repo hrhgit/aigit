@@ -115,13 +115,13 @@ func Content(at int64, who string, content any) (items []Item) {
 	return
 }
 
-func Tail(path string, n int, parse func([]byte) []Item) ([]Item, error) {
+func Tail(path string, n int, parse func([]byte) HistoryRow) ([]Item, error) {
 	if path == "" {
 		return nil, kit.Errorf("no_history", "找不到会话记录")
 	}
 	var items []Item
 	err := Backwards(path, func(line []byte) bool {
-		row := parse(line)
+		row := parse(line).Items
 		slices.Reverse(row)
 		items = append(items, row...)
 		return len(items) < n
@@ -132,10 +132,7 @@ func Tail(path string, n int, parse func([]byte) []Item) ([]Item, error) {
 }
 
 func Seconds(stamp string) int64 {
-	if t := Clock(stamp); !t.IsZero() {
-		return t.Unix()
-	}
-	return 0
+	return HistoryRow{At: Clock(stamp)}.Seconds()
 }
 
 func Home(variable, sub string) string {

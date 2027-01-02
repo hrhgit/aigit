@@ -18,7 +18,7 @@ version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,
 export CGO_ENABLED=0
 flags="-X github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/buildinfo.Version=$version"
 go build -ldflags "$flags" -o "$CARGO_TARGET_DIR/debug/" \
-  ./aigit-plus/aigit-{agent,autoland,notice,run,who,platform,card,web,issue,sample,dispatch,fix,line,files,keep,daemon}
+  ./aigit-plus/aigit-{agent,autoland,notice,delivery,run,who,platform,card,web,issue,sample,dispatch,fix,line,files,keep,daemon}
 for program in hook scripts; do
   go build -ldflags "$flags" -o "$CARGO_TARGET_DIR/debug/aigit-agent-$program" "./aigit-plus/aigit-agent/$program"
 done

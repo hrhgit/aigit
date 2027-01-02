@@ -51,26 +51,32 @@ func transcript(t host.Target) string {
 }
 
 func (Host) Recent(t host.Target, n int) ([]host.Item, error) {
-	return host.Tail(transcript(t), n, func(raw []byte) []host.Item {
-		var row struct {
-			Type    string `json:"type"`
-			At      string `json:"timestamp"`
-			Side    bool   `json:"isSidechain"`
-			Meta    bool   `json:"isMeta"`
-			Summary bool   `json:"isCompactSummary"`
-			Message struct {
-				Content any `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(raw, &row) != nil || row.Side || row.Meta || row.Summary {
-			return nil
-		}
-		who := map[string]string{"user": "user", "assistant": "agent"}[row.Type]
-		if who == "" {
-			return nil
-		}
-		return host.Content(host.Seconds(row.At), who, row.Message.Content)
-	})
+	return host.Tail(transcript(t), n, recentRow)
+}
+
+func (Host) Outputs(t host.Target, q host.OutputQuery) (host.OutputPage, error) {
+	return host.ReadOutputs(transcript(t), q, recentRow, recorded)
+}
+
+func recentRow(raw []byte) host.HistoryRow {
+	var row struct {
+		Type    string `json:"type"`
+		At      string `json:"timestamp"`
+		Side    bool   `json:"isSidechain"`
+		Meta    bool   `json:"isMeta"`
+		Summary bool   `json:"isCompactSummary"`
+		Message struct {
+			Content any `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(raw, &row) != nil || row.Side || row.Meta || row.Summary {
+		return host.HistoryRow{}
+	}
+	h := host.HistoryRow{At: host.Clock(row.At)}
+	if who := map[string]string{"user": "user", "assistant": "agent"}[row.Type]; who != "" {
+		h.Items = host.Content(h.Seconds(), who, row.Message.Content)
+	}
+	return h
 }
 
 func query(dir, input, model string) ([]byte, error) {

@@ -1,6 +1,6 @@
 # 会话、送话和接入
 
-`aigit setup` 一起登记 `agent`、`autoland`、`notice`、`who` 和 `run`。底座把宿主通知翻成事件，自动落地插件负责记版本、占目录和请求落地，来源说明由 notice 生成。检查失败由 fix 找人修。run 处理命令排队，who 按文件查作者。
+`aigit setup` 一起登记 `agent`、`autoland`、`notice`、`delivery`、`who` 和 `run`。底座把宿主通知翻成事件，自动落地插件负责记版本、占目录和请求落地，来源说明由 notice 生成。检查失败由 fix 找人修。run 处理命令排队，who 按文件查作者。
 
 ```sh
 aigit agent hosts --json
@@ -11,7 +11,7 @@ aigit agent messages --json
 aigit who src/lib.rs --json
 ```
 
-[宿主能力](../../plan-agent/hosts.md) · [命令和事件](../../plan-agent/interface.md) · [送话、核实和撤回](../../plan-agent/messages.md) · [写入记录](who.md) · [接入其他宿主](../setup-extra-hosts.md)
+[宿主能力](../../plan-agent/hosts.md) · [命令和事件](../../plan-agent/interface.md) · [送话、核实和撤回](../../plan-agent/messages.md) · [送话采样](../delivery.md) · [写入记录](who.md) · [接入其他宿主](../setup-extra-hosts.md)
 
 ## 真实机器切换
 

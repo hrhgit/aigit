@@ -168,6 +168,7 @@ func recorded(raw []byte) host.Line {
 		l.Asked = !row.Side
 	case "queue-operation":
 		if row.Operation == "enqueue" {
+			l.Queued = true
 			l.Heard = host.Texts(row.Content)
 		}
 	case "user":

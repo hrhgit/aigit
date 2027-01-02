@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "delivery",
+  "entrypoints": ["aigit-delivery"],
+  "go": {"aigit-delivery": "aigit-plus/aigit-delivery"},
+  "interfaces": {},
+  "capabilities": {"commands": ["delivery"], "points": ["agent-event"]}
+}

@@ -89,8 +89,13 @@ func (s *Service) openMail() error {
 	files, _ := os.ReadDir(s.home.Acks())
 	for _, file := range files {
 		id, ok := strings.CutSuffix(file.Name(), ".ok")
-		if err := mail.Ack(strings.TrimSuffix(id, ".no"), ok); err != nil {
+		id = strings.TrimSuffix(id, ".no")
+		if err := mail.Ack(id, ok); err != nil {
 			return err
+		}
+		if err := s.finishDirect(id, ok); err != nil {
+			s.book.Add(crash.Crash{Kind: crash.Data, Error: err.Error()})
+			continue // 保留宿主回执，下次还能核对。
 		}
 		_ = os.Remove(filepath.Join(s.home.Acks(), file.Name()))
 	}
@@ -128,12 +133,14 @@ func (s *Service) tell(m message.Message) {
 		if m.Via != nil {
 			via = event.Ptr(string(*m.Via))
 		}
+		data := event.Said{Message: m.ID, From: m.From, Key: m.Key, Need: string(m.Need), State: string(m.State), Via: via, Reason: m.Reason}
+		if kind == event.MessageDelivered && m.Try != nil {
+			data.Attempt, data.Offered, data.Recipient = m.Try.ID, m.Try.At, to.Repo
+		}
 		err = r.log.Append(&event.Event{
 			V: event.Version, ID: fmt.Sprintf("%s.%d", m.ID, m.Steps), Type: kind, At: m.Since, Session: m.To, Actor: m.Actor,
 			Repo: place.Repo, Dir: place.Dir, Cwd: place.Cwd, Cause: &m.From, Can: []string{},
-			Data: event.Said{
-				Message: m.ID, From: m.From, Key: m.Key, Need: string(m.Need), State: string(m.State), Via: via, Reason: m.Reason,
-			},
+			Data: data,
 		})
 		if err != nil {
 			s.book.Add(crash.Crash{Kind: crash.Data, Error: err.Error(), Dirs: []string{place.Dir}})
@@ -163,6 +170,9 @@ func (s *Service) ack(req *wire.Request) (any, error) {
 			}
 		}
 		s.nudge(to[0].To)
+	}
+	if err := s.finishDirect(req.ID, a.OK); err != nil {
+		return nil, err
 	}
 	return struct{}{}, nil
 }

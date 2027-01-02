@@ -11,10 +11,11 @@ pub fn settings_bin() -> &'static str {
 }
 const FILE: &str = ".aigit/config";
 /// 默认要装、[`installed`] 没有链接程序的。
-pub const NOT_LINKED: [&str; 18] = [
+pub const NOT_LINKED: [&str; 19] = [
     "run",
     "autoland",
     "notice",
+    "delivery",
     "who",
     "agent",
     "card",
