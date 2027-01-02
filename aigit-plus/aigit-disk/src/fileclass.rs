@@ -41,18 +41,20 @@ impl DirectoryMatcher {
     }
 }
 
-fn relative_bytes(root: &Path, path: &Path, rel: &mut Vec<u8>) {
-    rel.clear();
-    for part in path
-        .strip_prefix(root)
-        .expect("path under worktree")
-        .components()
-    {
+fn append_components(path: &Path, rel: &mut Vec<u8>) {
+    for part in path.components() {
         if !rel.is_empty() {
             rel.push(b'/');
         }
         rel.extend_from_slice(part.as_os_str().as_encoded_bytes());
     }
+}
+
+fn relative_bytes(root: &Path, path: &Path) -> Vec<u8> {
+    let mut relative = Vec::new();
+    let path = path.strip_prefix(root).expect("path under worktree");
+    append_components(path, &mut relative);
+    relative
 }
 
 /// 被忽略的目录已由 Git 找出。按层批量匹配，命中整个目录时无需再找内层。
@@ -76,8 +78,7 @@ pub(crate) fn declared_caches(
         let rels: Vec<_> = level
             .iter()
             .map(|dir| {
-                let mut rel = Vec::new();
-                relative_bytes(root, dir, &mut rel);
+                let mut rel = relative_bytes(root, dir);
                 rel.push(b'/');
                 rel
             })
@@ -126,7 +127,7 @@ pub(crate) fn declared_caches(
 
 /// 只在这一块需要检查时收集路径，沿用树核对的遍历顺序。
 pub(crate) struct PrivateFiles<'a> {
-    root: &'a Path,
+    prefix_len: usize,
     paths: PathGroup<'a>,
     relative: Vec<u8>,
     error: &'a mut Option<String>,
@@ -134,10 +135,11 @@ pub(crate) struct PrivateFiles<'a> {
 }
 
 impl PrivateFiles<'_> {
-    pub fn observe(&mut self, path: &Path, meta: Option<&DiskMetadata>) {
+    pub fn observe(&mut self, cache_relative: &Path, meta: Option<&DiskMetadata>) {
         match meta {
             Some(meta) if !meta.is_dir() && self.error.is_none() => {
-                relative_bytes(self.root, path, &mut self.relative);
+                self.relative.truncate(self.prefix_len);
+                append_components(cache_relative, &mut self.relative);
                 if let Err(error) = self.paths.push(&self.relative) {
                     *self.error = Some(error.message);
                 }
@@ -164,12 +166,15 @@ pub(crate) fn inspect<T>(
             // 软链接和本次不查的块也要留一个空组，保持与缓存一一对应。
             let paths = groups.group();
             let check = !cache.is_symlink && only_cache_at.is_none_or(|path| path == cache.path);
-            check.then_some(PrivateFiles {
-                root: &wt.path,
-                paths,
-                relative: Vec::new(),
-                error: &mut wt.declaration_error,
-                complete: true,
+            check.then(|| {
+                let relative = relative_bytes(&wt.path, &cache.path);
+                PrivateFiles {
+                    prefix_len: relative.len(),
+                    paths,
+                    relative,
+                    error: &mut wt.declaration_error,
+                    complete: true,
+                }
             })
         } else {
             None

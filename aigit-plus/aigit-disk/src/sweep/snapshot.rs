@@ -164,12 +164,11 @@ impl WorktreeGuard {
 
 fn observe_tree_entry(
     hasher: &mut DefaultHasher,
-    root: &Path,
-    path: &Path,
+    rel: &Path,
     meta: &platform::DiskMetadata,
+    read_link: impl FnOnce() -> Option<PathBuf>,
 ) {
     use platform::EntryType;
-    let rel = path.strip_prefix(root).unwrap_or(path);
     rel.hash(hasher);
     let kind = match meta.kind {
         EntryType::Symlink => 1,
@@ -179,7 +178,7 @@ fn observe_tree_entry(
     };
     hasher.write_u8(kind);
     if meta.kind == EntryType::Symlink {
-        fs::read_link(path).ok().hash(hasher);
+        read_link().hash(hasher);
     }
     hasher.write_u64(meta.len);
     hasher.write_u128(meta.modified.as_nanos());
@@ -265,12 +264,18 @@ impl Sample {
         let cache_root = candidate.path.clone();
         let mut hasher = DefaultHasher::new();
         let mut complete = true;
-        let measured = measure::measure_accounted(candidate, scan, |path, meta| {
+        let measured = measure::measure_accounted(candidate, scan, |rel, meta| {
             if let Some(files) = &mut private {
-                files.observe(path, meta);
+                files.observe(rel, meta);
             }
             match meta {
-                Some(m) => observe_tree_entry(&mut hasher, &cache_root, path, m),
+                Some(m) => observe_tree_entry(&mut hasher, rel, m, || {
+                    if rel.as_os_str().is_empty() {
+                        fs::read_link(&cache_root).ok()
+                    } else {
+                        fs::read_link(cache_root.join(rel)).ok()
+                    }
+                }),
                 None => complete = false,
             }
         })?;
@@ -462,4 +467,79 @@ fn round_changed<T>(path: &Path) -> Result<T> {
         "round_changed",
         format!("仓库配置或身份已变化：{}", path.display()),
     )
+}
+
+#[test]
+fn fingerprint_uses_full_paths_only_for_links_and_matches_original_order() {
+    use crate::find::CacheWhy;
+    use aigit_test_kit::TestRepo;
+
+    let lab = TestRepo::scratch("aigit-disk", "fingerprint");
+    let root = lab.repo.join("some/deep/cache");
+    fs::create_dir_all(root.join("inner/empty")).unwrap();
+    lab.git(&lab.repo, &["init", "-q"]);
+    let repo = Repo::discover(&lab.repo).unwrap();
+    fs::write(root.join("inner/file"), [7; 123]).unwrap();
+    fs::hard_link(root.join("inner/file"), root.join("hard")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("inner", root.join("link")).unwrap();
+        symlink("missing", root.join("inner/broken")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let candidate = CacheCandidate {
+        path: root.clone(),
+        scope: CacheScope::Worktree(lab.repo.clone()),
+        why: CacheWhy::Tag,
+        is_symlink: false,
+        has_worktree: false,
+        locked: false,
+        protection: None,
+    };
+
+    // 独立按旧顺序读完整路径，再去掉缓存根。先看完一层，再进入子目录。
+    let paths = [
+        "",
+        "hard",
+        "inner",
+        #[cfg(unix)]
+        "link",
+        #[cfg(unix)]
+        "pipe",
+        #[cfg(unix)]
+        "inner/broken",
+        "inner/empty",
+        "inner/file",
+    ];
+    let mut expected = DefaultHasher::new();
+    for name in paths {
+        let path = root.join(name);
+        let rel = path.strip_prefix(&root).unwrap();
+        let meta = platform::DiskMetadata::from(&fs::symlink_metadata(&path).unwrap());
+        observe_tree_entry(&mut expected, rel, &meta, || fs::read_link(&path).ok());
+    }
+    let mut actual = DefaultHasher::new();
+    let mut visits = 0;
+    let mut lookups = 0;
+    measure::measure_accounted(candidate.clone(), None, |rel, meta| {
+        assert_eq!(rel, Path::new(paths[visits]));
+        visits += 1;
+        observe_tree_entry(&mut actual, rel, meta.unwrap(), || {
+            lookups += 1;
+            fs::read_link(root.join(rel)).ok()
+        });
+    })
+    .unwrap();
+    assert_eq!(visits, paths.len());
+    assert_eq!(lookups, if cfg!(unix) { 2 } else { 0 });
+    assert_eq!(actual.finish(), expected.finish());
+    let sample = Sample::take(candidate, &repo, None, None).unwrap();
+    assert_eq!(sample.tree, Some(expected.finish()));
 }

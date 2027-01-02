@@ -133,7 +133,7 @@ pub(crate) fn complete_bytes(
 
 type Observer<'a> = dyn FnMut(&Path, Option<&DiskMetadata>) + 'a;
 
-/// 清理时在同一趟遍历中留下复核依据。读不全时通知调用方，不能据此批准删除。
+/// 按原顺序交付缓存内相对路径（根为空）。读不全时通知调用方，不能据此批准删除。
 pub(crate) fn measure_accounted(
     candidate: CacheCandidate,
     scan: Option<&mut crate::project::Scan>,
@@ -142,22 +142,33 @@ pub(crate) fn measure_accounted(
     measure_tree(candidate, scan, Some(&mut observe)).map(|(measured, _)| measured)
 }
 
-/// 树指纹和私密文件示例需要有序的完整路径。批量计量未能读全时，也在此逐项核实。
-fn ordered_layer(reader: &mut DiskReader, dir: &Path, observe: &mut Observer<'_>) -> Layer {
+/// 每层只剥一次缓存根。树指纹和私密文件示例沿用文件名排序。
+fn ordered_layer(
+    reader: &mut DiskReader,
+    root: &Path,
+    dir: &Path,
+    observe: &mut Observer<'_>,
+) -> Layer {
     let mut layer = Layer::default();
+    let parent = dir.strip_prefix(root).expect("directory under cache");
     let Ok(entries) = reader.read_sorted(dir) else {
-        observe(dir, None);
+        observe(parent, None);
         return layer;
     };
-    let mut path = dir.to_path_buf();
+    let mut path = parent.to_path_buf();
     for entry in entries {
         let Ok(entry) = entry else {
-            observe(dir, None);
+            observe(parent, None);
             continue;
         };
-        path.push(&entry.name);
-        observe(&path, entry.metadata.as_ref().ok());
-        path.pop();
+        let meta = entry.metadata.as_ref().ok();
+        if parent.as_os_str().is_empty() {
+            observe(Path::new(&entry.name), meta);
+        } else {
+            path.push(&entry.name);
+            observe(&path, meta);
+            path.pop();
+        }
         if let Ok(meta) = entry.metadata {
             layer.add(meta.is_dir().then_some(entry.name), meta);
         }
@@ -179,7 +190,7 @@ fn measure_tree(
         }
     };
     let root = DiskMetadata::from(&fs::symlink_metadata(&candidate.path).ok()?);
-    observe(&candidate.path, Some(&root));
+    observe(Path::new(""), Some(&root));
     candidate.is_symlink |= root.kind == EntryType::Symlink;
     let mut measured = MeasuredCache {
         candidate,
@@ -192,7 +203,7 @@ fn measure_tree(
     let candidate = &measured.candidate;
     if candidate.is_symlink || !root.is_dir() {
         if !candidate.is_symlink {
-            observe(&candidate.path, None);
+            observe(Path::new(""), None);
         }
         return Some((measured, complete));
     }
@@ -208,7 +219,7 @@ fn measure_tree(
         let layer = if !ordered && let Ok(layer) = reader.fold_metadata(&dir, Layer::add) {
             layer
         } else {
-            ordered_layer(&mut reader, &dir, &mut observe)
+            ordered_layer(&mut reader, &candidate.path, &dir, &mut observe)
         };
         measured.written = measured
             .written
@@ -427,9 +438,10 @@ mod tests {
         let mut visits = Vec::new();
         let ordered = measure_accounted(candidate.clone(), None, |path, meta| {
             assert!(meta.is_some());
-            visits.push(path.strip_prefix(&cache).unwrap().to_path_buf());
+            visits.push(path.to_path_buf());
         })
         .unwrap();
+        assert_eq!(visits[0], Path::new(""));
         assert_eq!(visits[1], Path::new("alias"));
         assert_eq!(visits[2], Path::new("file-0000"));
         assert_eq!(visits.last().unwrap(), Path::new("nested/shared"));
