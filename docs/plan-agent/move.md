@@ -122,7 +122,7 @@ aigit run -- cargo test -p aigit --test no_prose_match
 | [Claude 额度](../issues/2026-12-31-claude-stop-reason-turn-not-found.md) | fixed，TestLimitAcrossSummaryAndQueue 使用原两轮时间戳 |
 | [agy 端口](../issues/2026-12-28-agy-wake-port-reuse.md) | fixed，替身保持监听并明确拒收 |
 | [空闲预期](../issues/2026-12-30-agent-idle-test-expectations.md)、[落地基准](../issues/2026-12-31-agent-landing-bench-expectations.md) | fixed，TestChildrenAndTasks、TestRunnerKeepsItsHoldAcrossLanding 和 TestWokenWhileBackgroundRuns |
-| [首次编辑启动 Git](../issues/2026-12-29-agent-edit-cold-git.md) | 仍 open，冷启动实测约 102 ms，启动一次 config 和一次 ls-tree；服务已起来后约 10 ms、Git 0 次 |
+| [首次编辑启动 Git](../issues/2026-12-29-agent-edit-cold-git.md) | wontfix，负责人接受约 102 ms 的一次性冷启动读取；TestFirstEditGitProcesses 要求首次各读取一次配置和规则，服务已启动后 Git 0 次 |
 | [跨目录检查](../issues/2026-12-30-exec-receipt-other-dir.md) | fixed，TestNarrowedCheckInAnotherWorktree 核对 -C、cd 到别的目录与 cd .，先前失败均保留到原范围真实通过 |
 | [多包编译提示](../issues/2026-12-31-compiler-hint-multi-package-flaky.md) | fixed，TestCodexCompilerHintForAllFailingPackages 用真实 Cargo JSON 核对 app 和 peer 同时报错只提示一次，改 peer/README 后不提示 |
 | [子会话身份](../issues/2027-01-01-codex-subagent-card-hook-owner.md) | fixed，TestCodexChildWorktreeOwnership 核对 Codex 子编号、独立目录、版本作者、卡片和落地 |

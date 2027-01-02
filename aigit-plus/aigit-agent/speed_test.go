@@ -49,7 +49,7 @@ func TestFirstEditGitProcesses(t *testing.T) {
 		}
 	}
 	t.Logf("冷启动 %v，Git %v", cold, commands)
-	if commands["config"] > 1 || commands["ls-tree"] > 1 {
+	if commands["config"] != 1 || commands["ls-tree"] != 1 {
 		t.Fatal(commands)
 	}
 	p["hook_event_name"] = "PostToolUse"
