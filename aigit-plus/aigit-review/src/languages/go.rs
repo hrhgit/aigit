@@ -13,7 +13,26 @@ pub(super) fn parse(parser: &mut Parser, bytes: &[u8]) -> Result<Tree, UnknownRe
     parser
         .set_language(&tree_sitter_go::LANGUAGE.into())
         .map_err(|_| UnknownReason::ParseError)?;
-    parser.parse(bytes, None).ok_or(UnknownReason::ParseError)
+    let tree = parser.parse(bytes, None).ok_or(UnknownReason::ParseError)?;
+    if !tree.root_node().has_error() || !bytes.windows(3).any(|w| w == b"new") {
+        return Ok(tree);
+    }
+    // tree-sitter-go 0.25 reads the first argument of new as a type. Go 1.26
+    // also accepts expressions. Parse those calls as ordinary calls, keeping
+    // byte offsets intact. All names, literals and excerpts use the original.
+    let mut source = bytes.to_vec();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "call_expression" && !node.has_error() {
+            continue;
+        }
+        if node.kind() == "identifier" && &bytes[node.byte_range()] == b"new" {
+            source[node.start_byte()] = b'N';
+        } else {
+            pending.extend(children(node));
+        }
+    }
+    parser.parse(&source, None).ok_or(UnknownReason::ParseError)
 }
 
 fn single(n: Node) -> Option<Node> {

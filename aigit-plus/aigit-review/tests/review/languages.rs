@@ -311,3 +311,29 @@ func start(v *Entry) { if v.Ready() { close(v) } }
         .unwrap();
     assert_eq!(ready["callers"][0]["function"], "start");
 }
+
+#[test]
+fn go_new_accepts_values_and_preserves_source_locations() {
+    let lab = repo("go-new");
+    let code = r#"package p
+func save(e *Entry) {
+    e.Enabled = new(e.Code == 0)
+    e.Title = new("v1:versions")
+    e.Time = new(time.Now().Unix())
+    e.Other = new(Entry)
+}
+"#;
+    lab.write(&lab.repo, "save.go", code);
+    lab.write(&lab.repo, "copy.go", &code.replace("save", "duplicate"));
+    let report = lab.aigit(&lab.repo, &["review", "--all"]);
+    assert_eq!(report["skipped"], json!([]), "{report}");
+    let runs = findings(&report, "statements");
+    let evidence = &runs[0]["sites"][0]["evidence"][0];
+    assert_eq!(evidence["line"], 3);
+    assert!(
+        evidence["code"]
+            .as_str()
+            .unwrap()
+            .contains("new(e.Code == 0)")
+    );
+}
