@@ -29,7 +29,7 @@ func (r repository) agentEvent() error {
 	if e.V != 1 || e.Dir != r.work {
 		return kit.Errorf("protocol", "事件目录或版本不符")
 	}
-	if e.Late || e.Inferred || e.Actor != nil {
+	if e.Late || e.Inferred || e.Actor != nil && e.Worker == "" {
 		return nil
 	}
 	e.At /= 1000
@@ -40,6 +40,7 @@ func (r repository) agentEvent() error {
 		var recorded struct {
 			Session  string  `json:"session"`
 			Actor    *string `json:"actor" kit:"nullable"`
+			Worker   string  `json:"worker" kit:"default"`
 			Reported bool    `json:"reported"`
 			Before   string  `json:"before"`
 			After    string  `json:"after"`
@@ -47,7 +48,10 @@ func (r repository) agentEvent() error {
 		if err := kit.Decode(e.Data, &recorded); err != nil {
 			return err
 		}
-		if recorded.Reported || recorded.Actor != nil || recorded.Session == "" || confirmed(r.root, &recorded.Session, e.Dir) {
+		if recorded.Worker != "" {
+			recorded.Session = recorded.Worker
+		}
+		if recorded.Reported || recorded.Actor != nil && recorded.Worker == "" || recorded.Session == "" || confirmed(r.root, &recorded.Session, e.Dir) {
 			return nil
 		}
 		// 命令没有报告路径，按这次记下的前后两个版本核对实际改动。
@@ -62,15 +66,18 @@ func (r repository) agentEvent() error {
 		return nil
 	}
 	var tool struct {
-		Paths []string `json:"writes" kit:"nullable"`
+		Paths *[]string `json:"writes" kit:"nullable"`
 	}
 	if err := kit.Decode(e.Data, &tool); err != nil {
 		return err
 	}
-	if len(tool.Paths) == 0 {
+	if tool.Paths == nil || len(*tool.Paths) == 0 {
 		return nil
 	}
-	return r.onWrite(e, tool.Paths)
+	if e.Worker != "" {
+		e.Session = e.Worker
+	}
+	return r.onWrite(e, *tool.Paths)
 }
 func (r repository) onWrite(hook hookEvent, writes []string) error {
 	who := &hook.Session

@@ -25,5 +25,8 @@ func (w *work) recorded(s snapshot, paths []string) error {
 		return nil
 	}
 	data := map[string]any{"session": w.Session, "actor": w.Actor, "tool": t.Name, "call": t.Call, "paths": paths, "reported": t.Writes != nil, "failed": t.OK != nil && !*t.OK, "before": before, "after": s.version()}
+	if w.Worker != "" {
+		data["worker"] = w.Worker
+	}
 	return w.peer.Call("emit", w.Dir, map[string]any{"type": "autoland.recorded", "id": w.ID + "/" + s.DirID, "data": data}, nil)
 }

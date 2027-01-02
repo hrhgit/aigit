@@ -75,6 +75,7 @@ type Event struct {
 	At      int64             `json:"at" doc:"Unix 毫秒"`
 	Session string            `json:"session" doc:"宿主/会话号"`
 	Actor   *string           `json:"actor" doc:"子 agent 的编号，主 agent 为 null"`
+	Worker  string            `json:"worker,omitzero" doc:"在独立工作目录干活且能核对身份的子会话，格式为宿主/会话号"`
 	Turn    *string           `json:"turn" doc:"这一轮的编号"`
 	Repo    string            `json:"repo" doc:"仓库的公共 git 目录"`
 	Dir     string            `json:"dir" doc:"工作目录的根，路径都相对它"`

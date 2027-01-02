@@ -39,6 +39,9 @@ type Open struct {
 	Tool  *event.Tool   `json:"tool,omitzero"`
 	Task  *event.Tasked `json:"task,omitzero"`
 	Acted *event.Acted  `json:"acted,omitzero"`
+	// Other 跟着 actor 记它实际动过手的独立工作目录。
+	Other  []Place `json:"other,omitzero"`
+	Worker string  `json:"worker,omitzero"`
 	// Missing 是宿主上次说后台已经没有它了，还在等它的结果。
 	Missing bool `json:"missing,omitzero"`
 	// Pushed 是连着让这个子 agent 接着做了几次。
@@ -151,7 +154,7 @@ func (s *step) emit(e *event.Event) *event.Event {
 // guess 补一条宿主没报的结束，记在它开始的地方。
 func (s *step) guess(t event.Type, data any, from Open) {
 	s.emit(&event.Event{
-		Type: t, Data: data, Actor: from.Actor, Turn: from.Turn, Inferred: true,
+		Type: t, Data: data, Actor: from.Actor, Worker: from.Worker, Turn: from.Turn, Inferred: true,
 		Repo: from.Place.Repo, Dir: from.Place.Dir, Cwd: from.Place.Cwd,
 	})
 }
@@ -222,7 +225,10 @@ func (s *step) arrive(e *event.Event, r *host.Report) {
 			s.Phase = Busy
 		}
 	}
-	s.Place, s.Last = s.place, s.at
+	if r.ActorWorker == "" {
+		s.Place = s.place
+	}
+	s.Last = s.at
 	if r.Address != nil {
 		s.Address = r.Address
 	}
@@ -295,13 +301,14 @@ func (s *step) arrive(e *event.Event, r *host.Report) {
 		if e.Type != event.ToolEnd || s.Phase != Idle {
 			s.active(e)
 		}
+		s.actorWork(e)
 		s.tool(e, d)
 	case event.Tasked:
 		s.task(e, d)
 	case event.Acted:
 		if e.Type == event.ActorStart {
 			d.Parent = nil
-			s.Actors[*e.Actor] = Open{Place: s.place, Actor: e.Actor, Turn: s.Turn, At: s.at, Acted: &d}
+			s.Actors[*e.Actor] = Open{Place: s.place, Actor: e.Actor, Turn: s.Turn, At: s.at, Acted: &d, Worker: r.ActorWorker}
 		} else {
 			s.closeTools(e.Actor)
 			if s.Actors[*e.Actor].Pushed >= MaxPushes {
@@ -327,6 +334,28 @@ func (s *step) arrive(e *event.Event, r *host.Report) {
 		s.emit(e)
 	default:
 		s.emit(e)
+	}
+}
+
+func (s *step) actorWork(e *event.Event) {
+	if e.Actor == nil || e.Late {
+		return
+	}
+	a, ok := s.Actors[*e.Actor]
+	if !ok || a.Worker == "" || a.Place.Dir == s.place.Dir {
+		return
+	}
+	e.Worker = a.Worker
+	if e.Type != event.ToolAsk && !slices.ContainsFunc(a.Other, func(p Place) bool { return p.Dir == s.place.Dir }) {
+		a.Other = append(a.Other, s.place)
+		s.Actors[*e.Actor] = a
+	}
+}
+
+func (s *step) closeActorPlaces(a Open, d event.Acted, inferred bool) {
+	for _, p := range a.Other {
+		s.emit(&event.Event{Type: event.ActorEnd, Actor: a.Actor, Worker: a.Worker, Data: d,
+			Repo: p.Repo, Dir: p.Dir, Cwd: p.Cwd, Inferred: inferred})
 	}
 }
 
@@ -449,6 +478,7 @@ func (s *step) closeOpen() {
 		acted.Outcome = event.Ptr(event.Unknown)
 		delete(s.Actors, id)
 		s.guess(event.ActorEnd, acted, from)
+		s.closeActorPlaces(from, acted, true)
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Tasks)) {
 		s.closeTask(id, event.Unknown)
@@ -517,9 +547,11 @@ func (st *State) After(id string, at int64, asked *event.Event, v Verdict) []*ev
 			d.Asked = asked
 		}
 		can := slices.DeleteFunc(slices.Clone(asked.Can), func(c string) bool { return c != event.CanText })
-		s.emit(&event.Event{Type: event.ToolStart, Actor: asked.Actor, Turn: asked.Turn, Data: d, Can: can, Big: asked.Big, Late: asked.Late})
+		started := &event.Event{Type: event.ToolStart, Actor: asked.Actor, Turn: asked.Turn, Data: d, Can: can, Big: asked.Big, Late: asked.Late}
+		s.actorWork(started)
+		s.emit(started)
 		if d.Call != nil {
-			st.Tools[*d.Call] = Open{Place: s.place, Actor: asked.Actor, Turn: asked.Turn, At: at, Tool: &d}
+			st.Tools[*d.Call] = Open{Place: s.place, Actor: asked.Actor, Worker: started.Worker, Turn: asked.Turn, At: at, Tool: &d}
 		}
 	case event.Turned:
 		if st.Turn != nil && (asked.Turn == nil || *st.Turn != *asked.Turn) {
@@ -543,6 +575,7 @@ func (st *State) After(id string, at int64, asked *event.Event, v Verdict) []*ev
 			}
 			return nil
 		}
+		s.closeActorPlaces(st.Actors[*asked.Actor], d, false)
 		delete(st.Actors, *asked.Actor)
 		// 放在后台的子 agent 同时是一个任务，编号相同。
 		if _, ok := st.Tasks[*asked.Actor]; ok {

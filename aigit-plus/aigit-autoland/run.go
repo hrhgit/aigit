@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json/v2"
 	"io"
 	"os"
@@ -74,7 +75,7 @@ func (n runNotice) record(path string, open map[string]job) error {
 	asked := digest(strings.Join(n.Requested, "\x00"))
 	var ticket string
 	for _, j := range open {
-		if j.Run == "" || j.Session != value(n.Agent) || j.Receipt.Asked != asked {
+		if j.Run == "" || cmp.Or(j.Worker, j.Session) != value(n.Agent) || j.Receipt.Asked != asked {
 			continue
 		}
 		if ticket != "" {
@@ -142,10 +143,10 @@ func (w *work) checkResult(j job, base string, ok *bool) {
 			w.checked(result.Scopes, *result.Code == 0)
 			return
 		}
-		// 队列跳过命令也可能返回成功。只有本次实际执行的回执能解除阻挡。
-		if ok != nil && *ok {
-			ok = nil
-		}
+	}
+	// 跳过、缩小范围和跨目录都可能报成功。只有本次、本目录的回执能解除阻挡。
+	if (j.Receipt.Queued || j.Run != "") && ok != nil && *ok {
+		ok = nil
 	}
 	if ok != nil {
 		if *ok || j.Proven {

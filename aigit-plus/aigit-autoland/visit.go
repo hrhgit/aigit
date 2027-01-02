@@ -44,7 +44,7 @@ func (w *work) visit(t tool) error {
 		} else {
 			v.close(key)
 			// 没记成的留给那个目录自己收尾时再记，不耽误这边。
-			if snap, err := publish(dir, w.Session, paths, v.Release, false); err != nil {
+			if snap, err := publish(dir, w.writer(), paths, v.Release, false); err != nil {
 				v.Fault = kit.AsError(err)
 			} else {
 				v.Release, v.Fault = nil, nil

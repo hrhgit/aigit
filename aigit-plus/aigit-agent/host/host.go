@@ -30,6 +30,8 @@ type Report struct {
 	Actor   *string
 	Events  []*event.Event
 	Big     event.Big
+	// ActorWorker 是宿主确认的子线程命令行身份，和父会话的送话身份分开。
+	ActorWorker string
 	// Settled 是这一批里已经有结果的工具调用。没报过结束的由底座补上。
 	Settled []string
 	// Running 是还在后台跑的任务，nil 表示宿主没说。

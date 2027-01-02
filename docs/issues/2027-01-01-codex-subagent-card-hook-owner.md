@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2027-01-01 ruihuas-MacBook-Air.local eb446184
 ---
@@ -13,3 +13,5 @@ seen: 2027-01-01 ruihuas-MacBook-Air.local eb446184
 **影响：** 独立工作目录也会把落地算到主卡。子卡的结果已保存，等它完成的后续任务可能一直等。可核对主干内容和改动的落地记录。
 
 **已知原因：** 开卡按 CODEX_THREAD_ID 识别子线程。Codex 的工具事件共用主会话 session_id，自动记版本取所属会话。缺会话号的第 4 版按目录归子卡。用同一条 merge 读取请求将第 4 版合回落地，find.rs 冲突，fileclass.rs 和 file_declarations.rs 又加入旧版函数和测试，后两个文件未报冲突，交付核对无法认定旧版已被接替。另见[共用目录时后半段由另一会话记下](2026-12-30-card-stuck-after-peer-records-later-edits.md)。
+
+**处理：** Codex 的 agent_id 对应子线程 CODEX_THREAD_ID。底座保留父会话送话地址，同时给独立子目录的版本记录、落地和卡片传递子线程身份。TestCodexChildWorktreeOwnership 已核对两版署名、子卡和主干内容。

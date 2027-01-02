@@ -124,18 +124,37 @@ func (e *event) output() (string, bool) {
 	}
 	return text, true
 }
-func (s *state) command(e *event, c call, ok bool) string {
+func cargoBuildFailed(output string) bool {
+	for line := range strings.Lines(output) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "{") {
+			continue
+		}
+		var item struct {
+			Reason  string `json:"reason"`
+			Success *bool  `json:"success"`
+		}
+		if json.Unmarshal([]byte(line), &item) == nil && item.Reason == "build-finished" {
+			return item.Success != nil && !*item.Success
+		}
+	}
+	return false
+}
+
+func (s *state) command(e *event, c call, ok *bool) string {
 	if c.Merge {
 		return c.conflict(e.Dir)
 	}
 	output, known := e.output()
 	switch kind(c.Command) {
 	case "test":
-		if c.Sample.Kind() == '{' && (known || ok) {
-			return s.failure(e.Dir, c.Command, ok, cause(e.Dir, c.Command, c.Sample, output, ok))
+		if ok == nil && known && strings.HasPrefix(testCommand(c.Command), "cargo ") && cargoBuildFailed(output) {
+			ok = new(false)
+		}
+		if ok != nil && c.Sample.Kind() == '{' && (known || *ok) {
+			return s.failure(e.Dir, c.Command, *ok, cause(e.Dir, c.Command, c.Sample, output, *ok))
 		}
 	case "status":
-		if ok && known {
+		if kit.Says(ok) && known {
 			return s.status(e, c.Command, output)
 		}
 	}

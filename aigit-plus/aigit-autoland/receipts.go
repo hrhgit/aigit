@@ -12,6 +12,7 @@ type receipt struct {
 	Path      string `json:"path"`
 	Before    string `json:"before"`
 	Asked     string `json:"asked"`
+	Queued    bool   `json:"queued,omitempty" kit:"default"`
 	Local     bool   `json:"local"`
 	Ambiguous bool   `json:"ambiguous"`
 }

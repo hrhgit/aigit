@@ -68,9 +68,9 @@ func (s *scene) tool(kind string, reads []read, writes []string, cmd string, act
 	d["ok"] = true
 	return s.emit("tool.end", d, out)
 }
-func (s *scene) read(from, to int) {
+func (s *scene) read(from, to int, parts ...string) {
 	s.t.Helper()
-	s.want(s.tool("read", []read{{Path: "f", From: from, To: to}}, []string{}, "", func() string { return "" }))
+	s.want(s.tool("read", []read{{Path: "f", From: from, To: to}}, []string{}, "", func() string { return "" }), parts...)
 }
 func (s *scene) write(kind, text string) string {
 	return s.tool(kind, nil, []string{"f"}, "", func() string { s.Write(filepath.Join(s.Dir, "f"), text); return "" })
@@ -112,7 +112,7 @@ func TestReadRanges(t *testing.T) {
 			}
 			s.land()
 			if mode == "reread" {
-				s.read(2, 2)
+				s.read(2, 2, "change middle")
 			}
 			if mode == "untouched" {
 				s.want(s.stop())
@@ -120,7 +120,9 @@ func TestReadRanges(t *testing.T) {
 			}
 			got := s.write("write", "one\npeer\nend\n")
 			if mode == "hit" {
-				s.want(got, "f", "2", "change middle")
+				s.want(got, "f", "读过的第 2 行", "change middle")
+			} else if mode == "outside" {
+				s.want(got)
 			} else {
 				s.want(got)
 			}
@@ -133,7 +135,7 @@ func TestOverwrite(t *testing.T) {
 			s := setup(t)
 			id := s.land()
 			if mode == "read" {
-				s.read(2, 2)
+				s.read(2, 2, "change middle")
 			}
 			if mode == "same" {
 				s.want(s.write("overwrite", "one\npeer\nnew\n"))
@@ -160,7 +162,7 @@ func TestOverwrite(t *testing.T) {
 func TestReadSurvivesNextLanding(t *testing.T) {
 	s := setup(t)
 	s.land()
-	s.read(2, 2)
+	s.read(2, 2, "change middle")
 	dir := s.Dir
 	s.Dir = s.peer
 	s.Write(filepath.Join(s.Dir, "f"), "one\npeer\nlast\n")

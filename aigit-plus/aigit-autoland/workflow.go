@@ -39,6 +39,7 @@ type job struct {
 	Proven     bool     `json:"proven"`
 	Background bool     `json:"background"`
 	Session    string   `json:"session"`
+	Worker     string   `json:"worker,omitempty" kit:"default"`
 	Call       string   `json:"call"`
 	Actor      string   `json:"actor"`
 	Hold       string   `json:"hold"`
@@ -126,7 +127,7 @@ func handle(p *kit.Peer, e event) error {
 	w, err := load(p, e)
 	if err != nil {
 		if strings.HasSuffix(e.Type, ".end") {
-			_, recordErr := publish(e.Dir, e.Session, nil, nil, false)
+			_, recordErr := publish(e.Dir, e.writer(), nil, nil, false)
 			err = errors.Join(err, recordErr)
 		}
 		return errors.Join(told, err)
@@ -145,8 +146,15 @@ func (w *work) key(kind, name string) string {
 	return kind + "/" + w.Session + "\x00" + value(w.Actor) + "\x00" + name
 }
 
+func (e event) writer() string {
+	if e.Worker != "" {
+		return e.Worker
+	}
+	return e.Session
+}
+
 func (w *work) start(key string, j job, background bool) error {
-	j.Session, j.Actor, j.Background = w.Session, value(w.Actor), background
+	j.Session, j.Worker, j.Actor, j.Background = w.Session, w.Worker, value(w.Actor), background
 	var err error
 	if background || j.Hold != "" {
 		j.Hold = "aigit-autoland-" + digest(key)
@@ -249,8 +257,16 @@ func (w *work) apply() error {
 		return w.start(w.key("actor", ""), job{}, true)
 	case "actor.end":
 		w.close(w.key("actor", ""))
+		if w.Worker != "" {
+			delete(w.Writers, w.Worker)
+			for key, j := range w.Open {
+				if j.Session == w.Session && j.Actor == value(w.Actor) {
+					w.close(key)
+				}
+			}
+		}
 		if !w.Inferred && len(w.Writers) == 0 && w.Ending == "" {
-			w.Ending = w.Session
+			w.Ending = w.writer()
 		}
 	case "turn.start":
 		if w.Ending == w.Session {
@@ -321,6 +337,11 @@ func (w *work) tool(t tool) error {
 		}
 	}
 	if w.Type == "tool.start" {
+		if actor := w.key("actor", ""); w.Worker != "" && w.Open[actor].Session == "" {
+			if err := w.start(actor, job{}, true); err != nil {
+				return err
+			}
+		}
 		var j job
 		if t.Writes == nil || len(paths) > 1 || t.Command != nil {
 			j.Hold = "foreground"
@@ -333,7 +354,7 @@ func (w *work) tool(t tool) error {
 			w.parseCheck(key, *t.Command, &j)
 			if j.Receipt.Local || len(j.Checks) > 0 {
 				// 没记下时不认这次检查的结果，轮末再记一次。
-				if snap, err := publish(w.Dir, w.Session, nil, nil, false); err != nil {
+				if snap, err := publish(w.Dir, w.writer(), nil, nil, false); err != nil {
 					w.Fault = kit.AsError(err)
 				} else {
 					j.Version, j.Head = snap.version(), snap.Head
@@ -387,15 +408,15 @@ func (w *work) observe(s snapshot) {
 		if author := value(s.Status.Version.Who.Agent); author != "" {
 			w.Author = author
 		}
-		if w.Type == "tool.end" && w.Actor == nil && (s.Published != nil || w.Author == w.Session && w.Ending == "") {
-			w.Writers[w.Session] = true
+		if w.Type == "tool.end" && (w.Actor == nil || w.Worker != "") && (s.Published != nil || w.Author == w.writer() && w.Ending == "") {
+			w.Writers[w.writer()] = true
 		}
 	}
 }
 
 func (w *work) record(paths []string, finished job, ok *bool, command bool) error {
 	follow := len(w.Open) == 0 && len(paths) == 0
-	snap, err := publish(w.Dir, w.Session, paths, w.Release, follow)
+	snap, err := publish(w.Dir, w.writer(), paths, w.Release, follow)
 	if err != nil {
 		w.Fault = kit.AsError(err)
 		if !w.stopped() {
@@ -446,7 +467,7 @@ func (w *work) stopped() bool {
 		return false
 	}
 	for session := range w.Writers {
-		if session != w.Session || w.Due == "" {
+		if session != w.writer() || w.Due == "" {
 			return false
 		}
 	}

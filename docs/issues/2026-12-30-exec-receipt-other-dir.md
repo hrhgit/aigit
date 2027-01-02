@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-30 claude-code-dev f5042c43
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev f5042c43
 **影响：** 只影响同一条命令文字的记录：先前失败、后来缩小后通过，会当成已修好。直接在自己目录里跑的不受影响。
 
 **已知原因：** landing/narrowed.rs 按会话所在目录找 aigit-test-exec.json。要让它按命令实际所在的目录去读。
+
+**处理：** 已复跑 -C、跨目录 cd 和 cd . 的实际缩小命令。检查结果按本次命令的回执核对，旧失败未被宿主成功状态清除；回到原目录跑完整范围并通过后才解除。

@@ -160,7 +160,8 @@ func mergeSources(dir string, paths []string) map[string]string {
 		if !ok || info.Merging == nil {
 			return nil
 		}
-		base, target, unresolved = info.Base, *info.Merging, info.Unresolved
+		// 合并开始后 AIGit 的 base 已推进到目标。HEAD 仍是带入这些文件之前的提交。
+		target, unresolved = *info.Merging, info.Unresolved
 	} else {
 		data, ok := git(dir, "diff", "--name-only", "--diff-filter=U", "-z")
 		if !ok {

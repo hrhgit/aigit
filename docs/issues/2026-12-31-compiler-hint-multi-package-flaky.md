@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-31 claude-code-dev fdc071fd
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-31 claude-code-dev fdc071fd
 **影响：** 整批测试偶尔多一条失败，单独复跑可排除
 
 **已知原因：** 没查
+
+**处理：** 修复 Codex 未提供命令退出码时从 Cargo 结构化 build-finished 结果确认失败。真实 Cargo 回归覆盖 app 和 peer 同时失败仅提示一次，以及修改 peer 后不再提示。

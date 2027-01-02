@@ -1,11 +1,62 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/kittest"
 )
+
+func TestNarrowedCheckInAnotherWorktree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("队列更换命令的夹具使用 sh")
+	}
+	for _, prefix := range []string{"aigit -C ../b run", "cd ../b && aigit run", "cd . && aigit run"} {
+		t.Run(prefix, func(t *testing.T) {
+			s := setup(t)
+			a, b := s.Dir, filepath.Join(s.Root, "b")
+			s.Aigit("connect", b)
+			s.Install("aigit-run", kittest.Program(t, "aigit-run", "aigit-plus/aigit-run"))
+			s.Aigit("autoland", "install")
+			listener := filepath.Join(s.Root, "narrow")
+			s.Write(listener, "#!/bin/sh\ncase $(cat) in *'\"when\":\"queued\"'*) printf '%s\\n' '"+`{"ok":true,"do":"replace","command":["sh","-c","pwd > ran-in-b"],"note":"narrowed"}`+"' ;; esac\n")
+			if err := os.Chmod(listener, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			s.Git("config", "aigit.narrow.program", listener)
+			s.Git("config", "aigit-run.before.narrow", "v1")
+			s.write("must stay blocked")
+			s.check("cargo test --workspace", false)
+			s.Env = []string{"AIGIT_AGENT=" + s.session}
+			runDir := b
+			if strings.HasPrefix(prefix, "cd . ") {
+				runDir = a
+			}
+			d := bash("cross-worktree", prefix+" -- cargo test --workspace", true)
+			s.emit("tool.start", d)
+			out := s.Run(a, "sh", "-c", d["command"].(string))
+			if out.Code != 0 {
+				t.Fatalf("%+v", out)
+			}
+			if got, err := os.ReadFile(filepath.Join(runDir, "ran-in-b")); err != nil || strings.TrimSpace(string(got)) != runDir {
+				t.Fatalf("替换后的命令没有在 %s 执行：%q %v", runDir, got, err)
+			}
+			if err := os.Remove(filepath.Join(runDir, "ran-in-b")); err != nil {
+				t.Fatal(err)
+			}
+			s.emit("tool.end", d)
+			if got := s.stop(); !strings.Contains(got, "最近一次检查没过") {
+				t.Fatal(got)
+			}
+			s.want("seed", 0)
+			s.check("cargo test --workspace", true)
+			s.want("must stay blocked", 0)
+		})
+	}
+}
 
 func TestRunReceipt(t *testing.T) {
 	s := setup(t)

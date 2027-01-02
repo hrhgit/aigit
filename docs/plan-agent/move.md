@@ -107,7 +107,9 @@ AIGIT_TEST_SETUP_BIN="$PWD/target/debug" aigit run -- go test -count=1 -run '^Te
 aigit run -- cargo test -p aigit --test no_prose_match
 ```
 
-### 旧问题核对
+### 旧问题复测
+
+2027-01-02 复跑五项旧问题。四项已由修复和定向回归处理，首次普通 Edit 仍因首次加载 Git 配置和主干规则启动两个 Git 子进程，记为未解决。
 
 | 记录 | 结论 |
 |---|---|
@@ -120,11 +122,11 @@ aigit run -- cargo test -p aigit --test no_prose_match
 | [Claude 额度](../issues/2026-12-31-claude-stop-reason-turn-not-found.md) | fixed，TestLimitAcrossSummaryAndQueue 使用原两轮时间戳 |
 | [agy 端口](../issues/2026-12-28-agy-wake-port-reuse.md) | fixed，替身保持监听并明确拒收 |
 | [空闲预期](../issues/2026-12-30-agent-idle-test-expectations.md)、[落地基准](../issues/2026-12-31-agent-landing-bench-expectations.md) | fixed，TestChildrenAndTasks、TestRunnerKeepsItsHoldAcrossLanding 和 TestWokenWhileBackgroundRuns |
-| [首次编辑启动 Git](../issues/2026-12-29-agent-edit-cold-git.md) | open，速度测的是预热后耗时，冷启动子进程数尚待单独核对 |
-| [跨目录检查](../issues/2026-12-30-exec-receipt-other-dir.md) | open，排队回执已核对，跨目录缩小检查范围的原例尚待复跑 |
-| [多包编译提示](../issues/2026-12-31-compiler-hint-multi-package-flaky.md) | open，繁忙机器下多包全部无关的原例待核对 |
-| [子会话身份](../issues/2027-01-01-codex-subagent-card-hook-owner.md) | open，保存 actor 与子会话独立开卡的真实版本署名仍需联合核对 |
-| [来源漏文件](../issues/2027-01-01-origin-note-drops-files.md) | open，notice 已核对可见文件、覆盖和冲突，原记录中的三种顺序尚未全部复跑 |
+| [首次编辑启动 Git](../issues/2026-12-29-agent-edit-cold-git.md) | 仍 open，冷启动实测约 102 ms，启动一次 config 和一次 ls-tree；服务已起来后约 10 ms、Git 0 次 |
+| [跨目录检查](../issues/2026-12-30-exec-receipt-other-dir.md) | fixed，TestNarrowedCheckInAnotherWorktree 核对 -C、cd 到别的目录与 cd .，先前失败均保留到原范围真实通过 |
+| [多包编译提示](../issues/2026-12-31-compiler-hint-multi-package-flaky.md) | fixed，TestCodexCompilerHintForAllFailingPackages 用真实 Cargo JSON 核对 app 和 peer 同时报错只提示一次，改 peer/README 后不提示 |
+| [子会话身份](../issues/2027-01-01-codex-subagent-card-hook-owner.md) | fixed，TestCodexChildWorktreeOwnership 核对 Codex 子编号、独立目录、版本作者、卡片和落地 |
+| [来源漏文件](../issues/2027-01-01-origin-note-drops-files.md) | fixed，TestOriginAfterLanding、TestOriginDuringWork、TestOriginDuringConflict 覆盖 14 个文件、同目录新改动和冲突中另一个文件 |
 
 另核对新底座的[长路径](../issues/2027-01-01-codex-test-socket-path.md)与[脚本编译](../issues/2027-01-01-agent-next-links-build.md)，均已 fixed。高负载下的强杀放行、即时查询和审查流程偶发问题保留原记录。安装双机同步登记见[已有问题](../issues/2026-12-30-setup-five-tests-red-on-main.md)。
 

@@ -53,10 +53,14 @@ func (Host) Read(raw []byte, _ map[string]string) (*host.Report, error) {
 		return nil, kit.Errorf("payload", "Codex 没给会话号或 hook 名")
 	}
 	r := &host.Report{Hook: p.Hook, Session: p.Session, Cwd: p.Cwd, Turn: p.Turn, Actor: p.Actor, Model: p.Model}
+	if p.Actor != nil && *p.Actor != "" {
+		r.ActorWorker = "codex/" + *p.Actor
+	}
 	if p.Actor == nil && p.Transcript != nil {
 		r.Address = address(*p.Transcript)
 	}
 	e := &event.Event{Actor: p.Actor, Can: []string{}}
+	e.Worker = r.ActorWorker
 	r.Events = []*event.Event{e}
 	switch p.Hook {
 	case "SessionStart":

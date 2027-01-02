@@ -37,6 +37,15 @@ type call struct {
 
 func digest(text string) string { h := sha256.Sum256([]byte(text)); return hex.EncodeToString(h[:]) }
 func ref(dir, name string) string {
+	if name == "refs/aigit/main" {
+		if g, err := kit.DiscoverLocal(dir); err == nil {
+			if data, err := os.ReadFile(filepath.Join(g.CommonDir, filepath.FromSlash(name))); err == nil {
+				if id := strings.TrimSpace(string(data)); kit.ValidOID(id) {
+					return id
+				}
+			}
+		}
+	}
 	data, err := kit.GitAt(dir, "读提交", nil, nil, "rev-parse", "--verify", "--quiet", name)
 	id := strings.TrimSpace(string(data))
 	if err != nil || !kit.ValidOID(id) {
@@ -146,23 +155,29 @@ func (s *state) process(e *event, t tool) string {
 	case "tool.end":
 		c, ok := s.Calls[*t.Call]
 		delete(s.Calls, *t.Call)
-		if !ok || t.OK == nil {
+		if !ok {
 			return ""
 		}
 		if t.Command != nil && c.Command != "" && c.Command == *t.Command {
-			return s.command(e, c, *t.OK)
+			return s.command(e, c, t.OK)
 		}
-		if !*t.OK || c.Main == "" {
+		if !kit.Says(t.OK) || c.Main == "" {
 			return ""
 		}
+		var notes []string
 		for _, r := range t.Reads {
-			if !r.Search {
-				s.remember(e.Dir, c, r)
+			if !r.Search && s.remember(e.Dir, c, r) {
+				if text := s.touched(e, c, r.Path); text != "" {
+					notes = append(notes, text)
+				}
 			}
 		}
 		if t.Writes != nil {
-			return s.wrote(e, c, *t.Writes, slices.Contains(t.Kind, "overwrite"))
+			if text := s.wrote(e, c, *t.Writes, slices.Contains(t.Kind, "overwrite")); text != "" {
+				notes = append(notes, text)
+			}
 		}
+		return strings.Join(notes, "\n")
 	case "turn.step":
 		if e.has("text") {
 			text := strings.Join(s.Later, "\n")

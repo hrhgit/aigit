@@ -71,7 +71,7 @@ func literal(parts []syntax.WordPart) (string, bool) {
 	return text.String(), true
 }
 
-func unwrap(words []string) []string {
+func unwrap(words []string) (plain, queued []string) {
 	for len(words) > 0 {
 		switch words[0] {
 		case "env", "exec", "command":
@@ -82,14 +82,17 @@ func unwrap(words []string) []string {
 		case "aigit", "aigit-run":
 			i := slices.Index(words, "--")
 			if i < 0 || words[0] == "aigit" && !slices.Contains(words[:i], "run") {
-				return words
+				return words, queued
 			}
 			words = words[i+1:]
+			if queued == nil {
+				queued = words
+			}
 		default:
-			return words
+			return words, queued
 		}
 	}
-	return words
+	return words, queued
 }
 
 func (w *work) parseCheck(key, command string, j *job) {
@@ -118,16 +121,24 @@ func (w *work) parseCheck(key, command string, j *job) {
 		return
 	}
 	prefixes := checkPrefixes(w.Dir)
-	if len(calls) == 1 {
-		call := calls[0]
-		words := unwrap(call)
-		if slices.Equal(words, []string{"aigit", "test", "local"}) || slices.Equal(words, []string{"aigit", "test", "local", "--json"}) || slices.Equal(words, []string{"aigit-test", "local"}) {
+	var asked []string
+	substantive := 0
+	for _, call := range calls {
+		if slices.Contains([]string{"cd", "export", "unset", "pushd", "popd"}, call[0]) {
+			continue
+		}
+		substantive++
+		words, queued := unwrap(call)
+		if len(calls) == 1 && (slices.Equal(words, []string{"aigit", "test", "local"}) || slices.Equal(words, []string{"aigit", "test", "local", "--json"}) || slices.Equal(words, []string{"aigit-test", "local"})) {
 			j.Receipt = w.localReceipt(key)
 			return
 		}
-		if i := slices.Index(call, "--"); i > 0 && (slices.Contains(call[:i], "aigit-run") || slices.Contains(call[:i], "aigit") && slices.Contains(call[:i], "run")) {
-			j.Receipt.Asked = digest(strings.Join(call[i+1:], "\x00"))
+		if queued != nil {
+			j.Receipt.Queued, asked = true, queued
 		}
+	}
+	if substantive == 1 && len(asked) > 0 {
+		j.Receipt.Asked = digest(strings.Join(asked, "\x00"))
 	}
 	j.Checks, j.Proven = scopeOf(calls, prefixes)
 }
@@ -149,7 +160,7 @@ func scopeOf(calls [][]string, prefixes []string) ([]string, bool) {
 	var family string
 	var location string
 	for _, call := range calls {
-		words := unwrap(call)
+		words, _ := unwrap(call)
 		if len(words) == 0 || slices.Contains(words, "--help") || slices.Contains(words, "-h") {
 			return nil, false
 		}

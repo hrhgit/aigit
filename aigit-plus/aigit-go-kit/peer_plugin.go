@@ -16,6 +16,7 @@ type PeerEvent struct {
 	Type     string         `json:"type"`
 	Session  string         `json:"session"`
 	Actor    *string        `json:"actor" kit:"nullable"`
+	Worker   string         `json:"worker,omitzero" kit:"default"`
 	Dir      string         `json:"dir"`
 	Repo     string         `json:"repo"`
 	Late     bool           `json:"late" kit:"default"`

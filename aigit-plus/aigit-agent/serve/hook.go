@@ -66,6 +66,12 @@ func (s *Service) hook(req *wire.Request, h wire.Hook, raw []byte) (any, error) 
 	if r == nil {
 		return wire.HookReply{}, nil
 	}
+	// 子线程的工具可在独立目录运行，hook 进程本身仍从父会话目录启动。
+	if r.ActorWorker != "" && r.Cwd != req.Cwd && filepath.IsAbs(r.Cwd) {
+		if actual, ok := locate(r.Cwd); ok {
+			place = actual
+		}
+	}
 	place.Cwd = r.Cwd
 	if h.Nested {
 		for _, e := range r.Events {

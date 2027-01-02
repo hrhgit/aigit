@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json/v2"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +12,67 @@ import (
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent/wire"
 )
+
+func TestFirstEditGitProcesses(t *testing.T) {
+	s := setupStage(t, "claude")
+	trace := filepath.Join(s.base, "git-trace.jsonl")
+	s.scene.env = append(s.scene.env, "GIT_TRACE2_EVENT="+trace)
+	p := payload{
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "Edit",
+		"tool_use_id":     "first-edit",
+		"tool_input":      payload{"file_path": filepath.Join(s.dir, "f"), "old_string": "seed", "new_string": "changed"},
+	}
+	started := time.Now()
+	s.hook(p)
+	cold := time.Since(started)
+	data, err := os.ReadFile(trace)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	commands := map[string]int{}
+	for line := range strings.Lines(string(data)) {
+		var e struct {
+			Event string   `json:"event"`
+			Argv  []string `json:"argv"`
+		}
+		if json.Unmarshal([]byte(line), &e) == nil && e.Event == "start" {
+			t.Logf("首次编辑 Git %q", e.Argv)
+			for _, command := range []string{"config", "ls-tree"} {
+				if slices.Contains(e.Argv, command) {
+					commands[command]++
+				}
+			}
+			if !slices.Contains(e.Argv, "config") && !slices.Contains(e.Argv, "ls-tree") {
+				t.Errorf("首次编辑多启动了 Git %q", e.Argv)
+			}
+		}
+	}
+	t.Logf("冷启动 %v，Git %v", cold, commands)
+	if commands["config"] > 1 || commands["ls-tree"] > 1 {
+		t.Fatal(commands)
+	}
+	p["hook_event_name"] = "PostToolUse"
+	p["tool_response"] = payload{"filePath": filepath.Join(s.dir, "f")}
+	s.write(filepath.Join(s.dir, "f"), "changed\n")
+	s.hook(p)
+	if err := os.Remove(trace); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	p["hook_event_name"], p["tool_use_id"] = "PreToolUse", "next-edit"
+	delete(p, "tool_response")
+	started = time.Now()
+	s.hook(p)
+	if data, err := os.ReadFile(trace); err == nil && len(data) > 0 || err != nil && !os.IsNotExist(err) {
+		t.Fatalf("已启动的服务仍让 Git 处理普通编辑：%s %v", data, err)
+	}
+	t.Logf("服务已启动后 %v，Git 0 次", time.Since(started))
+	p["hook_event_name"] = "PostToolUse"
+	p["tool_response"] = payload{"filePath": filepath.Join(s.dir, "f")}
+	s.hook(p)
+	s.hook(payload{"hook_event_name": "Stop", "stop_hook_active": false})
+	s.git("-C", s.dir, "diff", "--exit-code", "refs/aigit/main", "--", "f")
+}
 
 // 底座处理一次事件要多久，不算 hook 程序自己的启动。几种情形轮着量，机器忙闲对它们一样。
 //

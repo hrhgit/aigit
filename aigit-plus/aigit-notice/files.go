@@ -45,21 +45,21 @@ func (s *state) finish(dir string) string {
 	return strings.Join(notes, "\n")
 }
 func hasLine(text, line string) bool { return strings.Contains("\n"+text+"\n", "\n"+line+"\n") }
-func (s *state) remember(dir string, c call, r read) {
+func (s *state) remember(dir string, c call, r read) bool {
 	text, ok := content(dir, r.Path)
 	if !ok || digest(text) != c.Before[r.Path] {
-		return
+		return false
 	}
 	original, ok := git(dir, "show", c.Main+":"+r.Path)
 	if !ok || original != text {
-		return
+		return false
 	}
 	from, to := max(1, r.From), r.To
 	if to == 0 {
 		to = strings.Count(strings.TrimSuffix(text, "\n"), "\n") + 1
 	}
 	if to < from {
-		return
+		return false
 	}
 	var keep []view
 	for _, v := range s.Reads[r.Path] {
@@ -68,6 +68,44 @@ func (s *state) remember(dir string, c call, r read) {
 		}
 	}
 	s.Reads[r.Path] = append(keep, view{c.Main, from, to})
+	return true
+}
+
+// 调用方已核对读取或写入前的内容确实来自 c.Main。
+func (s *state) touched(e *event, c call, path string) string {
+	if s.Base == "" {
+		return ""
+	}
+	w, hasWriter := writer(e, path)
+	if hasWriter && w.Writer == e.key() {
+		return ""
+	}
+	id := latest(e.Dir, s.Base, c.Main, path)
+	key := w.Hash
+	from := ""
+	if id != "" {
+		key = id
+		from = otherSources(e.Dir, []string{id}, e.Session)[id]
+	}
+	if key == "" || s.Seen[path] == key {
+		return ""
+	}
+	if from == "" && hasWriter {
+		if open := openCards(e); open != nil {
+			card := open[w.Writer]
+			if card.title != "" && card.start <= w.At/1000 {
+				from = card.title
+			}
+		}
+	}
+	if from == "" {
+		from = "来源不明"
+	}
+	if s.Seen == nil {
+		s.Seen = map[string]string{}
+	}
+	s.Seen[path] = key
+	return fmt.Sprintf("%s 的改动来自%s。", path, from)
 }
 
 type hunk struct{ old, count, row, added int }
@@ -218,7 +256,7 @@ func (s *state) wrote(e *event, c call, paths []string, whole bool) string {
 			continue
 		}
 		s.record(e, path, c.Main, hash)
-		if len(s.Reads[path]) == 0 && (!whole || s.Base == c.Main) {
+		if len(s.Reads[path]) == 0 && s.Base == c.Main {
 			continue
 		}
 		before, ok := git(e.Dir, "show", c.Main+":"+path)
