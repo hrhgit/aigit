@@ -89,8 +89,21 @@ func (w *work) checksFailed() []trouble {
 	if w.Commit || len(w.Failed) == 0 || w.Asked != "" && w.Asked == w.Version {
 		return nil
 	}
+	var problems []trouble
+	for _, failed := range []bool{true, false} {
+		if issue := w.checkProblem(failed); issue != nil {
+			problems = append(problems, *issue)
+		}
+	}
+	return problems
+}
+
+func (w *work) checkProblem(failed bool) *trouble {
 	var scopes, names []string
-	for scope := range w.Failed {
+	for scope, definite := range w.Failed {
+		if definite != failed {
+			continue
+		}
 		scopes = append(scopes, scope)
 		name, _, _ := strings.Cut(scope, " #")
 		name, _, _ = strings.Cut(name, " -p ")
@@ -103,8 +116,15 @@ func (w *work) checksFailed() []trouble {
 	}
 	slices.Sort(scopes)
 	slices.Sort(names)
-	return []trouble{{Kind: "checks/" + digest(strings.Join(scopes, "\n")), By: bySession,
-		Text: "最近一次检查没过（" + strings.Join(names, "、") + "），所以先不落。修好后重跑同样的检查，通过就会落。不修也要落就提交。"}}
+	if len(scopes) == 0 {
+		return nil
+	}
+	if !failed {
+		return &trouble{Kind: "unknown/" + digest(strings.Join(scopes, "\n")), By: bySession,
+			Text: "检查结果未知（" + strings.Join(names, "、") + "），所以先不落。请用 `aigit run -- <原检查命令>` 重跑，确认通过后会自动落地。"}
+	}
+	return &trouble{Kind: "checks/" + digest(strings.Join(scopes, "\n")), By: bySession,
+		Text: "最近一次检查没过（" + strings.Join(names, "、") + "），所以先不落。修好后重跑同样的检查，通过就会落。不修也要落就提交。"}
 }
 
 // unfinished 是目录里有没做完的合并或写盘，这时不能申请落地。

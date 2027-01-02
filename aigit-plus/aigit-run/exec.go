@@ -176,6 +176,7 @@ func (r *run) writes(argv []string) string {
 }
 
 func (r *run) enter(agent *string) (syscall.Signal, error) {
+	r.asked.notice.Agent = agent
 	key, resources := r.place.commandKey(r.source, r.argv), r.resources()
 	r.asked.notice.CommandKey, r.asked.notice.Resources = &key, resources
 	home := stateDir()

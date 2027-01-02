@@ -33,17 +33,22 @@ func (e PeerEvent) checkPeer(repo string) error {
 // PeerPlugin 管长开插件的命令和登记。事件类型 E 嵌入 PeerEvent，
 // Handle 自己决定怎样处理迟到和推断的事件。提供 Status 时也登记状态查询。
 type PeerPlugin[E interface{ checkPeer(string) error }] struct {
-	Name   string
-	About  string
-	Listen string // aigit-agent.on.<名字> 的 JSON
-	Handle func(*Peer, *E) (any, error)
-	Status func(*App, *Git) error
+	Name      string
+	About     string
+	Listen    string // aigit-agent.on.<名字> 的 JSON
+	Handle    func(*Peer, *E) (any, error)
+	Status    func(*App, *Git) error
+	BeforeRun func(*App, io.Reader) error // 同时订阅命令排队、开始和结束
+
 }
 
 func (plugin PeerPlugin[E]) Main() {
 	commands := []string{"install", "uninstall"}
 	if plugin.Status != nil {
 		commands = append(commands, "status")
+	}
+	if plugin.BeforeRun != nil {
+		commands = append(commands, "before-run")
 	}
 	commands = append(commands, "agent-serve")
 	usage := "aigit " + plugin.Name + " <" + strings.Join(commands, "|") + ">"
@@ -56,6 +61,12 @@ func (plugin PeerPlugin[E]) Main() {
 	cmd := args[0]
 	if !slices.Contains(commands, cmd) {
 		app.Misused("没有这个命令 %s", cmd)
+	}
+	if cmd == "before-run" {
+		if err := plugin.BeforeRun(app, os.Stdin); err != nil {
+			app.Fail(err)
+		}
+		return
 	}
 	if cmd == "agent-serve" {
 		if err := plugin.Serve(os.Stdin, os.Stdout); err != nil {
@@ -87,6 +98,16 @@ func (plugin PeerPlugin[E]) Main() {
 func (plugin PeerPlugin[E]) register(g *Git, install bool) error {
 	if plugin.Status != nil {
 		if _, err := g.SetPoints(plugin.Name, []Point{Status}, install); err != nil {
+			return err
+		}
+	}
+	if plugin.BeforeRun != nil {
+		key := "aigit-run.before." + plugin.Name
+		if install {
+			if err := g.SetConfig(key, "v1"); err != nil {
+				return err
+			}
+		} else if _, err := g.UnsetLocalConfig(key); err != nil {
 			return err
 		}
 	}

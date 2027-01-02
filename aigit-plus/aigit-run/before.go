@@ -33,6 +33,7 @@ const (
 
 // notice 是给登记方的话。字段只加不改。
 type notice struct {
+	Agent     *string  `json:"agent"`
 	When      string   `json:"when"`
 	ID        string   `json:"id"` // 三次的号相同
 	Directory string   `json:"directory"`

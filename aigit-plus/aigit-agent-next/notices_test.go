@@ -57,7 +57,7 @@ func setupStage(t *testing.T, host string) *stage {
 	s := &stage{rig: r, main: r.dir}
 	bin := filepath.Dir(s.exe)
 	s.copy(kittest.Program(t, "aigit", ""), filepath.Join(bin, "aigit"))
-	for _, name := range []string{"aigit-autoland", "aigit-notice"} {
+	for _, name := range []string{"aigit-autoland", "aigit-notice", "aigit-run"} {
 		s.copy(kittest.Program(t, name, "aigit-plus/"+name), filepath.Join(bin, name))
 	}
 	s.env = slices.DeleteFunc(s.env, func(pair string) bool { return strings.HasPrefix(pair, "PATH=") })
@@ -72,6 +72,9 @@ func setupStage(t *testing.T, host string) *stage {
 	s.write(filepath.Join(s.main, "f"), "seed\n")
 	s.git("-C", s.main, "add", "f")
 	s.git("-C", s.main, "commit", "-q", "-m", "seed")
+	// 真实宿主沿用本机登录目录，显式指定临时程序，防止调用已安装的旧版。
+	s.git("-C", s.main, "config", "aigit.agent.program", s.exe)
+	s.git("-C", s.main, "config", "aigit.run.program", filepath.Join(bin, "aigit-run"))
 	s.aigit("", "init")
 	s.dir = filepath.Join(s.base, "work")
 	s.aigit("", "connect", s.dir)
@@ -292,12 +295,12 @@ var noticeScenes = []struct {
 		s.write(s.file(), "v1\n")
 		s.tool("check", "")
 		if s.host == "agy" || s.host == "codex" {
-			s.fire(onStop, "")
-			s.delivered(0)
-			if s.main1() != "v1" {
-				s.t.Error("未知结果被当成了失败")
+			reply := s.fire(onStop, "")
+			s.has(reply, "检查结果未知", "aigit run --", "`go test`")
+			s.delivered(1)
+			if strings.Contains(reply, "最近一次检查没过") || s.main1() != "seed" {
+				s.t.Error("未知结果应暂缓落地且不能报失败", reply)
 			}
-			s.t.Log("宿主未给结构化退出码，检查失败无法识别")
 			return
 		}
 		s.has(s.fire(onStop, ""), "这次的改动没进主干", "`go test`")

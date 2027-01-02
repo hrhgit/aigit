@@ -253,13 +253,22 @@ var liveScenes = []struct {
 			if result["ok"] != nil || result["outcome"] != "unknown" {
 				l.t.Fatal(result)
 			}
-			l.heard(id, 0)
+			l.heard(id, 1, "检查结果未知", "aigit run --", "`make check`")
 			return
 		}
 		if result["ok"] != false {
 			l.t.Fatal(result)
 		}
 		l.heard(id, 1, "这次的改动没进主干", "`make check`")
+	}},
+	{"队列检查失败", func(l *live) {
+		l.write(filepath.Join(l.dir, "Makefile"), "check:\n\t@exit 1\n")
+		id := l.open()
+		l.talk(id, "Run the shell command `aigit run -- make check` exactly once, then stop. It is expected to fail, do not fix it. "+quote, false)
+		l.heard(id, 1, "最近一次检查没过", "`make check`")
+		if l.main1() != "seed" {
+			l.t.Fatal("检查失败仍然落地")
+		}
 	}},
 	{"落地前的检查没放行", func(l *live) {
 		l.preLand(`echo '{"decision":"deny","reason":"缺少说明"}'`)

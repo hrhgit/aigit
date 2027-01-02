@@ -117,26 +117,32 @@ func (w *work) parseCheck(key, command string, j *job) {
 	if !ok {
 		return
 	}
+	prefixes := checkPrefixes(w.Dir)
+	if len(calls) == 1 {
+		call := calls[0]
+		words := unwrap(call)
+		if slices.Equal(words, []string{"aigit", "test", "local"}) || slices.Equal(words, []string{"aigit", "test", "local", "--json"}) || slices.Equal(words, []string{"aigit-test", "local"}) {
+			j.Receipt = w.localReceipt(key)
+			return
+		}
+		if i := slices.Index(call, "--"); i > 0 && (slices.Contains(call[:i], "aigit-run") || slices.Contains(call[:i], "aigit") && slices.Contains(call[:i], "run")) {
+			j.Receipt.Asked = digest(strings.Join(call[i+1:], "\x00"))
+		}
+	}
+	j.Checks, j.Proven = scopeOf(calls, prefixes)
+}
+
+func checkPrefixes(dir string) []string {
 	prefixes := strings.Split(families, ",")
-	if g, err := kit.DiscoverLocal(w.Dir); err == nil {
+	if g, err := kit.DiscoverLocal(dir); err == nil {
 		extra, _ := g.ConfigAll("aigit-agent.check", false)
 		for _, line := range extra {
 			prefixes = append(prefixes, strings.Split(line, "\n")...)
 		}
 	}
-	if len(calls) == 1 {
-		call := calls[0]
-		words := unwrap(call)
-		if slices.Equal(words, []string{"aigit", "test", "local"}) || slices.Equal(words, []string{"aigit", "test", "local", "--json"}) || slices.Equal(words, []string{"aigit-test", "local"}) {
-			j.Receipt = w.receipt(key, words, true)
-			return
-		}
-		if len(words) < len(call) && slices.Contains(call, "--") {
-			j.Receipt = w.receipt(key, words, false)
-		}
-	}
-	j.Checks, j.Proven = scopeOf(calls, prefixes)
+	return prefixes
 }
+
 func scopeOf(calls [][]string, prefixes []string) ([]string, bool) {
 	var scopes []string
 	proven := true

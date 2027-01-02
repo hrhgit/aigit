@@ -66,6 +66,7 @@ aigit run jobs --recent 10             # 正在跑、在等和最近结束的
 | `full` | `--full` 的理由，没写是 `null` |
 | `nested` | 是不是在另一次 `aigit run` 里面 |
 | `resources`、`command_key` | 占着的目录和名字，同一条命令在各工作目录都相同的键。写法同 `jobs`，`queued` 时还没有 |
+| `agent` | 执行会话，排队前或无法确定时为 `null` |
 | `exit_code`、`run_ms` | 只在 `finished` 时有 |
 
 `queued` 要回答，其余两次的回答不看：

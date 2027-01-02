@@ -33,14 +33,30 @@ func TestCheckScope(t *testing.T) {
 func TestReceipts(t *testing.T) {
 	s := setup(t)
 	s.write("verified")
-	dir := s.Git("rev-parse", "--absolute-git-dir")
 	s.check("cargo test -p a", false)
+	s.check("cargo test -p b", false)
 	d := bash("run", "aigit run -- cargo test --workspace", true)
 	s.emit("tool.start", d)
-	s.Write(filepath.Join(dir, "aigit-test-exec.json"), `{"run_id":"1","asked":["cargo","test","--workspace"],"ran":["cargo","test","-p","b"]}`)
+	path := statePath(s.repo, s.Dir)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := decodeState(path, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := runNotice{When: "starting", Directory: s.Dir, Agent: &s.session, ID: "1", Requested: []string{"cargo", "test", "--workspace"}, Command: []string{"cargo", "test", "-p", "b"}}
+	if err := n.record(path, st.Open); err != nil {
+		t.Fatal(err)
+	}
+	n.When, n.ExitCode = "finished", new(0)
+	if err := n.record(path, st.Open); err != nil {
+		t.Fatal(err)
+	}
 	s.emit("tool.end", d)
 	s.want("seed", 0)
-	s.check("cargo test --workspace", true)
+	s.check("cargo test -p a", true)
 	s.want("verified", 0)
 }
 func TestLocal(t *testing.T) {

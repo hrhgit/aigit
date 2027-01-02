@@ -37,6 +37,7 @@ func (l *lab) notices(name string) []notice {
 
 func TestAListenerCanReplaceTheCommandAndIsToldWhenItRunsAndEnds(t *testing.T) {
 	l := newLab(t)
+	l.Env = append(l.Env, "AIGIT_AGENT=codex/one")
 	l.listener("narrow", `printf '{"ok":true,"do":"replace","command":["sh","-c","echo less; exit 3"],"note":"只跑改到的"}'`)
 	out := l.Run(l.Dir, "aigit-run", "--full", "为什么", "--", "sh", "-c", "echo all")
 	equal(t, out.Code, 3, out)
@@ -55,6 +56,9 @@ func TestAListenerCanReplaceTheCommandAndIsToldWhenItRunsAndEnds(t *testing.T) {
 	equal(t, told[0].Command[2], "echo all")
 	equal(t, told[1].Command[2], "echo less; exit 3")
 	equal(t, told[0].CommandKey, nil)
+	equal(t, told[0].Agent, nil)
+	equal(t, *told[1].Agent, "codex/one")
+	equal(t, *told[2].Agent, "codex/one")
 	equal(t, *told[1].CommandKey, l.recent()[0]["command_key"].(string))
 	equal(t, told[1].ExitCode, nil)
 	equal(t, *told[2].ExitCode, 3)

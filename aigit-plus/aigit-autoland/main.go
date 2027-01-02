@@ -8,8 +8,9 @@ var plugin = kit.PeerPlugin[event]{
 	About: "按工具、后台任务和回合进度记版本、占目录和落地",
 	Listen: `{"v":1,"match":{"type":["tool.start","tool.end","task.*","actor.*","turn.start","turn.end","session.end",` +
 		`"timer.fired","aigit.landed","aigit.noop","aigit.rejected","aigit.canceled","aigit.reverted"]},"answer":true}`,
-	Handle: receive,
-	Status: showAlarms,
+	Handle:    receive,
+	Status:    showAlarms,
+	BeforeRun: beforeRun,
 }
 
 func main() { plugin.Main() }

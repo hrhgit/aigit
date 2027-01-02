@@ -34,6 +34,7 @@ type state struct {
 }
 
 type job struct {
+	Run        string   `json:"run,omitempty" kit:"default"` // 本次工具对应的独立回执目录
 	Receipt    receipt  `json:"receipt"`
 	Proven     bool     `json:"proven"`
 	Background bool     `json:"background"`
@@ -57,8 +58,9 @@ type tool struct {
 type work struct {
 	event
 	*state
-	path string
-	peer *kit.Peer
+	path     string
+	peer     *kit.Peer
+	consumed []string
 }
 
 func digest(text string) string {
@@ -99,7 +101,17 @@ func (w *work) save() error {
 	if err != nil {
 		return err
 	}
-	return kit.WriteFileAtomic(w.path, data, false)
+	if err := kit.WriteFileAtomic(w.path, data, false); err != nil {
+		return err
+	}
+	// 状态落盘后才能清走回执，否则中断重放时会丢结果。
+	for _, ticket := range w.consumed {
+		if err := os.RemoveAll(runDir(w.path, ticket)); err != nil {
+			return err
+		}
+	}
+	w.consumed = nil
+	return nil
 }
 
 func handle(p *kit.Peer, e event) error {
@@ -175,6 +187,9 @@ func (w *work) holdDuration(background bool) (int, error) {
 func (w *work) close(key string) job {
 	j := w.Open[key]
 	delete(w.Open, key)
+	if j.Run != "" {
+		w.consumed = append(w.consumed, j.Run)
+	}
 	if j.Hold != "" {
 		w.Release = append(w.Release, j.Hold)
 	}
@@ -322,6 +337,9 @@ func (w *work) tool(t tool) error {
 					w.Fault = kit.AsError(err)
 				} else {
 					j.Version, j.Head = snap.version(), snap.Head
+					if j.Version != "" && !j.Receipt.Local && j.Receipt.Asked != "" {
+						j.Run = w.ID
+					}
 					w.observe(snap)
 				}
 			} else {
@@ -403,8 +421,8 @@ func (w *work) record(paths []string, finished job, ok *bool, command bool) erro
 			w.Due, w.Commit = w.Version, true
 		}
 	}
-	if finished.Version == w.Version && ok != nil {
-		w.result(finished, snap.Status.Version.Base, *ok)
+	if finished.Version == w.Version {
+		w.checkResult(finished, snap.Status.Version.Base, ok)
 	}
 	if !w.stopped() {
 		return nil
