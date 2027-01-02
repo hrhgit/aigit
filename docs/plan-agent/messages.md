@@ -39,6 +39,8 @@ say(s, "你派的卡做完了：…", { when: ["turn.end", "idle"], key: "card:7
 
 命令行写作 `aigit agent say <会话> <话> --when next`，`when` 和 `to` 里写条件时直接给 JSON。插件可以调命令行，也可以直接连底座发 `{"op":"say",…}`，是同一个操作。`messages` 查走到了哪一步和全文，`recall` 按编号或按 `from` 加 `key` 撤回，`hosts` 看各家能做什么。
 
+`say --input` 和 `recall --input` 可以一次提交多项，输入 `{"items":[…]}`，每项是带 `key` 的单次参数。按输入顺序执行，返回 `protocol: 1` 和 `results`，每项有 `key`、`ok`，失败时另有 `error`。发送者按顺序核对回执和键，只重试没确认的项。
+
 ### 时候到了怎么送
 
 第 3 步定。时候到了和从哪条路送是两件事。时候一到就记下来，之后有哪条路走得通就走哪条，这样错过当时那一刻也不会丢。

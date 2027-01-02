@@ -198,25 +198,43 @@ fn tell_is_on_by_default() {
     let log = lab.agent_log();
     assert!(log.contains(&format!("cwd={}", wire_path(&b))), "{log}");
     assert!(
-        log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --to-responsible --paths-from - --text")
-            && log.contains("stdin=src/extra.rs,"),
+        crate::common::notice(
+            &log,
+            None,
+            "aigit-crosscheck:note:src/extra.rs",
+            "read",
+            "src/extra.rs"
+        ),
         "{log}"
     );
     assert!(log.contains("old_helper"), "{log}");
-    assert!(!log.contains("--todo"), "删的一方还没落地，只附注：{log}");
+    assert!(
+        !log.contains(r#""need":"act""#),
+        "删的一方还没落地，只附注：{log}"
+    );
 
     // 删的一方落地后再查：升级为 todo 键并带上 --todo 和 --paths-from -，同时撤掉旧 note 键。
     lab.land(&a);
     lab.check();
     let log = lab.agent_log();
     assert!(
-        log.contains(
-            "args=tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo --paths-from - --text"
-        ) && log.contains("stdin=src/extra.rs,"),
+        crate::common::notice(
+            &log,
+            None,
+            "aigit-crosscheck:todo:src/extra.rs",
+            "act",
+            "src/extra.rs"
+        ),
         "另一方落地后要加 --todo：{log}"
     );
     assert!(
-        log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --clear"),
+        crate::common::notice(
+            &log,
+            None,
+            "aigit-crosscheck:note:src/extra.rs",
+            "recall",
+            ""
+        ),
         "升级为 todo 后应撤掉同文件旧 note 键：{log}"
     );
 
@@ -226,10 +244,16 @@ fn tell_is_on_by_default() {
     let after_off = lab.agent_log();
     let delta = &after_off[log.len()..];
     assert!(
-        delta.contains("args=tell --key aigit-crosscheck:todo:src/extra.rs --clear"),
+        crate::common::notice(
+            &delta,
+            None,
+            "aigit-crosscheck:todo:src/extra.rs",
+            "recall",
+            ""
+        ),
         "关闭开关应撤掉旧提醒：{delta}"
     );
-    assert!(!delta.contains("--text"), "{delta}");
+    assert!(!delta.contains("args=say"), "{delta}");
     lab.check();
     assert_eq!(lab.agent_log(), after_off, "清空后再次检查不应再发任何调用");
     assert_eq!(lab.status()["tell"], false);
@@ -345,7 +369,7 @@ fn fix_retries_without_another_check_and_updates_status() {
     for _ in 0..2 {
         lab.aigit(&lab.repo(), &["fix", "_tick"]);
     }
-    assert_eq!(lab.agent_log().matches("--text").count(), 1);
+    assert_eq!(lab.agent_log().matches("args=say").count(), 1);
     assert_eq!(lab.status()["held"], serde_json::json!([]));
 }
 
@@ -361,7 +385,7 @@ fn failed_tell_does_not_clear_prior_reminder() {
     lab.publish(&b);
     lab.check();
     let before = lab.agent_log();
-    assert!(before.contains("--text"), "{before}");
+    assert!(before.contains("args=say"), "{before}");
 
     // 模拟一次 tell 失败：绝不能顺手发 --clear 抹掉之前有效的提醒。
     lab.install_failing_tell_mock_agent();
@@ -369,9 +393,9 @@ fn failed_tell_does_not_clear_prior_reminder() {
     lab.check();
     let after = lab.agent_log();
     let delta = &after[before.len()..];
-    assert!(delta.contains("--text"), "{delta}");
+    assert!(delta.contains("args=say"), "{delta}");
     assert!(
-        !delta.contains("--clear"),
+        !delta.contains("args=recall"),
         "单次 tell 失败不应误发 --clear：{delta}"
     );
 }
@@ -519,17 +543,23 @@ fn doc_and_comment_mentions_do_not_hide_real_code_use() {
 
     let log = lab.agent_log();
     assert!(
-        log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo --paths-from -",
-            wire_path(&b)
-        )) && log.contains("stdin=src/extra.rs,"),
+        crate::common::notice(
+            &log,
+            Some(&b.canonicalize().unwrap()),
+            "aigit-crosscheck:todo:src/extra.rs",
+            "act",
+            "src/extra.rs"
+        ),
         "文档提及不能吞掉真实代码调用的 --todo：{log}"
     );
     assert!(
-        log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --to-responsible --todo --paths-from -",
-            wire_path(&c)
-        )) && log.contains("stdin=src/app.c,"),
+        crate::common::notice(
+            &log,
+            Some(&c.canonicalize().unwrap()),
+            "aigit-crosscheck:todo:src/app.c",
+            "act",
+            "src/app.c"
+        ),
         "前置注释不能吞掉后续代码行的 --todo：{log}"
     );
 }
@@ -545,7 +575,7 @@ fn clear_told_retries_after_transient_agent_failure() {
     lab.write(&b, "src/extra.rs", "fn extra() {\n    old_helper();\n}\n");
     lab.publish(&b);
     lab.check();
-    assert!(lab.agent_log().contains("--text"));
+    assert!(lab.agent_log().contains("args=say"));
 
     // 关掉开关且 aigit-agent 临时失败：不应丢失待撤回目录。
     lab.git(&lab.repo(), &["config", "aigit-crosscheck.tell", "false"]);
@@ -553,7 +583,7 @@ fn clear_told_retries_after_transient_agent_failure() {
     let before_fail = lab.agent_log();
     lab.check();
     let fail_delta = &lab.agent_log()[before_fail.len()..];
-    assert!(fail_delta.contains("--clear"), "{fail_delta}");
+    assert!(fail_delta.contains("args=recall"), "{fail_delta}");
 
     // 恢复 aigit-agent 后下一次检查必须重试 --clear，成功后不再重复调。
     lab.install_mock_agent();
@@ -561,7 +591,7 @@ fn clear_told_retries_after_transient_agent_failure() {
     lab.check();
     let retry_delta = &lab.agent_log()[before_retry.len()..];
     assert!(
-        retry_delta.contains("--clear"),
+        retry_delta.contains("args=recall"),
         "临时失败后应保留待撤回目录并在下次重试：{retry_delta}"
     );
     let after_retry = lab.agent_log();

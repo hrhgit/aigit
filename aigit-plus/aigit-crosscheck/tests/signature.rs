@@ -56,7 +56,7 @@ fn last_told(lab: &Lab, dir: &Path) -> String {
 fn last_told_text(lab: &Lab, dir: &Path) -> String {
     told_entries(lab, dir)
         .into_iter()
-        .rfind(|e| e.contains("--text"))
+        .rfind(|e| e.contains("args=say"))
         .unwrap_or_default()
 }
 
@@ -89,18 +89,26 @@ fn both_in_flight_user_gets_note_changer_gets_warning() {
     // 用旧签名的一方：附注，挂在用的文件上。
     let told_b = last_told(&lab, &b);
     assert!(
-        told_b.contains(
-            "tell --key aigit-crosscheck:note:src/extra.rs --to-responsible --paths-from - --text"
-        ) && told_b.contains("stdin=src/extra.rs,"),
+        crate::common::notice(
+            &told_b,
+            None,
+            "aigit-crosscheck:note:src/extra.rs",
+            "read",
+            "src/extra.rs"
+        ),
         "{told_b}"
     );
     assert!(told_b.contains("src/extra.rs:2"), "{told_b}");
     // 改签名的一方：警告，指明按旧签名在用的并行目录名、改动短号与位置，先把旧的留着；挂在改签名的文件上。
     let told_a = last_told(&lab, &a);
     assert!(
-        told_a.contains(
-            "tell --key aigit-crosscheck:note:src/lib.rs --to-responsible --paths-from - --text"
-        ) && told_a.contains("stdin=src/lib.rs,"),
+        crate::common::notice(
+            &told_a,
+            None,
+            "aigit-crosscheck:note:src/lib.rs",
+            "read",
+            "src/lib.rs"
+        ),
         "{told_a}"
     );
     assert!(told_a.contains("还有 1 个并行工作目录"), "{told_a}");
@@ -122,12 +130,12 @@ fn both_in_flight_user_gets_note_changer_gets_warning() {
     lab.check();
     assert!(sig_hits(&lab).is_empty(), "{}", lab.status());
     assert!(
-        last_told(&lab, &a).contains("--clear"),
+        last_told(&lab, &a).contains("args=recall"),
         "{}",
         lab.agent_log()
     );
     assert!(
-        last_told(&lab, &b).contains("--clear"),
+        last_told(&lab, &b).contains("args=recall"),
         "{}",
         lab.agent_log()
     );
@@ -149,14 +157,24 @@ fn changer_lands_first_user_gets_todo() {
     assert_eq!(h["other_landed"], true);
     let told_b = last_told_text(&lab, &b);
     assert!(
-        told_b
-            .contains("tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo --paths-from - --text")
-            && told_b.contains("stdin=src/extra.rs,"),
+        crate::common::notice(
+            &told_b,
+            None,
+            "aigit-crosscheck:todo:src/extra.rs",
+            "act",
+            "src/extra.rs"
+        ),
         "{told_b}"
     );
     assert!(told_b.contains(MERGE_MAIN), "{told_b}");
     assert!(
-        last_told(&lab, &b).contains("aigit-crosscheck:note:src/extra.rs --clear"),
+        crate::common::notice(
+            &last_told(&lab, &b),
+            None,
+            "aigit-crosscheck:note:src/extra.rs",
+            "recall",
+            ""
+        ),
         "升级成 todo 后应撤掉旧 note 键：{}",
         lab.agent_log()
     );
@@ -189,14 +207,25 @@ fn user_lands_first_changer_gets_todo() {
     assert_eq!(h["other_at"]["line"], 2);
     let told_a = last_told_text(&lab, &a);
     assert!(
-        told_a.contains("tell --key aigit-crosscheck:todo:src/lib.rs --to-responsible --todo --paths-from - --text")
-            && told_a.contains("stdin=src/lib.rs,"),
+        crate::common::notice(
+            &told_a,
+            None,
+            "aigit-crosscheck:todo:src/lib.rs",
+            "act",
+            "src/lib.rs"
+        ),
         "{told_a}"
     );
     assert!(told_a.contains("src/extra.rs:2"), "{told_a}");
     assert!(told_a.contains(MERGE_MAIN), "{told_a}");
     assert!(
-        last_told(&lab, &a).contains("aigit-crosscheck:note:src/lib.rs --clear"),
+        crate::common::notice(
+            &last_told(&lab, &a),
+            None,
+            "aigit-crosscheck:note:src/lib.rs",
+            "recall",
+            ""
+        ),
         "升级成 todo 后应撤掉旧 note 键：{}",
         lab.agent_log()
     );

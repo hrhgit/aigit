@@ -56,9 +56,9 @@ if test "$CALL_TAG" = sender; then
             touch "$HOME/send_a.ready"
             while test -d "$HOME" && ! test -e "$HOME/send_a.go"; do sleep 0.01; done ;;
     esac
-elif test "$CALL_TAG" = uninstall; then
+elif test "$CALL_TAG" = uninstall && test "$1" = recall; then
     case "$stdin" in
-        *'"aigit-crosscheck:note:src/a.rs","--clear"'*)
+        *'"aigit-crosscheck:note:src/a.rs"'*)
             touch "$HOME/clear_a.ready"
             while test -d "$HOME" && ! test -e "$HOME/clear_a.go"; do sleep 0.01; done ;;
     esac
@@ -78,7 +78,7 @@ fi
             && !check_lock_busy(&lab)
     });
     assert!(removal.try_wait().unwrap().is_none());
-    assert!(!lab.agent_log().contains("--clear"));
+    assert!(!lab.agent_log().contains("args=recall"));
     assert_eq!(
         lab.status()["installed"],
         true,
@@ -115,12 +115,12 @@ fi
 
     let log = lab.agent_log();
     assert_eq!(
-        log.matches("tag=sender args=tell --batch").count(),
+        log.matches("tag=sender args=say --input").count(),
         1,
         "{log}"
     );
     assert_eq!(
-        log.matches("tag=uninstall args=tell --batch").count(),
+        log.matches("tag=uninstall args=recall --input").count(),
         1,
         "{log}"
     );
@@ -128,12 +128,12 @@ fi
         !log.contains("tag=mid_uninstall") && !log.contains("tag=mid_event"),
         "卸载期间的新检查与事件不得发任何提醒：{log}"
     );
-    let last_text = log.rfind("--text").unwrap();
-    let first_clear = log.find("--clear").unwrap();
+    let last_text = log.rfind("args=say").unwrap();
+    let first_clear = log.find("args=recall").unwrap();
     assert!(first_clear > last_text, "清理必须排在所有发送之后：{log}");
     assert!(
-        log.contains(r#""aigit-crosscheck:note:src/a.rs","--clear""#)
-            && log.contains(r#""aigit-crosscheck:note:src/b.rs","--clear""#),
+        log.contains(r#""aigit-crosscheck:note:src/a.rs""#)
+            && log.contains(r#""aigit-crosscheck:note:src/b.rs""#),
         "{log}"
     );
     assert_eq!(state(&lab)["told_keys"], json!({}));
@@ -146,7 +146,7 @@ fi
     assert_eq!(lab.status()["installed"], false);
     assert!(
         lab.agent_log()
-            .contains("tag=post_uninstall args=tell --batch")
+            .contains("tag=post_uninstall args=say --input")
     );
     assert_eq!(
         state(&lab)["told_keys"][wire_path(&user)],

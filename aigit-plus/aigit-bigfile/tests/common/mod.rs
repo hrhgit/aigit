@@ -187,13 +187,18 @@ impl Lab {
 
     /// 装上假的 `aigit-agent`。
     pub fn mock_agent(&self) {
-        let path = self.bin_dir.join("aigit-agent");
-        let script = format!(
-            "#!/bin/sh\nif test \"$1\" = whoami; then echo '{{\"ok\":true,\"agent\":null}}'; exit 0; fi\nprintf '%s\\n' \"$PWD\" >> '{}'\nstdin=$(cat)\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; if [ -n \"$stdin\" ]; then printf 'stdin=%s\\037' \"$stdin\"; fi; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
-            self.root.join("agent.cwd").display(),
-            self.root.join("agent.log").display()
+        self.mock_agent_with_hook("");
+    }
+
+    pub fn mock_agent_with_hook(&self, after: &str) {
+        let hook = &format!(
+            r#"printf '%s\n' "$PWD" >> "$HOME/agent.cwd"
+printf '%s %s\n' "$1" "$stdin" >> "$HOME/agent.log"
+{after}"#
         );
-        self.write_exec(&path, &script);
+        let script =
+            include_str!("../../../aigit-test-kit/src/mock-notices.sh").replace("# HOOK", hook);
+        self.write_exec(self.bin_dir.join("aigit-agent"), &script);
     }
 
     /// 假的 `aigit-agent` 每次被调用时的工作目录。
@@ -208,18 +213,32 @@ impl Lab {
     /// 假的 `aigit-agent` 收到的每次调用，参数按顺序。
     pub fn agent_calls(&self) -> Vec<Vec<String>> {
         let log = fs::read_to_string(self.root.join("agent.log")).unwrap_or_default();
-        log.split("\u{1e}\n")
-            .filter(|c| !c.is_empty())
-            .map(|c| {
-                c.split('\u{1f}')
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_string)
-                    .collect()
+        log.lines()
+            .flat_map(|line| {
+                let (op, raw) = line.split_once(' ').unwrap();
+                let batch: serde_json::Value = serde_json::from_str(raw).unwrap();
+                batch["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        let mut fields =
+                            vec![op.to_owned(), item["key"].as_str().unwrap().to_owned()];
+                        if op == "say" {
+                            assert_eq!(item["to"], "claude/test");
+                            assert_eq!(item["check"], true);
+                            fields.push(item["need"].as_str().unwrap().to_owned());
+                            fields.push(item["text"].as_str().unwrap().to_owned());
+                            fields.push(item["when"][0]["path"].to_string());
+                        }
+                        fields
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
 
-    /// 某个键上的 `tell` 调用。
+    /// 某个键上的送话和撤回。
     pub fn tells(&self, key: &str) -> Vec<Vec<String>> {
         self.agent_calls()
             .into_iter()
@@ -233,8 +252,7 @@ pub fn lines(prefix: &str, n: usize) -> String {
     (0..n).map(|i| format!("{prefix} {i}\n")).collect()
 }
 
-/// 一次 `tell` 调用里 `--text` 后面的话；`--clear` 是 `None`。
+/// 送话的正文，撤回时没有。
 pub fn text_of(call: &[String]) -> Option<&str> {
-    let i = call.iter().position(|a| a == "--text")?;
-    call.get(i + 1).map(String::as_str)
+    call.get(3).map(String::as_str)
 }

@@ -58,13 +58,18 @@ fn deleter_in_flight_is_told_to_fix_main_use() {
     let b_key = b.canonicalize().unwrap();
     assert!(log.contains(&format!("cwd={}", a_key.display())), "{log}");
     assert!(
-        log.contains(
-            "args=tell --key aigit-crosscheck:todo:src/lib.rs --to-responsible --todo --paths-from - --text"
-        ) && log.contains("stdin=src/lib.rs,"),
+        crate::common::notice(
+            &log,
+            None,
+            "aigit-crosscheck:todo:src/lib.rs",
+            "act",
+            "src/lib.rs"
+        ),
         "{log}"
     );
     assert!(
-        log.contains(&format!("--version {}", version_of(&lab, &a))),
+        log.contains(r#""check":true"#)
+            && lab.checked_version("aigit-crosscheck:todo:src/lib.rs", &version_of(&lab, &a)),
         "{log}"
     );
     assert!(!log.contains(&format!("cwd={}", b_key.display())), "{log}");
@@ -200,10 +205,13 @@ fn main_doc_mention_does_not_hide_main_code_use() {
     let log = lab.agent_log();
     let a_key = a.canonicalize().unwrap();
     assert!(
-        log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/lib.rs --to-responsible --todo --paths-from -",
-            a_key.display()
-        )) && log.contains("stdin=src/lib.rs,"),
+        crate::common::notice(
+            &log,
+            Some(&a_key),
+            "aigit-crosscheck:todo:src/lib.rs",
+            "act",
+            "src/lib.rs"
+        ),
         "主干文档提及不能吞掉删名方的 --todo：{log}"
     );
 }

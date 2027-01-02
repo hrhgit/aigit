@@ -73,7 +73,7 @@ fn checked_out_after_alert_clears_hanging_notice_and_hides_held_in_status() {
     let calls = lab.tells(NOTICE_BIG);
     assert_eq!(calls.len(), 2, "应补发 --clear 撤掉旧附注：{calls:?}");
     assert!(
-        calls[1].contains(&"--clear".to_string()),
+        calls[1].contains(&"recall".to_string()),
         "第二次应是 --clear：{calls:?}"
     );
 
@@ -170,7 +170,7 @@ fn checked_out_before_enqueued_does_not_emit_split_todo_and_clears_old_notice() 
     assert!(
         notices
             .last()
-            .is_some_and(|c| c.contains(&"--clear".to_string())),
+            .is_some_and(|c| c.contains(&"recall".to_string())),
         "原先挂着的附注应一并撤掉：{notices:?}"
     );
 }
@@ -263,7 +263,7 @@ fn closed_without_landing_clears_hanging_split_todo() {
         "未落地就关闭且已改回时应撤掉拆分待办：{splits:?}"
     );
     assert!(
-        splits[1].contains(&"--clear".to_string()),
+        splits[1].contains(&"recall".to_string()),
         "第二次调用应为 --clear：{splits:?}"
     );
 }

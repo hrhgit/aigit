@@ -5,7 +5,7 @@ use crate::common::{Lab, lines};
 const SPLIT: &str = "aigit-bigfile:split:src/big.rs";
 
 fn is_clear(call: &[String]) -> bool {
-    call.iter().any(|arg| arg == "--clear")
+    call.iter().any(|arg| arg == "recall")
 }
 
 #[test]
@@ -25,7 +25,7 @@ fn split_todo_survives_other_workdir_changes_until_file_is_under_limit() {
     lab.land(&first);
     let calls = lab.tells(SPLIT);
     assert_eq!(calls.len(), 1, "{calls:?}");
-    assert!(calls[0].iter().any(|arg| arg == "--todo"), "{calls:?}");
+    assert!(calls[0].iter().any(|arg| arg == "act"), "{calls:?}");
     assert!(!is_clear(&calls[0]), "{calls:?}");
 
     // A second workdir inherits the oversized main and may keep it oversized.

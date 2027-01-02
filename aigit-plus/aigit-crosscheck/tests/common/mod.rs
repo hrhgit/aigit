@@ -182,50 +182,36 @@ impl Lab {
 
     /// 先让测试记录或阻塞调用，再按收到的请求顺序逐项确认。
     pub fn mock_agent_with_hook(&self, hook: &str) {
-        let success = r#"
-if test "$2" != --batch; then
-    echo '{"ok":true}'
-    exit 0
-fi
-printf '{"ok":true,"protocol":1,"results":['
-sep=''
-marker='["--key","'
-while test "${stdin#*"$marker"}" != "$stdin"; do
-    stdin=${stdin#*"$marker"}
-    key=${stdin%%\"*}
-    printf '%s{"ok":true,"key":"%s"}' "$sep" "$key"
-    sep=,
-done
-echo ']}'
-"#;
-        self.write_exec(
-            self.bin_dir.join("aigit-agent"),
-            &format!("#!/bin/sh\nif test \"$1\" = whoami; then echo '{{\"ok\":true,\"agent\":null}}'; exit 0; fi\nstdin=$(tr '\\n' ',')\n{hook}\n{success}"),
-        );
+        let script =
+            include_str!("../../../aigit-test-kit/src/mock-notices.sh").replace("# HOOK", hook);
+        self.write_exec(self.bin_dir.join("aigit-agent"), &script);
     }
 
-    /// 假的 `aigit-agent`：遇到 `--text` 时失败（模拟单次 tell 失败），遇到 `--clear` 时成功并记日志。
     pub fn install_failing_tell_mock_agent(&self) {
-        let log = self.root.join("agent.log");
-        self.write_exec(
-            self.bin_dir.join("aigit-agent"),
-            &format!(
-                "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--text\" ]; then exit 1; fi\ndone\nprintf '{{\"ok\":true}}\\n'\nexit 0\n",
-                log.display()
-            ),
+        self.mock_agent_with_hook(
+            r#"printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin" >> "$HOME/agent.log"
+if test "$1" = say; then exit 1; fi"#,
         );
     }
 
-    /// 假的 `aigit-agent`：所有调用都失败并记日志（模拟临时故障）。
     pub fn install_always_failing_mock_agent(&self) {
-        let log = self.root.join("agent.log");
-        self.write_exec(
-            self.bin_dir.join("aigit-agent"),
-            &format!(
-                "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nexit 1\n",
-                log.display()
-            ),
+        self.mock_agent_with_hook(
+            r#"printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin" >> "$HOME/agent.log"
+exit 1"#,
         );
+    }
+
+    pub fn checked_version(&self, key: &str, version: &str) -> bool {
+        let state: Value =
+            serde_json::from_slice(&fs::read(self.data_dir().join("fix/state.json")).unwrap())
+                .unwrap();
+        state["jobs"].as_object().unwrap().values().any(|job| {
+            job["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|it| it["key"] == key && it["version"] == version)
+        })
     }
 
     pub fn crosscheck_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
@@ -345,4 +331,33 @@ pub mod barrier {
         st["held"] = progress["held"].clone();
         st
     }
+}
+
+/// 在一次实际送话或撤回中同时核对键、收件人和文件条件。
+pub fn notice(log: &str, dir: Option<&Path>, key: &str, need: &str, path: &str) -> bool {
+    log.lines().any(|line| {
+        let Some((args, raw)) = line.split_once(" stdin=") else {
+            return false;
+        };
+        if let Some(d) = dir {
+            if !args.starts_with(&format!("cwd={} ", d.display())) {
+                return false;
+            }
+        }
+        let batch: Value = serde_json::from_str(raw).unwrap();
+        batch["items"].as_array().unwrap().iter().any(|it| {
+            if it["key"] != key || it["from"] != "fix" {
+                return false;
+            }
+            if need == "recall" {
+                return args.contains("args=recall --input");
+            }
+            args.contains("args=say --input")
+                && it["check"] == true
+                && it["to"] == "claude/test"
+                && it["need"] == need
+                && it["when"][0]["path"] == serde_json::json!([path])
+                && it["text"].is_string()
+        })
+    })
 }

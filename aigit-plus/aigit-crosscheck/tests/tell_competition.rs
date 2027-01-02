@@ -31,16 +31,12 @@ fn slow_dir_a_tell_releases_check_lock_so_dir_b_and_state_commit_finish_first() 
     lab.settle();
 
     // 仅对 BLOCK_DIR（目录 A）的首次 --text 设屏障；目录 B 直接放行。
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-printf 'cwd=%s args=%s\n' "$PWD" "$*" >> "$HOME/agent.log"
+    lab.mock_agent_with_hook(
+        r#"printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin" >> "$HOME/agent.log"
 if test -n "$BLOCK_TAG" && test "$PWD" = "$BLOCK_DIR"; then
     touch "$HOME/$BLOCK_TAG.ready"
     while test -d "$HOME" && ! test -e "$HOME/$BLOCK_TAG.go"; do sleep 0.01; done
 fi
-echo '{"ok":true}'
 "#,
     );
 
@@ -109,16 +105,12 @@ fn slow_dir_a_tell_does_not_block_no_tell_state_commit_and_orders_clear() {
     lab.publish(&dir_a);
     lab.settle();
 
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-printf 'tag=%s args=%s\n' "${CALL_TAG:-clear}" "$*" >> "$HOME/agent.log"
+    lab.mock_agent_with_hook(
+        r#"printf 'tag=%s args=%s\n' "${CALL_TAG:-clear}" "$*" >> "$HOME/agent.log"
 if test "$CALL_TAG" = slow; then
     touch "$HOME/slow_a.ready"
     while test -d "$HOME" && ! test -e "$HOME/slow_a.go"; do sleep 0.01; done
 fi
-echo '{"ok":true}'
 "#,
     );
 
@@ -142,7 +134,7 @@ echo '{"ok":true}'
         },
     );
     assert!(no_tell.try_wait().unwrap().is_none());
-    assert!(!lab.agent_log().contains("--clear"));
+    assert!(!lab.agent_log().contains("args=recall"));
 
     release(&lab, "slow_a");
     assert_eq!(finish(sender)["active"], 1);
@@ -150,7 +142,7 @@ echo '{"ok":true}'
 
     let log = lab.agent_log();
     assert!(
-        log.rfind("--clear").unwrap() > log.rfind("--text").unwrap(),
+        log.rfind("args=recall").unwrap() > log.rfind("args=say").unwrap(),
         "{log}"
     );
     assert_eq!(state(&lab)["told_keys"], json!({}));
@@ -221,7 +213,7 @@ fi
                 .is_some_and(|hits| hits.iter().all(|h| h["active"] == false))
     });
     assert!(fresh.try_wait().unwrap().is_none());
-    assert!(!lab.agent_log().contains("--clear"));
+    assert!(!lab.agent_log().contains("args=recall"));
 
     release(&lab, "old_a");
     assert_eq!(finish(old)["active"], 2);
@@ -230,12 +222,12 @@ fi
     let log = lab.agent_log();
     let calls: Vec<_> = log.lines().collect();
     assert_eq!(calls.len(), 2, "旧计划失效后必须跳过余下外部调用：{log}");
-    assert!(calls[0].contains("tag=old args=tell --batch"), "{log}");
-    assert_eq!(calls[0].matches("--text").count(), 2, "{log}");
-    assert!(calls[1].contains("tag=fresh args=tell --batch"), "{log}");
+    assert!(calls[0].contains("tag=old args=say --input"), "{log}");
+    assert_eq!(calls[0].matches(r#""text":"#).count(), 2, "{log}");
+    assert!(calls[1].contains("tag=fresh args=recall --input"), "{log}");
     for path in ["a.rs", "b.rs", "old.rs"] {
         assert!(
-            calls[1].contains(&format!(r#""aigit-crosscheck:note:src/{path}","--clear""#)),
+            calls[1].contains(&format!(r#""aigit-crosscheck:note:src/{path}""#)),
             "{log}"
         );
     }
@@ -255,17 +247,13 @@ fn late_failing_receipt_on_same_hit_cannot_overwrite_newer_success() {
     lab.publish(&user);
     lab.settle();
 
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-printf 'tag=%s args=%s\n' "${CALL_TAG:-new}" "$*" >> "$HOME/agent.log"
+    lab.mock_agent_with_hook(
+        r#"printf 'tag=%s args=%s\n' "${CALL_TAG:-new}" "$*" >> "$HOME/agent.log"
 if test "$CALL_TAG" = old; then
     touch "$HOME/old.ready"
     while test -d "$HOME" && ! test -e "$HOME/old.go"; do sleep 0.01; done
     exit 1
 fi
-echo '{"ok":true}'
 "#,
     );
 
@@ -307,35 +295,22 @@ fn corrupt_state_recovery_uses_lock_free_agent_status_and_per_dir_clear_lock() {
 
     let status_json = json!({
         "ok": true,
-        "dirs": [{
-            "dir": wire_path(&b),
-            "held": [{
-                "dir": wire_path(&b),
-                "key": "aigit-crosscheck:todo:src/orphan.rs",
-                "todo": true,
-                "paths": ["src/orphan.rs"],
-                "text": "old",
-                "reason": "waiting",
-                "since": 1
-            }]
-        }],
-        "held": []
+        "messages":[{"from":"fix","key":"aigit-crosscheck:todo:src/orphan.rs","state":"waiting","origin":{"dir":wire_path(&b)}}]
     });
     lab.write_exec(
         lab.bin_dir.join("aigit-agent"),
         &format!(
             r#"#!/bin/sh
-if [ "$1" = "status" ]; then
+if [ "$1" = "messages" ]; then
     touch "$HOME/recover_status.ready"
     while test -d "$HOME" && ! test -e "$HOME/recover_status.go"; do sleep 0.01; done
     printf '%s\n' '{}'
     exit 0
 fi
-cat >/dev/null
-printf 'cwd=%s args=%s\n' "$PWD" "$*" >> "$HOME/agent.log"
+printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$(cat)" >> "$HOME/agent.log"
 touch "$HOME/recover_clear.ready"
 while test -d "$HOME" && ! test -e "$HOME/recover_clear.go"; do sleep 0.01; done
-echo '{{"ok":true}}'
+echo '{{"ok":true,"protocol":1,"results":[{{"ok":true,"key":"aigit-crosscheck:todo:src/orphan.rs"}}]}}'
 "#,
             status_json
         ),
@@ -362,10 +337,13 @@ echo '{{"ok":true}}'
     release(&lab, "recover_clear");
 
     assert_eq!(finish(child)["ok"], true);
-    assert!(
-        lab.agent_log()
-            .contains("args=tell --key aigit-crosscheck:todo:src/orphan.rs --clear")
-    );
+    assert!(crate::common::notice(
+        &lab.agent_log(),
+        None,
+        "aigit-crosscheck:todo:src/orphan.rs",
+        "recall",
+        ""
+    ));
     assert_eq!(lab.status()["recovered"], true);
     assert_eq!(state(&lab)["told_keys"], json!({}));
 }

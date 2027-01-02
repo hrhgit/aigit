@@ -100,33 +100,27 @@ fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
     let entries = log_entries(&lab);
     assert_eq!(entries.len(), 1, "同一目录只发一批：{entries:?}");
     let (command, payload) = entries[0].split_once(" stdin=").unwrap();
-    assert!(command.contains("args=tell --batch"), "{command}");
+    assert!(command.contains("args=say --input"), "{command}");
     let batch: Value = serde_json::from_str(payload).unwrap();
-    assert_eq!(batch["protocol"], 1);
-    let items: Vec<Vec<String>> = serde_json::from_value(batch["items"].clone()).unwrap();
+    let items = batch["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
-    let entries: Vec<_> = items.iter().map(|args| args.join(" ")).collect();
-    let note_a = entries
-        .iter()
-        .find(|e| {
-            e.contains(
-                "--key aigit-crosscheck:note:src/a.rs --to-responsible --path src/a.rs --text",
-            )
-        })
-        .unwrap_or_else(|| panic!("应为 src/a.rs 单独发 note 键：{entries:?}"));
-    assert!(
-        !note_a.contains("--todo"),
-        "src/a.rs 仅未落地附注，不应被升级成 --todo：{note_a}"
-    );
-    assert!(
-        !note_a.contains("src/b.rs"),
-        "src/a.rs 附注不应混入 src/b.rs：{note_a}"
-    );
-
-    let todo_b = entries
-        .iter()
-        .find(|e| e.contains("--key aigit-crosscheck:todo:src/b.rs --to-responsible --todo --path src/b.rs --text"))
-        .unwrap_or_else(|| panic!("应为 src/b.rs 单独发 todo 键：{entries:?}"));
+    assert!(crate::common::notice(
+        &entries[0],
+        None,
+        "aigit-crosscheck:note:src/a.rs",
+        "read",
+        "src/a.rs"
+    ));
+    assert!(crate::common::notice(
+        &entries[0],
+        None,
+        "aigit-crosscheck:todo:src/b.rs",
+        "act",
+        "src/b.rs"
+    ));
+    let note_a = items[0]["text"].as_str().unwrap();
+    let todo_b = items[1]["text"].as_str().unwrap();
+    assert!(!note_a.contains("src/b.rs"), "{note_a}");
     assert!(
         !todo_b.contains("src/a.rs"),
         "src/b.rs todo 不应混入 src/a.rs：{todo_b}"
@@ -185,8 +179,13 @@ fn uninstall_clears_told_todos_before_removing_on_event() {
 
     let before = lab.agent_log();
     assert!(
-        before
-            .contains("args=tell --key aigit-crosscheck:todo:src/extra.rs --to-responsible --todo"),
+        crate::common::notice(
+            &before,
+            None,
+            "aigit-crosscheck:todo:src/extra.rs",
+            "act",
+            "src/extra.rs"
+        ),
         "{before}"
     );
 
@@ -194,7 +193,13 @@ fn uninstall_clears_told_todos_before_removing_on_event() {
     assert_eq!(u["installed"], false, "{u}");
     let delta = &lab.agent_log()[before.len()..];
     assert!(
-        delta.contains("args=tell --key aigit-crosscheck:todo:src/extra.rs --clear"),
+        crate::common::notice(
+            &delta,
+            None,
+            "aigit-crosscheck:todo:src/extra.rs",
+            "recall",
+            ""
+        ),
         "uninstall 必须先撤掉所有已发 --todo：{delta}"
     );
     assert_eq!(lab.status()["installed"], false);
@@ -270,10 +275,10 @@ fn uninstall_holds_lock_across_unregister_so_in_flight_on_event_does_not_retell(
 
     let log = lab.agent_log();
     let last_clear = log
-        .rfind("args=tell --key aigit-crosscheck:todo:src/extra.rs --clear")
+        .rfind("args=recall --input")
         .unwrap_or_else(|| panic!("expected --clear in log:\n{log}"));
     assert!(
-        !log[last_clear..].contains("--todo"),
+        !log[last_clear..].contains(r#""need":"act""#),
         "uninstall 之后并发 on-event 不得再补发 --todo：\n{log}"
     );
     assert_eq!(lab.status()["installed"], false);
@@ -302,24 +307,12 @@ fn corrupt_state_recovers_persists_flag_and_clears_orphan_todos() {
     // 假 agent：status --json 返回一个残留孤儿 todo 键，tell 记录日志并返回 ok。
     let status_json = serde_json::json!({
         "ok": true,
-        "dirs": [{
-            "dir": b.to_str().unwrap(),
-            "held": [{
-                "dir": b.to_str().unwrap(),
-                "key": "aigit-crosscheck:todo:src/orphan.rs",
-                "todo": true,
-                "paths": ["src/orphan.rs"],
-                "text": "old",
-                "reason": "waiting",
-                "since": 1
-            }]
-        }],
-        "held": []
+        "messages":[{"from":"fix","key":"aigit-crosscheck:todo:src/orphan.rs","state":"waiting","origin":{"dir":b.to_str().unwrap()}}]
     });
     fs::write(
         &mock_path,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nprintf 'cwd=%s args=%s\\n' \"$PWD\" \"$*\" >> '{}'\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"messages\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$(cat)\" >> '{}'\necho '{{\"ok\":true,\"protocol\":1,\"results\":[{{\"ok\":true,\"key\":\"aigit-crosscheck:todo:src/orphan.rs\"}}]}}' \n",
             status_json,
             log_path.display()
         ),
@@ -344,7 +337,13 @@ fn corrupt_state_recovers_persists_flag_and_clears_orphan_todos() {
     assert!(state_dir.join("state.json.bad").exists());
     let log = lab.agent_log();
     assert!(
-        log.contains("args=tell --key aigit-crosscheck:todo:src/orphan.rs --clear"),
+        crate::common::notice(
+            &log,
+            None,
+            "aigit-crosscheck:todo:src/orphan.rs",
+            "recall",
+            ""
+        ),
         "损坏恢复应主动清理孤儿 todo 键：{log}"
     );
     let st_after = lab.status();

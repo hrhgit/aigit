@@ -35,27 +35,55 @@ type AgentSession struct {
 }
 
 func AgentSessions(dir string) ([]AgentSession, error) {
+	return agentSessions(dir, Aigit)
+}
+
+func agentSessions(dir string, run AgentQuery) ([]AgentSession, error) {
 	var answer struct {
 		Sessions []AgentSession `json:"sessions"`
 	}
-	err := Aigit(dir, &answer, "agent", "sessions", "--json")
+	err := run(dir, &answer, "agent", "sessions", "--json")
 	return answer.Sessions, err
 }
 
 // Writers 在目标目录里按最后写入的先后挑人。需要单个负责人时，找不到写入者才看当前会话。
 func Writers(dir string, paths []string, single bool) ([]string, error) {
-	var reply struct {
-		Files []struct {
-			Session string `json:"session"`
-			Dir     string `json:"dir"`
-			Path    string `json:"path"`
-		} `json:"files"`
-	}
-	if err := Aigit(dir, &reply, "agent", "files", "--wrote", "--json"); err != nil {
+	writers, err := ReadWriters(dir, Aigit)
+	if err != nil {
 		return nil, err
 	}
+	return writers.Pick(paths, single)
+}
+
+type AgentQuery func(dir string, into any, args ...string) error
+
+// WriterList 在同一批通知中只查询一次文件和会话。
+type WriterList struct {
+	dir     string
+	query   AgentQuery
+	current string
+	err     error
+
+	Files []struct {
+		Session string `json:"session"`
+		Dir     string `json:"dir"`
+		Path    string `json:"path"`
+	} `json:"files"`
+}
+
+func ReadWriters(dir string, run AgentQuery) (*WriterList, error) {
+	var list WriterList
+	if err := run(dir, &list, "agent", "files", "--wrote", "--json"); err != nil {
+		return nil, err
+	}
+	list.dir, list.query = dir, run
+	return &list, nil
+}
+
+func (w *WriterList) Pick(paths []string, single bool) ([]string, error) {
+	dir := w.dir
 	var names []string
-	for _, f := range slices.Backward(reply.Files) {
+	for _, f := range slices.Backward(w.Files) {
 		if f.Dir != dir || slices.Contains(names, f.Session) {
 			continue
 		}
@@ -68,14 +96,21 @@ func Writers(dir string, paths []string, single bool) ([]string, error) {
 		}
 	}
 	if len(names) == 0 && single {
-		sessions, err := AgentSessions(dir)
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range sessions {
-			if s.Dir == dir {
-				return []string{s.Session}, nil
+		if w.query != nil {
+			sessions, err := agentSessions(dir, w.query)
+			w.err, w.query = err, nil
+			for _, s := range sessions {
+				if s.Dir == dir {
+					w.current = s.Session
+					break
+				}
 			}
+		}
+		if w.err != nil {
+			return nil, w.err
+		}
+		if w.current != "" {
+			return []string{w.current}, nil
 		}
 	}
 	if len(names) == 0 {

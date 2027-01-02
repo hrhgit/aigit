@@ -101,6 +101,9 @@ func (c *Call) decode(into any) error {
 }
 
 func say(c *Call) (any, error) {
+	if _, ok := c.Args["items"]; ok {
+		return messageBatch(c, say)
+	}
 	var a sayArgs
 	if err := c.decode(&a); err != nil {
 		return nil, err
@@ -315,6 +318,9 @@ func messages(c *Call) (any, error) {
 }
 
 func recall(c *Call) (any, error) {
+	if _, ok := c.Args["items"]; ok {
+		return messageBatch(c, recall)
+	}
 	var a struct {
 		IDs  []string `json:"ids"`
 		From string   `json:"from"`

@@ -5,7 +5,6 @@
 use crate::common::{Lab, lines};
 use serde_json::json;
 use std::fs;
-use std::process::Command;
 use std::time::Duration;
 
 const NOTICE_BIG: &str = "aigit-bigfile:notice:src/big.rs";
@@ -19,13 +18,7 @@ fn small_limits(lab: &Lab) {
 }
 
 fn install_failing_agent(lab: &Lab) {
-    let path = lab.root.join("bin").join("aigit-agent");
-    let script = format!(
-        "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; printf '\\036\\n'; }} >> '{}'\nexit 1\n",
-        lab.root.join("agent.log").display()
-    );
-    fs::write(&path, script).unwrap();
-    Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    lab.mock_agent_with_hook("exit 1");
 }
 
 #[test]
@@ -222,13 +215,13 @@ fn corrupt_state_replays_history_silently_and_clears_orphan_split() {
 
     let new_calls = &lab.agent_calls()[calls_before_corrupt..];
     assert!(
-        new_calls.iter().all(|c| !c.contains(&"--text".to_string())),
+        new_calls.iter().all(|c| !c.contains(&"say".to_string())),
         "静默重放历史事件绝不能重发历史 --text：{new_calls:?}"
     );
     assert!(
         new_calls
             .iter()
-            .any(|c| c.iter().any(|x| x == SPLIT) && c.contains(&"--clear".to_string())),
+            .any(|c| c.iter().any(|x| x == SPLIT) && c.contains(&"recall".to_string())),
         "损坏恢复后文件缩回必须清理原先的 split --todo：{new_calls:?}"
     );
 }

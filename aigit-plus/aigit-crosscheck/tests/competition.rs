@@ -229,16 +229,23 @@ fn landing_during_analysis_sends_only_the_current_todo() {
     assert_eq!(report["changes"], 1);
     assert_eq!(report["active"], 1);
     let log = lab.agent_log();
-    assert_eq!(log.matches("--text").count(), 1, "{log}");
+    assert_eq!(log.matches("args=say").count(), 1, "{log}");
     assert!(
-        log.contains("aigit-crosscheck:todo:src/use.rs --to-responsible --todo"),
+        crate::common::notice(
+            &log,
+            None,
+            "aigit-crosscheck:todo:src/use.rs",
+            "act",
+            "src/use.rs"
+        ),
         "{log}"
     );
     assert!(
-        log.contains(&format!("--version {}", tip.as_str().unwrap())),
+        log.contains(r#""check":true"#)
+            && lab.checked_version("aigit-crosscheck:todo:src/use.rs", tip.as_str().unwrap()),
         "{log}"
     );
-    assert!(!log.contains("--clear"), "{log}");
+    assert!(!log.contains("args=recall"), "{log}");
     assert_eq!(state(&lab)["hits"][0]["other_commit"], main);
 }
 
@@ -338,7 +345,7 @@ fn rule_aba_uses_only_the_sampled_pattern() {
     release(&lab, "swap.diff");
     assert_eq!(finish(next)["active"], 1);
     assert_eq!(lab.active()[0]["key"], "E100");
-    assert_eq!(lab.agent_log().matches("--todo").count(), 1);
+    assert_eq!(lab.agent_log().matches(r#""need":"act""#).count(), 1);
 }
 
 #[test]
@@ -356,7 +363,7 @@ fn uninstall_overtakes_analysis_and_late_event_cannot_send() {
         false
     );
     let cleared = lab.agent_log();
-    assert!(cleared.contains("--clear"), "{cleared}");
+    assert!(cleared.contains("args=recall"), "{cleared}");
     release(&lab, "event.diff");
     finish(event);
     assert_eq!(lab.agent_log(), cleared);
@@ -369,7 +376,7 @@ fn uninstall_invalidates_an_uninstalled_manual_check_already_analyzing() {
     let (lab, _, _) = conflict("uninstall-manual-check");
     lab.install_mock_agent();
     lab.check();
-    assert!(lab.agent_log().contains("--text"));
+    assert!(lab.agent_log().contains("args=say"));
     wrap_git(&lab);
 
     let mut check = start(&lab, "check", "manual", "diff");
@@ -378,7 +385,7 @@ fn uninstall_invalidates_an_uninstalled_manual_check_already_analyzing() {
     let removal = finish(start(&lab, "uninstall", "remove", ""));
     assert_eq!(removal["installed"], false);
     let after_uninstall = lab.agent_log();
-    assert!(after_uninstall.contains("--clear"), "{after_uninstall}");
+    assert!(after_uninstall.contains("args=recall"), "{after_uninstall}");
 
     release(&lab, "manual.diff");
     let report = finish_error(check);
@@ -392,17 +399,13 @@ fn uninstall_invalidates_an_uninstalled_manual_check_already_analyzing() {
 }
 
 fn block_tell(lab: &Lab) {
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-echo "$*" >> "$HOME/agent.log"
+    lab.mock_agent_with_hook(
+        r#"echo "args=$* stdin=$stdin" >> "$HOME/agent.log"
 if test "$BLOCK_AT" = tell; then
     touch "$HOME/sender.ready"
     while test -d "$HOME" && ! test -e "$HOME/sender.go"; do sleep 0.01; done
     touch "$HOME/replied"
 fi
-echo '{"ok":true}'
 "#,
     );
 }
@@ -434,7 +437,7 @@ fn slow_tell_allows_analysis_but_serializes_uninstall_through_receipt() {
         "uninstall 必须等在途同目录 tell 结束再执行 --clear"
     );
     assert!(
-        !lab.agent_log().contains("--clear"),
+        !lab.agent_log().contains("args=recall"),
         "在途 tell 未结束前不得提前发出 --clear"
     );
     release(&lab, "sender");
@@ -444,7 +447,7 @@ fn slow_tell_allows_analysis_but_serializes_uninstall_through_receipt() {
     finish(event);
     let log = lab.agent_log();
     assert!(
-        log.rfind("--clear").unwrap() > log.rfind("--text").unwrap(),
+        log.rfind("args=recall").unwrap() > log.rfind("args=say").unwrap(),
         "{log}"
     );
     assert_eq!(state(&lab)["told_keys"], json!({}));
@@ -470,7 +473,7 @@ fn interrupted_tell_leaves_a_key_for_the_next_clear() {
     lab.check();
     lab.check();
     let log = lab.agent_log();
-    assert_eq!(log.matches("--clear").count(), 1, "{log}");
+    assert_eq!(log.matches("args=recall").count(), 1, "{log}");
     assert_eq!(state(&lab)["told_keys"], json!({}));
 }
 
@@ -479,14 +482,10 @@ fn tell_callback_can_read_but_cannot_wait_on_its_own_writer() {
     let (lab, _, user) = conflict("nested-tell");
     lab.crosscheck(&["install"]);
     lab.settle();
-    lab.write_exec(
-        lab.bin_dir.join("aigit-agent"),
-        r#"#!/bin/sh
-cat >/dev/null
-"$AIGIT_EXE" --json crosscheck status > "$HOME/status.json" || exit 1
+    lab.mock_agent_with_hook(
+        r#""$AIGIT_EXE" --json crosscheck status > "$HOME/status.json" || exit 1
 if "$AIGIT_EXE" --json crosscheck check > "$HOME/nested-check.json"; then exit 1; fi
 if "$AIGIT_EXE" --json crosscheck uninstall > "$HOME/nested-uninstall.json"; then exit 1; fi
-echo '{"ok":true}'
 "#,
     );
     let report = finish(start(&lab, "check", "outer", ""));

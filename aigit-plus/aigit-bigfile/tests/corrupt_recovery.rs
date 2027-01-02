@@ -141,7 +141,7 @@ fn corrupt_state_interrupted_after_quarantine_recovers_full_cursor_and_splits() 
 
     let new_calls = &lab.agent_calls()[calls_before_corrupt..];
     assert!(
-        new_calls.iter().all(|c| !c.contains(&"--text".to_string())),
+        new_calls.iter().all(|c| !c.contains(&"say".to_string())),
         "重放恢复绝不能重发历史 --text：{new_calls:?}"
     );
 
@@ -159,7 +159,7 @@ fn corrupt_state_interrupted_after_quarantine_recovers_full_cursor_and_splits() 
     assert!(
         split_calls
             .last()
-            .is_some_and(|c| c.contains(&"--clear".to_string())),
+            .is_some_and(|c| c.contains(&"recall".to_string())),
         "恢复后的拆分待办在文件缩回后应补发 --clear：{split_calls:?}"
     );
 }
@@ -170,7 +170,7 @@ fn install_blocking_clear_agent(lab: &Lab, state_path: &Path) -> (PathBuf, PathB
     let release = lab.root.join("clear.release");
     let probe = lab.root.join("clear-state.log");
     let blocker = format!(
-        r#"#!/bin/sh
+        r#"test "$1" = recall || exit 1
 if [ -e '{state}' ]; then
     printf 'exists\n' >> '{probe}'
 else
@@ -184,14 +184,13 @@ while [ ! -f '{release}' ] && [ "$i" -lt 3000 ]; do
     sleep 0.01
     i=$((i + 1))
 done
-echo '{{"ok":true}}'
 "#,
         state = state_path.display(),
         probe = probe.display(),
         enter = enter.display(),
         release = release.display(),
     );
-    lab.write_exec(lab.bin_dir.join("aigit-agent"), &blocker);
+    lab.mock_agent_with_hook(&blocker);
     (enter, release, probe)
 }
 
@@ -256,15 +255,13 @@ fn corrupt_state_interrupted_during_replay_clear_redoes_safely() {
     assert_eq!(recovered["seq"], expected_seq, "{recovered}");
     let retry_calls = &lab.agent_calls()[calls_before_retry..];
     assert!(
-        retry_calls
-            .iter()
-            .all(|c| !c.contains(&"--text".to_string())),
+        retry_calls.iter().all(|c| !c.contains(&"say".to_string())),
         "重试重放不得重发历史 --text：{retry_calls:?}"
     );
     assert!(
         retry_calls
             .iter()
-            .any(|c| c.iter().any(|x| x == SPLIT_BIG) && c.contains(&"--clear".to_string())),
+            .any(|c| c.iter().any(|x| x == SPLIT_BIG) && c.contains(&"recall".to_string())),
         "重试重放必须幂等补做 --clear：{retry_calls:?}"
     );
 }

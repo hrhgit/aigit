@@ -24,16 +24,12 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     let calls = lab.tells(NOTICE_BIG);
     assert_eq!(calls.len(), 1, "{calls:?}");
     let call = &calls[0];
-    assert_eq!(&call[..3], ["tell", "--key", NOTICE_BIG]);
+    assert_eq!(&call[..3], ["say", NOTICE_BIG, "read"]);
     assert!(
-        !call.contains(&"--todo".to_string()),
+        !call.contains(&"act".to_string()),
         "附注，不加 --todo：{call:?}"
     );
-    assert!(
-        call.windows(2).any(|w| w == ["--paths-from", "-"])
-            && call.iter().any(|a| a == "stdin=src/big.rs"),
-        "附注要挂在文件上：{call:?}"
-    );
+    assert!(call[4] == r#"["src/big.rs"]"#, "附注要挂在文件上：{call:?}");
     let agent_cwd = lab.agent_cwds().pop().expect("agent command was run");
     assert!(
         aigit_plugin_kit::fsutil::same_dir(Path::new(&agent_cwd), &a),
@@ -62,8 +58,7 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     let more_calls = lab.tells(NOTICE_MORE);
     assert_eq!(more_calls.len(), 1, "{more_calls:?}");
     assert!(
-        more_calls[0].windows(2).any(|w| w == ["--paths-from", "-"])
-            && more_calls[0].iter().any(|a| a == "stdin=src/more.rs"),
+        more_calls[0][4] == r#"["src/more.rs"]"#,
         "{:?}",
         more_calls[0]
     );
@@ -79,13 +74,13 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     let big_calls = lab.tells(NOTICE_BIG);
     assert_eq!(big_calls.len(), 2, "{big_calls:?}");
     assert!(
-        big_calls[1].contains(&"--clear".to_string()),
+        big_calls[1].contains(&"recall".to_string()),
         "{big_calls:?}"
     );
     let more_calls = lab.tells(NOTICE_MORE);
     assert_eq!(more_calls.len(), 2, "{more_calls:?}");
     assert!(
-        more_calls[1].contains(&"--clear".to_string()),
+        more_calls[1].contains(&"recall".to_string()),
         "{more_calls:?}"
     );
     // 只过提醒线（8 > 5）不跟 agent 说，只进 status。
@@ -117,19 +112,15 @@ fn already_over_and_growing_asks_not_to_add() {
         "{text}"
     );
     assert!(text.contains("请别再往里加"), "{text}");
-    assert!(!last.contains(&"--todo".to_string()));
-    assert!(
-        last.windows(2).any(|w| w == ["--paths-from", "-"])
-            && last.iter().any(|a| a == "stdin=src/big.rs"),
-        "{last:?}"
-    );
+    assert!(!last.contains(&"act".to_string()));
+    assert!(last[4] == r#"["src/big.rs"]"#, "{last:?}");
     // 不催它拆：请求落地时也不插话。
     let before = lab.tells("aigit-bigfile:split:src/big.rs").len();
     // 变短了（还超，但不比基线长）：撤掉。
     lab.publish(&b, "src/big.rs", &lines("x", 11));
     let calls = lab.tells(NOTICE_BIG);
     assert!(
-        calls.last().unwrap().contains(&"--clear".to_string()),
+        calls.last().unwrap().contains(&"recall".to_string()),
         "{calls:?}"
     );
     lab.publish(&b, "src/big.rs", &format!("{}z\n", lines("x", 12)));
@@ -155,13 +146,8 @@ fn landing_interrupts_once_per_file() {
     lab.land(&a);
     let splits = lab.tells(SPLIT);
     assert_eq!(splits.len(), 1, "{splits:?}");
-    assert!(splits[0].contains(&"--todo".to_string()));
-    assert!(
-        splits[0].windows(2).any(|w| w == ["--paths-from", "-"])
-            && splits[0].iter().any(|a| a == "stdin=src/big.rs"),
-        "{:?}",
-        splits[0]
-    );
+    assert!(splits[0].contains(&"act".to_string()));
+    assert!(splits[0][4] == r#"["src/big.rs"]"#, "{:?}", splits[0]);
     let text = text_of(&splits[0]).unwrap();
     assert!(
         text.contains("`src/big.rs` 现在 12 行，过了上限 10 行"),
@@ -170,13 +156,13 @@ fn landing_interrupts_once_per_file() {
     // 改动全部落地关掉了：夹带那一条撤掉，插话留着。
     let main_key = lab.tells(NOTICE_BIG);
     assert!(
-        main_key.last().unwrap().contains(&"--clear".to_string()),
+        main_key.last().unwrap().contains(&"recall".to_string()),
         "{main_key:?}"
     );
     assert!(
         !lab.tells(SPLIT)
             .iter()
-            .any(|c| c.contains(&"--clear".to_string()))
+            .any(|c| c.contains(&"recall".to_string()))
     );
     // 接着在同一个文件上加：本来就超了，只请它别再加，不再插话。
     lab.publish(&a, "src/big.rs", &lines("x", 13));
@@ -200,7 +186,7 @@ fn split_interrupt_is_taken_back_when_file_is_split() {
     lab.publish(&a, "src/big.rs", &lines("x", 6));
     let calls = lab.tells(SPLIT);
     assert!(
-        calls.last().unwrap().contains(&"--clear".to_string()),
+        calls.last().unwrap().contains(&"recall".to_string()),
         "{calls:?}"
     );
 }
@@ -219,7 +205,7 @@ fn split_interrupt_is_taken_back_when_file_is_deleted() {
     lab.deliver();
     let calls = lab.tells(SPLIT);
     assert!(
-        calls.last().unwrap().contains(&"--clear".to_string()),
+        calls.last().unwrap().contains(&"recall".to_string()),
         "{calls:?}"
     );
 }
@@ -260,7 +246,7 @@ fn docs_exclude_lock_and_binary() {
         lab.tells(notes_key)
             .last()
             .unwrap()
-            .contains(&"--clear".to_string())
+            .contains(&"recall".to_string())
     );
     let story_calls = lab.tells(story_key);
     let text = text_of(story_calls.last().unwrap()).unwrap();
@@ -275,7 +261,7 @@ fn docs_exclude_lock_and_binary() {
         lab.tells(story_key)
             .last()
             .unwrap()
-            .contains(&"--clear".to_string())
+            .contains(&"recall".to_string())
     );
 }
 
@@ -369,7 +355,7 @@ fn older_base_edit_does_not_clear_split_until_main_drops() {
     lab.land(&a);
     let splits = lab.tells(SPLIT);
     assert_eq!(splits.len(), 1, "A 应收到拆分任务：{splits:?}");
-    assert!(splits[0].contains(&"--todo".to_string()), "{splits:?}");
+    assert!(splits[0].contains(&"act".to_string()), "{splits:?}");
 
     // 确认 B 仍在 950 行的旧基线上，发布 951 行：A 的拆分任务不能被撤掉。
     assert_eq!(
@@ -408,7 +394,7 @@ fn older_base_edit_does_not_clear_split_until_main_drops() {
         "主干降回上限以内后应撤掉拆分任务：{splits:?}"
     );
     assert!(
-        splits[1].contains(&"--clear".to_string()),
+        splits[1].contains(&"recall".to_string()),
         "应发 --clear：{splits:?}"
     );
 }
@@ -432,7 +418,7 @@ fn preexisting_change_gets_split_on_land() {
         1,
         "状态缺失时 enqueued 仍应补齐并提醒拆分：{splits:?}"
     );
-    assert!(splits[0].contains(&"--todo".to_string()), "{splits:?}");
+    assert!(splits[0].contains(&"act".to_string()), "{splits:?}");
 }
 
 #[test]

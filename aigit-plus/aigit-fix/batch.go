@@ -1,33 +1,116 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 	"io"
 	"os"
 )
 
-func sendBatch(dir, _ string, calls []noticeCall, clear bool) []string {
-	failures := make([]string, len(calls))
+func noticeError(err error) string {
+	switch kit.AsError(err).Code {
+	case "plugin_not_found":
+		return "no_agent"
+	case "no_session":
+		return "no_session"
+	}
+	return "tell_failed"
+}
+
+// 查询收件人和送话都可能回调发送者。把已持有的目录锁沿调用链传下去。
+func sendBatch(dir, path string, calls []noticeCall, clear bool) []string {
+	failed := make([]string, len(calls))
+	for i := range failed {
+		failed[i] = "tell_failed"
+	}
+	var locks []reply
+	if raw := os.Getenv("AIGIT_LOCKS"); raw != "" {
+		if err := kit.Decode([]byte(raw), &locks); err != nil {
+			return failed
+		}
+	}
+	env, err := json.Marshal(append(locks, reply{"path": path, "pid": os.Getpid()}))
+	if err != nil {
+		return failed
+	}
+	var data []byte
+	run := func(dir string, into any, args ...string) error {
+		cmd := kit.Command(dir, "", args...)
+		cmd.Env = append(cmd.Env, "AIGIT_LOCKS="+string(env))
+		cmd.Stdin = bytes.NewReader(data)
+		raw, runErr := cmd.Output()
+		if err := kit.Checked(raw, into, "agent "+args[1]); err != nil {
+			return err
+		}
+		return runErr
+	}
+	op := "recall"
+	var writers *kit.WriterList
+	if !clear {
+		op = "say"
+		writers, err = kit.ReadWriters(dir, run)
+		if err != nil {
+			for i := range failed {
+				failed[i] = noticeError(err)
+			}
+			return failed
+		}
+	}
+	var items []reply
+	var indices []int
 	for i, c := range calls {
 		it := c.it
-		args := kit.RecallArgs("fix", it.Key)
+		params := reply{"key": it.Key, "from": "fix"}
 		if !clear {
-			targets, err := kit.Writers(dir, it.Paths, true)
+			names, err := writers.Pick(it.Paths, true)
 			if err != nil {
-				failures[i] = kit.AsError(err).Code
+				failed[i] = noticeError(err)
 				continue
 			}
-			args = append(kit.SayArgs("fix", it.Key, targets[0], it.Text, it.Paths, it.Need == "act"), "--check")
+			need := "read"
+			if it.Need == "act" {
+				need = "act"
+			}
+			params["to"], params["text"], params["check"] = names[0], it.Text, true
+			params["need"], params["when"] = need, kit.DeliveryWhen(it.Paths, need == "act")
 		}
-		if err := invoke(dir, nil, &struct{}{}, args...); err != nil {
-			failures[i] = "tell_failed"
-			if kit.IsCode(err, "plugin_not_found") {
-				failures[i] = "no_agent"
+		indices = append(indices, i)
+		items = append(items, params)
+	}
+	if len(items) == 0 {
+		return failed
+	}
+	data, err = json.Marshal(reply{"items": items})
+	if err != nil {
+		return failed
+	}
+	var answer struct {
+		Protocol int `json:"protocol"`
+		Results  []struct {
+			OK    bool   `json:"ok"`
+			Key   string `json:"key" kit:"optional"`
+			Error string `json:"error" kit:"optional"`
+		} `json:"results"`
+	}
+	if err := run(dir, &answer, "agent", op, "--input", "--json"); err != nil {
+		for _, i := range indices {
+			failed[i] = noticeError(err)
+		}
+	} else if answer.Protocol == 1 && len(answer.Results) == len(indices) {
+		for n, v := range answer.Results {
+			i := indices[n]
+			if v.Key != calls[i].it.Key {
+				continue
+			}
+			if v.OK {
+				failed[i] = ""
+			} else if v.Error == "no_session" {
+				failed[i] = "no_session"
 			}
 		}
 	}
-	return failures
+	return failed
 }
 
 // 送之前读已发布的快照。发送方可能还持有写锁，不能再等它。

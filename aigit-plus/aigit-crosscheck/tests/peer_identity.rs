@@ -15,7 +15,7 @@ fn told_text_for(lab: &Lab, dir: &Path) -> String {
     format!("\n{}", lab.agent_log())
         .rsplit("\ncwd=")
         .map(|e| format!("cwd={e}"))
-        .find(|e| e.starts_with(&cwd) && e.contains("--text"))
+        .find(|e| e.starts_with(&cwd) && e.contains("args=say"))
         .unwrap_or_default()
 }
 
