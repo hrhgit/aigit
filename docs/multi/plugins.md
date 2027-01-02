@@ -13,6 +13,7 @@
 | `aigit-max/aigit-board` | 需要黑板的每台机器 | [共享黑板](max.md)，通过独立事实接口传递数据 |
 | `aigit-max/aigit-message` | 需要消息的每台机器 | [智能体消息](max.md)，通过独立事实接口传递数据 |
 | `aigit-github` | 选用 GitHub 接入的每台机器 | [私有仓库、规则集、候选检查和查询](github.md)，代码位于 `aigit-integrations/`；目前暂停扩展 |
+| `aigit-sample` | 采集或查看数据的机器 | [采样记录](../plus/sample.md)按仓库交换，保留离线采集时间 |
 | `aigit-test`、`aigit-web` | 需要它们的机器 | aigit-plus 的现有插件。测试程序按配置发布或接收结论，网页从本机中心和插件读机器总览 |
 
 `aigit-multi-kit` 是共享库，编入需要的程序，复用现状单、引用、版本、通知与本机查询。它和各插件都通过 `aigit-plugin-kit` 及命令使用本机接口。删除同步登记时，各插件独立管理自己的登记。

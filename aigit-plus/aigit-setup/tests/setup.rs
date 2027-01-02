@@ -86,13 +86,21 @@ fn local_role_setup_rerun_repair_and_check() {
     assert_eq!(chk.json["ok"], true);
     assert_eq!(chk.json["center"]["ok"], true);
     assert_eq!(chk.json["versions"]["consistent"], true);
-    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 15);
+    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 17);
     assert!(
         chk.json["plugins"]
             .as_array()
             .unwrap()
             .iter()
             .any(|row| row["name"] == "keep" && row["registered"] == true)
+    );
+
+    assert!(
+        chk.json["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "sample" && row["registered"] == true)
     );
 
     // 4. 卸掉 bigfile，--check 必须认出少装的插件。

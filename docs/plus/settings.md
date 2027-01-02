@@ -62,7 +62,7 @@ git 配置格式，键名和本机配置一样。
 | `aigit-test` | 命令、测试块、范围、模式、超时、报警次数，由哪台机器跑（`runner`）和环境名（`environment`） | `jobs`、`dir`、`env`、读集相关 |
 | `aigit-agent` | 叫醒空闲的 agent（`wake`）、哪些命令算检查（`check`） | 各种等待时间 |
 | `aigit-mergedriver` | `merge.default` 用不用它。关着时是 git 平常的合并 | 驱动命令 |
-| 共享 | `aigit-multi.versions` 总开关，`drafts`、任务卡、黑板、消息，推前检查 | 接哪个远端、同步间隔、超时 |
+| 共享 | `aigit-multi.versions` 总开关，`drafts`、任务卡、黑板、消息、采样记录，推前检查 | 接哪个远端、同步间隔、超时 |
 | 插件 | 装哪些：`aigit-setup.<插件>.enabled` | 底座的间隔 |
 
 插件默认都开着，名单见 [`aigit setup`](setup.md#角色与插件)。某台机器装不上的（比如没有 systemd 时的后台底座）只在那台跳过，不改仓库的选择。共享里草稿、任务卡、黑板、消息和日志默认都开着。

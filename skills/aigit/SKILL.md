@@ -73,6 +73,7 @@ aigit -C backend run -- pytest -k 'create or update'
 | 一张卡分几个模块，做完一个先落地 | 开卡时写 `--part <名字>=<说明>`（可多个），做完一个运行 `aigit card done --part <名字>`。别的卡用 `--after <卡号>:<名字>` 只等这一个 |
 | 在任一台机器跟进派出去的卡 | `aigit card show <卡号> --recent` 看进展，`aigit card say <卡号> --text …` 补话，`aigit card stop <卡号>` 停下，`aigit card continue <卡号> [--say …]` 继续，`aigit card move <卡号> --on <机器>` 交接 |
 | 接收派工结果 | 发卡时提示自动回报（`auto_report: true`），就让系统在暂停或结束时通知，别另开后台等待或轮询。需要当场取结果时，用发卡会话执行 `aigit card show <卡号> --ack`，签收这次结果。普通 `show` 只查进度，保留回报 |
+| 保存测试或采集读数 | `aigit sample record --object <对象> --scene <场景> --goal <首次目标> --metric <名称:单位=读数,读数> --json`，文档引用返回的 `id`。脚本可用 `aigit sample record --stdin --json`。用 `aigit sample history --object <对象> --json` 查历史，`aigit sample compare <新编号>` 对比上一次。见[采样记录](../../docs/plus/sample.md) |
 | 记下这次不修的问题（详见 `aigit-issue` skill） | `aigit issue list` / `aigit issue new <英文短名> --area … --title … --what …` |
 | 查任务卡 | `aigit card ls` / `aigit card ls --related <卡号>` / `aigit card show <卡号>` |
 | 建/接工作目录 | `aigit connect <路径> [--name <名字>]` |

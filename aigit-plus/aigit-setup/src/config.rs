@@ -72,6 +72,7 @@ pub enum Plugin {
     Mergedriver,
     Test,
     Issue,
+    Sample,
     Dispatch,
     Fix,
     Line,
@@ -94,7 +95,7 @@ pub enum Plugin {
 
 impl Plugin {
     /// 按安装先后排：派工和网页要用任务卡，停放要用测试和底座，各排在后面。
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Agent,
         Self::Crosscheck,
         Self::Bigfile,
@@ -102,6 +103,7 @@ impl Plugin {
         Self::Mergedriver,
         Self::Test,
         Self::Issue,
+        Self::Sample,
         Self::Dispatch,
         Self::Fix,
         Self::Line,
@@ -122,6 +124,7 @@ impl Plugin {
             Self::Mergedriver => "mergedriver",
             Self::Test => "test",
             Self::Issue => "issue",
+            Self::Sample => "sample",
             Self::Dispatch => "dispatch",
             Self::Fix => "fix",
             Self::Line => "line",
@@ -144,6 +147,7 @@ impl Plugin {
             Self::Mergedriver => "aigit-mergedriver",
             Self::Test => "aigit-test",
             Self::Issue => "aigit-issue",
+            Self::Sample => "aigit-sample",
             Self::Dispatch => "aigit-dispatch",
             Self::Fix => "aigit-fix",
             Self::Line => "aigit-line",

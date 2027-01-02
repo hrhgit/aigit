@@ -109,6 +109,7 @@ fn every_switch_is_on_by_default_unless_listed_here() {
         "test",
         "agent",
         "issue",
+        "sample",
         "crosscheck",
         "multi",
         "board",
@@ -143,6 +144,8 @@ fn sharing_and_the_merge_driver_follow_the_repository() {
             .link_bin(build_bin(Path::new(setup_bin()), name, name), name);
     }
     arrives(&env, Some("[aigit-bigfile]\n\tdays = 3\n"));
+    assert_eq!(effective(&env, "aigit-multi.fact.sample"), "v1:both");
+    assert_eq!(effective(&env, "aigit-multi.factRefresh.sample"), "60");
     assert_eq!(effective(&env, "aigit-multi.fact.card"), "v1:both");
     assert_eq!(effective(&env, "aigit-multi.factRefresh.card"), "60");
     assert_eq!(effective(&env, "aigit-multi.fact.board"), "v1:both");
