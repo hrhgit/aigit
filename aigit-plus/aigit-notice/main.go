@@ -2,82 +2,29 @@
 package main
 
 import (
-	"encoding/json/jsontext"
 	"errors"
-	"io"
-	"os"
 	"slices"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-const (
-	onKey  = "aigit-agent.on.notice"
-	runKey = "aigit-agent.run.notice"
-	listen = `{"v":1,"match":{"type":["session.start","turn.start","tool.start","tool.end","turn.step","turn.end","actor.end"]},"answer":true,"want":["output"]}`
-)
+var plugin = kit.PeerPlugin[event]{
+	Name:   "notice",
+	About:  "把核对过的事实附在这次操作的结果里",
+	Listen: `{"v":1,"match":{"type":["session.start","turn.start","tool.start","tool.end","turn.step","turn.end","actor.end"]},"answer":true,"want":["output"]}`,
+	Handle: receive,
+}
 
-func main() {
-	app := kit.Start("aigit-notice", "aigit notice <install|uninstall|agent-serve>", "把核对过的事实附在这次操作的结果里")
-	defer app.Recover()
-	args := app.Parse()
-	if len(args) != 1 {
-		app.Misused("需要一个子命令")
-	}
-	switch args[0] {
-	case "agent-serve":
-		if err := serve(os.Stdin, os.Stdout); err != nil {
-			app.Fail(err)
-		}
-	case "install", "uninstall":
-		dir, err := app.Dir()
-		if err != nil {
-			app.Fail(err)
-		}
-		g, err := kit.Discover(dir)
-		if err != nil {
-			app.Fail(err)
-		}
-		install := args[0] == "install"
-		if err := register(g, install); err != nil {
-			app.Fail(err)
-		}
-		app.Say(fields{"ok": true, "installed": install}, "notice "+args[0])
-	default:
-		app.Misused("没有这个命令 %s", args[0])
-	}
-}
-func register(g *kit.Git, install bool) error {
-	if !install {
-		if _, err := g.UnsetLocalConfig(onKey); err != nil {
-			return err
-		}
-		_, err := g.UnsetLocalConfig(runKey)
-		return err
-	}
-	if err := g.SetConfig(runKey, "serve"); err != nil {
-		return err
-	}
-	return g.SetConfig(onKey, listen)
-}
+func main() { plugin.Main() }
 
 type fields = map[string]any
+
 type event struct {
-	V        int            `json:"v"`
-	ID       string         `json:"id"`
-	At       int64          `json:"at"`
-	Seq      uint64         `json:"seq"`
-	Type     string         `json:"type"`
-	Session  string         `json:"session"`
-	Actor    *string        `json:"actor" kit:"nullable"`
-	Dir      string         `json:"dir"`
-	Repo     string         `json:"repo"`
-	Cwd      string         `json:"cwd"`
-	Can      []string       `json:"can"`
-	Late     bool           `json:"late" kit:"default"`
-	Inferred bool           `json:"inferred" kit:"default"`
-	Data     jsontext.Value `json:"data" kit:"nullable"`
-	With     *struct {
+	kit.PeerEvent
+	At   int64    `json:"at"`
+	Cwd  string   `json:"cwd"`
+	Can  []string `json:"can"`
+	With *struct {
 		Output *string `json:"output"`
 	} `json:"with"`
 }
@@ -98,24 +45,19 @@ type read struct {
 }
 
 func (e *event) has(can string) bool { return slices.Contains(e.Can, can) }
-func serve(in io.Reader, out io.Writer) error {
-	return kit.ServePeer(in, out, func(p *kit.Peer, ask kit.Ask) (any, error) {
-		e := &event{}
-		if err := kit.Decode(ask.Event, e); err != nil {
-			return nil, err
-		}
-		if e.V != 1 || e.Seq == 0 || e.ID == "" || e.Repo != p.Repo {
-			return nil, kit.Errorf("protocol", "事件的版本、编号或仓库不对")
-		}
-		if e.Late || e.Inferred {
-			return nil, nil
-		}
-		// 改错地方的提示经 say 送，这一次接不住就由底座留着，和当场附话的互不影响。
-		strayed := strayed(p, e)
-		reply, err := handle(e)
-		if err = errors.Join(strayed, err); err != nil || reply == nil {
-			return nil, err
-		}
-		return reply, nil
-	})
+
+func receive(p *kit.Peer, e *event) (any, error) {
+	if e.ID == "" {
+		return nil, kit.Errorf("protocol", "事件的版本、编号或仓库不对")
+	}
+	if e.Late || e.Inferred {
+		return nil, nil
+	}
+	// 改错地方的提示经 say 送，这一次接不住就由底座留着，和当场附话的互不影响。
+	strayed := strayed(p, e)
+	reply, err := handle(e)
+	if err = errors.Join(strayed, err); err != nil || reply == nil {
+		return nil, err
+	}
+	return reply, nil
 }

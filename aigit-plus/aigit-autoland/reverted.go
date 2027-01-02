@@ -148,7 +148,7 @@ func facts(repo, landing, undo string) (item undoneItem, parked bool, err error)
 func (i undoneItem) fact() string {
 	text := "“" + i.Title + "”"
 	if len(i.Paths) > 0 {
-		text += "（改了 " + files(i.Paths) + "）"
+		text += "（改了 " + kit.PathList(i.Paths, "") + "）"
 	}
 	return text + "被撤回了，原来的内容用 git show " + i.Landing[:min(len(i.Landing), 12)] + " 看"
 }

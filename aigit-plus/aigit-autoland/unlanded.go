@@ -114,10 +114,10 @@ func (s snapshot) unfinished() (found []trouble) {
 	}
 	if len(s.Unresolved) > 0 {
 		found = append(found, trouble{Kind: "unresolved/" + strings.Join(s.Unresolved, "\n"), By: bySession,
-			Text: "还有冲突没解（" + files(s.Unresolved) + "）。解完运行 aigit sync。"})
+			Text: "还有冲突没解（" + kit.PathList(s.Unresolved, "") + "）。解完运行 aigit sync。"})
 	} else if len(s.Pending) > 0 {
 		found = append(found, trouble{Kind: "pending/" + strings.Join(s.Pending, "\n"), By: bySession,
-			Text: "和主干改到了同一处（" + files(s.Pending) + "）。运行 aigit merge，解决冲突后运行 aigit sync。"})
+			Text: "和主干改到了同一处（" + kit.PathList(s.Pending, "") + "）。运行 aigit merge，解决冲突后运行 aigit sync。"})
 	}
 	return found
 }
@@ -134,7 +134,7 @@ func (q *entry) trouble(base, dir string) trouble {
 	}
 	in := ""
 	if len(paths) > 0 {
-		in = "（" + files(paths) + "）"
+		in = "（" + kit.PathList(paths, "") + "）"
 	}
 	switch {
 	case q.State == "canceled" && q.Reason == "canceled":
@@ -154,15 +154,6 @@ func (q *entry) trouble(base, dir string) trouble {
 		t.Text += "。处理好以后照常结束这一轮，就会重新落。"
 	}
 	return t
-}
-
-func files(paths []string) string {
-	const most = 8
-	text := strings.Join(paths[:min(len(paths), most)], "、")
-	if len(paths) > most {
-		text += fmt.Sprintf(" 等 %d 个", len(paths))
-	}
-	return text
 }
 
 // quoted 转述别的程序的话，太长的截断，免得一次检查的整份输出塞给会话。

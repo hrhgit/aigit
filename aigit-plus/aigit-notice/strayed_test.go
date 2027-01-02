@@ -19,7 +19,7 @@ func (s *scene) seat(e fields, gone bool) []kit.Say {
 	out, up := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := serve(down, up)
+		err := plugin.Serve(down, up)
 		_ = up.Close()
 		done <- err
 	}()

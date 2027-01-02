@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit/kittest"
 )
 
@@ -39,7 +40,13 @@ func (s *scene) emit(kind string, d fields, out string) string {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	e := event{ID: fmt.Sprint(s.n), Seq: s.n, Type: kind, Session: s.session, Repo: s.repo, Dir: s.Dir, Cwd: s.Dir, Data: data, Can: []string{"text", "continue"}}
+	e := event{
+		PeerEvent: kit.PeerEvent{
+			ID: fmt.Sprint(s.n), Seq: s.n, Type: kind, Session: s.session,
+			Repo: s.repo, Dir: s.Dir, Data: data,
+		},
+		Cwd: s.Dir, Can: []string{"text", "continue"},
+	}
 	e.With = &struct {
 		Output *string `json:"output"`
 	}{&out}

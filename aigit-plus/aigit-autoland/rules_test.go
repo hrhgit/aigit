@@ -8,7 +8,8 @@ import (
 )
 
 func TestCheckScope(t *testing.T) {
-	w := work{event: event{Dir: t.TempDir()}, state: &state{Open: map[string]job{}}}
+	w := work{state: &state{Open: map[string]job{}}}
+	w.Dir = t.TempDir()
 	for _, line := range []string{"go test ./... | cat", "cargo test || true", "! go test", "cargo test &", "cargo test --help", "exit 0; go test", "echo 'x; go test'", "go test $(echo foo)"} {
 		var j job
 		w.parseCheck("check", line, &j)

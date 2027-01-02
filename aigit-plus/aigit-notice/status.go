@@ -76,7 +76,7 @@ func openCards(e *event) map[string]activeCard {
 		if title == "" {
 			continue
 		}
-		id := (&event{Dir: c.Dir, Session: *c.Agent}).key()
+		id := (&event{PeerEvent: kit.PeerEvent{Dir: c.Dir, Session: *c.Agent}}).key()
 		if _, seen := result[id]; seen {
 			result[id] = activeCard{}
 		} else {

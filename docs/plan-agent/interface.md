@@ -9,7 +9,7 @@
 | 每次一启 | 最省事，写个 shell 脚本就行 | 每个事件运行一次 `aigit-<名字> agent-event`，标准输入给事件，标准输出收回答 |
 | 自己连上来 | 网页、常驻服务 | `aigit agent listen --json`，或用共用库直接连 |
 
-仓库里有两个能直接装的样板：[`overlap`](../../examples/agent-plugins/overlap/main.go) 是长开的 Go 程序，只用标准库；[`pushguard`](../../examples/agent-plugins/pushguard/aigit-pushguard) 是每次一启的 shell 脚本。Go 和 Rust 共用库里的客户端还没写，等第一个正式插件搬过来时一起做。
+仓库里有两个能直接装的样板：[`overlap`](../../examples/agent-plugins/overlap/main.go) 是长开的 Go 程序，只用标准库；[`pushguard`](../../examples/agent-plugins/pushguard/aigit-pushguard) 是每次一启的 shell 脚本。仓库里的 Go 插件可以用 [PeerPlugin](../../aigit-plus/aigit-go-kit/peer_plugin.go) 统一处理登记、卸载和事件检查，见 [autoland](../../aigit-plus/aigit-autoland/main.go) 和 [notice](../../aigit-plus/aigit-notice/main.go)。
 
 底座启动插件时，环境变量 `AIGIT_AGENT_PROGRAM` 是底座主程序的路径。shell 脚本用它做任何操作，例如 `"$AIGIT_AGENT_PROGRAM" say …`。
 

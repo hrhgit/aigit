@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -43,11 +42,7 @@ func strayed(p *kit.Peer, e *event) error {
 	if len(paths) == 0 {
 		return nil
 	}
-	const most = 8
-	list := strings.Join(paths[:min(len(paths), most)], "、")
-	if len(paths) > most {
-		list += fmt.Sprintf(" 等 %d 个文件", len(paths))
-	}
+	list := kit.PathList(paths, "文件")
 	say := kit.Say{
 		To: e.Session, Actor: e.Actor, Need: "act", When: []any{"next"}, ID: "notice/main-checkout/" + e.ID,
 		Text: "刚才写的 " + list + " 在主检出 " + root + "，不在你的工作目录 " + e.Dir + "。主检出里没提交的改动会挡住它跟上主干。改错了地方就挪回来。",
