@@ -407,8 +407,7 @@ pub fn install_multi(
 }
 
 /// 接上多机后默认共享的几样，和各自打开它的命令。
-const SHARED: [(&str, &[&str]); 3] = [
-    ("board", &["setup", "--json"]),
+const SHARED: [(&str, &[&str]); 2] = [
     ("message", &["setup", "--json"]),
     ("logs", &["--enable-remote", "--json"]),
 ];

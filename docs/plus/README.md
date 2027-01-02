@@ -9,7 +9,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 **这一层不另起 AI。** 只把话交给已经在跑的 agent；要另派一个 AI 去做的事（比如替作者解冲突）
 不在这里。
 
-**一个安装包，几个插件。** aigit-plus 是安装包的名字，做好的插件一次都装上、功能都打开。例外只有已冻结的 `aigit-readfs` 和已停用的 `aigit-upstream`（见下表），以及[这几个默认关着的开关](settings.md#默认关着的开关)。
+**一个安装包，几个插件。** aigit-plus 是安装包的名字，做好的插件一次都装上、功能都打开。例外只有已冻结的 `aigit-readfs` 和 `aigit-board`，已停用的 `aigit-upstream`（见下表），以及[这几个默认关着的开关](settings.md#默认关着的开关)。
 用的时候没有 `aigit plus` 这条命令：每个插件是自己的程序 `aigit-<名字>`，有自己的命令
 （`aigit <名字> …`）、自己的 `install` 和 `uninstall`，单装、单拿掉都行。有接口依赖的插件在各自的说明里列出启用条件。
 它们只经 `docs/plugins/README.md` 的接口和 aigit 来往，不改内核。

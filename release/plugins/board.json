@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "id": "board",
+  "frozen": true,
   "entrypoints": ["aigit-board"],
   "interfaces": {"multi_facts": 1},
   "capabilities": {"commands": ["board"], "points": []}

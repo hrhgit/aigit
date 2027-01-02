@@ -2,6 +2,8 @@
 
 `aigit-max/` 是 aigit-pro 里的整合包目录，里面的 `aigit-board` 和 `aigit-message` 是两个可以分别安装、登记和卸载的插件。它们都只通过已有的 `aigit-multi` 事实接口交换数据，不向内核增加数据或命令接口。
 
+**黑板已冻结。** 负责人 2027-01-02 定：没有人在用，代码保留，不再加功能，默认不装也不自动打开。装过的机器照常能用。
+
 ## 启用
 
 在需要读写黑板、发送消息或接收消息的工作机上安装相应插件。自建服务器上的裸 Git 仓库只保存版本和引用，不展开工作目录。原有的 `aigit-server` 负责接收检查，`aigit-multi wait` 可通知客户端有变化。服务器只承担这两项工作时，无需安装黑板和消息插件。
@@ -13,7 +15,7 @@ aigit board setup
 aigit message setup
 ```
 
-`aigit setup --remote` 会替没选过的仓库跑好这两个命令，关掉过的不动。它们分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。没有这个文件时，两个插件的 `setup` 只做本机登记。
+`aigit setup --remote` 会替没选过的仓库跑好 `aigit message setup`，关掉过的不动。黑板要自己运行 `aigit board setup`。两个命令分别打开 `aigit-multi.fact.board` 和 `aigit-multi.fact.message`，并创建各自的本机状态。主干上有 `.aigit/config` 时，打开的是整个仓库的开关，见[统一设置](../plus/settings.md)。没有这个文件时，两个插件的 `setup` 只做本机登记。
 
 默认直接读已同步的内容。看黑板、会话、收件箱或回执都不会启动同步或投递。发消息、写黑板保存后立即返回，JSON 的 `pending: true` 表示交给已有的后台服务交换。后台同步暂停时，记录保留在本机，恢复同步后继续交换。
 

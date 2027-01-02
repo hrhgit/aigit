@@ -441,7 +441,7 @@ fn the_default_set_is_everything_but_frozen_plugins() {
     let release: Value = serde_json::from_str(&release).unwrap();
     ids.sort();
     assert_eq!(release["sets"]["all"], json!(ids));
-    ids.retain(|id| id != "readfs");
+    ids.retain(|id| id != "readfs" && id != "board");
     assert_eq!(release["sets"]["default"], json!(ids));
     let logs = std::fs::read_to_string(bundle.join("plugins/logs/plugin.json")).unwrap();
     assert!(

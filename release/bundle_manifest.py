@@ -9,7 +9,7 @@ from pathlib import Path
 
 from plugin_package import validate_requires
 
-MULTI_SET = ["board", "github", "message", "multi", "server", "site", "versions"]
+MULTI_SET = ["github", "message", "multi", "server", "site", "versions"]
 
 
 def link_or_copy(src: Path, dst: Path):
