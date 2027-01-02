@@ -84,39 +84,56 @@ func readFacts(path, id string) (facts, error) {
 	return parseFacts(data, id)
 }
 
+type receivedFacts struct {
+	entries  []os.DirEntry
+	present  []string
+	all      bool
+	verified map[string]facts
+}
+
 func (cs *cards) loadFacts() error {
+	return cs.loadReceived(nil)
+}
+
+// 在同一把写锁内直接使用已核对的内容。接收失败时仍取盘上的旧快照。
+func (cs *cards) loadReceived(received *receivedFacts) error {
 	box, err := cs.outbox()
 	if err != nil {
 		return err
 	}
 	cs.outgoing = box
 	root := filepath.Join(cs.root, "received")
-	entries, err := os.ReadDir(root)
-	if os.IsNotExist(err) {
-		return nil
+	if received == nil {
+		received = &receivedFacts{}
+		received.entries, err = os.ReadDir(root)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		err = readJSON(filepath.Join(root, "present"), &received.present)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		received.all = os.IsNotExist(err)
 	}
-	if err != nil {
-		return err
-	}
-	var present []string
-	err = readJSON(filepath.Join(root, "present"), &present)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	all := os.IsNotExist(err)
-	for _, e := range entries {
+	for _, e := range received.entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
 			continue
 		}
-		f, err := readFacts(filepath.Join(root, e.Name()), id)
-		if err != nil {
-			msg := fmt.Sprintf("%s：%v", id, err)
-			warn(nil, "%s", msg)
-			cs.problems = append(cs.problems, msg)
-			continue
+		f, ok := received.verified[id]
+		if !ok {
+			f, err = readFacts(filepath.Join(root, e.Name()), id)
+			if err != nil {
+				msg := fmt.Sprintf("%s：%v", id, err)
+				warn(nil, "%s", msg)
+				cs.problems = append(cs.problems, msg)
+				continue
+			}
 		}
-		available := all || slices.Contains(present, id)
+		available := received.all || slices.Contains(received.present, id)
 		if available {
 			cs.appendWorkers[id] = f.Append
 			cs.mail[id] = value(f.Relay)
@@ -136,37 +153,14 @@ func (cs *cards) loadFacts() error {
 	return nil
 }
 
-func storeFacts(dir, id, oid string, data []byte) error {
-	if data == nil {
-		return kit.Errorf("git", "找不到任务卡快照 %s", oid)
-	}
-	incoming, err := parseFacts(data, id)
-	if err != nil {
-		return err
-	}
-	if incoming.Revision == 0 {
-		return kit.Errorf("format", "任务卡快照缺少有效的 revision")
-	}
-	path := filepath.Join(dir, id+".json")
-	previous, err := os.ReadFile(path)
-	if err == nil {
-		if bytes.Equal(previous, data) {
-			return nil
-		}
-		current, err := parseFacts(previous, id)
-		if err != nil {
-			return err
-		}
-		if current.Revision > 0 && incoming.Revision <= current.Revision {
-			return kit.Errorf("stale_snapshot", "任务卡快照早于或重复使用了已收到的版本号")
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	return kit.WriteFileAtomic(path, data, false)
+type incomingFact struct {
+	data   []byte
+	parsed facts
+	err    error
 }
 
-func (r repository) receive(src sources) (object, error) {
+// Git 对象不可变，批量读取和核对内容放在拿锁之前。
+func (r repository) incoming(src sources) (map[string]incomingFact, error) {
 	var ids []string
 	for id, oid := range src {
 		if !validHex(id, 32) {
@@ -185,36 +179,74 @@ func (r repository) receive(src sources) (object, error) {
 	for i, oid := range ids {
 		blobs[oid] = data[i]
 	}
-	lock, err := r.lock()
-	if err != nil {
-		return nil, err
+	batch := make(map[string]incomingFact, len(src))
+	for id, oid := range src {
+		f := incomingFact{data: blobs[oid]}
+		if f.data == nil {
+			f.err = kit.Errorf("git", "找不到任务卡快照 %s", oid)
+		} else {
+			f.parsed, f.err = parseFacts(f.data, id)
+			if f.err == nil && f.parsed.Revision == 0 {
+				f.err = kit.Errorf("format", "任务卡快照缺少有效的 revision")
+			}
+		}
+		batch[id] = f
 	}
-	defer lock.Unlock()
+	return batch, nil
+}
+
+func (f incomingFact) store(dir, id string) error {
+	if f.err != nil {
+		return f.err
+	}
+	path := filepath.Join(dir, id+".json")
+	previous, err := os.ReadFile(path)
+	if err == nil {
+		if bytes.Equal(previous, f.data) {
+			return nil
+		}
+		current, err := parseFacts(previous, id)
+		if err != nil {
+			return err
+		}
+		if f.parsed.Revision <= current.Revision {
+			return kit.Errorf("stale_snapshot", "任务卡快照早于或重复使用了已收到的版本号")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return kit.WriteFileAtomic(path, f.data, false)
+}
+
+func (r repository) receive(batch map[string]incomingFact) (object, *receivedFacts, error) {
 	dir := filepath.Join(r.root, "received")
-	if err = os.MkdirAll(dir, 0777); err != nil {
-		return nil, err
+	if err := os.MkdirAll(dir, 0777); err != nil {
+		return nil, nil, err
 	}
 	var problems []object
-	report := func(id string, err error) {
+	verified := make(map[string]facts, len(batch))
+	record := func(id string, f facts, err error) {
 		if err != nil {
 			e := kit.AsError(err)
 			problems = append(problems, object{"machine": id, "error": e.Code, "text": e.Message})
+		} else {
+			verified[id] = f
 		}
 	}
-	machines := slices.Sorted(maps.Keys(src))
+	machines := slices.Sorted(maps.Keys(batch))
 	for _, id := range machines {
-		oid := src[id]
-		report(id, storeFacts(dir, id, oid, blobs[oid]))
+		f := batch[id]
+		record(id, f.parsed, f.store(dir, id))
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, e := range entries {
 		if id, ok := strings.CutSuffix(e.Name(), ".json"); ok {
-			if _, present := src[id]; !present {
-				_, err := readFacts(filepath.Join(dir, e.Name()), id)
-				report(id, err)
+			if _, present := batch[id]; !present {
+				f, err := readFacts(filepath.Join(dir, e.Name()), id)
+				record(id, f, err)
 			}
 		}
 	}
@@ -222,10 +254,11 @@ func (r repository) receive(src sources) (object, error) {
 	present := encode(machines)
 	if old, _ := os.ReadFile(path); !bytes.Equal(old, present) {
 		if err = kit.WriteFileAtomic(path, present, false); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return object{"sources": len(src), "peer_errors": problems}, nil
+	received := &receivedFacts{entries: entries, present: machines, verified: verified}
+	return object{"sources": len(batch), "peer_errors": problems}, received, nil
 }
 
 func limitText(v any) any {
@@ -308,8 +341,9 @@ func (cs *cards) publish() (object, error) {
 		if kit.Decode(data, &old) == nil && value(old.Revision) > 0 && *old.Revision >= rev {
 			rev = *old.Revision
 			snapshot["revision"] = rev
+			current := encode(snapshot)
 			var prior object
-			if kit.Decode(data, &prior) == nil && bytes.Equal(encode(prior), encode(snapshot)) {
+			if bytes.Equal(data, current) || kit.Decode(data, &prior) == nil && bytes.Equal(encode(prior), current) {
 				return object{"oid": *previous, "changed": false, "count": len(rows)}, nil
 			}
 		}

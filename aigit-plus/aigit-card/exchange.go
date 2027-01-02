@@ -19,26 +19,24 @@ func (r repository) serve() (object, error) {
 	if req.Protocol != 1 {
 		return nil, kit.Errorf("protocol", "需要 multi-facts v1")
 	}
-	var result object
-	var err error
-	switch req.Op {
-	case "refresh":
-		result, err = r.exchange(req.Machine, true)
-	case "receive":
-		result, err = r.receive(req.Sources)
-		if err == nil && req.Machine != nil {
-			_, err = r.exchange(req.Machine, false)
-		}
-	default:
+	if req.Op != "refresh" && req.Op != "receive" {
 		return nil, kit.Errorf("protocol", "需要 refresh 或 receive")
 	}
+	result, err := r.exchange(req.Machine, req.Op == "refresh", req.Sources)
 	return object{"ok": true, "protocol": 1, "op": req.Op, "result": result}, err
 }
 
-func (r repository) exchange(machine *string, refresh bool) (object, error) {
+func (r repository) exchange(machine *string, refresh bool, src sources) (object, error) {
 	var h *history
+	var incoming map[string]incomingFact
 	if refresh {
 		h = r.history()
+	} else {
+		var err error
+		incoming, err = r.incoming(src)
+		if err != nil {
+			return nil, err
+		}
 	}
 	lock, err := r.lock()
 	if err != nil {
@@ -49,24 +47,50 @@ func (r repository) exchange(machine *string, refresh bool) (object, error) {
 			lock.Unlock()
 		}
 	}()
-	cs, err := r.load(true)
+	var report object
+	var received *receivedFacts
+	if !refresh {
+		report, received, err = r.receive(incoming)
+		if err != nil || machine == nil {
+			return report, err
+		}
+	}
+	cs, err := r.load(false)
 	if err != nil {
 		return nil, err
 	}
+	if err = cs.loadReceived(received); err != nil {
+		return nil, err
+	}
+	result, drop, err := cs.processExchange(machine, refresh, h)
+	if err != nil {
+		return nil, err
+	}
+	lock.Unlock()
+	lock = nil
+	_, err = cs.notify(drop)
+	if !refresh {
+		return report, err
+	}
+	return result, err
+}
+
+func (cs *cards) processExchange(machine *string, refresh bool, h *history) (object, []string, error) {
+	var err error
 	dirty := refresh
 	if refresh {
 		if err = cs.finishManual(h); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if machine == nil {
-			if me, err := machineID(r.work); err == nil {
+			if me, err := machineID(cs.work); err == nil {
 				machine = &me
 			}
 		}
 	} else {
 		dirty, err = cs.adopt(*machine)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var drop []string
@@ -77,63 +101,60 @@ func (r repository) exchange(machine *string, refresh bool) (object, error) {
 		}))
 	if refresh || receive {
 		if h == nil {
-			h = r.history()
+			h = cs.history()
 		}
 		if err = h.collect(cs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if receive {
 		var changed bool
 		drop, changed, err = cs.receiveRequests(*machine, h)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		dirty = dirty || changed
 		if changed && !refresh {
 			adopted, err := cs.adopt(*machine)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if adopted {
 				h.invalidate()
 				if err = h.collect(cs); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
 	} else if cs.acknowledge() {
 		if err = cs.outgoing.save(cs.root); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		dirty = true
 	}
 	followed, err := cs.follow()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	settled, err := cs.settle(h)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var result object
 	if dirty || followed || settled {
 		if h == nil {
-			h = r.history()
+			h = cs.history()
 			if err = h.collect(cs); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		result, err = cs.publish()
 		if err != nil {
 			if refresh {
-				return nil, err
+				return nil, nil, err
 			}
 			warn(err, "更新任务卡事实失败：%v", err)
 		}
 	}
-	lock.Unlock()
-	lock = nil
-	_, err = cs.notify(drop)
-	return result, err
+	return result, drop, nil
 }
