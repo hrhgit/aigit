@@ -11,12 +11,12 @@ use crate::core::place::{Place, same_dir};
 use crate::core::snapshot::Snapshot;
 use crate::core::state::{self, DirState, Locked, ReadResult};
 use crate::core::texts;
-use aigit_plugin_kit::center::Client;
 use aigit_diagnostics_kit::{
     build::system,
     definition,
     review::{Reply, Request},
 };
+use aigit_plugin_kit::center::Client;
 use aigit_plugin_kit::{aigit, fsutil, platform, short_id};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

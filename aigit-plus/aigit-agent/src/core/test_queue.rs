@@ -40,9 +40,8 @@ impl TestQueue {
         let points = [Point::OnEvent, Point::Status];
         if !enabled("aigit-agent.testqueue")
             || !enabled("aigit-setup.test.enabled")
-            || value("aigit-test.mode").is_some_and(|v| {
-                !v.eq_ignore_ascii_case("part") && !v.eq_ignore_ascii_case("all")
-            })
+            || value("aigit-test.mode")
+                .is_some_and(|v| !v.eq_ignore_ascii_case("part") && !v.eq_ignore_ascii_case("all"))
             || !check_points_from_pairs("test", &points, "aigit test install", pairs).complete
         {
             return Self::default();
