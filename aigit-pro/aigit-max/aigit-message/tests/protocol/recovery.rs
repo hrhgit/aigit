@@ -16,32 +16,27 @@ impl Host {
             &script,
             r#"#!/bin/sh
 case "$1 $2" in
-    "agent status") cat status.json ;;
-    "agent sessions")
-        if [ -f sessions.json ]; then cat sessions.json; else echo '{"ok":true,"sessions":[]}'; fi
-        ;;
+    "agent sessions") cat sessions.json ;;
     "agent turns") echo '{"ok":true,"turns":[]}' ;;
-    "agent recent")
-        test "$3 $4 $5 $6" = "demo s1 --find [aigit-message:a:1]" || exit 2
-        if grep -Fxq -- "$6" transcript; then
-            match=found
-        elif [ -f incomplete ] || [ "${11}" = queue ]; then
-            match=unknown
-        elif [ "${11}" = steer ] && [ "${13}" != t1 ]; then
-            exit 4
-        else
-            match=missing
-        fi
-        printf '{"ok":true,"agent":"demo","session":"s1","marker_match":"%s"}\n' "$match"
+    "agent messages")
+        test "$3 $4" = "--to demo/s1" || exit 2
+        if [ "$5" != --all ]; then cat pending.json; exit; fi
+        if [ -s transcript ]; then state=delivered
+        elif [ -f incomplete ]; then state=unsure
+        else state=dropped; fi
+        printf '{"ok":true,"messages":[{"at":%s000,"from":"message","key":"aigit-message:a:1","to":"demo/s1","state":"%s"}]}\n' "$(($(date +%s)+1))" "$state"
         ;;
-    "-C "*)
-        test "$3 $4 $5 $6 $7 $8 $9" = "agent tell --key aigit-message:a:1 --to s1 --todo" || exit 2
-        test "${10}" = --text || exit 2
-        printf '%s\n' "${11}" | grep -Fxq '[aigit-message:a:1]' || exit 2
+    "agent say"|"-C "*)
+        if [ "$1" = -C ]; then shift 2; fi
+        test "$*" = "agent say --input --json" || exit 2
+        cat > native-request.json
+        grep -Fq '"to":"demo/s1"' native-request.json || exit 2
+        grep -Fq '"key":"aigit-message:a:1"' native-request.json || exit 2
+        grep -Fq '[aigit-message:a:1]' native-request.json || exit 2
         printf '%s\n' send >> calls
         if [ -f interrupt ]; then
             rm interrupt
-            if [ -f accept ]; then printf '%s\n' "${11}" >> transcript; fi
+            if [ -f accept ]; then cat native-request.json >> transcript; fi
             if [ -f crash ]; then kill -KILL "$PPID"; fi
             exit 71
         fi
@@ -53,16 +48,8 @@ case "$1 $2" in
             done
             test -f proceed || exit 72
         fi
-        printf '%s\n' "${11}" >> transcript
+        cat native-request.json >> transcript
         echo '{"ok":true,"confirmed":true}'
-        ;;
-    "agent host")
-        cat > native-request.json
-        printf '%s\n' send >> calls
-        if [ "$3" = steer ]; then
-            printf '{"ok":false,"error":"uncertain","turn":"t1"}\n'
-        fi
-        exit 71
         ;;
     *) exit 3 ;;
 esac
@@ -90,13 +77,15 @@ esac
             json!([])
         };
         self.write(
-            "status.json",
-            &json!({"ok":true,"dirs":[{
-                "agent":"demo","session":"s1","dir":self.repo.repo,"session_ended":null,
-                "idle":idle,"idle_confirmed":confirmed,"held":held
-            }]})
-            .to_string(),
+            "pending.json",
+            &json!({"ok":true,"messages":held}).to_string(),
         );
+        let can = if self.repo.repo.join("can-interrupt").exists() {
+            json!(["interrupt"])
+        } else {
+            json!([])
+        };
+        self.write("sessions.json",&json!({"ok":true,"sessions":[{"session":"demo/s1","dir":self.repo.repo,"phase":if idle.is_some()&&confirmed{"idle"}else{"busy"},"idle_at":idle.map(|t|t*1000),"can":can}]}).to_string());
     }
 
     fn receive(&self) -> RunOut {
@@ -129,14 +118,17 @@ esac
     }
 
     fn native(&self, steer: bool, queue: bool) {
-        self.write(
-            "sessions.json",
-            &json!({"ok":true,"sessions":[{
-                "agent":"demo","session":"s1","dir":self.repo.repo,
-                "session_steer":steer,"session_queue":queue
-            }]})
-            .to_string(),
-        );
+        if steer {
+            self.write("can-interrupt", "");
+        }
+        let can = if steer {
+            json!(["interrupt"])
+        } else if queue {
+            json!(["wake"])
+        } else {
+            json!([])
+        };
+        self.write("sessions.json",&json!({"ok":true,"sessions":[{"session":"demo/s1","dir":self.repo.repo,"phase":"busy","can":can}]}).to_string());
     }
 }
 
@@ -180,7 +172,7 @@ fn missed_delivery_waits_until_the_recipient_finishes_then_retries_once() {
         assert_eq!(host.calls(), 1);
     };
     assert_waiting();
-    host.write("status.json", r#"{"ok":true,"dirs":[]}"#);
+    host.write("sessions.json", r#"{"ok":true,"sessions":[]}"#);
     assert_waiting();
     host.live(Some(now() - 10), true, false);
     assert_waiting();
@@ -254,7 +246,7 @@ fn only_one_refresh_can_retry_a_missing_handoff() {
 }
 
 #[test]
-fn native_routes_keep_the_queue_uncertain_and_scope_the_steer_lookup_to_its_turn() {
+fn uncertain_queue_waits_and_dropped_interrupt_retries_after_idle() {
     for (steer, queue) in [(false, true), (true, false)] {
         let host = Host::new("native-drop");
         host.native(steer, queue);
@@ -274,9 +266,17 @@ fn native_routes_keep_the_queue_uncertain_and_scope_the_steer_lookup_to_its_turn
         let active = host.refresh("b");
         assert_eq!(attempt(&active)["outcome"]["status"], "uncertain");
         assert_eq!(host.calls(), 1);
-        if steer {
-            fs::remove_file(host.repo.repo.join("interrupt")).unwrap();
+        if !steer {
+            host.write("incomplete", "");
         }
+        assert_eq!(
+            request["when"],
+            if steer {
+                json!("interrupt")
+            } else {
+                json!(["next", "idle"])
+            }
+        );
         host.live(Some(now() + 10), true, false);
         for _ in 0..2 {
             let reply = host.refresh("b");
@@ -305,7 +305,7 @@ fn busy_queue_only_host_cannot_accept_an_interruption() {
 fn a_running_session_without_hooks_also_requires_interrupt_support() {
     for queue in [true, false] {
         let host = Host::new("running-without-hooks");
-        host.write("status.json", r#"{"ok":true,"dirs":[]}"#);
+        host.write("sessions.json", r#"{"ok":true,"sessions":[]}"#);
         host.native(false, queue);
         let result = host.receive();
         let receipt = attempt(&result.json);

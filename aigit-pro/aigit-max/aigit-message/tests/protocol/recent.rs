@@ -6,16 +6,15 @@ fn activity_requests_one_batch_per_host_and_keeps_previous_entries_on_partial_fa
     let script = repo.root.join("fake-aigit");
     repo.write_exec(&script, r#"#!/bin/sh
 case "$*" in
-  "agent sessions --json") echo '{"ok":true,"sessions":[],"recent_batch":true}' ;;
+  "agent sessions --json") echo '{"ok":true,"sessions":[{"session":"alpha/s1","dir":"a"},{"session":"alpha/s2","dir":"b"},{"session":"beta/s3","dir":"c","phase":"idle","idle_at":20000},{"session":"alpha/gone","dir":"d","phase":"ended"}]}' ;;
   "agent turns --since "*" --json") echo '{"ok":true,"turns":[]}' ;;
-  "agent status --live --json")
-    echo '{"ok":true,"dirs":[{"agent":"alpha","session":"s1","dir":"a"},{"agent":"alpha","session":"s2","dir":"b"},{"agent":"beta","session":"s3","dir":"c","idle":20},{"agent":"alpha","session":"gone","dir":"d","session_ended":2}]}' ;;
-  "agent recent alpha --batch --json")
-    cat >> alpha.requests
-    cat alpha.json ;;
-  "agent recent beta --batch --json")
-    cat >> beta.requests
-    echo '{"ok":true,"agent":"beta","results":[{"session":"s3","ok":true,"recent":[]}]}' ;;
+  "agent recent --input --json")
+    request=$(cat)
+    case "$request" in
+     *'"host":"alpha"'*) printf %s "$request" >> alpha.requests; cat alpha.json ;;
+     *'"host":"beta"'*) printf %s "$request" >> beta.requests; echo '{"ok":true,"agent":"beta","results":[{"session":"s3","ok":true,"recent":[]}]}' ;;
+     *) exit 2 ;;
+    esac ;;
   *) exit 2 ;;
 esac
 "#);
@@ -50,10 +49,10 @@ esac
     ]));
     assert_eq!(second["alpha/s1"], first["alpha/s1"]);
     assert_eq!(second["alpha/s2"]["recent"], json!([3]));
-    let alpha = json!({"sessions":["s1","s2"]}).to_string();
+    let alpha = json!({"host":"alpha","sessions":["s1","s2"]}).to_string();
     assert_eq!(repo.read(&repo.repo, "alpha.requests"), alpha.repeat(2));
     assert_eq!(
         repo.read(&repo.repo, "beta.requests"),
-        json!({"sessions":["s3"]}).to_string()
+        json!({"host":"beta","sessions":["s3"]}).to_string()
     );
 }

@@ -1,6 +1,5 @@
 //! A positive observation settles a lost receipt. Retrying also needs a
 //! confirmed turn boundary and evidence that the original route is clear.
-use super::marker;
 use crate::sessions;
 use aigit_max_kit::{AgentSession, Message};
 use aigit_plugin_kit::aigit::{self, SessionRoute};
@@ -25,7 +24,7 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
         return Recovery::Wait;
     };
     let key = format!("aigit-message:{}", message.id);
-    let idle = || sessions::retry_target(start, agent, session, dir, &key, since / 1000);
+    let idle = || sessions::retry_target(start, agent, session, dir, &key, since);
     // A native command could outlive a killed receiver. A tell can be repeated
     // in the original directory because its key identifies the same note.
     let route = receipt["route"].as_str();
@@ -43,15 +42,15 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
     ) else {
         return Recovery::Wait;
     };
-    let mark = marker(message);
     let Some(items) = reply["messages"].as_array() else {
         return Recovery::Wait;
     };
-    let Some(item) = items
-        .iter()
-        .rev()
-        .find(|m| m["to"] == address && m["text"].as_str().is_some_and(|s| s.contains(&mark)))
-    else {
+    let Some(item) = items.iter().rev().find(|m| {
+        m["to"] == address
+            && m["key"] == key
+            && m["from"] == "message"
+            && m["at"].as_i64().is_some_and(|at| at >= since)
+    }) else {
         return Recovery::Wait;
     };
     match item["state"].as_str() {

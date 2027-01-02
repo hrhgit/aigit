@@ -15,7 +15,6 @@ use aigit_plugin_kit::{Result, git::Git};
 use receipts::Receipts;
 use recovery::Recovery;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,7 +50,6 @@ pub fn deliver(
     };
     let dispatch_enabled = aigit_plugin_kit::card::dispatch_enabled(git)?;
     let mut live = None;
-    let mut history = None;
     let mut results = Vec::new();
     for message in messages {
         if message.to_session.as_deref() == Some(NEW_SESSION) {
@@ -76,26 +74,9 @@ pub fn deliver(
             }
         }
         if attempts.is_empty() || message.to_agent.is_none() {
-            let mut targets = BTreeMap::new();
-            for recipient in live.get_or_insert_with(|| sessions::live(start)).iter() {
-                targets.insert(
-                    (&recipient.agent, &recipient.session),
-                    (recipient, None, Some(recipient.idle_since.is_none())),
-                );
-            }
-            if directed && !note {
-                for (recipient, delivery) in history
-                    .get_or_insert_with(|| sessions::direct(start))
-                    .iter()
-                {
-                    // Live status takes precedence over saved session history.
-                    let target = targets
-                        .entry((&recipient.agent, &recipient.session))
-                        .or_insert((recipient, None, None));
-                    target.1 = Some(*delivery);
-                }
-            }
-            for ((agent, session), (recipient, delivery, busy)) in targets {
+            for (recipient, channel) in live.get_or_insert_with(|| sessions::targets(start)).iter()
+            {
+                let (agent, session) = (&recipient.agent, &recipient.session);
                 if !message.matches(agent, Some(session))
                     || filter.is_some_and(|(host, id)| {
                         host != agent || id.is_some_and(|id| id != session)
@@ -115,14 +96,7 @@ pub fn deliver(
                     attempts.push(attempt);
                     continue;
                 }
-                let delivery = if directed
-                    && !note
-                    && let Some(busy) = busy
-                {
-                    SessionDelivery::for_live(delivery, busy)
-                } else {
-                    delivery
-                };
+                let delivery = if directed && !note { *channel } else { None };
                 attempts.push(dispatch(start, message, recipient, delivery, &mut saved)?);
             }
         }
@@ -261,7 +235,14 @@ fn dispatch(
     }
     let text = format_message(message);
     if let Some(delivery) = delivery {
-        let report = delivery.send(start, agent, session, &text);
+        let report = delivery.send_keyed(
+            start,
+            agent,
+            session,
+            &text,
+            "message",
+            &format!("aigit-message:{}", message.id),
+        );
         attempt["route"] = json!(report.route);
         attempt["outcome"] = json!(report.outcome);
         if report.outcome == aigit_plugin_kit::aigit::SessionOutcome::Failed {

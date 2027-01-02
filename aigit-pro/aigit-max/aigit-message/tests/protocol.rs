@@ -278,6 +278,9 @@ fn turn_refresh_caps_and_projects_records_and_preserves_report_on_failure() {
     let script = repo.root.join("fake-aigit");
     let start = now() as u64 - 600;
     let mut records: Vec<_> = (0..501).rev().map(|i| turn(start + i, "s")).collect();
+    for row in &mut records {
+        *row = json!({"session":"codex/s","outcome":"running","start":row["start"],"end":null});
+    }
     records[0]["text"] = json!("private original prompt");
     records[0]["reply"] = json!("private assistant response");
     records[0]["dir"] = json!("/private/path");
@@ -289,15 +292,14 @@ fn turn_refresh_caps_and_projects_records_and_preserves_report_on_failure() {
         r#"#!/bin/sh
 touch "started-$2"
 for i in $(seq 1 150); do
-  if [ -f started-sessions ] && [ -f started-status ] && [ -f started-turns ]; then
+  if [ -f started-sessions ] && [ -f started-turns ]; then
     break
   fi
   sleep 0.02
 done
-test -f started-sessions && test -f started-status && test -f started-turns || exit 3
+test -f started-sessions && test -f started-turns || exit 3
 case "$*" in
   "agent sessions --json") echo '{"ok":true,"sessions":[]}' ;;
-  "agent status --live --json") echo '{"ok":true,"dirs":[]}' ;;
   "agent turns --since "*" --json")
     echo "$4" > query-since
     cat turn-reply.json

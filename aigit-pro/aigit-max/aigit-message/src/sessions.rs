@@ -38,7 +38,6 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
             BTreeMap::new(),
         ),
     };
-    let live = records.clone();
     let activity = crate::recent::collect(start, git, machine, &records, turns.as_deref())?;
     let default_agent = match git.config("aigit-message.defaultAgent")? {
         Some(agent) if !valid_agent_type(&agent) => {
@@ -84,7 +83,7 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
             let retained = previous
                 .iter()
                 .filter(|entry| unavailable || failed_hosts.contains(entry.agent.as_str()));
-            by_address(retained.chain(&records).chain(&live).cloned())
+            by_address(retained.chain(&records).cloned())
         });
         Ok(())
     })?;
@@ -116,13 +115,6 @@ pub fn directory(git: &Git) -> Result<Directory> {
     Ok(state)
 }
 
-pub fn live(start: &Path) -> Vec<AgentSession> {
-    live_rows(start)
-        .into_iter()
-        .filter_map(|row| entry(&row))
-        .collect()
-}
-
 fn live_rows(start: &Path) -> Vec<Value> {
     match aigit::json(start, &["agent", "sessions", "--json"]) {
         Some((true, status)) if status["ok"] == true => {
@@ -148,9 +140,7 @@ pub fn retry_target(
         row["session"] == address
             && row["dir"] == dir
             && row["phase"] == "idle"
-            && row["idle_at"]
-                .as_i64()
-                .is_some_and(|n| n / 1000 >= attempted_at)
+            && row["idle_at"].as_i64().is_some_and(|n| n >= attempted_at)
     })?;
     let (true, answer) = aigit::json(start, &["agent", "messages", "--to", &address, "--json"])?
     else {
@@ -167,15 +157,17 @@ pub fn retry_target(
 }
 
 /// Shared snapshots may be stale. Look up actual recipients locally.
-pub fn direct(start: &Path) -> Vec<(AgentSession, SessionDelivery)> {
-    let Some((true, reply)) = aigit::json(start, &["agent", "sessions", "--json"]) else {
-        return Vec::new();
-    };
-    reply["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| Some((entry(row)?, SessionDelivery::from_session(row)?)))
+pub fn targets(start: &Path) -> Vec<(AgentSession, Option<SessionDelivery>)> {
+    live_rows(start)
+        .iter()
+        .filter_map(|row| {
+            let recipient = entry(row)?;
+            let delivery = SessionDelivery::for_live(
+                SessionDelivery::from_session(row),
+                recipient.idle_since.is_none(),
+            );
+            Some((recipient, delivery))
+        })
         .collect()
 }
 
@@ -203,7 +195,11 @@ pub fn search_rank(entry: &AgentSession, machine: &str, query: Option<&str>) -> 
 fn entry(entry: &Value) -> Option<AgentSession> {
     let (agent, session) = entry["session"].as_str()?.split_once('/')?;
     let dir = entry["dir"].as_str()?;
-    if session.trim().is_empty() || agent.trim().is_empty() || dir.trim().is_empty() {
+    if entry["phase"] == "ended"
+        || session.trim().is_empty()
+        || agent.trim().is_empty()
+        || dir.trim().is_empty()
+    {
         return None;
     }
     Some(AgentSession {
@@ -212,6 +208,7 @@ fn entry(entry: &Value) -> Option<AgentSession> {
         dir: dir.into(),
         title: entry["title"]
             .as_str()
+            .or_else(|| entry["tags"]["title"].as_str())
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .map(str::to_owned),

@@ -91,10 +91,22 @@ impl SessionDelivery {
     }
 
     pub fn send(self, cwd: &Path, agent: &str, session: &str, text: &str) -> SessionReport {
+        self.send_keyed(cwd, agent, session, text, "cli", "")
+    }
+
+    pub fn send_keyed(
+        self,
+        cwd: &Path,
+        agent: &str,
+        session: &str,
+        text: &str,
+        from: &str,
+        key: &str,
+    ) -> SessionReport {
         let (when, route) = match self {
             Self::Unsupported => {
                 return report(
-                    json!({"ok":false,"error":"unsupported"}),
+                    json!({"ok":false,"error":"steer_unsupported"}),
                     false,
                     SessionRoute::Steer,
                     None,
@@ -107,7 +119,11 @@ impl SessionDelivery {
             }
         };
         let address = format!("{agent}/{session}");
-        let input = json!({"to":address,"when":when,"text":text}).to_string();
+        let mut params = json!({"to":address,"when":when,"text":text,"from":from});
+        if !key.is_empty() {
+            params["key"] = json!(key)
+        }
+        let input = params.to_string();
         let answer: Value = super::run(
             cwd,
             &["agent", "say", "--input", "--json"],
