@@ -69,7 +69,7 @@ pub fn setup_dual_host_env(name: &str) -> Option<(Env, PathBuf)> {
     env.copy_host_package("agy");
     env.write_bin("claude", MERGING_CLAUDE);
     env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
-    let claude_adapter = env.repo.bin_dir.join("aigit-agent-claude");
+    let claude_adapter = env.repo.bin_dir.join("aigit-agent-hook");
     register_host(&env, "claude", &claude_adapter);
     register_host(&env, "demo", &demo);
     let exclude = env.repo.repo.join(".git/info/exclude");
@@ -130,19 +130,6 @@ pub fn host_setup_payload(id: &str, op: &str, dirs: &[&Path], program: &Path) ->
 
 pub fn demo_setup_payload(op: &str, dirs: &[&Path], program: &Path) -> Vec<u8> {
     host_setup_payload("demo", op, dirs, program)
-}
-
-pub fn agent_host_setup_payload(op: &str, dirs: &[&Path], hosts: &[&str]) -> Vec<u8> {
-    let mut raw = serde_json::to_vec(&json!({
-        "version": 1,
-        "op": op,
-        "scope": "project",
-        "dirs": dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-        "hosts": hosts,
-    }))
-    .unwrap();
-    raw.push(b'\n');
-    raw
 }
 
 pub fn exclude_text(env: &Env) -> String {

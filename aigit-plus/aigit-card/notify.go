@@ -92,7 +92,7 @@ func (r repository) deliverEdit(observed *card) error {
 	if err != nil {
 		return err
 	}
-	_, session, ok := strings.Cut(value(c.Agent), "/")
+	_, _, ok := strings.Cut(value(c.Agent), "/")
 	if c.State != active || !c.EditPending || !ok {
 		return nil
 	}
@@ -105,14 +105,11 @@ func (r repository) deliverEdit(observed *card) error {
 			text += "\n" + field.label + "：" + *field.v
 		}
 	}
-	args := []string{"agent", "tell", "--key", "card-edit-" + c.ID, "--to", session, "--todo", "--text", text}
 	paths := slices.Clone(c.Files)
 	if observed.Revision == c.Revision && equal(observed.Execution, c.Execution) {
 		paths = append(paths, observed.actual...)
 	}
-	for _, path := range sortedUnique(paths) {
-		args = append(args, "--path", path)
-	}
+	args := kit.SayArgs("card", "card-edit-"+c.ID, *c.Agent, text, sortedUnique(paths), true)
 	if _, err = command(c.Dir, args...); err != nil {
 		return err
 	}
@@ -184,7 +181,7 @@ func (r repository) ack(c *card, agent *string) (bool, error) {
 	if !current.sameReport(c) {
 		return false, kit.Errorf("changed", "任务卡结果已经变化，请重新读取")
 	}
-	if _, err = command(*c.ByDir, "agent", "tell", "--key", "card-"+c.ID, "--clear"); err != nil {
+	if _, err = command(*c.ByDir, kit.RecallArgs("card", "card-"+c.ID)...); err != nil {
 		return false, err
 	}
 	if current.ReportPending {
@@ -217,7 +214,7 @@ func (cs *cards) report(observed *card) error {
 // have ended: it is told when it comes back. Without its directory there is
 // nowhere to leave it, so the report stays pending.
 func (cs *cards) sendResult(c *card) (bool, error) {
-	session, ok := c.reportTarget()
+	_, ok := c.reportTarget()
 	if !ok || c.Reason == none {
 		return true, nil
 	}
@@ -237,6 +234,20 @@ func (cs *cards) sendResult(c *card) (bool, error) {
 		result += "\n没做完或没验证的：" + clip(strings.Join(c.Left, "；"), 500)
 	}
 	text := fmt.Sprintf("你派出去的任务卡 %s（%s）%s：%s\n先核对再用：`aigit card show %s` 看改动和落地提交，加 `--recent` 看它最后怎么做的%s。", c.ID, c.headline(), outcome, result, c.ID, next)
-	_, err := command(dir, "agent", "tell", "--key", "card-"+c.ID, "--to", session, "--todo", "--text", text)
+	// 派工会话的进程已经退出时，交给原来的派工目录续开。重试沿用同一个消息键。
+	if slices.ContainsFunc(cs.items, func(sender *card) bool { return sender.here() && sender.Reason == done && equal(sender.Agent, c.By) }) && !slices.ContainsFunc(cs.items, func(sender *card) bool { return sender.here() && sender.State == active && equal(sender.Agent, c.By) }) {
+		key := "card-" + c.ID + "-" + fmt.Sprint(c.ordered())
+		reply, err := cs.followUp(*c.By, &key, text, false, nil)
+		if err != nil || reply["card"] != nil {
+			return err == nil, err
+		}
+	}
+	args := kit.SayArgs("card", "card-"+c.ID, *c.By, text, nil, true)
+	if c.Reason == stopped {
+		if caller := kit.CurrentAgent(dir); caller != nil {
+			args = append(args, "--cause", *caller)
+		}
+	}
+	_, err := command(dir, args...)
 	return err == nil, err
 }

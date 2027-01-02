@@ -33,7 +33,15 @@ fn busy_worker_stops_before_the_same_session_gets_the_text() {
             "say" => lab.card(&["say", &id, "--text", text]),
             "steer" => lab.repo.aigit_raw(
                 &lab.repo.repo,
-                &["agent", "steer", "demo", &session, "--text", text],
+                &[
+                    "card",
+                    "follow-up",
+                    "--agent",
+                    &agent,
+                    "--steer",
+                    "--text",
+                    text,
+                ],
                 &[],
                 None,
             ),

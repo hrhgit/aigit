@@ -17,7 +17,20 @@ fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Va
     let out = m.inner.exec(
         agent,
         m.repo(),
-        &["hook", event],
+        &[
+            if m.inner
+                .git_try(
+                    m.repo(),
+                    &["config", "--get", "aigit-agent.host.codex.path"],
+                )
+                .code
+                == 0
+            {
+                "codex"
+            } else {
+                "claude"
+            },
+        ],
         &[("AIGIT_AGENT_BIN", base.to_str().unwrap())],
         Some(payload.to_string().as_bytes()),
     );
@@ -47,9 +60,8 @@ fn check_yield_notification(host: &str) {
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
     b.inner.link_bin(&b.inner.aigit, "aigit");
     b.inner.link_bin(agent_bin(), "aigit-agent");
-    let bin = format!("aigit-agent-{host}");
-    let adapter =
-        aigit_test_kit::build_bin(Path::new(multi_bin()), &format!("aigit-host-{host}"), &bin);
+    let bin = "aigit-agent-hook".to_owned();
+    let adapter = aigit_test_kit::build_bin(Path::new(multi_bin()), "aigit-agent-hook", &bin);
     let agent = b.inner.link_bin(adapter, &bin);
     b.config(
         &format!("aigit-agent.host.{host}.path"),
@@ -514,16 +526,12 @@ fn scenario3_second_conflict_falls_back_to_merge_base() {
 fn two_centers_choose_the_same_side_for_peer_notes() {
     let c = Cluster::new("peer-order", &["alpha", "beta"]);
     let agent = agent_bin();
-    let host = aigit_test_kit::build_bin(
-        Path::new(multi_bin()),
-        "aigit-host-claude",
-        "aigit-agent-claude",
-    );
+    let host = aigit_test_kit::build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent-hook");
     let mut work = Vec::new();
     for m in &c.machines {
         m.inner.link_bin(&m.inner.aigit, "aigit");
         m.inner.link_bin(&agent, "aigit-agent");
-        let adapter = m.inner.link_bin(&host, "aigit-agent-claude");
+        let adapter = m.inner.link_bin(&host, "aigit-agent-hook");
         m.config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
         m.install_origin();
         let installed = m.inner.aigit_plain(

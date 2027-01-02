@@ -242,11 +242,7 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
     let author = lab.0.connect("author");
     // Real hook, summary and scoped turns. Only the final host delivery is recorded.
     let agent = build_bin(Path::new(test_bin()), "aigit-agent", "aigit-agent");
-    let adapter = build_bin(
-        Path::new(test_bin()),
-        "aigit-host-claude",
-        "aigit-agent-claude",
-    );
+    let adapter = build_bin(Path::new(test_bin()), "aigit-agent", "aigit-agent-hook");
     lab.0.link_bin(&agent, "aigit-agent-real");
     lab.0
         .config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
@@ -256,13 +252,9 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
             "prompt":"edit", "background_tasks":[], "stop_hook_active":false,
             "transcript_path":"/dev/null"
         });
-        let result = lab.0.run_program(
-            &adapter,
-            &author,
-            &["hook", name],
-            &[],
-            Some(&body.to_string()),
-        );
+        let result =
+            lab.0
+                .run_program(&adapter, &author, &["claude"], &[], Some(&body.to_string()));
         assert_eq!(result.code, 0, "{result:?}");
     };
     assert_eq!(lab.0.test_run(false)["passed"], true);

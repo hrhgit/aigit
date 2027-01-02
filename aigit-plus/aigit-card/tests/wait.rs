@@ -108,15 +108,11 @@ impl Lab {
             &["card", "start", id, "--dir", self.dir.to_str().unwrap()],
         );
         let input = json!({
-            "protocol": 1,
-            "agent": "codex",
-            "session": session,
-            "dir": self.dir,
-            "start": now(),
+            "v":1,"id":"start","type":"turn.start","seq":1,"actor":null,"data":{},"repo":self.dir,"session":format!("codex/{session}"),"dir":self.dir,"at":now()*1000,"tags":{"execution":started["card"]["execution"]}
         });
         let out = self.repo.aigit_raw(
             &self.dir,
-            &["card", "agent-turn-start"],
+            &["card", "agent-event"],
             &[(
                 "AIGIT_CARD_EXECUTION",
                 started["card"]["execution"].as_str().unwrap(),
@@ -284,7 +280,7 @@ fn wait_blocks_start_until_check_at_then_notifies_via_tick_write_and_turn_start(
     assert_eq!(status["sent"][0]["wait"]["reason"], "quota");
     assert_eq!(status["sent"][0]["wait"]["check_at"], check_at);
 
-    // 到点前：start 被拒，_tick、写卡和 agent-turn-start 都不会通知派工。
+    // 到点前：start 被拒，_tick、写卡和 agent-event 都不会通知派工。
     let early = lab.repo.aigit_raw(
         &lab.repo.repo,
         &["card", "start", &id, "--dir", lab.dir.to_str().unwrap()],
@@ -306,22 +302,18 @@ fn wait_blocks_start_until_check_at_then_notifies_via_tick_write_and_turn_start(
     assert!(!lab.ready_has(&id), "到点前写卡不应通知派工");
 
     let turn_in = json!({
-        "protocol": 1,
-        "agent": "codex",
-        "session": "other",
-        "dir": lab.repo.repo,
-        "start": now(),
+        "v":1,"id":"start","type":"turn.start","seq":1,"actor":null,"data":{},"repo":lab.repo.repo,"session":"codex/other","dir":lab.repo.repo,"at":now()*1000
     });
     let turn_out = lab.repo.aigit_raw(
         &lab.repo.repo,
-        &["card", "agent-turn-start"],
+        &["card", "agent-event"],
         &[],
         Some(turn_in.to_string().as_bytes()),
     );
     assert_eq!(turn_out.code, 0, "{turn_out:?}");
     assert!(!lab.ready_has(&id), "到点前请求开头不应通知派工");
 
-    // 3. 到点后：_tick、写卡和 agent-turn-start 都会通知派工；认领后清掉 wait。
+    // 3. 到点后：_tick、写卡和 agent-event 都会通知派工；认领后清掉 wait。
     wait_for("等到 check_at", || now() >= check_at);
 
     lab.clear_ready_log();
@@ -340,7 +332,7 @@ fn wait_blocks_start_until_check_at_then_notifies_via_tick_write_and_turn_start(
     lab.clear_ready_log();
     let turn_due = lab.repo.aigit_raw(
         &lab.repo.repo,
-        &["card", "agent-turn-start"],
+        &["card", "agent-event"],
         &[],
         Some(turn_in.to_string().as_bytes()),
     );

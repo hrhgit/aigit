@@ -21,12 +21,10 @@ fn local_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
         target: TellTarget::LocalDir("/work/a"),
         key: "demo",
         action: TellAction::Say {
-            to: TellRecipient::Responsible,
+            to: TellRecipient::Id("claude/test"),
             text: "please fix",
             todo: true,
             paths,
-            version: Some("v1"),
-            main: Some("m1"),
         },
     }
 }
@@ -36,112 +34,26 @@ fn change_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
         target: TellTarget::Change("12345678"),
         key: "k",
         action: TellAction::Say {
-            to: TellRecipient::Responsible,
+            to: TellRecipient::Id("claude/test"),
             text: "hi",
             todo: true,
             paths,
-            version: None,
-            main: Some("m0"),
         },
     }
 }
 
 #[test]
-fn batch_maps_receipts_and_rejects_missing_or_mismatched_keys() {
-    let paths = ["src/a.rs".into()];
-    let items = [
-        ("demo", local_say_req(&paths).action),
-        ("old", TellAction::Clear),
-    ];
-    let mut calls = 0;
-    let results = send_batch_with(Path::new("."), "/work/a", &items, |_, args, input| {
-        calls += 1;
-        assert_eq!(
-            args,
-            &["-C", "/work/a", "agent", "tell", "--batch", "--json"]
-        );
-        let body: Value = serde_json::from_slice(input.unwrap()).unwrap();
-        assert_eq!(body["protocol"], 1);
-        assert_eq!(
-            body["items"][0],
-            json!([
-                "--key",
-                "demo",
-                "--to-responsible",
-                "--todo",
-                "--path",
-                "src/a.rs",
-                "--text",
-                "please fix",
-                "--version",
-                "v1",
-                "--main",
-                "m1"
-            ])
-        );
-        assert_eq!(body["items"][1], json!(["--key", "old", "--clear"]));
-        ok_json(
-            json!({"ok":true,"protocol":1,"results":[{"ok":true,"key":"demo"},{"ok":false,"error":"state"}]}),
-        )
+fn say_passes_paths_and_text_via_stdin() {
+    let paths = vec!["a file".to_owned(), "b".to_owned()];
+    let r = send_tell_with(Path::new("."), &local_say_req(&paths), |_, args, input| {
+        assert_eq!(args, ["-C", "/work/a", "agent", "say", "--input", "--json"]);
+        let data: Value = serde_json::from_slice(input.unwrap()).unwrap();
+        assert_eq!(data["when"][0]["path"], json!(paths));
+        assert_eq!(data["to"], "claude/test");
+        assert_eq!(data["text"], "please fix");
+        ok_json(json!({"ok":true}))
     });
-    assert_eq!(calls, 1);
-    assert!(results[0].is_ok());
-    assert_eq!(results[1].held_reason(), Some("tell_failed"));
-    for reply in [
-        json!({"ok":true}),
-        json!({"ok":true,"protocol":1,"results":[{"ok":true,"key":"old"},{"ok":true,"key":"demo"}]}),
-    ] {
-        let results = send_batch_with(Path::new("."), "/work/a", &items, |_, _, _| {
-            ok_json(reply.clone())
-        });
-        assert!(results.iter().all(|item| !item.is_ok()));
-    }
-}
-
-#[test]
-fn send_tell_local_passes_paths_via_stdin_and_records_json_command() {
-    let mut seen_args: Vec<Vec<String>> = vec![];
-    let mut seen_stdin: Vec<Option<String>> = vec![];
-    let paths = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
-    let req = local_say_req(&paths);
-    let report = send_tell_with(Path::new("."), &req, |_, args, stdin| {
-        seen_args.push(args.iter().map(|s| (*s).to_string()).collect());
-        seen_stdin.push(stdin.map(|b| String::from_utf8_lossy(b).into_owned()));
-        ok_json(json!({"ok": true, "waiting": true}))
-    });
-    assert_eq!(report.outcome, TellOutcome::Delivered { confirmed: false });
-    assert_eq!(report.outcome.held_reason(), None);
-    assert!(
-        report
-            .command
-            .as_deref()
-            .is_some_and(|c| c.ends_with(" --json")),
-        "TellReport::command 应如实包含 --json：{:?}",
-        report.command
-    );
-    assert_eq!(
-        seen_args[0],
-        vec![
-            "-C",
-            "/work/a",
-            "agent",
-            "tell",
-            "--key",
-            "demo",
-            "--to-responsible",
-            "--todo",
-            "--paths-from",
-            "-",
-            "--text",
-            "please fix",
-            "--version",
-            "v1",
-            "--main",
-            "m1",
-            "--json"
-        ]
-    );
-    assert_eq!(seen_stdin[0].as_deref(), Some("src/a.rs\nsrc/b.rs\n"));
+    assert!(r.outcome.is_ok());
 }
 
 #[test]
@@ -155,12 +67,10 @@ fn send_tell_local_classifies_no_paths_no_agent_and_failures() {
         target: TellTarget::LocalDir("/work/a"),
         key: "demo",
         action: TellAction::Say {
-            to: TellRecipient::Responsible,
+            to: TellRecipient::Id("claude/test"),
             text: "note",
             todo: false,
             paths: &[],
-            version: None,
-            main: None,
         },
     };
     let r = send_tell_with(Path::new("."), &no_paths, |_, _, _| {
@@ -239,7 +149,7 @@ fn send_tell_by_change_resolves_local_and_classifies_remote_gone_unknown() {
     assert_eq!(r.outcome, TellOutcome::Delivered { confirmed: true });
     assert!(r.outcome.confirmed());
     assert_eq!(calls[0], vec!["show", "12345678", "--json"]);
-    assert_eq!(calls[1][..4], ["-C", "/work/here", "agent", "tell"]);
+    assert_eq!(calls[1][..4], ["-C", "/work/here", "agent", "say"]);
 
     // Remote dir -> DirRemote without a second call.
     let mut count = 0;

@@ -1,8 +1,29 @@
 {
   "schema": 1,
   "id": "agent",
-  "entrypoints": ["aigit-agent", "aigit-who", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh"],
-  "interfaces": {"kernel_request": 2, "host_wire": 1},
-  "capabilities": {"commands": ["agent", "who"], "points": ["on-event", "status"]},
-  "assets": {"hosts": "aigit-plus/aigit-agent/hosts"}
+  "entrypoints": [
+    "aigit-agent",
+    "aigit-agent-hook",
+    "aigit-agent-scripts"
+  ],
+  "go": {
+    "aigit-agent": "aigit-plus/aigit-agent",
+    "aigit-agent-hook": "aigit-plus/aigit-agent/hook",
+    "aigit-agent-scripts": "aigit-plus/aigit-agent/scripts"
+  },
+  "interfaces": {
+    "kernel_request": 2
+  },
+  "capabilities": {
+    "commands": [
+      "agent"
+    ],
+    "points": [
+      "on-event",
+      "status"
+    ]
+  },
+  "assets": {
+    "hosts": "aigit-plus/aigit-agent/hosts"
+  }
 }

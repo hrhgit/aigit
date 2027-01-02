@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const PROFILES_KEY: &str = "aigit-setup.dshProfiles";
-const ADAPTER: &str = "aigit-agent-dsh";
+const ADAPTER: &str = "aigit-agent-hook";
 
 fn fixture(name: &str, profiles: &str) -> Env {
     let env = Env::new(name);

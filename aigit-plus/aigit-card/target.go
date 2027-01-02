@@ -144,7 +144,7 @@ func (p *plan) vet(dir string) (string, error) {
 		var list struct {
 			Machines []candidate `json:"machines"`
 		}
-		if err := kit.Aigit(dir, &list, "agent", "models", "--all-machines", "--json"); err != nil {
+		if err := kit.Aigit(dir, &list, "dispatch", "models", "--all-machines", "--json"); err != nil {
 			return "", err
 		}
 		id, err := choose(list.Machines, to, name, effort)
@@ -162,6 +162,7 @@ func (p *plan) vet(dir string) (string, error) {
 		}
 		if id != nil {
 			p.On = id
+			args[0] = "dispatch"
 			args = append(args, "--on", *id)
 			remote = true
 		}

@@ -88,14 +88,14 @@ fn plugin_git_process_budgets() {
     let event = format!(
         "{}\n",
         json!({
-            "kind": "landed", "seq": 1, "data": {"main": main}
+            "kind": "landed", "seq": 1, "time": 1, "change": null, "data": {"main": main}
         })
     );
     let bins: Vec<_> = LIMITS
         .iter()
         .map(|limit| (limit, format!("aigit-{}", limit.plugin)))
         .collect();
-    let host = build_bin(cli, "aigit-host-claude", "aigit-agent-claude");
+    let host = build_bin(cli, "aigit-agent", "aigit-agent-hook");
     for (_, name) in &bins {
         repo.link_bin(build_bin(cli, name, name), name);
     }
@@ -103,11 +103,7 @@ fn plugin_git_process_budgets() {
         let bin = repo
             .bin_dir
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        let mut args = vec!["status", "--json"];
-        if limit.plugin == "agent" {
-            args.push("--summary");
-        }
-        check(&repo, &bin, &args, None, limit.status);
+        check(&repo, &bin, &["status", "--json"], None, limit.status);
         if let Some(max) = limit.event {
             check(&repo, &bin, &["on-event"], Some(event.as_bytes()), max);
         }
@@ -121,11 +117,11 @@ fn plugin_git_process_budgets() {
         ("Bash", json!({"command": "cargo test"}), HOOK_BASH_LIMIT),
     ] {
         let input = json!({"session_id": "budget", "cwd": repo.repo,
-            "hook_event_name": "PreToolUse", "tool_name": name, "tool_input": input});
+            "hook_event_name": "PreToolUse", "tool_use_id": name, "tool_name": name, "tool_input": input});
         check(
             &repo,
             &host,
-            &["hook", "PreToolUse"],
+            &["claude"],
             Some(input.to_string().as_bytes()),
             max,
         );
@@ -205,7 +201,19 @@ fn commands() -> Vec<(String, &'static str)> {
         let points = spec["capabilities"]["points"].as_array().unwrap();
         let mut args = vec![];
         if points.iter().any(|p| p == "status")
-            || matches!(id, "daemon" | "issue" | "parallel" | "platform" | "github")
+            || matches!(
+                id,
+                "daemon"
+                    | "issue"
+                    | "parallel"
+                    | "platform"
+                    | "github"
+                    | "notice"
+                    | "who"
+                    | "run"
+                    | "keep"
+                    | "sample"
+            )
         {
             args.push("status");
         }
@@ -226,7 +234,7 @@ fn commands() -> Vec<(String, &'static str)> {
             "card" => args.extend(["ls", "ls --all --summary", "watch ls"]),
             "files" | "logs" => args.push(""),
             "line" => args.extend(["", "try list"]),
-            "run" | "test" => args.push("jobs"),
+            "run" => args.push("jobs"),
             _ => {}
         }
         if args.is_empty() {

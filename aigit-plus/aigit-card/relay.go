@@ -220,7 +220,7 @@ func (h *history) readDetails(c *card, op operation, key string, reads recentBat
 			reads.add(host, session, *op.Recent, key)
 			return data, nil
 		}
-		reply, err := command(h.work, "agent", "recent", host, session, "--last", strconv.Itoa(*op.Recent))
+		reply, err := command(h.work, "agent", "recent", host+"/"+session, "--last", strconv.Itoa(*op.Recent))
 		if err != nil {
 			return nil, kit.Errorf("recent", "读不到会话记录：%v", err)
 		}

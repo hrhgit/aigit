@@ -272,8 +272,8 @@ fn new_uses_fresh_remote_cards_and_an_open_card_is_not_repeated() {
     );
     let out = call(
         &repo,
-        "agent-turn-start",
-        json!({"protocol":1,"agent":"codex","session":"s","dir":repo.repo,"start":now+1}),
+        "agent-event",
+        json!({"v":1,"id":"start","type":"turn.start","seq":1,"actor":null,"data":{},"session":"codex/s","repo":repo.repo,"dir":repo.repo,"at":(now+1)*1000}),
     );
     assert!(out.json["text"].is_null(), "{out:?}");
     assert!(

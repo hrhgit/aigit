@@ -14,6 +14,7 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -34,8 +35,12 @@ from bundle_manifest import build_bundle, tree_sha256
 OLD_VER = "0.4.0-dev.1+11111111"
 CUR_VER = "0.4.0-dev.2+22222222"
 BASE_BINS = (
-    "aigit", "aigit-agent", "aigit-agent-agy", "aigit-agent-claude", "aigit-agent-codex", "aigit-agent-dsh", "aigit-bigfile", "aigit-card",
-    "aigit-crosscheck", "aigit-disk", "aigit-graph", "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test", "aigit-who", "aigit-settings",
+    "aigit", "aigit-agent", "aigit-agent-hook", "aigit-agent-scripts",
+    "aigit-autoland", "aigit-run", "aigit-notice", "aigit-bigfile", "aigit-card",
+    "aigit-issue", "aigit-sample", "aigit-dispatch", "aigit-fix", "aigit-line", "aigit-files",
+    "aigit-keep", "aigit-daemon", "aigit-park", "aigit-crosscheck", "aigit-disk", "aigit-graph",
+    "aigit-mergedriver", "aigit-parallel", "aigit-platform", "aigit-setup", "aigit-test",
+    "aigit-who", "aigit-settings",
 )
 EXTRA_CUR_BINS = ("aigit-web", "aigit-review")
 ALL_CUR_BINS = BASE_BINS + EXTRA_CUR_BINS
@@ -128,6 +133,8 @@ def build_sandbox(root: Path) -> tuple[Path, Path, Path, Path, dict[str, str]]:
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "AIGIT_INSTALL_ROOT": str(prefix),
+        "AIGIT_NO_SERVICE": "1",
+        "AIGIT_AGENT_HOME": str(root / "agent"),
         "AIGIT_RELEASE_DIR": str(releases),
         "TMPDIR": str(root / "tmp"),
     }
@@ -207,7 +214,7 @@ def check_preland_scripts(root: Path, env: dict[str, str]) -> None:
 
 
 def check_codex_package(package_dir: Path) -> None:
-    program = package_dir / "bin" / "aigit-agent-codex"
+    program = package_dir / "bin" / "aigit-agent-hook"
     check(program.is_file() and os.access(program, os.X_OK), f"缺少可执行程序 {program}")
     template = package_dir / "hosts/codex"
     check((template / "hooks/wsl_bridge.py").is_file(), "安装包缺少 Codex WSL 转接脚本")
@@ -216,13 +223,14 @@ def check_codex_package(package_dir: Path) -> None:
     hooks = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))
     expected = {
         "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+        "PermissionRequest", "PreModelRequest", "SubagentStart",
         "SubagentStop", "Stop", "Interrupt", "SessionEnd",
     }
     check(set(hooks.get("hooks", {})) == expected, f"Codex hook 事件不完整：{hooks}")
     for event, groups in hooks["hooks"].items():
         check(len(groups) == 1 and len(groups[0].get("hooks", [])) == 1, f"Codex hook 重复或缺失：{event}")
         hook = groups[0]["hooks"][0]
-        check(hook.get("type") == "command" and hook.get("command") == f"aigit-agent-codex hook {event}",
+        check(hook.get("type") == "command" and hook.get("command") == "aigit-agent-hook codex",
               f"Codex hook 路径不符：{event} -> {hook}")
 
 
@@ -343,6 +351,14 @@ def stage_install_and_failures(root: Path, home: Path, prefix: Path, releases: P
     installed_env = dict(base_env, PATH=f"{prefix / 'bin'}{os.pathsep}{sysbin}")
     _, ver_json = run_json(["aigit", "--version", "--json"], root, installed_env)
     check(ver_json.get("ok") is True and ver_json.get("name") == "aigit", f"已装 aigit --version 异常：{ver_json}")
+    _, agent = run_json(["aigit-agent", "--version", "--json"], root, installed_env)
+    check(agent.get("name") == "aigit-agent" and agent.get("version") == ver_json["version"],
+          f"底座版本不符：{agent}")
+    for program in ("aigit-agent-hook", "aigit-agent-scripts"):
+        _, info = run_json([program, "-V", "--json"], root, installed_env)
+        check(info == dict(agent, name=program), f"{program} 与底座版本不符：{info}")
+        text = run([program, "--version"], root, installed_env).stdout
+        check(text.startswith(f"{program} {agent['version']} ("), f"{program} 版本异常：{text}")
     _, platform_ver = run_json(["aigit", "platform", "--version", "--json"], root, installed_env)
     check(platform_ver.get("ok") is True and platform_ver.get("name") == "aigit-platform",
           f"未接入仓库时应能直接运行已安装的 aigit platform：{platform_ver}")
@@ -375,7 +391,12 @@ def check_unsupported_center(root: Path, env: dict[str, str]) -> None:
         code, response = run_json(["aigit", "--json", *args], repo, env, ok=False)
         error = response.get("center", response).get("error")
         check(code != 0 and error == "format", f"{args} 应明确拒绝未知格式：{response}")
-        check(snapshot() == before, f"{args} 拒绝格式后不应改动仓库")
+        # 报错会新建诊断日志。原有文件（包括已有日志）必须逐字节保留。
+        after = snapshot()
+        added = after.keys() - before.keys()
+        logs = {data / "log" / f"aigit-setup.{ext}" for ext in ("lock", "jsonl", "repeats.json")}
+        check(added <= logs and all(after.get(path) == content for path, content in before.items()),
+              f"{args} 拒绝格式后改动了仓库，新增文件 {added}")
     _, purge = run_json(["aigit", "--json", "setup", "--remove", "--purge"], repo, env)
     check(purge.get("ok") is True and not data.exists(), f"setup --remove --purge 应清除未知格式中心：{purge}")
     check((repo / "uncommitted.txt").read_text(encoding="utf-8") == "keep\n",
@@ -395,6 +416,16 @@ def stage_two_workdirs_and_skills(root: Path, env: dict[str, str]) -> tuple[Path
     check(ins2.get("ok") is True and ins2.get("changed") is False, f"二次 setup 应幂等：{ins2}")
     _, chk = run_json(["aigit", "-C", str(repo), "setup", "--check", "--json"], repo, env)
     check(chk.get("ok") is True and chk.get("versions", {}).get("consistent") is True, f"setup --check 失败：{chk}")
+    ticks = run(["git", "config", "--local", "--get-all", "aigit.daemon.agent"], repo, env)
+    check(ticks.stdout.splitlines() == ["v1"], f"底座的后台登记异常：{ticks.stdout}")
+    run(["aigit-agent", "_tick"], repo / ".git", env)
+    _, points = run_json(["aigit", "plugin", "ls", "--json"], repo, env)
+    agent = [p["events"] for p in points["plugins"] if p["name"] == "agent" and p["point"] == "on-event"]
+    check(len(agent) == 1 and sorted(agent[0]) == ["canceled", "landed", "noop", "rejected", "reverted"],
+          f"默认安装应登记五种内核事件：{agent}")
+    for name in ("agent", "autoland", "notice", "run", "who"):
+        _, status = run_json(["aigit", name, "status", "--json"], repo, env)
+        check(status.get("installed") is True, f"默认安装缺少 {name}：{status}")
     exclude_text = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8") if (repo / ".git" / "info" / "exclude").is_file() else ""
     check("# aigit-setup start" not in exclude_text, f"无宿主不应写入 setup 忽略块：{exclude_text}")
 
@@ -479,10 +510,10 @@ def stage_mount_standalone_demo(root: Path, repo: Path, wt1: Path, wt2: Path, ad
     run([str(demo_bin), "hook", "session_start"], wt2, env, inp=json.dumps({
         "hook": "session_start", "session": "walk-s1", "cwd": str(wt2), "source": "startup",
     }))
-    _, ag_st = run_json(["aigit", "-C", str(wt2), "agent", "status", "--json"], wt2, env)
+    _, ag_st = run_json(["aigit", "agent", "sessions", "--json"], wt2, env)
     wt2_real = os.path.realpath(wt2)
-    matched = [d for d in ag_st.get("dirs", []) if os.path.realpath(d.get("dir", "")) == wt2_real]
-    check(matched and matched[0].get("session") == "walk-s1", f"已装 aigit-agent 未记录 demo 会话：{ag_st}")
+    matched = [d for d in ag_st["sessions"] if os.path.realpath(d["dir"]) == wt2_real]
+    check([d["session"] for d in matched] == ["demo/walk-s1"], f"已装 aigit-agent 未记录 demo 会话：{ag_st}")
 
     # 保留手编配置与用户文件 + 单家卸载对照
     user_note = wt2 / ".demo-host" / "user-note.txt"
@@ -565,7 +596,7 @@ def check_codex_setup(repo: Path, package: Path, env: dict[str, str], log: Path)
 
     run_json(setup, repo, env)
     registered = run(key, repo, env).stdout.strip()
-    adapter = package / "bin/aigit-agent-codex"
+    adapter = package / "bin/aigit-agent-hook"
     check(Path(registered).is_absolute() and adapter.samefile(registered), f"Codex 登记程序不符：{registered}")
     template = package / "hosts/codex"
     manifest = json.loads((template / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
@@ -578,8 +609,8 @@ def check_codex_setup(repo: Path, package: Path, env: dict[str, str], log: Path)
         installed = json.loads((directory / "hooks/hooks.json").read_text(encoding="utf-8"))
         for event, groups in installed["hooks"].items():
             hook = groups[0]["hooks"][0]
-            check(shlex.split(hook["command"]) == [registered, "hook", event], f"{event} 未调用登记程序：{hook}")
-            hook["command"] = f"aigit-agent-codex hook {event}"
+            check(shlex.split(hook["command"]) == [registered, "codex"], f"{event} 未调用登记程序：{hook}")
+            hook["command"] = "aigit-agent-hook codex"
         check(installed == expected, f"Codex 事件或过滤规则与安装包不符：{directory}")
 
     _, report = run_json([*setup, "--check"], repo, env)
@@ -622,14 +653,17 @@ def stage_hand_edited_config_and_prune(root: Path, prefix: Path, sysbin: Path, b
         check((used_mp / name).read_bytes() == (template / name).read_bytes(), f"市场清单与安装包不符 {name}")
     expected = json.loads((template / "hooks/hooks.json").read_text(encoding="utf-8"))
     installed = json.loads((used_mp / "hooks/hooks.json").read_text(encoding="utf-8"))
-    adapter = prefix / "bin" / "aigit-agent-claude"
-    check(len(expected["hooks"]) == 10, "Claude 应有十个原生事件")
+    adapter = active(prefix, "agent") / "bin/aigit-agent-hook"
+    check(set(expected["hooks"]) == {
+        "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+        "PermissionRequest", "PostToolBatch", "Stop", "StopFailure", "SubagentStart", "SubagentStop", "SessionEnd",
+    }, "Claude 原生事件不完整")
     for event in expected["hooks"]:
         hook = installed["hooks"][event][0]["hooks"][0]
         program, *args = shlex.split(hook["command"])
-        check(Path(program).is_absolute() and adapter.samefile(program) and args == ["hook", event],
-              f"{event} 未调用安装的独立 Claude 宿主 {hook}")
-        hook["command"] = f"aigit-agent-claude hook {event}"
+        check(Path(program).is_absolute() and adapter.samefile(program) and args == ["claude"],
+              f"{event} 未通过安装的程序上报 Claude 事件 {hook}")
+        hook["command"] = "aigit-agent-hook claude"
     check(installed == expected, "Claude 事件或过滤规则与安装包不符")
 
     for wt in (wt_pure, wt_edited):
@@ -691,6 +725,10 @@ def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archi
     check(active(prefix).name == CUR_VER and all((prefix / "bin" / binary).is_file() for binary in EXTRA_CUR_BINS), f"--from --force 重装失败：{r_force.stdout}")
 
     # 2. --rollback 预演与实跑（从第二版退回第一版，换下新版新增程序，不删第二版目录）
+    blocked = run(["sh", str(INSTALL_SH), "--rollback", "--dry-run"], root, env, ok=False)
+    check(blocked.returncode != 0 and active(prefix).name == CUR_VER,
+          "旧包缺少当前仓库正在使用的 web，退回应先停下")
+    run_json(["aigit", "setup", "--project", "--skip", "web", "--json"], repo_a, env)
     r_rb_dry = run(["sh", str(INSTALL_SH), "--rollback", "--dry-run"], root, env)
     check("[预演]" in r_rb_dry.stdout and active(prefix).name == CUR_VER, f"--rollback --dry-run 不应切换：{r_rb_dry.stdout}")
     r_rb = run(["sh", str(INSTALL_SH), "--rollback"], root, env)
@@ -721,6 +759,8 @@ def stage_reinstall_and_rollback(root: Path, home: Path, prefix: Path, cur_archi
         check(len(lines) == 1, f"重装与退回后 {rc.name} PATH 行重复：{lines}")
     _, full_rm = run_json(["aigit", "-C", str(repo_a), "setup", "--project", "--remove", "--json"], repo_a, env)
     check(full_rm.get("ok") is True and (repo_a / ".git" / "aigit").is_dir(), f"setup --remove 应成功且默认保留中心：{full_rm}")
+    ticks = run(["git", "config", "--local", "--get-all", "aigit.daemon.agent"], repo_a, env, ok=False)
+    check(ticks.returncode == 1, f"卸载后仍有后台登记：{ticks.stdout}")
     reg = run(["git", "-C", str(repo_a), "config", "--local", "--get", "aigit-agent.host.demo.path"], repo_a, env).stdout.strip()
     check(reg == str(demo_bin), f"全套 setup --remove 仍应保留用户登记：{reg}")
 
@@ -730,6 +770,19 @@ def resolve_bin_dir(opt: str | None) -> Path:
         return Path(opt).resolve()
     target_dir = os.environ.get("CARGO_TARGET_DIR")
     return (Path(target_dir) / "debug" if target_dir else REPO_ROOT / "target" / "debug").resolve()
+
+
+def stop_sandbox_service(root: Path) -> None:
+    marker = root / "agent/run.json"
+    if not marker.exists():
+        return
+    pid = json.loads(marker.read_text(encoding="utf-8"))["pid"]
+    command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+    if command.stdout.strip().startswith(str(root) + "/") and command.stdout.strip().endswith("/aigit-agent serve"):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
 
 def main() -> int:
@@ -776,6 +829,7 @@ def main() -> int:
               file=sys.stdout if opts.as_json else sys.stderr)
         return 1
     finally:
+        stop_sandbox_service(root)
         if opts.keep_temp:
             sys.stderr.write(f"walkthrough kept temp dir: {root}\n")
         else:

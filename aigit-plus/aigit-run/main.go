@@ -14,6 +14,15 @@ import (
 const notRun = 2
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "--" {
+			break
+		}
+		if arg == "agent-serve" || arg == "status" || arg == "settings" || arg == "install" || arg == "uninstall" {
+			queuePlugin.Main()
+			return
+		}
+	}
 	app := kit.Start("aigit-run", "aigit run [选项] -- <命令> [参数]...\n      aigit run jobs [--recent <条数>] [--json]",
 		"排队运行一条耗资源的命令，输出和退出码原样返回。jobs 看正在跑、在等和最近结束的")
 	defer app.Recover()

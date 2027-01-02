@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook SessionStart"
+            "command": "aigit-agent-hook codex"
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook UserPromptSubmit"
+            "command": "aigit-agent-hook codex"
           }
         ]
       }
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook PreToolUse"
+            "command": "aigit-agent-hook codex"
           }
         ]
       }
@@ -35,7 +35,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook PostToolUse"
+            "command": "aigit-agent-hook codex"
           }
         ]
       }
@@ -45,7 +45,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook SubagentStop",
+            "command": "aigit-agent-hook codex",
             "timeout": 630
           }
         ]
@@ -56,7 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook Stop",
+            "command": "aigit-agent-hook codex",
             "timeout": 630
           }
         ]
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook Interrupt"
+            "command": "aigit-agent-hook codex"
           }
         ]
       }
@@ -77,7 +77,37 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-codex hook SessionEnd"
+            "command": "aigit-agent-hook codex"
+          }
+        ]
+      }
+    ],
+    "PreModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent-hook codex"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent-hook codex"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent-hook codex"
           }
         ]
       }

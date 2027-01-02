@@ -1,15 +1,14 @@
 //! 集成测试：显式恢复路径（`--remove --purge` 清除不支持格式中心、`--repair` 补认领与清理失效本地 `.program`）。
 
-use crate::common::{Env, MERGING_CLAUDE, is_ignored, manifest_path, setup_bin, step};
+use crate::common::{Env, MERGING_CLAUDE, is_ignored, manifest_path, step};
 use std::fs;
 #[cfg(unix)]
 use std::io::{Seek, SeekFrom, Write};
-use std::process::Command;
 
 const PLUGIN_ONLY: &str = "{\"enabledPlugins\":{\"aigit-agent@aigit\":true}}\n";
 
 #[test]
-fn registered_agent_with_stale_directory_state_needs_explicit_repair() {
+fn setup_preserves_retired_directory_state() {
     let env = Env::new("agent-format");
     env.fake_codex();
     assert_eq!(env.setup(&["--only", "agent", "--global"]).code, 0);
@@ -24,41 +23,17 @@ fn registered_agent_with_stale_directory_state_needs_explicit_repair() {
     let bytes = serde_json::to_vec(&serde_json::json!({"format": 11, "dir": dir.trim()})).unwrap();
     fs::write(&path, &bytes).unwrap();
 
+    // 旧的待送内容留给人核对，新服务只读自己的数据目录。
     for args in [
         &["--check", "--global"][..],
         &["--check", "--global", "--host", "codex"],
+        &["--repair"],
+        &["--repair", "--dry-run"],
     ] {
-        let check = env.setup(args);
-        assert_eq!(check.code, 1, "{}", check.out);
-        assert!(
-            check.json["problems"].as_array().unwrap().iter().any(|p| {
-                p.as_str().is_some_and(|text| {
-                    text.contains("setup --repair") && text.contains(dir.trim())
-                })
-            }),
-            "{}",
-            check.out
-        );
+        let result = env.setup(args);
+        assert_eq!(result.code, 0, "{}", result.out);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
-    let ordinary = env.setup(&[]);
-    assert_eq!(ordinary.code, 1, "{}", ordinary.out);
-    let dry = env.setup(&["--repair", "--dry-run"]);
-    assert_eq!(dry.code, 0, "{}", dry.out);
-    assert_eq!(step(&dry.json, "plugin:agent")["status"], "planned");
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    let fix = env.setup(&["--repair"]);
-    assert_eq!(fix.code, 0, "{}", fix.out);
-    assert_eq!(step(&fix.json, "plugin:agent")["status"], "done");
-    assert!(!path.exists());
-    assert_eq!(env.setup(&["--check"]).code, 0);
-    assert_eq!(
-        env.setup(&["--check", "--global", "--host", "codex"]).code,
-        0
-    );
-    assert_eq!(
-        step(&env.setup(&["--repair"]).json, "plugin:agent")["status"],
-        "skip"
-    );
 }
 
 #[test]
@@ -82,7 +57,8 @@ fn setup_repairs_incompatible_test_db_when_status_cannot_open_it() {
     let fix = env.setup(&["--repair"]);
     assert_eq!(fix.code, 0, "{}", fix.out);
     assert_eq!(step(&fix.json, "plugin:test")["changed"], true);
-    assert_eq!(env.setup(&["--check"]).code, 0);
+    let check = env.setup(&["--check"]);
+    assert_eq!(check.code, 0, "{}", check.out);
 }
 
 #[test]
@@ -191,7 +167,8 @@ fn remove_purge_clears_unsupported_format_center_while_normal_commands_refuse() 
 
     let rebuilt = env.setup(&["--only", "agent"]);
     assert_eq!(rebuilt.code, 0, "{} {}", rebuilt.out, rebuilt.err);
-    assert_eq!(env.setup(&["--check"]).code, 0);
+    let check = env.setup(&["--check"]);
+    assert_eq!(check.code, 0, "{}", check.out);
 }
 
 #[test]
@@ -289,7 +266,8 @@ fn repair_clears_broken_local_standard_program_but_still_refuses_custom_wrapper(
             .code,
         0
     );
-    assert_eq!(env.setup(&["--check"]).code, 0);
+    let check = env.setup(&["--check"]);
+    assert_eq!(check.code, 0, "{}", check.out);
 
     // 2. 失效的本地标准名 `aigit.setup.program`：直调 `aigit-setup --repair` 同样可清并恢复。
     let dead_setup = env.repo.root.join("old-v0/bin/aigit-setup");
@@ -302,8 +280,9 @@ fn repair_clears_broken_local_standard_program_but_still_refuses_custom_wrapper(
             dead_setup.to_str().unwrap(),
         ],
     );
-    let direct = Command::new(setup_bin())
-        .current_dir(repo)
+    let direct = env
+        .repo
+        .command(env.repo.bin_dir.join("aigit-setup"), repo)
         .env("PATH", &env.path_env)
         .env("AIGIT_EXE", &env.repo.aigit)
         .args(["--only", "agent", "--repair", "--json"])
@@ -321,7 +300,8 @@ fn repair_clears_broken_local_standard_program_but_still_refuses_custom_wrapper(
             .code,
         0
     );
-    assert_eq!(env.setup(&["--check"]).code, 0);
+    let check = env.setup(&["--check"]);
+    assert_eq!(check.code, 0, "{}", check.out);
 
     // 3. 自定义非标准名包装脚本即使加 `--repair` 仍拒绝覆盖。
     let custom = env.repo.root.join("my-custom-wrapper.sh");

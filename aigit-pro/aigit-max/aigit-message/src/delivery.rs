@@ -285,12 +285,10 @@ fn dispatch(
             target: TellTarget::LocalDir(dir),
             key: &key,
             action: TellAction::Say {
-                to: TellRecipient::Id(session),
+                to: TellRecipient::Id(&format!("{agent}/{session}")),
                 text: &text,
                 todo,
                 paths: &paths,
-                version: None,
-                main: None,
             },
         };
         let result = send_tell(start, &request);

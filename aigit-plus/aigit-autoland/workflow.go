@@ -404,6 +404,9 @@ func (w *work) record(paths []string, finished job, ok *bool, command bool) erro
 		return w.settle(append(w.checksFailed(), recordFailed(w.Fault)))
 	}
 	w.Release, w.Fault = nil, nil
+	if err := w.recorded(snap, paths); err != nil {
+		return err
+	}
 	w.observe(snap)
 	if w.Version == "" {
 		clear(w.Writers)

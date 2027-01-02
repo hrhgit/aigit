@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-31 claude-code-dev 33ae05e8a
 seen: 2027-01-01 ruihuas-MacBook-Air.local 56024e8d
@@ -14,3 +14,5 @@ seen: 2027-01-01 ruihuas-MacBook-Air.local 56024e8d
 **影响：** Mac 上 12 月 29 至 31 日的会话多半都会列出来，真正新出现的漏收混在里面看不出，AI 查状态时也会反复看到。
 
 **已知原因：** status/hooks.rs 按接入时间筛选会话，没有看后来是否已经恢复。可以改成：同一宿主之后已有新会话正常收到 hook，就不再报更早的会话，或合成一条只报数量。另外 status/hooks.rs 直接写了 codex 这个名字，与不在 aigit-agent 里写宿主特例的约定不符，应由宿主声明支持活动查询，再按同一规则处理各家。
+
+**处理：** 按宿主和工作目录核对后来正常接入的会话，TestSilentHooks 覆盖失联警报与排除历史活动。

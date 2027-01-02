@@ -190,15 +190,21 @@ fn remote_models_follow_the_publishing_machine_and_keep_efforts_per_model() {
     );
     let adapter = aigit_test_kit::build_bin(
         std::path::Path::new(crate::common::multi_bin()),
-        "aigit-host-codex",
-        "aigit-agent-codex",
+        "aigit-agent",
+        "aigit-agent-hook",
     );
     let card = aigit_test_kit::build_bin(
         std::path::Path::new(crate::common::multi_bin()),
         "aigit-card",
         "aigit-card",
     );
+    let dispatch = aigit_test_kit::build_bin(
+        std::path::Path::new(crate::common::multi_bin()),
+        "aigit-dispatch",
+        "aigit-dispatch",
+    );
     for machine in &mut cluster.machines {
+        machine.inner.link_bin(&dispatch, "aigit-dispatch");
         machine.inner.link_bin(&agent, "aigit-agent");
         machine.inner.link_bin(&card, "aigit-card");
         machine.inner.aigit(machine.repo(), &["card", "install"]);
@@ -223,14 +229,14 @@ fn remote_models_follow_the_publishing_machine_and_keep_efforts_per_model() {
     worker.inner.aigit(worker.repo(), &["agent", "install"]);
     let tick = worker
         .inner
-        .aigit_plain(worker.repo(), &["agent", "_tick"], &[], None);
+        .aigit_plain(worker.repo(), &["dispatch", "_tick"], &[], None);
     assert_eq!(tick.code, 0, "{tick:?}");
     worker.stop_sync();
     worker.run_once_ok();
     reader.run_once_ok();
     let models = reader.inner.aigit(
         reader.repo(),
-        &["agent", "models", "codex", "--on", "build"],
+        &["dispatch", "models", "codex", "--on", "build"],
     );
     assert_eq!(models["machine"], worker.machine_id());
     assert_eq!(models["dispatch"], true);
@@ -240,7 +246,7 @@ fn remote_models_follow_the_publishing_machine_and_keep_efforts_per_model() {
     );
     let all = reader.inner.aigit(
         reader.repo(),
-        &["agent", "models", "codex", "--all-machines"],
+        &["dispatch", "models", "codex", "--all-machines"],
     );
     let rows = all["machines"].as_array().unwrap();
     assert_eq!(rows.len(), 2);

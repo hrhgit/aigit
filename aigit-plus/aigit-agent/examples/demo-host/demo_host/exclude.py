@@ -1,3 +1,4 @@
+from __future__ import annotations
 """Cross-platform `info/exclude` lock, cross-worktree planning, and atomic block updates."""
 
 import contextlib

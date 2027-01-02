@@ -1,7 +1,8 @@
 package main
 
 import (
-	"fmt"
+	"bytes"
+	"encoding/json/v2"
 	"os"
 	"runtime"
 	"strconv"
@@ -63,37 +64,7 @@ func (w *worker) checkStop() error {
 	return nil
 }
 
-func (w *worker) wait(p *kit.ProcessGroup) (*os.ProcessState, error) {
-	defer p.Close()
-	path := w.file(w.id, "group")
-	row := fmt.Sprintf("%d %d", p.PID(), time.Now().Unix())
-	if err := os.WriteFile(path, []byte(row), 0o666); err != nil {
-		return nil, err
-	}
-	for {
-		select {
-		case <-p.Done():
-			status, err := p.Wait()
-			if err != nil {
-				return nil, err
-			}
-			return status, remove(path)
-		default:
-		}
-		if stopped := w.checkStop(); stopped != nil {
-			if err := p.Finish(grace); err != nil {
-				return nil, err
-			}
-			if err := remove(path); err != nil {
-				return nil, err
-			}
-			return nil, stopped
-		}
-		time.Sleep(poll)
-	}
-}
-
-func (w *worker) launch(a *assignment, session, why string, verified *guardReply, log *os.File) (*os.ProcessState, error) {
+func (w *worker) launch(a *assignment, session, why string, verified *guardReply, log *os.File) (int, error) {
 	model, effort := a.Model, a.Effort
 	if verified != nil {
 		if model == nil {
@@ -116,18 +87,105 @@ func (w *worker) launch(a *assignment, session, why string, verified *guardReply
 	if session != "" {
 		args = append(args, "--resume", session)
 	}
-	cmd, err := w.agentCommand(w.dir, args...)
+
+	env, err := json.Marshal(map[string]string{"AIGIT_CARD_ID": a.ID, "AIGIT_CARD_EXECUTION": a.Execution})
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
-	cmd.Stdout, cmd.Stderr = log, log
-	cmd.Env = append(cmd.Env, "AIGIT_CARD_ID="+a.ID, "AIGIT_CARD_EXECUTION="+a.Execution)
-	w.lock.Inherit(cmd)
-	p, err := kit.StartGroup(cmd)
+	tags, err := json.Marshal(map[string]string{"execution": a.Execution})
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
-	return w.wait(p)
+	cmd, err := w.agentCommand(w.dir, append(args, "--log", log.Name(), "--env", string(env), "--lock", w.file(a.ID, "host-lock"), "--tags", string(tags), "--json")...)
+	if err != nil {
+		return -1, err
+	}
+	cmd.Stderr = log
+	notify := func(id, code string) error {
+		var sessionID, reason *string
+		if id != "" {
+			sessionID = &id
+		}
+		if code != "" {
+			reason = &code
+		}
+		report, err := json.Marshal(map[string]any{"protocol": 1, "host": a.To, "session": sessionID, "confirmed": reason == nil, "error": reason, "model": model, "effort": effort, "speed": a.Speed})
+		if err != nil {
+			return err
+		}
+		send := kit.Command(w.dir, "", "card", "launched", "--json")
+		send.Stdin = bytes.NewReader(report)
+		send.Env = append(send.Env, "AIGIT_CARD_ID="+a.ID, "AIGIT_CARD_EXECUTION="+a.Execution)
+		raw, err := send.Output()
+		if err != nil {
+			_, _ = log.Write(raw)
+		}
+		return err
+	}
+	raw, err := cmd.Output()
+	if err != nil {
+		var failure struct {
+			Error string `json:"error"`
+		}
+		if kit.Decode(raw, &failure) == nil && (failure.Error == "service_tier_not_allowed" || failure.Error == "fast_request_forbidden") {
+			return -1, notify(session, failure.Error)
+		}
+		if failure.Error != "start_failed" {
+			_, _ = log.Write(raw)
+		}
+		return -1, nil
+	}
+	var started struct {
+		Session string `json:"session"`
+		Run     string `json:"run"`
+		Log     string `json:"log"`
+		PID     int    `json:"pid"`
+	}
+	if err = kit.Checked(raw, &started, "agent start"); err != nil {
+		return -1, err
+	}
+	host, id, ok := strings.Cut(started.Session, "/")
+	if !ok || host != a.To || id == "" {
+		return -1, kit.Errorf("protocol", "启动返回的会话地址不符")
+	}
+	stop := func() error { return command(w.dir, &struct{}{}, "agent", "stop", started.Session, "--end") }
+	group := w.file(a.ID, "group")
+	if err := kit.WriteFileAtomic(group, []byte(strconv.Itoa(started.PID)+" "+strconv.FormatInt(time.Now().Unix(), 10)), true); err != nil {
+		_ = stop()
+		return -1, err
+	}
+	if err = notify(id, ""); err != nil {
+		_ = stop()
+		return -1, err
+	}
+	var answer struct {
+		Exit int    `json:"exit"`
+		Code string `json:"error_code"`
+	}
+	done := make(chan error, 1)
+	go func() { done <- command(w.dir, &answer, "agent", "join", started.Session, "--run", started.Run) }()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				return -1, err
+			}
+			_ = os.Remove(group)
+			if answer.Code != "" {
+				return -1, notify(id, answer.Code)
+			}
+			return answer.Exit, nil
+		case <-ticker.C:
+			if stopped := w.checkStop(); stopped != nil {
+				if err := stop(); err != nil {
+					return -1, err
+				}
+				return -1, stopped
+			}
+		}
+	}
 }
 
 func (c *card) launchError(code string) error {

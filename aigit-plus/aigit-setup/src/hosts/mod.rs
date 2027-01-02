@@ -1,6 +1,6 @@
 //! 随包宿主清单与工作目录标签工具。
 
-pub use aigit_host_kit::Bundled as Host;
+pub use crate::native::Bundled as Host;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

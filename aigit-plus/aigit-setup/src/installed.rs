@@ -26,10 +26,7 @@ impl InstalledPlugin {
     pub fn check_interfaces(&self) -> Result<()> {
         for (name, supported) in [
             ("kernel_request", aigit_plugin_kit::center::PROTOCOL),
-            (
-                "host_wire",
-                i64::from(aigit_host_kit::contract::CONTRACT_VERSION),
-            ),
+            ("host_wire", i64::from(1)),
         ] {
             if let Some(required) = self.interfaces.get(name)
                 && *required != supported

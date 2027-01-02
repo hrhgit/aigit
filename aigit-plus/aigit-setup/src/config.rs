@@ -66,6 +66,10 @@ impl Role {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Plugin {
     Agent,
+    Run,
+    Autoland,
+    Notice,
+    Who,
     Crosscheck,
     Bigfile,
     Card,
@@ -95,8 +99,12 @@ pub enum Plugin {
 
 impl Plugin {
     /// 按安装先后排：派工和网页要用任务卡，停放要用测试和底座，各排在后面。
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 21] = [
         Self::Agent,
+        Self::Run,
+        Self::Autoland,
+        Self::Notice,
+        Self::Who,
         Self::Crosscheck,
         Self::Bigfile,
         Self::Card,
@@ -118,6 +126,10 @@ impl Plugin {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Agent => "agent",
+            Self::Run => "run",
+            Self::Autoland => "autoland",
+            Self::Notice => "notice",
+            Self::Who => "who",
             Self::Crosscheck => "crosscheck",
             Self::Bigfile => "bigfile",
             Self::Card => "card",
@@ -141,6 +153,10 @@ impl Plugin {
     pub fn program_name(self) -> &'static str {
         match self {
             Self::Agent => "aigit-agent",
+            Self::Run => "aigit-run",
+            Self::Autoland => "aigit-autoland",
+            Self::Notice => "aigit-notice",
+            Self::Who => "aigit-who",
             Self::Crosscheck => "aigit-crosscheck",
             Self::Bigfile => "aigit-bigfile",
             Self::Card => "aigit-card",

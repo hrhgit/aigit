@@ -177,14 +177,7 @@ fn plugin_plan_selects_only_declared_programs_and_resources() {
     assert_eq!(code, 0, "out={out} err={err}");
     assert_eq!(
         included_line(&out).split_whitespace().collect::<Vec<_>>(),
-        [
-            "aigit-agent",
-            "aigit-who",
-            "aigit-agent-agy",
-            "aigit-agent-claude",
-            "aigit-agent-codex",
-            "aigit-agent-dsh"
-        ]
+        ["aigit-agent", "aigit-agent-hook", "aigit-agent-scripts",]
     );
     assert!(out.contains("资源目录：hosts"), "{out}");
     assert!(

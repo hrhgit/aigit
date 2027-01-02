@@ -112,6 +112,14 @@ func (d *dispatch) cards(ids []string) error {
 		if lock == nil {
 			continue
 		}
+		busy, err := kit.LockBusy(d.file(id, "host-lock"))
+		if err != nil || busy {
+			lock.Unlock()
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		locks[id] = lock
 		if err := remove(d.file(id, "stop")); err != nil {
 			return err

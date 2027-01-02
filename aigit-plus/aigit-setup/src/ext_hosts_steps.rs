@@ -5,11 +5,11 @@
 use crate::check::{HostCheck, HostDirCheck};
 use crate::config::{self, SavedConfig};
 use crate::ext_hosts::{self, Batch, Call, HostResult, Op, Scope};
+use crate::native::{Registry, path_key};
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
 use crate::{ext_targets, on_event};
-use aigit_host_kit::{Registry, path_key};
 use aigit_plugin_kit::git::Git;
 use std::path::{Path, PathBuf};
 
@@ -62,7 +62,7 @@ pub(crate) fn plan_step(
         &target,
         StepStatus::Planned,
         format!(
-            "aigit-agent host setup（{}，{}，{target}）",
+            "宿主安装程序 setup（{}，{}，{target}）",
             op.as_str(),
             scope.as_str()
         ),

@@ -167,9 +167,9 @@ func (h handler) lookup(path string, q url.Values) (int, object) {
 		case !q.Has("on") && !q.Has("all"):
 			return 200, h.src.ask("agent", "models")
 		case !q.Has("on") && q.Get("all") == "1":
-			return 200, h.src.ask("agent", "models", "--all-machines")
+			return 200, h.src.ask("dispatch", "models", "--all-machines")
 		case !q.Has("all") && strings.TrimSpace(on) != "" && !strings.HasPrefix(on, "-"):
-			return 200, h.src.ask("agent", "models", "--on", on)
+			return 200, h.src.ask("dispatch", "models", "--on", on)
 		}
 	}
 	return 400, object{"ok": false, "error": "usage", "message": "请核对机器或卡号"}

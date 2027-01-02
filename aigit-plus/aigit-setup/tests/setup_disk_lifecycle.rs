@@ -212,7 +212,7 @@ fn finished_worktrees_via_demo_hooks_protect_user_edits_and_prune_after_uninstal
     assert_eq!(lab.disk(&["install", "--json"]).code, 0);
 
     // 1. 装上 agent（含 claude、agy 与独立 demo），确认检查通过。
-    let r_setup = lab.setup(&["--only", "agent"]);
+    let r_setup = lab.setup(&["--only", "agent,autoland"]);
     assert_eq!(r_setup.code, 0, "{} {}", r_setup.out, r_setup.err);
     assert_eq!(lab.setup(&["--check"]).code, 0);
 

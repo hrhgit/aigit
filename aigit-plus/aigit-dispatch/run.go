@@ -221,7 +221,7 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 		if err != nil {
 			return err
 		}
-		if !out.status.Success() {
+		if out.status != 0 {
 			model := c.Model
 			if model == nil && verified != nil {
 				model = verified.Model
@@ -249,7 +249,7 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 		if err != nil || why == "" {
 			return err
 		}
-		known := out.status.Success() || session != "" || out.turn != nil
+		known := out.status == 0 || session != "" || out.turn != nil
 		if !known || w.quota.Retries >= uint64(len(delays)) {
 			return kit.Errorf("agent", "%s。完整输出在 %s", why, w.file(w.id, "log"))
 		}
@@ -258,7 +258,7 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 		if err := w.writeLog(w.id, why+"，接着做"); err != nil {
 			return err
 		}
-		if !out.status.Success() {
+		if out.status != 0 {
 			if err := w.pause(delay); err != nil {
 				return err
 			}
@@ -269,8 +269,8 @@ func (w *worker) attempts(c *card, syncDir bool, why string) error {
 
 func (w *worker) retryReason(c *card, out *outcome) (string, error) {
 	log := w.file(w.id, "log")
-	if !out.status.Success() {
-		return fmt.Sprintf("%s %s：%s", *c.To, kit.ExitStatus(out.status), out.lastSaid(log)), nil
+	if out.status != 0 {
+		return fmt.Sprintf("%s %s：%s", *c.To, fmt.Sprintf("退出码 %d", out.status), out.lastSaid(log)), nil
 	}
 	if w.guardKey != "" {
 		if done, err := w.finishGuard(); err != nil || done {

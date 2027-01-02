@@ -16,7 +16,8 @@ name = "aigit-settings"
 path = "src/settings_main.rs"
 
 [dependencies]
-aigit-host-kit = { path = "../aigit-agent/host-kit" }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+tempfile = "3"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

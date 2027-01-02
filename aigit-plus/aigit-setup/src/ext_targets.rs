@@ -1,10 +1,10 @@
 //! 按随包宿主声明的安装范围选择 `aigit-agent` 请求。项目操作只读核对全局接入。
 
 use crate::ext_hosts::{self, Batch, Call, HostResult, Op, Scope};
+use crate::native::{Bundled, Registry, path_key};
 use crate::repo::RepoContext;
 use crate::steps::StepRecord;
 use crate::{Error, Result, platform, program};
-use aigit_host_kit::{Bundled, Registry, path_key};
 use aigit_plugin_kit::git::Git;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

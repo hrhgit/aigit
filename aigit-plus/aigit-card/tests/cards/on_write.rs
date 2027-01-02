@@ -3,12 +3,12 @@ use aigit_test_kit::RunOut;
 
 fn write(lab: &Lab, session: &str) -> RunOut {
     let input = json!({
-        "protocol":1, "phase":"before", "agent":"codex", "session":session,
-        "dir":lab.a, "at":now(), "paths":["src/a.rs"]
+        "v":1,"type":"tool.start","id":"write","seq":1,"actor":null,"repo":lab.repo.repo,"session":format!("codex/{session}"),
+        "dir":lab.a, "at":now()*1000, "data":{"writes":["src/a.rs"]}
     });
     let out = lab.repo.aigit_raw(
         &lab.a,
-        &["card", "agent-on-write"],
+        &["card", "agent-event"],
         &[],
         Some(input.to_string().as_bytes()),
     );

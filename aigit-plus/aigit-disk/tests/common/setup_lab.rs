@@ -57,9 +57,12 @@ fn cached_bins() -> &'static [(&'static str, PathBuf)] {
         [
             ("aigit-setup", "aigit-setup"),
             ("aigit-agent", "aigit-agent"),
-            ("aigit-host-agy", "aigit-agent-agy"),
-            ("aigit-host-claude", "aigit-agent-claude"),
-            ("aigit-host-codex", "aigit-agent-codex"),
+            ("aigit-agent", "aigit-agent-hook"),
+            ("aigit-agent", "aigit-agent-scripts"),
+            ("aigit-autoland", "aigit-autoland"),
+            ("aigit-notice", "aigit-notice"),
+            ("aigit-who", "aigit-who"),
+            ("aigit-run", "aigit-run"),
         ]
         .into_iter()
         .map(|(package, bin)| (bin, build_bin(Path::new(disk_bin()), package, bin)))

@@ -143,6 +143,10 @@ fn aggregate_default_plugin_selection_stays_static() {
         setup.json["plugins"],
         json!([
             "agent",
+            "run",
+            "autoland",
+            "notice",
+            "who",
             "crosscheck",
             "bigfile",
             "card",
@@ -169,6 +173,10 @@ fn default_plugins_switch_to_independent_packages_and_honor_program_overrides() 
     check_ok(&env, &[]);
     let expected = [
         ("agent", &["on-event", "status"][..]),
+        ("run", &["status"][..]),
+        ("autoland", &["status"][..]),
+        ("notice", &["status"][..]),
+        ("who", &["status"][..]),
         ("crosscheck", &["on-event", "status"][..]),
         ("bigfile", &["on-event", "status"][..]),
         ("card", &["status"][..]),

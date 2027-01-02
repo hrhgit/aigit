@@ -441,6 +441,10 @@ func showAlarms(app *kit.App, g *kit.Git) error {
 	if len(lines) == 0 {
 		lines = []string{"没有要人处理的"}
 	}
-	app.Say(map[string]any{"ok": true, "alarms": alarms}, strings.Join(lines, "\n"))
+	r, err := plugin.Registration(g)
+	if err != nil {
+		return err
+	}
+	app.Say(map[string]any{"ok": true, "alarms": alarms, "installed": r.Complete, "registration": r}, strings.Join(lines, "\n"))
 	return nil
 }

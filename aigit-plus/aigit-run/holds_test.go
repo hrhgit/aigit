@@ -45,9 +45,9 @@ func (l *lab) head(dir string) string { l.t.Helper(); return l.gitIn(dir, "rev-p
 // session 接好 claude 适配器并在 dir 里开一个会话。
 func (l *lab) session(dir, id string) func(name string, payload map[string]any) kittest.Out {
 	l.t.Helper()
-	l.Install("aigit-agent", kittest.Program(l.t, "aigit-agent", ""))
-	l.Install("aigit-agent-claude", kittest.Program(l.t, "aigit-agent-claude", ""))
-	adapter := l.at("bin/aigit-agent-claude")
+	l.Install("aigit-agent", kittest.Program(l.t, "aigit-agent", "aigit-plus/aigit-agent"))
+	l.Install("aigit-agent-hook", kittest.Program(l.t, "aigit-agent-hook", "aigit-plus/aigit-agent/hook"))
+	adapter := l.at("bin/aigit-agent-hook")
 	l.Git("config", "--local", "aigit-agent.host.claude.path", adapter)
 	hook := func(name string, payload map[string]any) kittest.Out {
 		l.t.Helper()
@@ -56,12 +56,13 @@ func (l *lab) session(dir, id string) func(name string, payload map[string]any) 
 		if err != nil {
 			l.t.Fatal(err)
 		}
-		cmd := l.Command(dir, adapter, "hook", name)
+		cmd := l.Command(dir, adapter, "claude")
 		cmd.Stdin = strings.NewReader(string(data))
 		c := l.startCmd(cmd)
 		return kittest.Out{Code: c.code(), Stdout: c.out.String(), Stderr: c.err.String()}
 	}
 	equal(l.t, hook("SessionStart", map[string]any{"source": "startup"}).Code, 0)
+	equal(l.t, hook("UserPromptSubmit", map[string]any{"prompt": "work"}).Code, 0)
 	return hook
 }
 
@@ -120,6 +121,8 @@ func TestThePrimaryCheckoutIsProtectedImmediatelyAfterInit(t *testing.T) {
 func TestTheDirectoryCanLandWhileItsFilesStayPut(t *testing.T) {
 	l := newLab(t)
 	dir := l.connect("work")
+	l.Install("aigit-autoland", kittest.Program(l.t, "aigit-autoland", "aigit-plus/aigit-autoland"))
+	l.Aigit("autoland", "install")
 	hook := l.session(dir, "own")
 	before := l.gitIn(l.Dir, "rev-parse", "refs/aigit/main")
 	l.Write(filepath.Join(dir, "other.txt"), "own edit\n")

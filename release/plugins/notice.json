@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "id": "notice",
+  "entrypoints": [
+    "aigit-notice"
+  ],
+  "go": {
+    "aigit-notice": "aigit-plus/aigit-notice"
+  },
+  "interfaces": {},
+  "capabilities": {
+    "commands": [
+      "notice"
+    ],
+    "points": [
+      "agent-event"
+    ]
+  }
+}

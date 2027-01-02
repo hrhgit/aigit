@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 
 type turn struct {
 	Dir     string  `json:"dir"`
-	Agent   string  `json:"agent"`
+	Agent   string  `json:"-"`
 	Session string  `json:"session"`
 	Start   *int64  `json:"start"`
 	Reply   *string `json:"reply"`
@@ -57,6 +58,7 @@ func (w *worker) turns(dir, to string, since int64, session string) ([]turn, err
 		if err := kit.Decode(raw, &t); err != nil {
 			return nil, err
 		}
+		t.Agent, t.Session, _ = strings.Cut(t.Session, "/")
 		if t.Start == nil || *t.Start < since {
 			continue
 		}
@@ -96,7 +98,7 @@ func newTurn(before, after []turn) *turn {
 }
 
 type outcome struct {
-	status  *os.ProcessState
+	status  int
 	current *card
 	turn    *turn
 	offset  int64

@@ -342,10 +342,10 @@ fn active_edits_reach_the_session_once_and_do_not_invalidate_the_running_attempt
     let other = dispatch(&a, &[]);
     relay(&a, &b);
     let started = start(&b, &id);
-    let session = json!({"protocol":1,"agent":"claude","session":"worker","dir":b.repo,"start":aigit_plugin_kit::now()});
+    let session = json!({"v":1,"id":"start","seq":1,"repo":b.repo,"type":"turn.start","actor":null,"data":{},"session":"claude/worker","dir":b.repo,"at":1000*aigit_plugin_kit::now(),"tags":{"execution":started["execution"]}});
     let opened = b.aigit_raw(
         &b.repo,
-        &["card", "agent-turn-start"],
+        &["card", "agent-event"],
         &[(
             "AIGIT_CARD_EXECUTION",
             started["execution"].as_str().unwrap(),
@@ -354,7 +354,7 @@ fn active_edits_reach_the_session_once_and_do_not_invalidate_the_running_attempt
     );
     assert_eq!(opened.code, 0, "{opened:?}");
     let log = b.root.join("tell.log");
-    b.write_exec(b.bin_dir.join("aigit-agent"),&format!("#!/bin/sh\nif [ \"$1\" = tell ]; then echo \"$*\" >> \"{}\"; fi\necho '{{\"ok\":true}}'\n",log.display()));
+    b.write_exec(b.bin_dir.join("aigit-agent"),&format!("#!/bin/sh\nif [ \"$1\" = say ]; then echo \"$*\" >> \"{}\"; fi\necho '{{\"ok\":true}}'\n",log.display()));
     sync(&b);
     sync(&a);
     let key = request(
@@ -383,9 +383,9 @@ fn active_edits_reach_the_session_once_and_do_not_invalidate_the_running_attempt
     assert_eq!(response(&a, &id, &key)["ok"], true);
     let text = fs::read_to_string(&log).unwrap();
     for field in [
-        "--to worker",
-        "--path src/a.rs",
-        "--todo",
+        "--to claude/worker",
+        "src/a.rs",
+        "--need act",
         "新目标",
         "新做法",
         "新边界",
@@ -515,22 +515,22 @@ fn stopping_your_own_remote_card_is_not_reported_back() {
     }
     // The sender has ended: the result is still left for it.
     let sender = card(&a, &other)["by"].as_str().unwrap().to_owned();
-    let session = sender.split_once('/').unwrap().1;
-    let ended = json!({"ok": true, "dirs": [
-        {"dir": card(&a, &other)["by_dir"], "session": session, "session_ended": 1}
-    ]});
+    let ended = json!({"ok":true,"messages":[]});
     let log = a.root.join("tell.log");
     a.write_exec(
         a.bin_dir.join("aigit-agent"),
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = tell ]; then echo \"$*\" >> \"{}\"; fi\necho '{ended}'\n",
+            "#!/bin/sh\nif [ \"$1\" = say ]; then echo \"$*\" >> \"{}\"; fi\necho '{ended}'\n",
             log.display()
         ),
     );
     sync(&a);
+    a.aigit(&a.repo, &["card", "_tick"]);
     let told = fs::read_to_string(&log).unwrap();
     assert!(
-        told.contains(&format!("--key card-{other} --to {session} --todo")),
+        told.contains(&format!("--key card-{other} --to {sender}"))
+            && told.contains("--need act")
+            && !told.contains(&own),
         "{told}"
     );
     assert_eq!(card(&a, &other)["report_pending"], false);

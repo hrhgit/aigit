@@ -43,10 +43,7 @@ type PeerPlugin[E interface{ checkPeer(string) error }] struct {
 }
 
 func (plugin PeerPlugin[E]) Main() {
-	commands := []string{"install", "uninstall"}
-	if plugin.Status != nil {
-		commands = append(commands, "status")
-	}
+	commands := []string{"install", "uninstall", "status", "settings"}
 	if plugin.BeforeRun != nil {
 		commands = append(commands, "before-run")
 	}
@@ -68,6 +65,10 @@ func (plugin PeerPlugin[E]) Main() {
 		}
 		return
 	}
+	if cmd == "settings" {
+		app.SaySettings(Enabled(plugin.Name, true, plugin.About))
+		return
+	}
 	if cmd == "agent-serve" {
 		if err := plugin.Serve(os.Stdin, os.Stdout); err != nil {
 			app.Fail(err)
@@ -83,6 +84,14 @@ func (plugin PeerPlugin[E]) Main() {
 		app.Fail(err)
 	}
 	if cmd == "status" {
+		if plugin.Status == nil {
+			r, err := plugin.Registration(g)
+			if err != nil {
+				app.Fail(err)
+			}
+			app.Say(map[string]any{"ok": true, "installed": r.Complete, "registration": r}, plugin.About)
+			return
+		}
 		if err := plugin.Status(app, g); err != nil {
 			app.Fail(err)
 		}
@@ -138,4 +147,16 @@ func (plugin PeerPlugin[E]) Serve(in io.Reader, out io.Writer) error {
 		}
 		return plugin.Handle(p, &e)
 	})
+}
+
+func (plugin PeerPlugin[E]) Registration(g *Git) (Registration, error) {
+	var points []Point
+	if plugin.Status != nil {
+		points = []Point{Status}
+	}
+	configs := []ConfigEntry{{Key: "aigit-agent.on." + plugin.Name, Value: plugin.Listen}, {Key: "aigit-agent.run." + plugin.Name, Value: "serve"}}
+	if plugin.BeforeRun != nil {
+		configs = append(configs, ConfigEntry{Key: "aigit-run.before." + plugin.Name, Value: "v1"})
+	}
+	return g.CheckPoints(plugin.Name, points, "aigit "+plugin.Name+" install", configs...)
 }

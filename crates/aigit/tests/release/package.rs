@@ -231,11 +231,12 @@ fn package_script_dry_run_multi_defaults_and_flag() {
         for bin in [
             "aigit",
             "aigit-agent",
+            "aigit-agent-hook",
+            "aigit-agent-scripts",
             "aigit-who",
-            "aigit-agent-agy",
-            "aigit-agent-claude",
-            "aigit-agent-codex",
-            "aigit-agent-dsh",
+            "aigit-autoland",
+            "aigit-notice",
+            "aigit-run",
             "aigit-logs",
             "aigit-platform",
             "aigit-review",
@@ -438,7 +439,7 @@ fn assert_agy_hooks(archive: &Path, pkg_root: &str) {
             })
             .unwrap_or(&entries[0]);
         assert_eq!(cmd["type"], "command", "{event}");
-        assert_eq!(cmd["command"], format!("aigit-agent-agy hook {event}"));
+        assert_eq!(cmd["command"], "aigit-agent-hook agy", "{event}");
     }
 }
 
@@ -455,6 +456,9 @@ fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
+        "SubagentStart",
+        "PermissionRequest",
+        "PreModelRequest",
         "SubagentStop",
         "Stop",
         "Interrupt",
@@ -467,27 +471,18 @@ fn assert_codex_hooks(archive: &Path, pkg_root: &str) {
         let commands = groups[0]["hooks"].as_array().unwrap();
         assert_eq!(commands.len(), 1, "{event}");
         assert_eq!(commands[0]["type"], "command");
-        assert_eq!(
-            commands[0]["command"],
-            format!("aigit-agent-codex hook {event}")
-        );
+        assert_eq!(commands[0]["command"], "aigit-agent-hook codex", "{event}");
     }
 }
 
 fn assert_dsh_adapter_bundle(archive: &Path, pkg_root: &str) {
-    for path in [
-        "plugins/agent/hosts/dsh/src/spawn.ts",
-        "plugins/agent/hosts/dsh/lib/spawn.js",
-    ] {
-        let command = read_archive_file(archive, pkg_root, path);
-        assert!(
-            command.contains("config.executable ?? 'aigit-agent-dsh'")
-                && command.contains("const nativeEvent = payload.dsh_event")
-                && command.contains("spawn(executable, ['hook', nativeEvent]")
-                && !command.contains("['hook', 'dsh',"),
-            "{path} must launch the standalone adapter with the native dsh event"
-        );
-    }
+    let path = "plugins/agent/hosts/dsh/lib/index.js";
+    let command = read_archive_file(archive, pkg_root, path);
+    assert!(
+        command.contains("spawnSync(config.executable ?? 'aigit-agent-hook', ['dsh']")
+            && command.contains("JSON.stringify({ hook, session: session.id,"),
+        "{path} must pass the native event and session to the shared hook"
+    );
 }
 
 fn assert_installed_versions(home: &Path, bins: &[&str]) {
@@ -519,11 +514,12 @@ pub(super) fn assert_default_linux_archive(
         "/core/bin/aigit\n",
         "/plugins/agent/plugin.json\n",
         "/plugins/agent/bin/aigit-agent\n",
-        "/plugins/agent/bin/aigit-who\n",
-        "/plugins/agent/bin/aigit-agent-agy\n",
-        "/plugins/agent/bin/aigit-agent-claude\n",
-        "/plugins/agent/bin/aigit-agent-codex\n",
-        "/plugins/agent/bin/aigit-agent-dsh\n",
+        "/plugins/agent/bin/aigit-agent-hook\n",
+        "/plugins/agent/bin/aigit-agent-scripts\n",
+        "/plugins/who/bin/aigit-who\n",
+        "/plugins/autoland/bin/aigit-autoland\n",
+        "/plugins/notice/bin/aigit-notice\n",
+        "/plugins/run/bin/aigit-run\n",
         "/plugins/card/bin/aigit-card\n",
         "/plugins/bigfile/bin/aigit-bigfile\n",
         "/plugins/platform/bin/aigit-platform\n",
@@ -537,7 +533,7 @@ pub(super) fn assert_default_linux_archive(
         "/plugins/agent/hosts/codex/.agents/plugins/marketplace.json\n",
         "/plugins/agent/hosts/codex/hooks/hooks.json\n",
         "/plugins/agent/hosts/dsh/package.json\n",
-        "/plugins/agent/hosts/dsh/src/spawn.ts\n",
+        "/plugins/agent/hosts/dsh/lib/index.js\n",
         "/RELEASE.txt\n",
     ] {
         assert!(entries.contains(needle), "missing `{needle}`:\n{entries}");
@@ -556,9 +552,12 @@ pub(super) fn assert_default_linux_archive(
     assert_dsh_adapter_bundle(&archive, pkg_root);
     let release_txt = read_archive_release_txt(&archive, pkg_root);
     for item in [
-        "aigit-agent-agy",
-        "aigit-agent-codex",
-        "aigit-agent-dsh",
+        "aigit-agent-hook",
+        "aigit-agent-scripts",
+        "aigit-who",
+        "aigit-autoland",
+        "aigit-notice",
+        "aigit-run",
         "aigit-platform",
         "aigit-review",
         "hosts/agy",
@@ -659,11 +658,12 @@ fn package_script_real_linux_build_and_install() {
     assert_installed_versions(
         &home,
         &[
-            "aigit-agent-agy",
+            "aigit-agent-hook",
+            "aigit-agent-scripts",
             "aigit-who",
-            "aigit-agent-claude",
-            "aigit-agent-codex",
-            "aigit-agent-dsh",
+            "aigit-autoland",
+            "aigit-notice",
+            "aigit-run",
             "aigit-logs",
             "aigit-platform",
             "aigit-review",

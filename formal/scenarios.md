@@ -58,7 +58,7 @@ Rust 和 Go 测试读取模型给出的动作与预期结果，在临时仓库�
 
 核对会话记录期间，旧尝试可能已明确失败，下一次又开始发送。枚举至多四步，旧核对结果迟到时曾把新尝试退回等待或标成查不清。现在用原尝试编号核对。假定在途编号各不相同，同一条发送路径有空间容纳原消息，断线后用同一编号重问取回的消息与回执确认的范围一致。查不清时，另一个编号不能主动重发。
 
-Go 重放在新话首次报告时退出子进程，重开原表，核对每步记录和附话。另测一批写入的每个截断点、多收件人、核对期间撤回或过期、引用未发消息的编号，以及旧核对跨过下一次发送。测试使用临时文件和宿主样例。[消息重放](../aigit-plus/aigit-agent-next/message/golden_test.go) · [存储](../aigit-plus/aigit-agent-next/store/table_test.go) · [迟到核对](../aigit-plus/aigit-agent-next/serve/trace_test.go) · [引用编号](../aigit-plus/aigit-agent-next/say_test.go)
+Go 重放在新话首次报告时退出子进程，重开原表，核对每步记录和附话。另测一批写入的每个截断点、多收件人、核对期间撤回或过期、引用未发消息的编号，以及旧核对跨过下一次发送。测试使用临时文件和宿主样例。[消息重放](../aigit-plus/aigit-agent/message/golden_test.go) · [存储](../aigit-plus/aigit-agent/store/table_test.go) · [迟到核对](../aigit-plus/aigit-agent/serve/trace_test.go) · [引用编号](../aigit-plus/aigit-agent/say_test.go)
 
 ## 复查和更新
 
@@ -72,7 +72,7 @@ cargo test -p aigit-park --test all golden::
 cargo test -p aigit-store --test store_golden
 cargo test -p aigit-test-kit --test handoff delivery_golden
 cargo test -p aigit-agent --test all delivery_golden
-go test ./aigit-plus/aigit-agent-next/message -run '^TestMailGolden$'
+go test ./aigit-plus/aigit-agent/message -run '^TestMailGolden$'
 ```
 
 修改模型后，在 `formal/` 下运行 `lake build`，再运行 `lake env lean --run Scenarios.lean --write`。核对七份 `*-golden.json` 的差异，再跑证明和对应的重放测试。默认运行 [Scenarios.lean](Scenarios.lean) 只比较文件，遇到差异会报出文件名。

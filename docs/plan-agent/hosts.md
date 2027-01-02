@@ -30,11 +30,11 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 | `install` | 把 hook 装进这家，查有没有装好、能不能真的触发 |
 | `identify` | 从环境变量认出当前命令属于哪个会话 |
 
-别的宿主不用改底座：写一个 `aigit-<名字> agent-host` 程序，登记 `aigit-agent.host.<名字>`，按同样的内容一行一个 JSON 来往。自带的四家也通过同一个 Go 接口接，没有特权。
+别的宿主不用改底座：写一个 `aigit-<名字> agent-host` 程序，登记 [`aigit-agent.host.<名字>.path`](../../aigit-plus/aigit-agent/examples/demo-host/README.md)，按同样的内容一行一个 JSON 来往。自带的四家也通过同一个 Go 接口接，没有特权。
 
 ## 四家现在能做到什么
 
-新底座按实际收到的 hook 和真实会话里生效的回答登记能力。各家样例和时间线在 `aigit-plus/aigit-agent-next/<宿主>/testdata/<版本>/`。启动和查询见[实测记录](#启动和查询实测)，旧版情况见[原适配器对照表](../plus/agent/hosts/README.md)。
+新底座按实际收到的 hook 和真实会话里生效的回答登记能力。各家样例和时间线在 `aigit-plus/aigit-agent/<宿主>/testdata/<版本>/`。启动和查询见[实测记录](#启动和查询实测)。
 
 | | Claude Code | Codex | `agy` | `dsh` |
 |---|---|---|---|---|
@@ -54,7 +54,7 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 | 查额度 | 本机订阅 | 直连或 Magpie | 未提供 | 未提供 |
 | 查停止原因 | 请求和最终报错 | 最终回合记录 | 日志里的额度报错 | 只保留通知里的原因 |
 
-**Claude Code 2.1.358 录到的**，样例在 `aigit-agent-next/claude/testdata/`：
+**Claude Code 2.1.358 录到的**，样例在 `aigit-agent/claude/testdata/`：
 
 - 用户拒绝工具或按 Esc 中断后，一个 hook 都不来。底座在下一轮开始或会话结束时补上，写 `unknown`。
 - 后台任务结束没有单独的 hook，而是替用户发一段 `<task-notification>` 开新一轮。`turn.start` 的 `by` 因此分 `user` 和 `task`。
@@ -62,7 +62,7 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 - 等批准时 `PermissionRequest` 和 `Notification` 说的是同一件事，只用前一个。
 - `StopFailure` 分得出限流、欠费和没登录，分不出是额度用完还是请求太密，也没有恢复时间。
 
-**Codex CLI 0.180.0 录到的**，见[样例](../../aigit-plus/aigit-agent-next/codex/testdata/0.180.0/)：
+**Codex CLI 0.180.0 录到的**，见[样例](../../aigit-plus/aigit-agent/codex/testdata/0.180.0/)：
 
 - `SessionStart` 区分新开、续开和压缩。续开前就可能有压缩请求，只有 `PreModelRequest.kind=sampling` 算一步。`UserPromptSubmit` 带用户原话。
 - 命令和用命令读文件都报 `Bash`。成功和失败的 `tool_response` 都是文字，退出状态记未知。后台命令在轮询看到结束时才收到同一调用号的 `PostToolUse`，没有单独的后台任务号。
@@ -70,20 +70,20 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 - `PermissionRequest` 报等批准。人拒绝后缺工具结束，由底座补未知。中断收到 `Interrupt`，单独记结束原因。`SessionEnd` 才结束整个会话。
 - 开场、用户发话、工具前后均能附话。工具前回 `permissionDecision: deny` 可拦下。试回 `updatedInput` 后仍执行原命令，所以不声明改写。主、子停下时都能用 `decision: block` 和 `reason` 让它接着做。
 
-**Antigravity CLI 1.6.7（`agy`）录到的**，见[样例](../../aigit-plus/aigit-agent-next/agy/testdata/1.6.7/)：
+**Antigravity CLI 1.6.7（`agy`）录到的**，见[样例](../../aigit-plus/aigit-agent/agy/testdata/1.6.7/)：
 
 - `PreInvocation` 给出 `lastUserInput`。主会话的 `invocationNum` 从 0 开始，续开下一轮又从 0 开始。子 agent 回话唤起主会话也可能重新计数，单凭上一条用户输入分不清是谁唤起。子会话的 `conversationId` 与 `rootConversationId` 不同，子会话自己的第 0 步属于子 agent。
 - `read_file`、`edit_file`、`write_file` 给 `Path`。`run_command` 的退出码只在说明文字里，命令退出 1 时 `error` 仍为空。转后台时没有独立通知，按原调用号等结果。
 - 开场和调模型前用 `injectSteps` 附话，工具前明确答 `allow` 或 `deny`。`Stop` 的 `fullyIdle` 表示是否已完全停下，主、子会话都接得住 `continue`。`PostInvocation` 没给额外的结束依据。
 - 试申请权限时没有独立的等批准通知。中断后没再收到工具结束或 `Stop`，也没收到会话结束或进程号。样例末尾的 `process_gone` 来自重放时模拟进程消失。实机会话还在时，下一轮可补齐上轮缺的结束。
 
-**DeepSeek Harness 0.4.0-rc.2（`dsh`）录到的**，见[样例](../../aigit-plus/aigit-agent-next/dsh/testdata/0.4.0-rc.2/)：
+**DeepSeek Harness 0.4.0-rc.2（`dsh`）录到的**，见[样例](../../aigit-plus/aigit-agent/dsh/testdata/0.4.0-rc.2/)：
 
-- 这家只在进程内通知。用 `dsh headless --patch <临时文件>` 加载[转接模块](../../aigit-plus/aigit-agent-next/dsh/bridge.mjs)，模块从 `PATH` 调 `aigit-agent-hook dsh`。临时文件与模块放在一起，内容如下。
+- 这家只在进程内通知。用 `dsh headless --patch <临时文件>` 加载[转接模块](../../aigit-plus/aigit-agent/hosts/dsh/lib/index.js)，模块从 `PATH` 调 `aigit-agent-hook dsh`。临时文件与模块放在一起，内容如下。
 
   ```yaml
   - insert:
-      - id: aigit-agent-next
+      - id: aigit-agent
         name: ./bridge.mjs
   ```
 
@@ -158,7 +158,7 @@ hook 程序很少需要改。Codex 的 hook 命令一变就得重新信任一次
 
 宿主更新常常改格式，这是底座最容易坏的地方。
 
-- **录真实样例。** `aigit-agent-next record --dir <目录>` 把宿主给的原始内容、翻成的事件和几种回答的写法存下来，去掉用户原话和文件内容，一个会话一个文件。样例进仓库，按宿主和版本分开。`aigit-agent-next replay` 拿它核对适配器。
+- **录真实样例。** `aigit-agent record --dir <目录>` 把宿主给的原始内容、翻成的事件和几种回答的写法存下来，去掉用户原话和文件内容，一个会话一个文件。样例进仓库，按宿主和版本分开。`aigit-agent replay` 拿它核对适配器。
 - **整段会话重放。** 把录到的会话从头走一遍，时间线和存下的一样。在任何一步断掉，补完以后开始和结束都一一对上。
 - **同一套测试跑四家。** 每个适配器都要过：样例翻成的事件对不对，每种回答翻回去对不对，声明的能力是不是真有。旧适配器的行为当对照，有意不同的逐条写明。
 - **不认识就放行。** 出现新字段或新事件时照常运行，记进日志。

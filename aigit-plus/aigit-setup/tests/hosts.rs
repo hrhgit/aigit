@@ -212,7 +212,7 @@ exit 1
     assert!(dst.join("plugin.json").is_file());
     assert_agy_hook_paths(
         &dst.join("hooks.json"),
-        &env.repo.bin_dir.join("aigit-agent-agy"),
+        &env.repo.bin_dir.join("aigit-agent-hook"),
     );
     assert!(
         !log.exists(),
@@ -240,7 +240,7 @@ exit 1
     let global_dir = env.repo.root.join(".gemini/config/plugins/aigit-agent");
     assert_agy_hook_paths(
         &global_dir.join("hooks.json"),
-        &env.repo.bin_dir.join("aigit-agent-agy"),
+        &env.repo.bin_dir.join("aigit-agent-hook"),
     );
     assert_eq!(
         fs::read_to_string(&log).unwrap().lines().count(),
@@ -272,7 +272,7 @@ exit 1
 
 fn assert_agy_hook_paths(hooks_file: &Path, adapter: &Path) {
     let hooks: Value = serde_json::from_slice(&fs::read(hooks_file).unwrap()).unwrap();
-    let command = |event: &str| format!("'{}' hook {event}", adapter.display());
+    let command = |_: &str| format!("'{}' agy", adapter.display());
     for event in ["SessionStart", "PreInvocation", "Stop"] {
         assert_eq!(hooks["aigit"][event][0]["command"], command(event));
     }
@@ -345,7 +345,7 @@ fn codex_requires_global_and_discloses_files_before_modifying() {
         .git(&env.repo.repo, &["config", "--local", "--get", key]);
     assert_eq!(
         Path::new(&program),
-        env.repo.bin_dir.join("aigit-agent-codex")
+        env.repo.bin_dir.join("aigit-agent-hook")
     );
     let installed = format!(
         "plugin marketplace add {}/aigit-marketplace\nplugin add aigit-agent@aigit --json\n",
@@ -401,7 +401,7 @@ fn codex_requires_global_and_discloses_files_before_modifying() {
 #[test]
 fn missing_host_package_fails_cleanly_with_searched_paths() {
     let env = Env::new("missing-host-pkg");
-    env.remove_bin("aigit-agent-claude");
+    env.remove_bin("aigit-agent-hook");
     let log = env.repo.root.join("claude.log");
     write_fake_claude(&env, &log);
 
@@ -417,7 +417,7 @@ fn missing_host_package_fails_cleanly_with_searched_paths() {
         fail.json["message"]
             .as_str()
             .unwrap()
-            .contains("aigit-agent-claude"),
+            .contains("aigit-agent-hook"),
         "message should show searched paths: {}",
         fail.json["message"]
     );

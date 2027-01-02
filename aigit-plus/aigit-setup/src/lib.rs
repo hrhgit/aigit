@@ -17,6 +17,7 @@ pub mod hosts;
 pub mod installed;
 pub mod main_hook;
 pub mod multi;
+mod native;
 pub mod notices;
 pub mod on_event;
 pub mod owned;

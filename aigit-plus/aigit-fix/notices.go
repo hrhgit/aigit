@@ -245,16 +245,10 @@ func (s *service) findOrphans(source string, dirs map[destination][]string) erro
 		Dir string `json:"dir" kit:"optional"`
 		Key string `json:"key" kit:"optional"`
 	}
-	var status struct {
-		Held []key `json:"held" kit:"optional"`
-		Dirs []struct {
-			Dir  string `json:"dir"`
-			Held []key  `json:"held" kit:"optional"`
-		} `json:"dirs" kit:"optional"`
-	}
+	var status inbox
 	seq := s.state.Seq[source]
 	if err := s.outside(func() error {
-		err := kit.Aigit(s.git.CommonDir, &status, "agent", "status", "--summary", "--json")
+		err := kit.Aigit(s.git.CommonDir, &status, "agent", "messages", "--json")
 		if err != nil && kit.AsError(err).Code != "plugin_not_found" {
 			return err
 		}
@@ -265,21 +259,17 @@ func (s *service) findOrphans(source string, dirs map[destination][]string) erro
 	if s.state.Seq[source] != seq {
 		return nil
 	}
-	for _, v := range status.Dirs {
-		for _, k := range v.Held {
-			if k.Dir == "" {
-				k.Dir = v.Dir
-			}
-			status.Held = append(status.Held, k)
-		}
-	}
 	known := map[key]bool{}
 	for _, j := range s.state.Jobs {
 		if j.Source == source && j.TellDir != nil {
 			known[key{*j.TellDir, j.SentKey}] = true
 		}
 	}
-	for _, k := range status.Held {
+	for _, m := range status.Messages {
+		if m.From != "fix" || m.Key == nil {
+			continue
+		}
+		k := key{m.Origin.Dir, *m.Key}
 		if known[k] || k.Dir == "" || !strings.HasPrefix(k.Key, "aigit-"+source+":") {
 			continue
 		}

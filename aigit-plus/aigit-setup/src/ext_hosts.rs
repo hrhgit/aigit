@@ -1,12 +1,7 @@
-//! 额外宿主（用户在 `aigit-agent.host.<id>.path` 登记的宿主适配器）：`setup` 只读登记看有没有，
-//! 再经 `aigit-agent host setup` 一次批量调用 `aigit-agent`（协议 v1），并逐条核对 `aigit-agent` 的回答。
-//!
-//! 选程序、调适配器、文件归属都归 `aigit-agent` 和适配器；这里只负责“传哪些目录、哪些宿主”和“回答可不可信”。
-//! 没有登记时不起 `aigit-agent` 进程，原有流程和开销不变。
-
-use crate::{Error, Result, err, program};
-pub use aigit_host_kit::setup::Notice as HostNotice;
-use aigit_host_kit::{IdKind, MAX_ID_LEN, Registry, classify_id, path_key};
+//! 随包宿主直接生成配置。额外宿主通过 setup 请求报告安装结果。
+pub use crate::native::setup::Notice as HostNotice;
+use crate::native::{IdKind, MAX_ID_LEN, Registry, classify_id, path_key};
+use crate::{Error, Result, err};
 use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
@@ -78,17 +73,6 @@ pub struct Call {
     pub expect: Vec<String>,
     pub cwd: PathBuf,
     pub candidates: BTreeMap<String, PathBuf>,
-}
-
-#[derive(Serialize)]
-struct Request<'a> {
-    version: u64,
-    op: Op,
-    scope: Scope,
-    dirs: Vec<String>,
-    hosts: &'a [String],
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    candidates: &'a BTreeMap<String, PathBuf>,
 }
 
 /// 一个目录上的结果（与请求的 `dirs` 一一对应）。
@@ -183,7 +167,7 @@ pub fn check_requested(registry: &Registry, id: &str) -> Result<()> {
     )
 }
 
-/// 宿主 id 采用 host-kit 的扩展宿主协议格式。
+/// 宿主 id 采用扩展宿主协议格式。
 pub fn validate_id(id: &str) -> Result<()> {
     if valid_id(id) {
         Ok(())
@@ -217,27 +201,57 @@ impl Batch {
     }
 }
 
-/// 调一次 `aigit-agent`。整体出错（找不到、旧版不支持、回答不合协议）返回 `Err`；
-/// 某家失败只记在那家的结果里，其他家的结果照样返回。
 pub fn call(c: &Call) -> Result<Batch> {
     call_with_git(c, None)
 }
 
-/// 同 [`call`]，结合仓库配置识别 `aigit.agent.program` 自定义覆盖、`aigit.pluginPath` 与本安装目录。
 pub fn call_with_git(c: &Call, git: Option<&Git>) -> Result<Batch> {
-    let program = program::resolve_agent_for_extra_hosts(git, &c.cwd)?;
-    let dirs: Vec<String> = c.dirs.iter().map(|d| d.display().to_string()).collect();
-    let input = serde_json::to_vec(&Request {
-        version: VERSION,
-        op: c.op,
-        scope: c.scope,
-        dirs: dirs.clone(),
-        hosts: &c.hosts,
-        candidates: &c.candidates,
+    let registry = Registry::read(match git {
+        Some(g) => g.command(),
+        None => aigit_plugin_kit::git::command(&c.cwd),
     })?;
-    let out = run_base(&program, &c.cwd, &input)?;
-    let val = parse_answer(&out.stdout, &out.stderr, out.code)?;
-    check_answer(&val, out.code, &dirs, c)
+    let dirs: Vec<_> = c.dirs.iter().map(|d| d.display().to_string()).collect();
+    let mut hosts = Vec::new();
+    for id in &c.expect {
+        let host = match c
+            .candidates
+            .get(id)
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| registry.program(id))
+        {
+            Ok(path) => {
+                if let Some(host) = crate::native::Bundled::named(id) {
+                    host.install(c, &path)
+                } else {
+                    let input = serde_json::to_vec(
+                        &serde_json::json!({"version":VERSION,"id":id,"program":path,"op":c.op,"scope":c.scope,"dirs":dirs}),
+                    )?;
+                    match run_base(&path, &c.cwd, &input).and_then(|out| {
+                        let val = parse_answer(&out.stdout, &out.stderr, out.code)?;
+                        let result: HostResult = serde_json::from_value(val)?;
+                        if result.id != *id || result.ok != (out.code == 0) {
+                            return Err(protocol("宿主名或退出码不符"));
+                        }
+                        Ok(result)
+                    }) {
+                        Ok(result) => result,
+                        Err(e) if c.expect.len() == 1 => return Err(e),
+                        Err(e) => HostResult::failed(id, e.to_string()),
+                    }
+                }
+            }
+            Err(e) => HostResult::failed(id, e),
+        };
+        hosts.push(host);
+    }
+    let ok = hosts.iter().all(|h| h.ok);
+    check_answer(
+        &serde_json::json!({"hosts":hosts,"ok":ok}),
+        if ok { 0 } else { 1 },
+        &dirs,
+        c,
+    )
 }
 
 struct BaseOut {
@@ -248,7 +262,7 @@ struct BaseOut {
 
 fn run_base(program: &Path, cwd: &Path, input: &[u8]) -> Result<BaseOut> {
     let mut cmd = Command::new(program);
-    cmd.args(["host", "setup"])
+    cmd.arg("setup")
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -274,8 +288,7 @@ fn run_base(program: &Path, cwd: &Path, input: &[u8]) -> Result<BaseOut> {
     })
 }
 
-const UPGRADE_HINT: &str =
-    "升级到支持额外宿主（aigit-agent host setup 协议 v1）的 aigit-agent 后重跑";
+const UPGRADE_HINT: &str = "请更新宿主安装程序后重跑";
 
 /// 只认协议 v1 的一行 JSON；认不出来就当 `aigit-agent` 不支持，绝不当成功。
 fn parse_answer(stdout: &[u8], stderr: &[u8], code: i32) -> Result<Value> {
@@ -293,14 +306,14 @@ fn parse_answer(stdout: &[u8], stderr: &[u8], code: i32) -> Result<Value> {
         };
         return err(
             "host_setup_unsupported",
-            format!("aigit-agent 不支持 host setup（{detail}）；{UPGRADE_HINT}"),
+            format!("宿主程序不支持 setup（{detail}）；{UPGRADE_HINT}"),
         );
     };
     if val["version"].as_u64() != Some(VERSION) {
         return err(
             "host_setup_unsupported",
             format!(
-                "aigit-agent host setup 回答的协议版本是 {}，本程序只认 {VERSION}；{UPGRADE_HINT}",
+                "宿主安装程序回答的协议版本是 {}，本程序只认 {VERSION}；{UPGRADE_HINT}",
                 val["version"]
             ),
         );
@@ -311,7 +324,7 @@ fn parse_answer(stdout: &[u8], stderr: &[u8], code: i32) -> Result<Value> {
 fn protocol(msg: impl Into<String>) -> Error {
     Error::new(
         "host_setup_protocol",
-        format!("aigit-agent host setup 的回答不合协议：{}", msg.into()),
+        format!("宿主安装程序的回答不合协议：{}", msg.into()),
     )
 }
 
@@ -326,14 +339,11 @@ fn check_answer(val: &Value, code: i32, dirs: &[String], c: &Call) -> Result<Bat
     }
     if !top_ok && raw_hosts.is_empty() {
         let why = if message.is_empty() {
-            "aigit-agent 没有说明原因".into()
+            "宿主程序没有说明原因".into()
         } else {
             message
         };
-        return err(
-            "host_setup_failed",
-            format!("aigit-agent host setup 失败：{why}"),
-        );
+        return err("host_setup_failed", format!("宿主安装程序失败：{why}"));
     }
     let mut hosts: Vec<HostResult> = Vec::with_capacity(raw_hosts.len());
     for raw in raw_hosts {
@@ -371,7 +381,7 @@ fn check_items(mut h: HostResult, dirs: &[String], op: Op, scope: Scope) -> Host
         h.affects.clear();
         h.notices.clear();
         if h.message.trim().is_empty() {
-            h.message = "失败，aigit-agent 没有说明原因".into();
+            h.message = "失败，宿主程序没有说明原因".into();
         }
         return h;
     }

@@ -29,9 +29,12 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 
 | 插件 | 做什么 | `aigit setup` 装不装 | 文档 |
 |---|---|---|---|
-| `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
+| `aigit-agent` | 接各家宿主，管理会话和送话 | 装 | [会话](agent/README.md) |
+| `aigit-autoland` | 记版本、占目录、选择落地时机 | 装 | [自动落地](../plan-local/aigit-autoland.md) |
+| `aigit-notice` | 对照文件、版本和冲突，说明改动来源 | 装 | [通知](../plan-local/notice-rules.md) |
+| `aigit-who` | 按文件查写入记录 | 装 | [写入记录](agent/who.md) |
 | `aigit-test` | 本地[定向选块](test-local.md)、主干[快速编译](test-fast.md)与测试，失败时二分归因 | 装 | `test.md` |
-| `aigit-run` | 机器忙时决定哪条耗资源的命令先跑，占好目录、分好 CPU、收拾干净 | 不用装：命令直接能用 | [run.md](run.md) |
+| `aigit-run` | 机器忙时决定哪条耗资源的命令先跑，占好目录、分好 CPU、收拾干净 | 装，自动排队 | [run.md](run.md) |
 | `aigit-fix` | 主干检查失败后找人修，跟进到解决，维护停放交接和待办 | 装 | [fix.md](fix.md) |
 | `aigit-park` | 主干编译失败时按整次落地停下，修好后自动放回 | 装，和后台底座一起 | [park.md](park.md) |
 | `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
@@ -62,9 +65,9 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 
 | 步 | 做什么 | 谁做 |
 |---|---|---|
-| 记 | agent 改完文件，记一个版本（`publish --path`） | `aigit-agent` |
+| 记 | agent 改完文件，记一个版本（`publish --path`） | `aigit-autoland` |
 | 知 | 版本和主干、和别的改动撞上了，告诉正在做这个改动的 agent | `aigit-agent` |
-| 交 | 到了落地时机，请求落地（`land`） | `aigit-agent` |
+| 交 | 到了落地时机，请求落地（`land`） | `aigit-autoland` |
 | 落 | 排队，候选进主干 | 内核 |
 | 验 | 落地之后在主干上跑测试，坏了找出是哪次落地 | `aigit-test` |
 | 回 | 冲突、没落成、弄坏了主干，这些话交回给那个 agent，它接着改 | `aigit-agent` |
@@ -104,7 +107,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
    热点文件榜（见 `bigfile.md`）、共用依赖图（见 `graph.md`）。
 5. 多机同步：旧 `aigit-upstream` 已停用（见 `upstream/README.md`），现行方案见 [aigit-pro 的插件分工](../multi/plugins.md)。
 6. 网页总览：`aigit-web`，见 `web.md`（第一版只看不动手、第二版能动手都已完成）。
-7. 给以后派活留的接口：`aigit agent status` 输出读过、改过的路径（已完成，见 `agent/hooks.md`）。
+7. 给以后派活留的接口：`aigit agent files` 输出读过、改过的路径（见 `../plan-agent/interface.md`）。
 
 以后的构想（先测后落、闲时叫醒优化等）和跑出来的数，见 `../ideas.md`。
 
@@ -112,6 +115,6 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 
 1. `aigit-crosscheck` 的提示默认打开（已完成）。
 2. 合并驱动 `aigit-mergedriver`（已完成，见 `mergedriver.md`）。
-3. 话只对某一版成立：`agent tell --version`（已完成，见 `agent/premise.md`）。
+3. 由发送者在交付前核对消息是否仍然成立，见 [送话](../plan-agent/messages.md)。
 4. 改名先落地与回合结束移交验证（已完成，量出来的数见 `../ideas.md`）。
-5. 对主干说的话也只对某一版成立：`agent tell --main` 与 `--checking`（已完成，见 `agent/premise.md`）。
+5. 主干检查结论更新时由检查方重新核对或撤回旧消息。

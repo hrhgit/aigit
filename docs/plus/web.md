@@ -101,8 +101,8 @@
 | `GET /api/state` | 现在的总览，JSON |
 | `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`work`（工作记录变了）、`gap` |
 | `GET /api/models` | 本机的 `aigit agent models --json` |
-| `GET /api/models?all=1` | `aigit agent models --all-machines --json` 的 `machines` |
-| `GET /api/models?on=<机器>` | `aigit agent models --on <机器> --json`，切换目标时重新读取 |
+| `GET /api/models?all=1` | `aigit dispatch models --all-machines --json` 的 `machines` |
+| `GET /api/models?on=<机器>` | `aigit dispatch models --on <机器> --json`，切换目标时重新读取 |
 | `GET /api/card?id=<卡号>` | `aigit card show <卡号> --full --log --recent --json` |
 | `GET /api/sessions` | 打开远端留言框时只读 `aigit message sessions --json` |
 | `GET /api/health` | `pid`、`seq`、`clients` |
@@ -141,7 +141,7 @@
 | `land` | `change`，`version`（不给是最新一版） | `aigit request`，请求 `{"protocol":2,"op":"enqueue","change","version","message":""}` |
 | `retry`、`cancel` | `entry` | `aigit queue retry <号>`、`aigit queue cancel <号>` |
 | `revert` | `landing`（主干上的落地提交） | `aigit revert <提交> --no-wait` |
-| `tell` | `dir`、`text`，`todo`（默认 true）、`paths` | `aigit -C <目录> agent tell --key web-<毫秒> [--todo] [--path=…] --text=aigit-web：<话>` |
+| `tell` | `dir` 或 `change`，`to`、`text`、`todo`、`paths` | 未给地址时从 `agent files --wrote` 选写入者，按文件及轮末条件调用 `agent say` |
 | `card` | `goal`、`to`、`model`、`effort`，可选 `done_when`、`bounds`、`files`、`on` | `aigit card new --by=web --goal=… --to=…`，见[派工](dispatch.md) |
 | `card-stop`、`card-continue` | `card`，继续时可选 `say` | `aigit card stop <卡号>`、`aigit card continue <卡号> [--say=…]` |
 | `card-say` | `card`、`text` | `aigit card say <卡号> --text <正文>` |

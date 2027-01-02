@@ -161,15 +161,11 @@ impl LifecycleLab {
         let aigit_bin = repo.aigit.clone();
         repo.link_bin(&aigit_bin, "aigit");
         repo.link_bin(setup_bin(), "aigit-setup");
+        let autoland = build_bin(Path::new(setup_bin()), "aigit-autoland", "aigit-autoland");
+        repo.link_bin(&autoland, "aigit-autoland");
         link_bin(&repo.bin_dir, agent_bin, "aigit-agent");
-        let claude = build_bin(
-            Path::new(setup_bin()),
-            "aigit-host-claude",
-            "aigit-agent-claude",
-        );
-        link_bin(&repo.bin_dir, &claude, "aigit-agent-claude");
-        let agy = build_bin(Path::new(setup_bin()), "aigit-host-agy", "aigit-agent-agy");
-        link_bin(&repo.bin_dir, &agy, "aigit-agent-agy");
+        let claude = build_bin(Path::new(setup_bin()), "aigit-agent", "aigit-agent-hook");
+        link_bin(&repo.bin_dir, &claude, "aigit-agent-hook");
         link_bin(&repo.bin_dir, disk_bin, "aigit-disk");
         let _ = link_python3(&repo.bin_dir);
         let path_env = isolated_path(&repo.bin_dir);

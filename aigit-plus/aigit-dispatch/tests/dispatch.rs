@@ -29,13 +29,16 @@ fn dispatch_bin() -> &'static str {
 /// `begin` 照真宿主的样子报告请求开头，会话号就从那里来。
 const HOST: &str = r#"#!/bin/sh
 case "$1" in
-metadata)
-  [ -e "$0.models" ] && list=true || list=false
-  printf '{"version":1,"id":"demo","session_launch":true,"unattended_launch":true,"session_recent":true,"model_list":%s}\n' $list ;;
-recent) cat >/dev/null; echo '{"version":1,"id":"demo","ok":true,"said":[{"at":5,"who":"agent","text":"在看"}]}' ;;
-models) cat "$0.models" ;;
-launch)
+agent-host)
   read -r line
+  case "$line" in
+    *'"op":"recent"'*)
+      if [ -f "$0.reply" ]; then cat "$0.reply"
+      else echo '{"v":1,"recent":[{"at":5,"who":"agent","text":"在看"}]}'; fi; exit ;;
+    *'"op":"models"'*) cat "$0.models"; exit ;;
+    *'"op":"plan"'*) ;;
+    *) exit 2 ;;
+  esac
   printf '%s\n' "$line" >> "$0.requests"
   # 请求是单行紧凑 JSON，测试模型和会话号都不含引号。缺字段或 null 时传空串。
   model= session=
@@ -50,15 +53,13 @@ launch)
       session=${session%%'"'*} ;;
   esac
   card=$(printf '%s' "$line" | sed -n 's/.*aigit card done \([0-9a-f]\{8\}\) .*/\1/p')
-  printf '{"version":1,"id":"demo","ok":true,"plan":{"program":"%s","args":["native","%s","%s","%s"]}}\n' "$0" "$model" "$session" "$card" ;;
+  printf '{"v":1,"program":"%s","args":["native","%s","%s","%s"]}\n' "$0" "$model" "$session" "$card" ;;
 native)
-  begin() {
-    printf '{"version":1,"event":{"host":"demo","moment":"turn_start","session":"%s"},"replies":{"context":true}}\n' "${1:-s$$}" |
-      aigit-agent host hook demo "$0"
-  }
+  if [ "$2" = breaks ]; then echo 没有额度了; exit 3; fi
+  printf '{"session":"%s"}\n' "${3:-s$$}"
   echo "agent=[$AIGIT_AGENT]"
   case "$2" in
-  switch) begin "$3"
+  switch)
     printf '{"protocol":1,"host":"demo","session":"s%s","confirmed":false}\n' "$$" | aigit card launched --json || exit 1
     echo saved > kept.txt; aigit card stop "$4" --blocked 等切换 ;;
   switched|refused|inherited_forbidden)
@@ -77,37 +78,35 @@ native)
   writes) echo done > made.txt; aigit land -m made; aigit card done "$4" --result 写好了 ;;
   finds) only-here && aigit card done "$4" --result 找到了 ;;
   waits) while [ ! -e "$0.go" ]; do sleep 0.05; done; aigit card done "$4" --result 等完了 ;;
-  slow) begin "$3"; : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; aigit card done "$4" --result 做完了 ;;
+  slow) : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done; aigit card done "$4" --result 做完了 ;;
   quiet) aigit card done "$4" --result 完成 ;;
-  clashes) begin "$3"
+  clashes)
     if [ -z "$3" ]; then
       echo mine > a.txt; aigit publish; aigit card done "$4" --result 第一轮
       (cd "$LAB_REPO" && echo theirs > a.txt && aigit land -m theirs)
     else
       aigit merge; echo both > a.txt; aigit land -m both; aigit card done "$4" --result 解好了
     fi ;;
-  flaky) begin "$3"; [ -n "$3" ] || { echo 断网了; exit 1; }; aigit card done "$4" --result 续跑完成 ;;
-  mail|"") begin "$3"; aigit card done "$4" --result 收到 ;;
-  late) begin "$3"
+  flaky) [ -n "$3" ] || { echo 断网了; exit 1; }; aigit card done "$4" --result 续跑完成 ;;
+  mail|"") aigit card done "$4" --result 收到 ;;
+  late)
     aigit card done "$4" --result 收到
-    printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
-      aigit-agent host hook demo "$0" ;;
-  leads) begin "$3"
+    exit ;;
+  leads)
     [ -n "$3" ] || aigit card new --goal 分出去的 --to demo --model waits --effort high --by "demo/s$$"
     aigit card done "$4" --result "第${3:+二}轮"
-    printf '{"version":1,"event":{"host":"demo","moment":"session_end","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
-      aigit-agent host hook demo "$0" ;;
-  dirty_no_result) begin "$3"; echo mine > left.txt; echo 无法再做 ;;
-  stale_result) begin "$3"
+    exit ;;
+  dirty_no_result) echo mine > left.txt; echo 无法再做 ;;
+  stale_result)
     if [ -z "$3" ]; then echo mine > left.txt; aigit card done "$4" --result 第一轮
     else aigit land -m next; echo 第二轮未写结果; fi ;;
-  edited_result) begin "$3"
+  edited_result)
     if [ -z "$3" ]; then
       echo mine > left.txt; aigit card done "$4" --result 旧计划的结果
       AIGIT_AGENT=codex/boss aigit card edit "$4" --goal 新目标 --json > "$0.edit"
     else aigit land -m next; echo 第二轮未写结果; fi ;;
-  stubborn) begin "$3"; echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
-  interrupt) begin "$3"
+  stubborn) echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
+  interrupt)
     if [ -z "$3" ]; then
       echo "s$$" > kept.txt
       echo $$ > "$0.up"
@@ -117,29 +116,24 @@ native)
     [ "$(cat kept.txt)" = "$3" ] || exit 1
     if kill -0 "$(cat "$0.up")" 2>/dev/null; then exit 1; fi
     aigit land -m kept && aigit card done "$4" --result 收到 ;;
-  killed) begin "$3"
+  killed)
     if [ -z "$3" ]; then : > "$0.up"; while [ ! -e "$0.go" ]; do sleep 0.05; done
     else aigit card done "$4" --result 续上了; fi ;;
-  runsout) begin "$3"
+  runsout)
     [ -e "$0.go" ] || { echo 没有额度了; exit 1; }
     aigit card done "$4" --result 有额度了 ;;
-  blocked) begin "$3"
+  blocked)
     if [ -z "$3" ]; then aigit card stop "$4" --blocked 等决定
     else aigit card done "$4" --result 已解决; fi ;;
-  depends) begin "$3"
+  depends)
     if [ -z "$3" ]; then aigit card edit "$4" --after "$(cat "$0.after")"
     else aigit card done "$4" --result 接着完成; fi ;;
-  silent) begin "$3"
+  silent)
     if [ -z "$3" ]; then echo 缺权限，没法做
     else aigit card done "$4" --result 有权限了; fi ;;
   silent_reply)
-    printf '{"version":1,"event":{"host":"demo","moment":"session_start","session":"%s"},"replies":{}}\n' "${3:-s$$}" |
-      aigit-agent host hook demo "$0"
-    begin "$3"
-    printf '{"version":1,"event":{"host":"demo","moment":"turn_end","session":"%s","turn_end":{"reply":"最后一句：缺权限没法继续"}},"replies":{}}\n' "${3:-s$$}" |
-      aigit-agent host hook demo "$0" ;;
-  breaks) echo 没有额度了; exit 3 ;;
-  same_second) begin "$3"
+    printf '{"v":1,"recent":[{"at":%s,"who":"agent","text":"最后一句：缺权限没法继续"}]}\n' "$(date +%s)" > "$0.reply" ;;
+  same_second)
     # 把请求记录的时间钉住，前后两轮的记录逐字相同，等同于落在同一秒。
     # `turns --since` 按文件修改时间跳过旧文件，修改时间也要钉到同样靠后。
     for f in "$LAB_REPO"/.git/aigit/agent/turns/*; do
@@ -179,6 +173,25 @@ impl Lab {
         let root = repo.root.join("cards");
         repo.config("aigit-dispatch.root", root.to_str().unwrap());
         Self { repo, host }
+    }
+
+    fn sender(&self) {
+        let exe = build_bin(Path::new(dispatch_bin()), "aigit-agent", "aigit-agent-hook");
+        let hook = self.repo.link_bin(exe, "aigit-agent-hook");
+        let data = json!({"session_id":"boss","hook_event_name":"SessionStart","source":"startup","cwd":self.repo.repo});
+        let out = self.repo.exec(
+            hook,
+            &self.repo.repo,
+            &["codex"],
+            &[],
+            Some(data.to_string().as_bytes()),
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+        let sessions = self.repo.aigit(&self.repo.repo, &["agent", "sessions"]);
+        assert_eq!(
+            sessions["sessions"][0]["session"], "codex/boss",
+            "{sessions}"
+        );
     }
 
     fn card(&self, args: &[&str]) -> RunOut {
@@ -232,7 +245,7 @@ impl Lab {
         fs::read_to_string(format!("{}.requests", self.host.display()))
             .unwrap_or_default()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["launch"].take())
             .collect()
     }
 }
@@ -313,7 +326,7 @@ fn a_machine_message_starts_one_fresh_session_per_key_in_a_free_directory() {
     let requests = lab.requests();
     assert_eq!(requests.len(), 3, "{requests:?}");
     for request in &requests[1..] {
-        assert!(request["session"].is_null(), "{request}");
+        assert!(request["session"] == "", "{request}");
         assert!(request["model"].is_null());
         assert!(request["effort"].is_null());
         assert!(request["prompt"].as_str().unwrap().contains("检查新消息"));
@@ -379,13 +392,12 @@ fn a_todo_after_session_end_reaches_the_original_dispatched_agent() {
     let dir = Path::new(card["dir"].as_str().unwrap());
     let session = card["agent"].as_str().unwrap().split_once('/').unwrap().1;
     let args = [
-        "agent",
-        "tell",
-        "--to",
-        session,
+        "card",
+        "follow-up",
+        "--agent",
+        card["agent"].as_str().unwrap(),
         "--key",
         "late",
-        "--todo",
         "--text",
         "再查一遍",
     ];
@@ -480,7 +492,7 @@ fn a_conflict_after_the_agent_left_goes_back_to_the_same_session() {
     assert_eq!(lab.repo.on_main("a.txt"), "both");
     let requests = lab.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(requests[0]["session"].is_null() && requests[1]["session"].is_string());
+    assert!(requests[0]["session"] == "" && requests[1]["session"].is_string());
     let prompt = requests[1]["prompt"].as_str().unwrap();
     assert!(prompt.contains("a.txt") && prompt.contains(&id), "{prompt}");
 }
@@ -606,8 +618,7 @@ fn a_card_with_a_model_the_host_does_not_have_is_not_sent() {
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let list = |complete: bool| {
         let models = json!([{"model":"writes","efforts":["high"]},{"model":"any","efforts":[]}]);
-        let reply = json!({"version":1,"id":"demo","ok":true,
-            "list":{"complete":complete,"models":models}});
+        let reply = json!({"v":1,"complete":complete,"models":models});
         fs::write(
             format!("{}.models", lab.host.display()),
             format!("{reply}\n"),
@@ -635,6 +646,7 @@ fn a_card_with_a_model_the_host_does_not_have_is_not_sent() {
 #[test]
 fn a_failed_result_notification_is_retried_after_the_card_is_closed() {
     let lab = Lab::new("result-retry");
+    lab.sender();
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let agent = lab.repo.bin_dir.join("aigit-agent");
     let real = lab.repo.bin_dir.join("real-agent");
@@ -642,7 +654,7 @@ fn a_failed_result_notification_is_retried_after_the_card_is_closed() {
     lab.repo.write_exec(
         &agent,
         r#"#!/bin/sh
-if test "$1" = tell; then
+if test "$1" = say; then
     touch "$0.failed"
     exit 1
 fi
@@ -657,10 +669,11 @@ exec "$(dirname "$0")/real-agent" "$@"
     fs::rename(real, agent).unwrap();
     lab.card(&["_tick"]);
     lab.card(&["_tick"]);
-    let status = lab
-        .repo
-        .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
-    let notes = status["held"].as_array().unwrap();
+    let status = lab.repo.aigit(
+        &lab.repo.repo,
+        &["agent", "messages", "--to", "codex/boss", "--json"],
+    );
+    let notes = status["messages"].as_array().unwrap();
     assert_eq!(notes.len(), 1, "{status}");
     assert_eq!(notes[0]["key"], format!("card-{id}"));
 }
@@ -668,15 +681,14 @@ exec "$(dirname "$0")/real-agent" "$@"
 #[test]
 fn the_sender_can_look_in_and_is_told_the_result() {
     let lab = Lab::new("callback");
+    lab.sender();
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let told = || {
-        let status = lab
-            .repo
-            .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
-        let main = lab.repo.repo.to_str().unwrap();
-        let dirs = status["dirs"].as_array().unwrap().clone();
-        let held = dirs.into_iter().find(|d| d["dir"] == main);
-        held.map_or(vec![], |d| d["held"].as_array().unwrap().clone())
+        let status = lab.repo.aigit(
+            &lab.repo.repo,
+            &["agent", "messages", "--to", "codex/boss", "--json"],
+        );
+        status["messages"].as_array().unwrap().clone()
     };
     let id = lab.send("breaks", &["--by", "web"]);
     lab.wait(&id, "failed");
@@ -704,8 +716,8 @@ fn the_sender_can_look_in_and_is_told_the_result() {
         .find(|n| n["key"] == format!("card-{id}"))
         .unwrap();
     assert_eq!(
-        (&note["to"]["ids"], &note["todo"]),
-        (&json!(["boss"]), &json!(true))
+        (&note["to"], &note["need"]),
+        (&json!("codex/boss"), &json!("act"))
     );
     assert!(
         note["text"].as_str().unwrap().contains("没有额度了"),

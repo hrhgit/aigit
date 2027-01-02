@@ -28,7 +28,7 @@ fn summarize(
     optional: bool,
     notices: &[HostNotice],
 ) {
-    summary.codex_needs_trust |= id == aigit_host_kit::Bundled::Codex.as_str()
+    summary.codex_needs_trust |= id == crate::native::Bundled::Codex.as_str()
         && notices
             .iter()
             .any(|n| matches!(n.code.as_str(), "manual_trust" | "hook_trust_required"));

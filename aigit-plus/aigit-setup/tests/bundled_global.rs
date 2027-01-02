@@ -15,7 +15,7 @@ fn registered(env: &Env, repo: &Path) -> bool {
         0 => {
             assert_eq!(
                 result.out.trim(),
-                env.repo.bin_dir.join("aigit-agent-codex").to_str().unwrap()
+                env.repo.bin_dir.join("aigit-agent-hook").to_str().unwrap()
             );
             true
         }
@@ -77,7 +77,7 @@ fn project_setup_registers_an_existing_global_install_only_when_still_present() 
         plan["command"]
             .as_str()
             .unwrap()
-            .contains(env.repo.bin_dir.join("aigit-agent-codex").to_str().unwrap())
+            .contains(env.repo.bin_dir.join("aigit-agent-hook").to_str().unwrap())
     );
     let missing = env.setup_in(&second, &check);
     assert_eq!(missing.code, 1, "{}", missing.out);
@@ -132,7 +132,7 @@ fn registered_global_host_is_visible_from_each_worktree_and_never_installed_on_c
             assert_eq!(h["active_scopes"], json!(["global"]));
             assert_eq!(
                 h["program"],
-                json!(env.repo.bin_dir.join("aigit-agent-codex"))
+                json!(env.repo.bin_dir.join("aigit-agent-hook"))
             );
             let dirs = h["dirs"].as_array().unwrap();
             assert_eq!(dirs.len(), 2);

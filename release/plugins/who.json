@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "id": "who",
+  "entrypoints": [
+    "aigit-who"
+  ],
+  "go": {
+    "aigit-who": "aigit-plus/aigit-who"
+  },
+  "interfaces": {},
+  "capabilities": {
+    "commands": [
+      "who"
+    ],
+    "points": [
+      "agent-event"
+    ]
+  }
+}

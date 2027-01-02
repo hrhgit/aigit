@@ -11,8 +11,8 @@ fn env_with_agent(name: &str) -> Env {
     let env = Env::empty(name);
     let agent = build_bin(Path::new(setup_bin()), "aigit-agent", "aigit-agent");
     link_bin(&env.repo.bin_dir, &agent, "aigit-agent");
-    let agy = build_bin(Path::new(setup_bin()), "aigit-host-agy", "aigit-agent-agy");
-    link_bin(&env.repo.bin_dir, &agy, "aigit-agent-agy");
+    let agy = build_bin(Path::new(setup_bin()), "aigit-agent", "aigit-agent-hook");
+    link_bin(&env.repo.bin_dir, &agy, "aigit-agent-hook");
     env.commit_init();
     env
 }
@@ -189,7 +189,7 @@ fn clean_agy_install_without_extras_passes_control() {
 fn preexisting_user_files_in_agy_dir_pass_check_and_skip_rerun() {
     let env = env_with_agent("agy-preexisting-extras");
     env.copy_host_package("agy");
-    env.link_plugin("aigit-agent-claude");
+    env.link_plugin("aigit-agent-hook");
     write_fake_agy(&env, false);
     env.write_bin("claude", MERGING_CLAUDE);
     seed_path2_user_files(&env);
@@ -291,8 +291,8 @@ fn post_install_extras_skip_rerun_and_survive_package_upgrade() {
     // 适配器路径切换模拟真正升级：--check 检出过期，setup 仅原地更新已认领包内文件并保留额外文件且不认领它们。
     let v2_dir = env.repo.root.join("bin-v2");
     fs::create_dir_all(&v2_dir).unwrap();
-    let agy_real = build_bin(Path::new(setup_bin()), "aigit-host-agy", "aigit-agent-agy");
-    let v2_bin = link_bin(&v2_dir, &agy_real, "aigit-agent-agy");
+    let agy_real = build_bin(Path::new(setup_bin()), "aigit-agent", "aigit-agent-hook");
+    let v2_bin = link_bin(&v2_dir, &agy_real, "aigit-agent-hook");
     env.repo.git(
         &env.repo.repo,
         &[

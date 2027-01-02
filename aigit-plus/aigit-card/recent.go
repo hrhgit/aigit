@@ -3,7 +3,6 @@ package main
 import (
 	"maps"
 	"slices"
-	"strconv"
 
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
@@ -41,12 +40,12 @@ type recentResult struct {
 }
 
 func (group recentGroup) fetch(work string, sessions []string, known map[string]string) ([]recentResult, error) {
-	query := encode(object{"sessions": sessions, "known": known})
+	query := encode(object{"host": group.host, "last": group.last, "sessions": sessions, "known": known})
 	var reply struct {
 		Agent   string         `json:"agent"`
 		Results []recentResult `json:"results"`
 	}
-	if err := kit.AigitWithInput(work, query, &reply, "agent", "recent", group.host, "--batch", "--last", strconv.Itoa(group.last), "--json"); err != nil {
+	if err := kit.AigitWithInput(work, query, &reply, "agent", "recent", "--input", "--json"); err != nil {
 		return nil, err
 	}
 	if reply.Agent != group.host || len(reply.Results) != len(sessions) {

@@ -13,7 +13,7 @@ import (
 )
 
 // 改动没进主干、落地被撤回时谁听到什么。底座由 scene.operate 代答，
-// 真实底座和宿主的送达在 aigit-agent-next/notices_test.go。
+// 真实底座和宿主的送达在 aigit-agent/notices_test.go。
 
 // preLand 换一份落地前的检查。空的是去掉。
 func (s *scene) preLand(script string) {

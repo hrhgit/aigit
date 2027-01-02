@@ -197,7 +197,7 @@ fn check_block_fallback_path(host: &str) {
             "tool_input": { "file_path": abs.to_string_lossy() }
         })
         .to_string();
-        lab.run_program(&adapter, &w2, &["hook", "PostToolUse"], &[], Some(&payload))
+        lab.run_program(&adapter, &w2, &[host], &[], Some(&payload))
     };
     let sibling = hook_edit("ab/other.txt");
     assert_eq!(sibling.code, 0, "{} {}", sibling.out, sibling.err);

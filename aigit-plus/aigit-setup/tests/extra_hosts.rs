@@ -1,8 +1,4 @@
-//! 集成测试：额外宿主（`aigit-agent.host.<id>.path` 登记的适配器）经 `aigit-agent host setup`
-//! 一次批量接入、预演、检查与移除；`--host <id>` 只动这一家；部分失败、旧 `aigit-agent`、不合协议的回答都不当成功。
-//!
-//! `aigit-agent` 用假程序：只接 `host setup`（按标志文件模拟各种回答，状态记在临时目录），其余子命令转给真 `aigit-agent`。
-
+//! 额外宿主每家一个独立进程，一次处理所有目录。
 #[path = "extra_hosts/scope.rs"]
 mod scope;
 
@@ -11,14 +7,9 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 假 `aigit-agent`：每次 `host setup` 把请求记一行到 `base.log`。`base-mode` 文件可选
-/// `old`（旧版不认子命令）、`garbage`（非协议输出）、`okbutfail`（ok 与退出码矛盾）、`wrongdirs`（目录对不上）；
-/// `fail-<id>` 文件让那一家失败，内容是原因。
 const FAKE_BASE: &str = r#"#!/bin/sh
 set -eu
-if [ "${1:-}" != "host" ] || [ "${2:-}" != "setup" ]; then
-  exec "@REAL@" "$@"
-fi
+[ "$1" = setup ] || exit 2
 root="@ROOT@"
 mode=$(cat "$root/base-mode" 2>/dev/null || true)
 if [ "$mode" = "old" ]; then
@@ -30,16 +21,11 @@ printf '%s\n' "$req" >> "$root/base.log"
 if [ "$mode" = "garbage" ]; then echo "done"; exit 0; fi
 op=$(printf '%s' "$req" | sed 's/.*"op":"\([a-z_]*\)".*/\1/')
 dirs=$(printf '%s' "$req" | sed 's/.*"dirs":\[\([^]]*\)\].*/\1/')
-want=$(printf '%s' "$req" | sed 's/.*"hosts":\[\([^]]*\)\].*/\1/' | tr -d '"' | tr ',' ' ')
-if [ -z "$want" ]; then
-  want=$(git config --local --get-regexp '^aigit-agent\.host\..*\.path$' | sed 's/^aigit-agent\.host\.\(.*\)\.path .*/\1/' | tr '\n' ' ')
-fi
+id="@ID@"
 all_ok=true
-out=""
-for id in $want; do
   if [ -f "$root/fail-$id" ]; then
     all_ok=false
-    entry=$(printf '{"id":"%s","ok":false,"message":"%s","items":[]}' "$id" "$(cat "$root/fail-$id")")
+    entry=$(printf '{"version":1,"id":"%s","ok":false,"message":"%s","items":[]}' "$id" "$(cat "$root/fail-$id")")
   else
     items=""
     list=$(printf '%s' "$dirs" | sed 's/^"//; s/"$//; s/","/\n/g')
@@ -63,36 +49,26 @@ for id in $want; do
       items="${items:+$items,}$item"
     done
     IFS=$old_ifs
-    entry=$(printf '{"id":"%s","ok":true,"message":"","items":[%s]}' "$id" "$items")
+    entry=$(printf '{"version":1,"id":"%s","ok":true,"message":"","items":[%s]}' "$id" "$items")
   fi
-  out="${out:+$out,}$entry"
-done
-if [ "$mode" = "okbutfail" ]; then printf '{"version":1,"ok":true,"hosts":[%s]}\n' "$out"; exit 1; fi
-if $all_ok; then printf '{"version":1,"ok":true,"hosts":[%s]}\n' "$out"; exit 0; fi
-printf '{"version":1,"ok":false,"message":"有宿主失败","hosts":[%s]}\n' "$out"
-exit 1
+echo "$entry"
+if [ "$mode" = "okbutfail" ]; then exit 1; fi
+$all_ok
 "#;
 
-/// 建好仓库并换上假 `aigit-agent`（真 `aigit-agent` 挪到 `real/` 下供转发）。
 fn env_with_fake_base(name: &str) -> Env {
-    let env = Env::new(name);
-    let real_dir = env.repo.root.join("real");
-    let real = aigit_test_kit::link_bin(&real_dir, env.real_bin("aigit-agent"), "aigit-agent");
-    let script = FAKE_BASE
-        .replace("@REAL@", &real.display().to_string())
-        .replace("@ROOT@", &env.repo.root.display().to_string());
-    // bin/ 里的是指向构建产物的硬链接，先断开再写脚本，免得改坏真程序。
-    env.remove_bin("aigit-agent");
-    env.write_bin("aigit-agent", &script);
-    env
+    Env::new(name)
 }
 
 fn register(env: &Env, id: &str) {
-    let path = env
-        .repo
-        .root
-        .join("adapters")
-        .join(format!("aigit-agent-{id}"));
+    let name = format!("aigit-agent-{id}");
+    let path = env.repo.bin_dir.join(&name);
+    env.write_bin(
+        &name,
+        &FAKE_BASE
+            .replace("@ID@", id)
+            .replace("@ROOT@", &env.repo.root.display().to_string()),
+    );
     env.repo.git(
         &env.repo.repo,
         &[
@@ -219,10 +195,11 @@ fn one_command_dry_run_install_check_are_batched_and_idempotent() {
     assert_eq!(ext(s, "demo")["items"].as_array().unwrap().len(), 2, "{s}");
     assert_eq!(installed_count(&env, "demo"), 0, "dry-run must not write");
     let calls = base_calls(&env);
-    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0]["op"], "plan");
     assert_eq!(calls[0]["scope"], "project");
-    assert_eq!(calls[0]["hosts"], serde_json::json!([]));
+    assert_eq!(calls[0]["id"], "demo");
+    assert_eq!(calls[1]["id"], "other");
     let dirs: Vec<String> = calls[0]["dirs"]
         .as_array()
         .unwrap()
@@ -241,8 +218,8 @@ fn one_command_dry_run_install_check_are_batched_and_idempotent() {
     assert_eq!(installed_count(&env, "demo"), 2);
     assert_eq!(installed_count(&env, "other"), 2);
     let calls = base_calls(&env);
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[1]["op"], "install");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_eq!(calls[2]["op"], "install");
     let summary = &r1.json["host_summary"]["connected"];
     assert!(
         summary.as_array().unwrap().iter().any(|h| h == "demo"),
@@ -254,7 +231,7 @@ fn one_command_dry_run_install_check_are_batched_and_idempotent() {
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
     assert_eq!(r2.json["changed"], false, "{}", r2.json);
     assert_eq!(step(&r2.json, "extra-hosts")["changed"], false);
-    assert_eq!(base_calls(&env).len(), 3);
+    assert_eq!(base_calls(&env).len(), 6);
     let plain = env.setup_plain(&env.repo.repo, &["--dry-run"]);
     assert!(
         plain.out.contains("extra-hosts") && plain.out.contains("demo：已接 2/2 个目录"),
@@ -358,10 +335,7 @@ fn partial_failure_is_reported_others_kept_and_rerun_fixes_one_host() {
         "{}",
         fix.json
     );
-    assert_eq!(
-        base_calls(&env).last().unwrap()["hosts"],
-        serde_json::json!(["bad"])
-    );
+    assert_eq!(base_calls(&env).last().unwrap()["id"], "bad");
     assert_eq!(installed_count(&env, "bad"), 1);
     assert_eq!(env.setup(&["--check"]).code, 0);
 }
@@ -428,7 +402,7 @@ fn host_remove_touches_only_that_host_and_full_remove_takes_all() {
     assert_eq!(installed_count(&env, "other"), 1, "other host untouched");
     let last = base_calls(&env).pop().unwrap();
     assert_eq!(last["op"], "remove");
-    assert_eq!(last["hosts"], serde_json::json!(["demo"]));
+    assert_eq!(last["id"], "demo");
     // 用户登记、仓库插件、中心都还在（配置一字不差）。
     let config_after = env
         .repo

@@ -10,13 +10,13 @@ use std::path::Path;
 
 pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
     let started_at = now();
-    let (history, live, turns) = std::thread::scope(|scope| {
+    let (history, turns) = std::thread::scope(|scope| {
         let history = scope.spawn(|| aigit::json(start, &["agent", "sessions", "--json"]));
         let turns = scope.spawn(|| turns::recent(start, started_at));
-        let live = live(start);
-        (history.join().unwrap(), live, turns.join().unwrap())
+
+        (history.join().unwrap(), turns.join().unwrap())
     });
-    let (records, mut errors, unavailable, capabilities, recent_batch) = match &history {
+    let (records, mut errors, unavailable, capabilities) = match &history {
         Some((true, reply)) if reply["ok"] == true => (
             reply["sessions"]
                 .as_array()
@@ -30,18 +30,16 @@ pub fn refresh(git: &Git, start: &Path, machine: &str) -> Result<Vec<Value>> {
                 reply["capabilities"].clone(),
             )
             .unwrap_or_default(),
-            reply["recent_batch"] == true,
         ),
         _ => (
             Vec::new(),
             vec![json!({"error":"agent_history","message":"无法读取 aigit agent sessions"})],
             true,
             BTreeMap::new(),
-            false,
         ),
     };
-    let activity =
-        crate::recent::collect(start, git, machine, &live, turns.as_deref(), recent_batch)?;
+    let live = records.clone();
+    let activity = crate::recent::collect(start, git, machine, &records, turns.as_deref())?;
     let default_agent = match git.config("aigit-message.defaultAgent")? {
         Some(agent) if !valid_agent_type(&agent) => {
             errors.push(
@@ -119,17 +117,16 @@ pub fn directory(git: &Git) -> Result<Directory> {
 }
 
 pub fn live(start: &Path) -> Vec<AgentSession> {
-    live_rows(start, &["agent", "status", "--live", "--json"])
+    live_rows(start)
         .into_iter()
-        .filter(|row| row.get("session_ended").is_none_or(Value::is_null))
         .filter_map(|row| entry(&row))
         .collect()
 }
 
-fn live_rows(start: &Path, args: &[&str]) -> Vec<Value> {
-    match aigit::json(start, args) {
+fn live_rows(start: &Path) -> Vec<Value> {
+    match aigit::json(start, &["agent", "sessions", "--json"]) {
         Some((true, status)) if status["ok"] == true => {
-            status["dirs"].as_array().cloned().unwrap_or_default()
+            status["sessions"].as_array().cloned().unwrap_or_default()
         }
         _ => Vec::new(),
     }
@@ -145,19 +142,24 @@ pub fn retry_target(
     key: &str,
     attempted_at: i64,
 ) -> Option<AgentSession> {
-    let rows = live_rows(start, &["agent", "status", "--json"]);
-    let mut matches = rows.iter().filter(|row| {
-        row["agent"] == agent && row["session"] == session && row["session_ended"].is_null()
-    });
-    let row = matches.next()?;
-    if matches.next().is_some()
-        || row["dir"] != dir
-        || row["idle_confirmed"] != true
-        || row["idle"].as_i64().is_none_or(|idle| idle < attempted_at)
-        || row["held"]
-            .as_array()?
-            .iter()
-            .any(|note| note["from"] == "tell" && note["key"] == key)
+    let address = format!("{agent}/{session}");
+    let rows = live_rows(start);
+    let row = rows.iter().find(|row| {
+        row["session"] == address
+            && row["dir"] == dir
+            && row["phase"] == "idle"
+            && row["idle_at"]
+                .as_i64()
+                .is_some_and(|n| n / 1000 >= attempted_at)
+    })?;
+    let (true, answer) = aigit::json(start, &["agent", "messages", "--to", &address, "--json"])?
+    else {
+        return None;
+    };
+    if answer["messages"]
+        .as_array()?
+        .iter()
+        .any(|m| m["key"] == key)
     {
         return None;
     }
@@ -199,8 +201,7 @@ pub fn search_rank(entry: &AgentSession, machine: &str, query: Option<&str>) -> 
 }
 
 fn entry(entry: &Value) -> Option<AgentSession> {
-    let session = entry["session"].as_str()?;
-    let agent = entry["agent"].as_str()?;
+    let (agent, session) = entry["session"].as_str()?.split_once('/')?;
     let dir = entry["dir"].as_str()?;
     if session.trim().is_empty() || agent.trim().is_empty() || dir.trim().is_empty() {
         return None;
@@ -214,8 +215,10 @@ fn entry(entry: &Value) -> Option<AgentSession> {
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .map(str::to_owned),
-        idle_since: entry["idle_since"]
-            .as_i64()
-            .or_else(|| entry["idle"].as_i64()),
+        idle_since: if entry["phase"] == "idle" {
+            entry["idle_at"].as_i64().map(|n| n / 1000)
+        } else {
+            None
+        },
     })
 }

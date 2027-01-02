@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook SessionStart"
+            "command": "aigit-agent-hook claude"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook UserPromptSubmit"
+            "command": "aigit-agent-hook claude"
           }
         ]
       }
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook PreToolUse",
+            "command": "aigit-agent-hook claude",
             "onFailure": "continue"
           }
         ]
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook PostToolUse"
+            "command": "aigit-agent-hook claude"
           }
         ]
       }
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook PostToolUseFailure"
+            "command": "aigit-agent-hook claude"
           }
         ]
       }
@@ -57,7 +57,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook PostToolBatch"
+            "command": "aigit-agent-hook claude"
           }
         ]
       }
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook SubagentStop",
+            "command": "aigit-agent-hook claude",
             "timeout": 630
           }
         ]
@@ -78,7 +78,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook Stop",
+            "command": "aigit-agent-hook claude",
             "timeout": 630
           }
         ]
@@ -89,7 +89,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook StopFailure"
+            "command": "aigit-agent-hook claude"
           }
         ]
       }
@@ -99,7 +99,27 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-claude hook SessionEnd"
+            "command": "aigit-agent-hook claude"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent-hook claude"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent-hook claude"
           }
         ]
       }

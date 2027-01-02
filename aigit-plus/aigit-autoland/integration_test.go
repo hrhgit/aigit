@@ -97,6 +97,9 @@ func (s *scene) send(id, kind string, data fields) string {
 	if s.plugin == nil {
 		s.begin()
 	}
+	if kind == "tool.end" && data["tool"] == nil {
+		data["tool"] = "test"
+	}
 	var actor any
 	if s.actor != "" {
 		actor = s.actor
@@ -162,6 +165,8 @@ func (s *scene) operate(op, id string, args jsontext.Value) fields {
 		s.t.Fatal(err)
 	}
 	switch op {
+	case "emit":
+		return done(fields{"seq": s.seq})
 	case "sessions":
 		if s.away[a.Match.Session] || s.unknown[a.Match.Session] {
 			return done(fields{"sessions": []fields{}})
@@ -391,7 +396,7 @@ func TestHostRestart(t *testing.T) {
 		t.Skip("故障注入使用 sh 和 kill")
 	}
 	s := setup(t)
-	for name, dir := range map[string]string{"aigit-agent-next": "aigit-plus/aigit-agent-next", "aigit-agent-hook": "aigit-plus/aigit-agent-next/hook"} {
+	for name, dir := range map[string]string{"aigit-agent": "aigit-plus/aigit-agent", "aigit-agent-hook": "aigit-plus/aigit-agent/hook"} {
 		s.Install(name, kittest.Program(t, name, dir))
 	}
 	home, err := os.MkdirTemp("", "al")
@@ -438,7 +443,7 @@ exec "$HOME/bin/aigit-autoland" "$@"
 			t.Fatal(o)
 		}
 	}
-	service := s.Command(s.Dir, "aigit-agent-next", "serve")
+	service := s.Command(s.Dir, "aigit-agent", "serve")
 	service.Stderr = os.Stderr
 	if err := service.Start(); err != nil {
 		t.Fatal(err)

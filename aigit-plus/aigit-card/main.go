@@ -79,10 +79,8 @@ func (a *action) run(app *kit.App) error {
 	case "launched":
 		v, err := r.launched()
 		return sayObject(app, v, err)
-	case "agent-turn-start":
-		return r.turnStart()
-	case "agent-on-write":
-		return r.onWrite()
+	case "agent-event":
+		return r.agentEvent()
 	case "agent-origin":
 		return r.origin()
 	case "ls":
@@ -103,7 +101,7 @@ func (a *action) run(app *kit.App) error {
 
 func (a *action) needsWorktree() bool {
 	switch a.name {
-	case "launched", "agent-turn-start", "agent-on-write", "agent-origin", "new":
+	case "launched", "agent-event", "agent-origin", "new":
 		return true
 	case "edit", "done", "stop", "drop":
 		return len(a.ids) == 0

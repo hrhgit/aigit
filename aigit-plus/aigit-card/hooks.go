@@ -10,29 +10,48 @@ import (
 )
 
 func hookResponse(text *string) {
-	kit.Line(string(encode(object{"ok": true, "protocol": 1, "text": text})))
+	if text != nil {
+		kit.Line(string(encode(object{"text": *text})))
+	}
 }
 
-func (r repository) onWrite() error {
-	var hook struct {
-		Protocol uint32   `json:"protocol"`
-		Phase    string   `json:"phase"`
-		Agent    string   `json:"agent"`
-		Session  *string  `json:"session"`
-		Dir      string   `json:"dir"`
-		At       int64    `json:"at"`
-		Paths    []string `json:"paths" kit:"optional"`
-	}
-	if err := input(&hook); err != nil {
+type hookEvent struct {
+	kit.PeerEvent
+	At   int64             `json:"at"`
+	Tags map[string]string `json:"tags" kit:"optional"`
+}
+
+func (r repository) agentEvent() error {
+	var e hookEvent
+	if err := input(&e); err != nil {
 		return err
 	}
-	if hook.Protocol != 1 {
-		return kit.Errorf("protocol", "不支持的写文件协议")
+	if e.V != 1 || e.Dir != r.work {
+		return kit.Errorf("protocol", "事件目录或版本不符")
 	}
-	var who *string
-	if s := strings.TrimSpace(value(hook.Session)); s != "" {
-		who = ptr(hook.Agent + "/" + s)
+	if e.Late || e.Inferred || e.Actor != nil {
+		return nil
 	}
+	e.At /= 1000
+	if e.Type == "turn.start" {
+		return r.turnStart(e)
+	}
+	if e.Type != "tool.start" {
+		return nil
+	}
+	var tool struct {
+		Paths []string `json:"writes" kit:"nullable"`
+	}
+	if err := kit.Decode(e.Data, &tool); err != nil {
+		return err
+	}
+	if len(tool.Paths) == 0 {
+		return nil
+	}
+	return r.onWrite(e, tool.Paths)
+}
+func (r repository) onWrite(hook hookEvent, writes []string) error {
+	who := &hook.Session
 	if confirmed(r.root, who, hook.Dir) {
 		hookResponse(nil)
 		return nil
@@ -52,7 +71,7 @@ func (r repository) onWrite() error {
 		hookResponse(nil)
 		return nil
 	}
-	paths, at, goal := h.writeGoal(hook.Paths, hook.At, who, hook.Dir)
+	paths, at, goal := h.writeGoal(writes, hook.At, who, hook.Dir)
 	snap, err := h.snapshot()
 	if err != nil {
 		return err
@@ -60,7 +79,7 @@ func (r repository) onWrite() error {
 	id := cs.id()
 	c := newCard(id, plan{Goal: &goal, Files: paths}, who, hook.Dir, value(snap.Main), at)
 	// 写后补开的卡和回溯到请求开头的卡按原来的请求时间归属。
-	if hook.Phase == "before" && at == hook.At {
+	if at == hook.At {
 		c.OpenedAt = snap.boundary(c, at)
 	}
 	c.Auto = true
@@ -126,31 +145,18 @@ func (h *history) writeGoal(files []string, at int64, who *string, dir string) (
 	return paths, at, goal
 }
 
-func (r repository) turnStart() error {
-	var start struct {
-		Protocol uint32 `json:"protocol"`
-		Agent    string `json:"agent"`
-		Session  string `json:"session"`
-		Dir      string `json:"dir"`
-		Start    int64  `json:"start"`
-	}
-	if err := input(&start); err != nil {
-		return err
-	}
-	if start.Protocol != 1 {
-		return kit.Errorf("protocol", "不支持的请求开头协议")
-	}
+func (r repository) turnStart(start hookEvent) error {
 	cs, err := r.checked(nil, false)
 	if err != nil {
 		return err
 	}
-	agent := start.Agent + "/" + start.Session
+	agent := start.Session
 	c := cs.current(&agent, start.Dir)
 	if c != nil && c.Agent == nil && c.To != nil {
 		// 只有带着本次执行号的会话才是做这张派工卡的。
 		mine := false
 		err = r.updateCard(c.ID, func(fresh *card) (bool, error) {
-			mine = fresh.expectExecutor(agentEnv("AIGIT_CARD_EXECUTION"), start.Dir, &agent) == nil
+			mine = fresh.expectExecutor(ptr(start.Tags["execution"]), start.Dir, &agent) == nil
 			if mine {
 				fresh.Agent = &agent
 			}
@@ -168,7 +174,7 @@ func (r repository) turnStart() error {
 		cs.notifyEdit(c)
 	}
 	// 卡是它自己开的，或派工内容里写过，不再复述。没开卡的会话只在第一次请求时说一次。
-	if c != nil || r.history().asked(agent, start.Start) {
+	if c != nil || r.history().asked(agent, start.At) {
 		hookResponse(nil)
 	} else {
 		hookResponse(ptr("改任何代码或文件前请先开任务卡：`aigit card new --title … --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。换了一件事就另开一张，做完写一句结果：`aigit card done --result …`。只是问答不用写。"))

@@ -92,8 +92,8 @@ fn check_global_probe(env: &Env, batches: &Path, dirs: &[PathBuf]) {
     assert_eq!(
         call["candidates"],
         serde_json::json!({
-            "codex": env.repo.bin_dir.join("aigit-agent-codex"),
-            "dsh": env.repo.bin_dir.join("aigit-agent-dsh")
+            "codex": env.repo.bin_dir.join("aigit-agent-hook"),
+            "dsh": env.repo.bin_dir.join("aigit-agent-hook")
         })
     );
     assert!(!env.repo.root.join("codex.log").exists());

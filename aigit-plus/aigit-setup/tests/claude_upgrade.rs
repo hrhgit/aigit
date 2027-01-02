@@ -36,7 +36,7 @@ fn market_at(path: &Path) -> String {
 }
 
 const KEY: &str = "aigit-agent.host.claude.path";
-const ADAPTER: &str = "aigit-agent-claude";
+const ADAPTER: &str = "aigit-agent-hook";
 const LOCAL: &str = ".claude/settings.local.json";
 const DISABLED: &str = r#"{"enabledPlugins":{"aigit-agent@aigit":false},"keep":1}"#;
 
@@ -278,11 +278,11 @@ fn preenabled_project_survives_failed_removal_and_reinstall() {
 }
 
 #[test]
-fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_rollback() {
+fn registration_and_twelve_installed_commands_follow_current_through_upgrade_and_rollback() {
     let env = UpgradeEnv::new("claude-market");
     let current = env.repo.root.join("current's bin");
     let bin = current.join("bin");
-    let exe = aigit_test_kit::build_bin(&env.setup_bin, "aigit-host-claude", ADAPTER);
+    let exe = aigit_test_kit::build_bin(&env.setup_bin, "aigit-agent", ADAPTER);
     for dir in [&env.v1_bin, &env.v2_bin] {
         aigit_test_kit::link_bin(dir, &exe, ADAPTER);
         write_exec(dir.join("claude"), CLAUDE);
@@ -308,7 +308,7 @@ fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_ro
     );
     let config: Value =
         serde_json::from_slice(&fs::read(market.join("hooks/hooks.json")).unwrap()).unwrap();
-    assert_eq!(config["hooks"].as_object().unwrap().len(), 10);
+    assert_eq!(config["hooks"].as_object().unwrap().len(), 12);
     for event in [
         "SessionStart",
         "UserPromptSubmit",
@@ -316,6 +316,8 @@ fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_ro
         "PostToolUse",
         "PostToolUseFailure",
         "PostToolBatch",
+        "PermissionRequest",
+        "SubagentStart",
         "SubagentStop",
         "Stop",
         "StopFailure",
@@ -325,9 +327,9 @@ fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_ro
         assert_eq!(rules.as_array().unwrap().len(), 1);
         assert_eq!(rules[0]["hooks"].as_array().unwrap().len(), 1);
         let command = rules[0]["hooks"][0]["command"].as_str().unwrap();
-        assert!(command.ends_with(&format!("aigit-agent-claude' hook {event}")));
+        assert!(command.ends_with("aigit-agent-hook' claude"));
         let mut payload = json!({"session_id":"native", "cwd":env.repo.repo, "hook_event_name":event, "tool_name":"Bash", "tool_input":{"command":"true"},"tool_use_id":"tool", "background_tasks":[],"source":"startup"});
-        if event == "SubagentStop" {
+        if matches!(event, "SubagentStart" | "SubagentStop") {
             payload["agent_id"] = json!("worker-1");
         }
         let out = env.exec_with_path(
@@ -344,11 +346,8 @@ fn registration_and_ten_installed_commands_follow_current_through_upgrade_and_ro
         assert_eq!(out.code, 0, "{event} {} {}", out.out, out.err);
         assert!(out.err.is_empty(), "{event} {}", out.err);
         if event == "SessionStart" {
-            assert!(
-                out.json["hookSpecificOutput"]["additionalContext"].is_string(),
-                "{}",
-                out.out
-            );
+            let sessions = run(&["agent", "sessions", "--json"]);
+            assert!(sessions.out.contains("claude/native"), "{}", sessions.out);
         }
     }
     for dir in [&env.v2_bin, &env.v1_bin, &env.v2_bin] {

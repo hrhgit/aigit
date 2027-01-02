@@ -1,7 +1,7 @@
 //! 更新/移除双向并发组合与同 `# aigit-setup` 块并发重算的真实进程屏障回归。
 
 use super::harness::{
-    DEMO_BLOCK, USER_HEADER, demo_setup_payload, exclude_text, host_setup_payload, release_barrier,
+    DEMO_BLOCK, USER_HEADER, demo_setup_payload, exclude_text, release_barrier,
     setup_dual_host_env, spawn_with_stdin,
 };
 use crate::common::{Env, MERGING_CLAUDE};
@@ -15,7 +15,7 @@ fn concurrent_update_and_remove_preserve_surviving_block_and_user_lines() {
     let Some((env, demo)) = setup_dual_host_env("excl-race-update-remove") else {
         return;
     };
-    let claude_adapter = env.repo.bin_dir.join("aigit-agent-claude");
+    let claude_adapter = env.repo.bin_dir.join("aigit-setup");
 
     // 先单独装好 demo，使 info/exclude 已有用户行 + demo 块。
     let init_demo = demo_setup_payload("install", &[env.repo.repo.as_path()], &demo);
@@ -37,24 +37,19 @@ fn concurrent_update_and_remove_preserve_surviving_block_and_user_lines() {
     // 方向 1：claude 新增 # aigit-setup（停在 in_lock），同时 demo 移除 # aigit-agent-demo（停在 after_plan）。
     let b_add = env.repo.root.join("b-dir1-add");
     let b_rm = env.repo.root.join("b-dir1-rm");
-    let claude_install = host_setup_payload(
-        "claude",
-        "install",
-        &[env.repo.repo.as_path()],
-        &claude_adapter,
-    );
+
     let demo_remove = demo_setup_payload("remove", &[env.repo.repo.as_path()], &demo);
 
     let p_add = spawn_with_stdin(
         &env,
         &claude_adapter,
         &env.repo.repo,
-        &["setup"],
+        &["--host", "claude", "--project", "--json"],
         &[(
             "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
             format!("in_lock:{}", b_add.display()),
         )],
-        Some(&claude_install),
+        None,
     );
     let p_rm = spawn_with_stdin(
         &env,
@@ -109,24 +104,19 @@ fn concurrent_update_and_remove_preserve_surviving_block_and_user_lines() {
     // 方向 2：claude 移除 # aigit-setup（停在 in_lock），同时 demo 新增 # aigit-agent-demo（停在 after_plan）。
     let b_rm2 = env.repo.root.join("b-dir2-rm");
     let b_add2 = env.repo.root.join("b-dir2-add");
-    let claude_remove = host_setup_payload(
-        "claude",
-        "remove",
-        &[env.repo.repo.as_path()],
-        &claude_adapter,
-    );
+
     let demo_install = demo_setup_payload("install", &[env.repo.repo.as_path()], &demo);
 
     let p_rm2 = spawn_with_stdin(
         &env,
         &claude_adapter,
         &env.repo.repo,
-        &["setup"],
+        &["--remove", "--host", "claude", "--project", "--json"],
         &[(
             "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
             format!("in_lock:{}", b_rm2.display()),
         )],
-        Some(&claude_remove),
+        None,
     );
     let p_add2 = spawn_with_stdin(
         &env,
@@ -186,7 +176,7 @@ fn concurrent_setup_and_claude_preserve_both_setup_block_roots() {
     env.copy_host_package("agy");
     env.copy_host_package("claude");
     env.write_bin("agy", "#!/bin/sh\necho '[]'\n");
-    // 只给独立的 aigit-agent-claude 进程暴露假 claude CLI，确保 aigit-setup 进程只规划 agy 路径。
+    // 只给独立的 aigit-setup --host claude 进程暴露假 claude CLI，确保 aigit-setup 进程只规划 agy 路径。
     let claude_bin_dir = env.repo.root.join("claude-only-bin");
     fs::create_dir_all(&claude_bin_dir).unwrap();
     let fake_claude = claude_bin_dir.join("claude");
@@ -204,25 +194,19 @@ fn concurrent_setup_and_claude_preserve_both_setup_block_roots() {
     .into_owned();
 
     env.repo.init_aigit();
-    let claude_adapter = env.repo.bin_dir.join("aigit-agent-claude");
+    let claude_adapter = env.repo.bin_dir.join("aigit-setup");
     fs::write(env.repo.repo.join(".git/info/exclude"), USER_HEADER).unwrap();
 
     let b_setup = env.repo.root.join("b-same-setup");
     let b_claude = env.repo.root.join("b-same-claude");
-    let claude_install = host_setup_payload(
-        "claude",
-        "install",
-        &[env.repo.repo.as_path()],
-        &claude_adapter,
-    );
 
     // 进程 A（aigit-setup，只管 agy）：写 /.agents/plugins/aigit-agent/，停在 in_lock。
-    // 进程 B（aigit-agent-claude）：在锁外读到空块、规划 /.claude/settings.json，停在 after_plan。
+    // 进程 B（aigit-setup --host claude）：在锁外读到空块、规划 /.claude/settings.json，停在 after_plan。
     let p_setup = spawn_with_stdin(
         &env,
         &env.repo.bin_dir.join("aigit-setup"),
         &env.repo.repo,
-        &["--project", "--only", "agent", "--json"],
+        &["--project", "--host", "agy", "--json"],
         &[(
             "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
             format!("in_lock:{}", b_setup.display()),
@@ -233,7 +217,7 @@ fn concurrent_setup_and_claude_preserve_both_setup_block_roots() {
         &env,
         &claude_adapter,
         &env.repo.repo,
-        &["setup"],
+        &["--host", "claude", "--project", "--json"],
         &[
             ("PATH", claude_path_env),
             (
@@ -241,7 +225,7 @@ fn concurrent_setup_and_claude_preserve_both_setup_block_roots() {
                 format!("after_plan:{}", b_claude.display()),
             ),
         ],
-        Some(&claude_install),
+        None,
     );
 
     wait_until("setup in_lock barrier", Duration::from_secs(10), || {
@@ -254,7 +238,7 @@ fn concurrent_setup_and_claude_preserve_both_setup_block_roots() {
     release_barrier(&b_setup);
 
     let out_setup = wait_child_output("aigit-setup", p_setup, WAIT_LIMIT);
-    let out_claude = wait_child_output("aigit-agent-claude", p_claude, WAIT_LIMIT);
+    let out_claude = wait_child_output("aigit-setup", p_claude, WAIT_LIMIT);
     assert_eq!(
         out_setup.status.code(),
         Some(0),

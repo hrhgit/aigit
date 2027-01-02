@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-28 windows-wsl 6f456f94
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-28 windows-wsl 6f456f94
 **影响：** 跨机消息已由 aigit-message 交给本地待办时，即使收件机没有再次投递，本地 hook 仍可能重复转交。
 
 **已知原因：** aigit-agent 的 delivery/receipt.rs 在回执缺失、进程退出或租期到期后允许待办再次交付，尚未据宿主的持久会话记录结算。
+
+**处理：** 回执不明时查会话记录，待核实期间不重复交付。TestNoticesSurvive、TestNoticesLateAck、TestRetryAfterDoubt 已通过。

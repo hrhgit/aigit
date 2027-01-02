@@ -263,10 +263,10 @@ fn when_a_command_fails_the_page_gets_the_reason() {
     assert_eq!(main_tree(&lab), tree);
 }
 
-/// 给某个目录挂一句话：调 `aigit -C <目录> agent tell`，每句话一个新键；没装 aigit-agent
+/// 给某个目录挂一句话：调 `aigit -C <目录> agent say`，每句话一个新键；没装 aigit-agent
 /// 时报出原因。
 #[test]
-fn a_note_for_a_dir_goes_through_agent_tell() {
+fn a_note_for_a_dir_goes_through_agent_say() {
     let lab = Lab::new("tell");
     let a = lab.connect("a");
     let addr = lab.start();
@@ -285,15 +285,21 @@ fn a_note_for_a_dir_goes_through_agent_tell() {
     assert_eq!(out["answer"]["waiting"], true);
     let args = std::fs::read_to_string(&log).unwrap();
     let args: Vec<&str> = args.lines().collect();
-    assert_eq!(args[0], "tell");
-    assert!(args.contains(&"--to-writers"), "{args:?}");
+    assert_eq!(args[0], "say");
+    assert!(
+        args.windows(2).any(|w| w == ["--to", r#"["claude/s1"]"#]),
+        "{args:?}"
+    );
     assert!(
         args.windows(2)
             .any(|w| w[0] == "--key" && w[1].starts_with("web-")),
         "{args:?}"
     );
     assert!(
-        args.contains(&"--todo") && args.windows(2).any(|w| w == ["--paths-from", "-"]),
+        args.windows(2).any(|w| w == ["--need", "act"])
+            && args
+                .windows(2)
+                .any(|w| w[0] == "--when" && w[1].contains("f.txt")),
         "{args:?}"
     );
     assert!(
@@ -302,7 +308,7 @@ fn a_note_for_a_dir_goes_through_agent_tell() {
         "{args:?}"
     );
     let stdin = std::fs::read_to_string(log.with_extension("stdin")).unwrap();
-    assert_eq!(stdin, "f.txt\n");
+    assert!(stdin.is_empty());
     let cwd = std::fs::read_to_string(log.with_extension("cwd")).unwrap();
     assert_eq!(
         Path::new(cwd.trim()).canonicalize().unwrap(),
@@ -310,12 +316,12 @@ fn a_note_for_a_dir_goes_through_agent_tell() {
     );
 }
 
-/// 一个假的 `aigit-agent`：`tell` 把参数、标准输入和所在目录记下来，回答成了；`status` 说没装。
+/// 一个假的 `aigit-agent`：`say` 把参数、标准输入和所在目录记下来，回答成了；`status` 说没装。
 fn fake_agent(lab: &Lab) -> std::path::PathBuf {
     let log = lab.root.join("agent-args.txt");
     let path = lab.root.join("bin").join("aigit-agent");
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\ntell) printf '%s\\n' \"$@\" > '{log}'; cat > '{stdin}'; pwd > '{cwd}'; \
+        "#!/bin/sh\ncase \"$1\" in\nfiles) printf '{{\"ok\":true,\"files\":[{{\"dir\":\"%s\",\"path\":\"f.txt\",\"session\":\"claude/s1\"}}]}}' \"$PWD\" ;;\nsay) printf '%s\\n' \"$@\" > '{log}'; cat > '{stdin}'; pwd > '{cwd}'; \
          echo '{{\"ok\":true,\"waiting\":true}}' ;;\n*) echo '{{\"ok\":true,\"installed\":false}}' ;;\nesac\n",
         log = log.display(),
         stdin = log.with_extension("stdin").display(),
@@ -347,7 +353,7 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
     );
     lab.write_exec(
         extra_agent.join("aigit-agent"),
-        "#!/bin/sh\ncase \"$1\" in\ntell) echo '{\"ok\":true,\"waiting\":true}' ;;\n*) echo '{\"ok\":true,\"installed\":false}' ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\nsay) echo '{\"ok\":true,\"waiting\":true}' ;;\n*) echo '{\"ok\":true,\"installed\":false}' ;;\nesac\n",
     );
     lab.aigit(
         &lab.repo(),
@@ -390,7 +396,8 @@ fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
     );
     assert!(!ran_flag.exists(), "没找到程序时插件不该跑过");
 
-    let tell_body = json!({"op": "tell", "dir": a.to_string_lossy(), "to":"s1", "text": "hello"});
+    let tell_body =
+        json!({"op": "tell", "dir": a.to_string_lossy(), "to":"claude/s1", "text": "hello"});
     let (_, tell_out) = act(addr, &token, &tell_body);
     let tell_msg = tell_out["message"].as_str().unwrap_or("");
     assert_eq!(tell_out["ok"], false, "{tell_out}");

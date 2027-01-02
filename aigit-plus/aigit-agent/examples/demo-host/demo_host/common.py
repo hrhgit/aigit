@@ -1,3 +1,4 @@
+from __future__ import annotations
 """Shared constants, filesystem/atomic I/O, Git discovery, and ownership evidence helpers."""
 
 import hashlib
@@ -25,7 +26,7 @@ BLOCKING_SETUP_STATES = frozenset({
     "missing_dir", "not_git_worktree", "conflict", "unowned_legacy", "tampered", "evidence_corrupt",
 })
 SCOPES = ["project"]
-WAKE_CAPS = {"can_wake": True, "checks_idle": True}
+WAKE_CAPS = {"can_wake": False, "checks_idle": False}
 BUNDLED_HOSTS = {"claude", "codex", "agy", "dsh"}
 HOST_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 GIT_LOC_VARS = {

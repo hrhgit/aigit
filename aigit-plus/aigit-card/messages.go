@@ -105,7 +105,7 @@ func (cs *cards) say(h *history, id, text string) (object, error) {
 	if w.machine == nil {
 		agent = h.worker(w)
 	}
-	host, session, ok := strings.Cut(value(agent), "/")
+	_, _, ok := strings.Cut(value(agent), "/")
 	if !ok {
 		return nil, kit.Errorf("no_session", "还没有查到做这张卡的会话")
 	}
@@ -116,9 +116,9 @@ func (cs *cards) say(h *history, id, text string) (object, error) {
 	case w.here() && w.State == active:
 		response, err = cs.interrupt(w, *agent, text, nil)
 	case w.here():
-		response, err = command(w.Dir, "agent", "tell", "--to", session, "--text", text, "--todo", "--key", "card-"+w.ID+"-"+randomID(8))
+		response, err = command(w.Dir, kit.SayArgs("card", "card-"+w.ID+"-"+randomID(8), *agent, text, nil, true)...)
 	default:
-		response, err = command(w.Dir, "agent", "steer", host, session, "--text", text)
+		response, err = command(w.Dir, "agent", "say", "--when", "interrupt", "--to", *agent, "--text", text)
 	}
 	return object{"ok": true, "card": w.ID, "machine": w.machine, "agent": agent, "delivery": response}, err
 }

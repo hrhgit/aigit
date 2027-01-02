@@ -78,7 +78,7 @@
 
 ## 数据
 
-一个会话可能中途换仓库，所以会话状态放在用户目录（`~/.local/state/aigit/agent-next/`），事件放在各仓库的 `.git/aigit/agent-next/` 下。只有服务一个进程写。换过去时两处都改名为 `agent`。
+一个会话可能中途换仓库，所以会话状态放在用户目录（`~/.local/state/aigit/agent/`），事件放在各仓库的 `.git/aigit/agent-service/` 下。只有服务一个进程写。
 
 | 文件 | 在哪 | 内容 | 丢了会怎样 |
 |---|---|---|---|

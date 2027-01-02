@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2027-01-02 ruihuas-MacBook-Air.local 17c6c032
 ---
@@ -15,3 +15,5 @@ seen: 2027-01-02 ruihuas-MacBook-Air.local 17c6c032
 **已知原因：** neutral_revert 匹配给原作者的通知的开头和结尾，再改成给别人的提示。文案一改就可能漏掉替换。
 
 **新底座：** 已由 `aigit-autoland` 按提交里的记号分别生成两种提示，不看文字。两种先后由 `aigit-plus/aigit-autoland/notices_test.go` 的 TestRevertedWhileAway 核对。旧底座删掉后这条就可以关。
+
+**处理：** 改按落地作者和收件人决定提示。四家 TestNotices 两种返回顺序与 no_prose_match 通过。

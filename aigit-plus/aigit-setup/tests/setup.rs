@@ -86,7 +86,7 @@ fn local_role_setup_rerun_repair_and_check() {
     assert_eq!(chk.json["ok"], true);
     assert_eq!(chk.json["center"]["ok"], true);
     assert_eq!(chk.json["versions"]["consistent"], true);
-    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 17);
+    assert_eq!(chk.json["plugins"].as_array().unwrap().len(), 21);
     assert!(
         chk.json["plugins"]
             .as_array()

@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-30 claude-code-dev cd46dcf8
 ---
@@ -15,3 +15,5 @@ seen: 2026-12-30 claude-code-dev cd46dcf8
 **已知原因：** 从 `aigit agent status --json` 看，待办按目录存放，送话也按目录找会话，收件会话不在这个目录就没人取。没有读代码核实，也没核实会话是中途换了目录还是一开始就在主检出。收件会话已结束时该转给谁，还没定。
 
 **新底座：** `aigit-agent-next` 把话记在会话名下，换目录和换仓库都收得到，用例是 `TestFollowsTheSessionAcrossDirectories`。会话结束时没送的会丢弃并告诉发送者。旧底座没有改，换过去以后再把这一条改成已修好。
+
+**处理：** 按完整会话地址投递，TestFollowsTheSessionAcrossDirectories 覆盖跨目录接收。

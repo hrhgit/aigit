@@ -21,7 +21,6 @@ pub fn collect(
     machine: &str,
     live: &[AgentSession],
     turns: Option<&[SharedTurn]>,
-    recent_batch: bool,
 ) -> Result<BTreeMap<String, Value>> {
     let mut updates = BTreeMap::new();
     if live.is_empty() {
@@ -50,7 +49,7 @@ pub fn collect(
     }
     for (agent, sessions) in queries {
         let ids: Vec<_> = sessions.keys().copied().collect();
-        for (session, recent) in read_recent(start, agent, &ids, recent_batch) {
+        for (session, recent) in read_recent(start, agent, &ids) {
             let address = format!("{agent}/{session}");
             let tick = &sessions[session];
             let old = previous.and_then(|entries| entries.get(&address));
@@ -67,32 +66,11 @@ pub fn collect(
 }
 
 /// 同一宿主每次只查一批。逐条核对会话号，单条失败时保留上次读到的活动。
-fn read_recent<'a>(
-    start: &Path,
-    agent: &str,
-    ids: &[&'a str],
-    batch: bool,
-) -> Vec<(&'a str, Value)> {
-    if !batch {
-        return ids
-            .iter()
-            .filter_map(|&id| {
-                let (true, mut reply) =
-                    aigit::json(start, &["agent", "recent", agent, id, "--json"])?
-                else {
-                    return None;
-                };
-                if reply["agent"] != agent {
-                    return None;
-                }
-                activity_row(id, &mut reply)
-            })
-            .collect();
-    }
-    let input = json!({"sessions": ids}).to_string();
+fn read_recent<'a>(start: &Path, agent: &str, ids: &[&'a str]) -> Vec<(&'a str, Value)> {
+    let input = json!({"host":agent,"sessions":ids}).to_string();
     let Some(out) = aigit::run(
         start,
-        &["agent", "recent", agent, "--batch", "--json"],
+        &["agent", "recent", "--input", "--json"],
         Some(input.as_bytes()),
     ) else {
         return Vec::new();

@@ -1,10 +1,4 @@
-//! 统一的送话接口：按改动或工作目录经 `aigit agent tell` 向本机 agent 交话、
-//! 确认前提、标记重查或撤回。
-//!
-//! 路径统一经 `--paths-from -` 从标准输入传递（避免命令行过长或路径含特殊字符）；
-//! 调用自带 `--json`，未装 `aigit-agent` 时由内核返回 `plugin_not_found` 直接归类为
-//! [`TellOutcome::NoAgent`]，不再手扫 `PATH`。
-
+//! 指定工作目录和完整会话地址，文本和路径经标准输入交给 say。
 #[cfg(test)]
 mod tests;
 
@@ -15,9 +9,9 @@ use std::path::Path;
 /// 送话的目标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TellTarget<'a> {
-    /// 按改动号自动定位：先查 `aigit show <改动> --json`，本机目录走 `aigit -C <目录> agent tell`。
+    /// 按改动号自动定位：先查 `aigit show <改动> --json`，本机目录走 `aigit -C <目录> agent say`。
     Change(&'a str),
-    /// 调用方已知本机工作目录，直接走 `aigit -C <目录> agent tell`。
+    /// 调用方已知本机工作目录，直接走 `aigit -C <目录> agent say`。
     LocalDir(&'a str),
 }
 
@@ -25,14 +19,6 @@ pub enum TellTarget<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TellRecipient<'a> {
     Id(&'a str),
-    /// Only accept a todo while this session is busy in the addressed directory.
-    NextTool {
-        host: &'a str,
-        session: &'a str,
-    },
-    Writers,
-    Responsible,
-    Shared,
 }
 
 /// 要对这个键做什么。
@@ -44,16 +30,7 @@ pub enum TellAction<'a> {
         text: &'a str,
         todo: bool,
         paths: &'a [String],
-        version: Option<&'a str>,
-        main: Option<&'a str>,
     },
-    /// 仅确认先前的话在新的前提（`--version` / `--main`）下仍成立，不重发文字。
-    Confirm {
-        version: Option<&'a str>,
-        main: Option<&'a str>,
-    },
-    /// 标记先前的话正在重新核对（`--checking`）。
-    Checking,
     /// 撤回先前的话（`--clear`）。
     Clear,
 }
@@ -157,127 +134,38 @@ where
             }),
         );
     }
-    let (tell_args, stdin_text) = build_tell_args(req.key, req.action, false);
+    let (op, args) = match req.action {
+        TellAction::Clear => ("recall", json!({"from":"message","key":req.key})),
+        TellAction::Say {
+            to: TellRecipient::Id(to),
+            text,
+            todo,
+            paths,
+        } => {
+            let mut when = Vec::new();
+            if !paths.is_empty() {
+                when.push(json!({"type":"tool.*","path":paths}));
+            }
+            if todo {
+                when.extend([json!("turn.end"), json!("idle")]);
+            }
+            (
+                "say",
+                json!({"from":"message","key":req.key,"to":to,"text":text,"need":if todo{"act"}else{"read"},"when":when}),
+            )
+        }
+    };
     let dir = match resolve_target(cwd, req.target, &mut run) {
         Ok(dir) => dir,
         Err(report) => return *report,
     };
-    let input = stdin_text.as_deref().map(str::as_bytes);
-    run_local(cwd, &dir, &tell_args, input, &mut run)
-}
-
-/// 同一目录的一组操作。回执按请求顺序一一对应，缺失或串键的回执不能当成成功。
-pub fn send_batch_with<F>(
-    cwd: &Path,
-    dir: &str,
-    items: &[(&str, TellAction<'_>)],
-    mut run: F,
-) -> Vec<TellOutcome>
-where
-    F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
-{
-    match items {
-        [] => return Vec::new(),
-        [(key, action)] => {
-            let req = TellReq {
-                target: TellTarget::LocalDir(dir),
-                key,
-                action: *action,
-            };
-            return vec![send_tell_with(cwd, &req, run).outcome];
-        }
-        _ => (),
-    }
-    let operations: Vec<_> = items
-        .iter()
-        .map(|(key, action)| {
-            // Paths in a batch already travel over stdin, with the other arguments.
-            build_tell_args(key, *action, true).0
-        })
-        .collect();
-    let payload = json!({"protocol":1, "items":operations}).to_string();
-    let report = run_local(cwd, dir, &["--batch"], Some(payload.as_bytes()), &mut run);
-    if !report.outcome.is_ok() {
-        return vec![report.outcome; items.len()];
-    }
-    let invalid = || TellOutcome::Failed {
-        code: "protocol".into(),
-        message: "agent tell 批量回执与请求不符".into(),
-    };
-    let Some(results) = report.answer["results"]
-        .as_array()
-        .filter(|results| report.answer["protocol"] == 1 && results.len() == items.len())
-    else {
-        return vec![invalid(); items.len()];
-    };
-    results
-        .iter()
-        .zip(items)
-        .map(|(answer, (key, _))| {
-            if answer["ok"] == true && answer["key"] != *key {
-                return invalid();
-            }
-            classify_local_response(true, answer, "")
-        })
-        .collect()
-}
-
-fn build_tell_args<'a>(
-    key: &'a str,
-    action: TellAction<'a>,
-    batch: bool,
-) -> (Vec<&'a str>, Option<String>) {
-    let mut args = vec!["--key", key];
-    let mut stdin_text = None;
-    match action {
-        TellAction::Say {
-            to,
-            text,
-            todo,
-            paths,
-            version,
-            main,
-        } => {
-            match to {
-                TellRecipient::Id(id) => args.extend(["--to", id]),
-                TellRecipient::NextTool { host, session } => {
-                    args.extend(["--to", session, "--next-tool", host])
-                }
-                TellRecipient::Writers => args.push("--to-writers"),
-                TellRecipient::Responsible => args.push("--to-responsible"),
-                TellRecipient::Shared => args.push("--shared"),
-            }
-            if todo {
-                args.push("--todo");
-            }
-            if batch {
-                for path in paths {
-                    args.extend(["--path", path.as_str()]);
-                }
-            } else if !paths.is_empty() {
-                args.extend(["--paths-from", "-"]);
-                stdin_text = Some(paths.iter().map(|p| format!("{p}\n")).collect());
-            }
-            args.extend(["--text", text]);
-            if let Some(v) = version {
-                args.extend(["--version", v]);
-            }
-            if let Some(m) = main {
-                args.extend(["--main", m]);
-            }
-        }
-        TellAction::Confirm { version, main } => {
-            if let Some(v) = version {
-                args.extend(["--version", v]);
-            }
-            if let Some(m) = main {
-                args.extend(["--main", m]);
-            }
-        }
-        TellAction::Checking => args.push("--checking"),
-        TellAction::Clear => args.push("--clear"),
-    }
-    (args, stdin_text)
+    run_local(
+        cwd,
+        &dir,
+        &[op, "--input"],
+        Some(args.to_string().as_bytes()),
+        &mut run,
+    )
 }
 
 fn resolve_target<F>(
@@ -333,7 +221,7 @@ where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
     let mut full = Vec::with_capacity(tell_args.len() + 5);
-    full.extend(["-C", dir, "agent", "tell"]);
+    full.extend(["-C", dir, "agent"]);
     full.extend_from_slice(tell_args);
     full.push("--json");
     let command = Some(format!("aigit {}", full.join(" ")));
@@ -380,7 +268,7 @@ fn best_message(answer: &Value, stderr: &str) -> String {
     if !trimmed.is_empty() {
         return trimmed.to_string();
     }
-    "aigit agent tell 没有成功".to_string()
+    "aigit agent say 没有成功".to_string()
 }
 
 fn classify_local_response(ok: bool, answer: &Value, stderr: &str) -> TellOutcome {

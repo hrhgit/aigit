@@ -77,7 +77,7 @@ func declare(g *kit.Git, dirs []string, dir, remote string) error {
 	if err := installHook(g); err != nil {
 		return err
 	}
-	if err := g.SetConfig(turnKey, "v1"); err != nil {
+	if err := g.SetConfig(turnKey, turnListener); err != nil {
 		return err
 	}
 	for _, old := range dirs {

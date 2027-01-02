@@ -39,4 +39,4 @@
 
 ## 智能体通信
 
-共享黑板和点对点消息由 `aigit-board` 与 `aigit-message` 提供，当前通过 `aigit-multi` 的两个事实接口交换。详细命令、合并规则和可见范围见[黑板与消息](max.md)。消息收件后经统一的 `aigit agent tell` 交给本机 agent，不改变多机主干同步流程。
+共享黑板和点对点消息由 `aigit-board` 与 `aigit-message` 提供，当前通过 `aigit-multi` 的两个事实接口交换。详细命令、合并规则和可见范围见[黑板与消息](max.md)。消息收件后经统一的 `aigit agent say` 交给本机 agent，不改变多机主干同步流程。

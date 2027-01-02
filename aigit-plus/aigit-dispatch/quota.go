@@ -149,7 +149,7 @@ func (w *quotaWait) interrupted(d *dispatch, c *card, turn *turn, model *string)
 	var stop quotaAnswer
 	if turn != nil {
 		var err error
-		stop, err = d.ask(c, "stop-reason", *c.To, turn.Session, "--start", strconv.FormatInt(*turn.Start, 10))
+		stop, err = d.ask(c, "stop-reason", *c.To+"/"+turn.Session, "--start", strconv.FormatInt(*turn.Start, 10))
 		if err != nil {
 			return false, err
 		}

@@ -22,11 +22,23 @@ pub struct Args {
 
 pub fn recent(start: &Path, now: i64) -> Option<Vec<SharedTurn>> {
     let since = (now - DAYS * 24 * 60 * 60).max(0).to_string();
-    let (success, reply) = aigit::json(start, &["agent", "turns", "--since", &since, "--json"])?;
+    let (success, mut reply) =
+        aigit::json(start, &["agent", "turns", "--since", &since, "--json"])?;
     if !success || reply["ok"] != true {
         return None;
     }
-    let mut turns = serde_json::from_value::<Vec<SharedTurn>>(reply["turns"].clone()).ok()?;
+    for row in reply["turns"].as_array_mut()? {
+        let address = row["session"].as_str()?.to_owned();
+        let (agent, id) = address.split_once('/')?;
+        row["agent"] = json!(agent);
+        row["session"] = json!(id);
+        row["state"] = json!(match row["outcome"].as_str()? {
+            "normal" => "done",
+            "unknown" => "lost",
+            other => other,
+        });
+    }
+    let mut turns = serde_json::from_value::<Vec<SharedTurn>>(reply["turns"].take()).ok()?;
     turns.sort_by_key(|turn| turn.turn.start);
     if turns.len() > LIMIT {
         turns.drain(..turns.len() - LIMIT);

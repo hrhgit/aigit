@@ -177,8 +177,8 @@ pub(crate) fn agent_removal(
         );
     }
     if global && !dirs.is_empty() {
-        let registry = aigit_host_kit::Registry::read(git.command())?;
-        for host in aigit_host_kit::Bundled::ALL {
+        let registry = crate::native::Registry::read(git.command())?;
+        for host in crate::native::Bundled::ALL {
             if host.supports_project()
                 && registry.ids().iter().any(|id| id == host.as_str())
                 && let Some(mut ext) = ext_hosts_steps::plan_step(

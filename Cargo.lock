@@ -35,26 +35,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-agent"
-version = "0.4.0"
-dependencies = [
- "aigit-diagnostics-kit",
- "aigit-host-agy",
- "aigit-host-claude",
- "aigit-host-codex",
- "aigit-host-dsh",
- "aigit-host-kit",
- "aigit-plugin-kit",
- "aigit-test-kit",
- "getrandom",
- "gix",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "aigit-bigfile"
 version = "0.4.0"
 dependencies = [
@@ -168,74 +148,6 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
-]
-
-[[package]]
-name = "aigit-host-agy"
-version = "0.4.0"
-dependencies = [
- "aigit-agent",
- "aigit-host-kit",
- "aigit-plugin-kit",
- "aigit-test-kit",
- "jiff",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "aigit-host-claude"
-version = "0.4.0"
-dependencies = [
- "aigit-agent",
- "aigit-host-kit",
- "aigit-plugin-kit",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "aigit-host-codex"
-version = "0.4.0"
-dependencies = [
- "aigit-agent",
- "aigit-host-kit",
- "aigit-plugin-kit",
- "aigit-test-kit",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "toml_edit",
- "tungstenite",
-]
-
-[[package]]
-name = "aigit-host-dsh"
-version = "0.4.0"
-dependencies = [
- "aigit-agent",
- "aigit-host-kit",
- "aigit-plugin-kit",
- "aigit-test-kit",
- "serde",
- "serde_json",
- "serde_norway",
- "tempfile",
- "zstd",
-]
-
-[[package]]
-name = "aigit-host-kit"
-version = "0.4.0"
-dependencies = [
- "aigit-diagnostics-kit",
- "aigit-plugin-kit",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -366,13 +278,14 @@ dependencies = [
 name = "aigit-setup"
 version = "0.4.0"
 dependencies = [
- "aigit-host-kit",
  "aigit-plugin-kit",
  "aigit-test-kit",
  "clap",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
+ "toml_edit",
 ]
 
 [[package]]
@@ -599,8 +512,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
 ]
 
@@ -1756,16 +1667,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobserver"
-version = "0.1.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
-dependencies = [
- "getrandom",
- "libc",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2214,12 +2115,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2287,19 +2182,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde_norway"
-version = "0.9.42"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e408f29489b5fd500fab51ff1484fc859bb655f32c671f307dcd733b72e8168c"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml-norway",
 ]
 
 [[package]]
@@ -2583,12 +2465,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unsafe-libyaml-norway"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
-
-[[package]]
 name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2787,31 +2663,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zstd"
-version = "0.13.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
-dependencies = [
- "cc",
- "pkg-config",
-]

@@ -96,12 +96,7 @@ func buildCommand(dir, program string, args ...string) *exec.Cmd {
 }
 
 func cargoBuild(root, name string) (string, error) {
-	// 宿主适配器的包叫 aigit-host-<家>，程序叫 aigit-agent-<家>，其余同名。
-	pack := name
-	if host, found := strings.CutPrefix(name, "aigit-agent-"); found {
-		pack = "aigit-host-" + host
-	}
-	cmd := buildCommand(root, "cargo", "build", "-q", "-p", pack, "--bin", name, "--message-format=json")
+	cmd := buildCommand(root, "cargo", "build", "-q", "-p", name, "--bin", name, "--message-format=json")
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

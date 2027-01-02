@@ -111,21 +111,14 @@ impl Lab {
             "cwd": dir,
             "session_id": id
         });
-        let out = self.run_program(
-            &adapter,
-            dir,
-            &["hook", "SessionStart"],
-            &[],
-            Some(&payload.to_string()),
-        );
+        let out = self.run_program(&adapter, dir, &[host], &[], Some(&payload.to_string()));
         assert_eq!(out.code, 0, "{out:?}");
         adapter
     }
 
     pub fn register_host(&self, host: &str) -> PathBuf {
-        let bin = format!("aigit-agent-{host}");
-        let program =
-            aigit_test_kit::build_bin(Path::new(test_bin()), &format!("aigit-host-{host}"), &bin);
+        let bin = "aigit-agent-hook".to_owned();
+        let program = aigit_test_kit::build_bin(Path::new(test_bin()), "aigit-agent-hook", &bin);
         self.link_bin(aigit_bin(), "aigit");
         let adapter = self.link_bin(program, &bin);
         self.git(

@@ -1,121 +1,58 @@
 #!/usr/bin/env python3
-"""Standalone mock external host adapter (`demo`) for aigit-agent protocol v1.
-
-Distribute this executable together with its sibling `demo_host/` package.
-Subcommands:
-  setup              Project-scope exclusive config (plan/install/check/remove_plan/remove)
-  hook [<hook_name>] Native hook bridge (`BeforeTool` fast short-circuit + bidirectional JSON + ack)
-  wake               Deliver wake text into the temporary JSONL inbox in `address`
-"""
-
+"""把 demo 的七种事件翻成公共事件，再把回答交还 demo。"""
 import json
 import os
+import subprocess
 import sys
-import time
 
 sys.dont_write_bytecode = True
-_LIB_DIR = os.path.dirname(os.path.realpath(__file__))
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
-
-from demo_host.common import (
-    BUNDLED_HOSTS,
-    HOST_ID_RE,
-    PROTOCOL_VERSION,
-    eprint,
-    is_v1,
-    opt_str,
-    read_stdin_json,
-    write_json_line,
-)
+from demo_host.common import CONFIG_HOOKS, HOST_ID_RE, BUNDLED_HOSTS
+from demo_host.setup import cmd_setup
 
 
-def wake_reply(host_id: str, outcome: str, message: str, exit_code: int = 0) -> int:
-    write_json_line(sys.stdout, {"version": PROTOCOL_VERSION, "id": host_id, "outcome": outcome, "message": message})
-    return exit_code
+def main():
+    host = os.environ.get("AIGIT_DEMO_HOST_ID", "demo")
+    if not HOST_ID_RE.fullmatch(host) or host in BUNDLED_HOSTS:
+        return 2
+    if sys.argv[1:2] == ["agent-host"]:
+        return translate(json.load(sys.stdin))
+    if sys.argv[1:2] == ["setup"]:
+        return cmd_setup(sys.argv[2:], host)
+    if len(sys.argv) != 3 or sys.argv[1] != "hook" or sys.argv[2] not in CONFIG_HOOKS:
+        return 2
+    data = json.load(sys.stdin)
+    data["hook"] = sys.argv[2]
+    return subprocess.run(["aigit-agent-hook", host], input=json.dumps(data), text=True).returncode
 
 
-def parse_wake_address(raw: str) -> tuple[str | None, str | None, str | None, str | None]:
-    trimmed = raw.strip()
-    if not trimmed.startswith("{"):
-        return trimmed, None, None, None
-    try:
-        obj = json.loads(trimmed)
-    except json.JSONDecodeError as err:
-        return None, None, None, f"wake address JSON 无效：{err}"
-    inbox = opt_str(obj, "inbox") if isinstance(obj, dict) else None
-    return (
-        (inbox, opt_str(obj, "session"), opt_str(obj, "force_outcome"), None)
-        if inbox
-        else (None, None, None, "wake address 必须为包含 inbox 路径的 JSON 对象")
-    )
-
-
-def cmd_wake(args: list[str], host_id: str) -> int:
-    fail = lambda msg, rc=0: wake_reply(host_id, "failed", msg, exit_code=rc)
-    if args:
-        return fail("wake 子命令不接受额外参数", 1)
-    req, err = read_stdin_json()
-    if err or req is None or not is_v1(req.get("version")) or req.get("id") != host_id:
-        return fail(err or "wake 协议版本或宿主标识不匹配", 1)
-    session, workdir, text, addr = opt_str(req, "session"), opt_str(req, "dir"), opt_str(req, "text"), req.get("address")
-    if not session or not workdir or not os.path.isabs(workdir) or not text:
-        return fail("缺少有效的 session、dir（绝对路径）或 text", 1)
-    inbox, bound_session, force_outcome, addr_err = (
-        parse_wake_address(addr)
-        if (isinstance(addr, str) and addr.strip())
-        else (None, None, None, "缺少临时收件箱地址（address 为空）")
-    )
-    forced = force_outcome or os.environ.get("AIGIT_DEMO_WAKE_OUTCOME", "").strip().lower()
-    for bad, msg in (
-        (bool(addr_err or not inbox), addr_err or "无效的收件箱地址"),
-        (bound_session is not None and bound_session != session, f"目标会话不匹配：绑定 {bound_session!r}，收到 {session!r}"),
-        (
-            not inbox or not os.path.isabs(inbox) or not os.path.isdir(os.path.dirname(inbox))
-            or os.path.islink(inbox) or os.path.isdir(inbox),
-            f"临时收件箱路径无效或父目录不存在：{inbox}",
-        ),
-        (forced == "failed", "模拟 wake 明确失败（未写入收件箱）"),
-    ):
-        if bad:
-            return fail(msg)
-    rec = {"version": PROTOCOL_VERSION, "id": host_id, "session": session, "dir": workdir, "text": text, "at": int(time.time())}
-    if forced == "uncertain":
-        rec["uncertain"] = True
-    try:
-        with os.fdopen(os.open(inbox, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "wb") as fh:
-            fh.write((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-    except OSError as exc:
-        return fail(f"写入临时收件箱失败：{exc}")
-    return (
-        wake_reply(host_id, "uncertain", f"已写出到 {inbox}，模拟回执超时结果未知")
-        if forced == "uncertain"
-        else wake_reply(host_id, "delivered", f"已写入临时收件箱 {inbox}")
-    )
-
-
-def main() -> int:
-    args = sys.argv[1:]
-    if not args or args[0] in ("-h", "--help"):
-        sys.stdout.write(
-            "用法：aigit-agent-demo <setup|hook|wake>\n"
-            "  setup              项目级独占配置 plan/install/check/remove_plan/remove（stdin/stdout JSON）\n"
-            "  hook [<hook_name>] 模拟宿主原生 hook，经 `aigit-agent host hook` 与 aigit-agent 双向通信\n"
-            "  wake               将反向唤醒文本写入 address 指定的临时收件箱\n"
-        )
+def translate(request):
+    if request["v"] != 1:
+        return 2
+    if request["op"] == "write":
+        reply = {k: request[k] for k in ("text", "deny", "continue") if request.get(k)}
+        print(json.dumps({"v": 1, "out": json.dumps(reply) if reply else ""}))
         return 0
-    host_id = os.environ.get("AIGIT_DEMO_HOST_ID", "demo").strip()
-    if not HOST_ID_RE.match(host_id) or host_id in BUNDLED_HOSTS:
-        return eprint(f"非法宿主标识：{host_id!r}")
-    if args[0] == "setup":
-        from demo_host.setup import cmd_setup
-        return cmd_setup(args[1:], host_id)
-    if args[0] == "hook":
-        from demo_host.hooks import cmd_hook
-        return cmd_hook(args[1:], host_id)
-    if args[0] == "wake":
-        return cmd_wake(args[1:], host_id)
-    return eprint(f"不支持的子命令：{args[0]}", 2)
+    data = request["input"]
+    hook = data["hook"]
+    args = data.get("tool_input", {})
+    paths = [args["path"]] if args.get("path") else data.get("paths")
+    tool = {"tool": data.get("tool_name", "edit"), "call": data.get("call_id"),
+            "kind": ["write"], "writes": paths, "ok": data.get("ok"),
+            "background": args.get("run_in_background", False)}
+    events = {
+        "session_start": ("session.start", {"source": data.get("source", "new")}, ["text"]),
+        "session_end": ("session.end", {"outcome": "normal"}, []),
+        "turn_start": ("turn.start", {"by": "user"}, ["text"]),
+        "before_model": ("turn.step", {}, ["text"]),
+        "before_tool": ("tool.ask", tool, ["text", "deny"]),
+        "after_tool": ("tool.end", tool, ["text"]),
+        "turn_end": ("turn.end", {"outcome": "normal"}, ["continue"]),
+    }
+    kind, fields, can = events[hook]
+    print(json.dumps({"v": 1, "hook": hook, "session": data["session"],
+                      "prompt": data.get("prompt"), "reply": data.get("reply"),
+                      "events": [{"type": kind, "data": fields, "can": can}]}))
+    return 0
 
 
 if __name__ == "__main__":

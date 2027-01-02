@@ -242,6 +242,7 @@ pub fn register_for(ctx: &RepoContext, repair: bool) -> Result<bool> {
     if let Some(git) = &ctx.git {
         changed |= daemon::register(git, NAME, true)?;
         changed |= settings::machines::register(git, true)?;
+        changed |= res.commit_install(Some(git))?;
     }
     Ok(changed || cleared)
 }

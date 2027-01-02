@@ -53,7 +53,7 @@ aigit test fast --commit "$base" --block block:api --json
 
 `aigit test status --json` 的 `fast` 含 `main`、`definition`（测试配置指纹）、`environment` 和 `checks[]`。检查项为 `block`、`command`、`passed`、`diagnostics`、`culprit`、`dir`、`notified`；同时 `failures[].items[]` 以 `source: "fast"` 列出每条失败的状态与归因。注意核对 `fast.main`，检查过程中它可能落后于主干。普通主干测试的 `last_tested`、`last_passed` 与 `tests:` 说明独立结算。带 `--message-format` 的普通测试若有经归因核实的 Cargo 错误，也在 `test/results.json` 提供本轮证据。缓存命中缺少完整诊断时不能推断。
 
-适配器从失败命令的 Cargo JSON 行里读取 `compiler-message` 中级别为 `error` 的记录，要求有错误码、目标名、主位置及末尾的 `build-finished` 失败标记；同时记录 `message_digest`（消息正文摘要，不含行列号，供跨提交匹配同一条编译错）和 `compiler-artifact` 已编出的 target（`lib` 与 `bin` 需普通与测试两份都编出）。`_review` 与前景对照仍按原逐项相等规则比对，多条错来源不同时取第一条的来源，`all_errors` 只在每条请求的错都能在基线上对上时为真。宿主的可用字段见[对照表](agent/hosts/README.md)。
+适配器从失败命令的 Cargo JSON 行里读取 `compiler-message` 中级别为 `error` 的记录，要求有错误码、目标名、主位置及末尾的 `build-finished` 失败标记；同时记录 `message_digest`（消息正文摘要，不含行列号，供跨提交匹配同一条编译错）和 `compiler-artifact` 已编出的 target（`lib` 与 `bin` 需普通与测试两份都编出）。`_review` 与前景对照仍按原逐项相等规则比对，多条错来源不同时取第一条的来源，`all_errors` 只在每条请求的错都能在基线上对上时为真。宿主的可用字段见[对照表](../plan-agent/hosts.md)。
 
 ## Agent 编译失败后的对照和补测
 
@@ -67,7 +67,7 @@ Agent 自己运行的命令直接返回标准输出、标准错误和退出码�
 
 主干编译错误会让后续代码没机会验证。后台先用同一检查确认新主干通过，再把原改动的版本合到这份主干，在测试插件的独立检出中重跑原命令。补测报告列出原版本、所用主干、退出状态和原始日志路径。合并冲突会报告未执行。补测前后检查工作目录实际内容、所记版本和配置。只跟进主干时，只有重新合并所得的文件与所记版本一致，才继续沿用原检查对象。工作目录另有改动时，旧补测不会成为新版本的结果。
 
-检查范围仍由 Agent 的主动命令决定。公共检查、晚到的归属说明和隔离补测都不会写入主动检查通过状态（`checked_version`）。当全部错误都已证实来自主干上他人先落入的故障且无未通过补测时，解除该范围的自动落地阻挡：主干已修好并补测通过的直接放开；主干仍坏着的放开并标成“没验证”，落地说明正文注明受挡范围与主干提交，由主干检查补上。若该版本此前因检查失败跳过了落地时机，放开最后一个失败范围后由后台按普通时机补请一次落地。来源是本目录、存在额外错误或补测未通过的继续挡住，显式提交入口照常可用。详见[自动落地](agent/landing.md)。
+检查范围仍由 Agent 的主动命令决定。公共检查、晚到的归属说明和隔离补测都不会写入主动检查通过状态（`checked_version`）。当全部错误都已证实来自主干上他人先落入的故障且无未通过补测时，解除该范围的自动落地阻挡：主干已修好并补测通过的直接放开；主干仍坏着的放开并标成“没验证”，落地说明正文注明受挡范围与主干提交，由主干检查补上。若该版本此前因检查失败跳过了落地时机，放开最后一个失败范围后由后台按普通时机补请一次落地。来源是本目录、存在额外错误或补测未通过的继续挡住，显式提交入口照常可用。详见[自动落地](../plan-local/aigit-autoland.md)。
 
 ## 复现与执行次数
 
@@ -87,7 +87,7 @@ cargo test -p aigit-test --test all fast::
 三卡汇合的用例从原生宿主回执、本机后台进程和多机共享记录这三个入口运行。它们使用临时仓库与真实的 Cargo 检查。
 
 ```sh
-cargo test -p aigit-agent --test all inherited::
+go test ./aigit-plus/aigit-autoland
 cargo test -p aigit-multi --test all shared_tests::
 cargo test -p aigit-diagnostics-kit --lib
 ```

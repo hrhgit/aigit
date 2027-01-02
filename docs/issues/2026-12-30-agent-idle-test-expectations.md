@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-30 claude-code-dev ecec018b
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-30 claude-code-dev ecec018b
 **影响：** 这一批一直是红的，占位和落地真出问题时看不出来。
 
 **已知原因：** holds.rs 的断言已核对，和 54e23598 的行为相反。其余几条按失败信息归在一起，改预期时要逐条确认，占位和落地的断言应保留。
+
+**处理：** 旧测试随旧实现移除，TestABackgroundRunKeepsTheTreeStableAndLeavesTheSessionFree、TestChildrenAndTasks 分别核对空闲、占位和落地。

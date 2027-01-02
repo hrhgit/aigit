@@ -118,15 +118,15 @@ git config       aigit-agent.rules.card '<安装目录>/plugins/card/rules'
 
 标签是给编排用的。派工时启动会话并贴上 `card=7a5b`，之后别的规则就能只听这张卡的事件、只给它送话，不用靠环境变量传来传去。
 
-第 7 步切换前，临时仓库直接用编译出来的 `aigit-agent-next`。命令行、规则和长开的插件都用 `宿主/会话号`。例如在命令行启动后，把回答中的 `session` 填进后几条命令。
+第 7 步切换前，临时仓库直接用编译出来的 `aigit-agent`。命令行、规则和长开的插件都用 `宿主/会话号`。例如在命令行启动后，把回答中的 `session` 填进后几条命令。
 
 ```sh
-aigit-agent-next start codex --prompt '检查当前改动' --tags '{"job":"review"}'
-aigit-agent-next sessions --match '{"tags":{"job":"review"}}'
-aigit-agent-next tag codex/会话号 --set '{"stage":"reading","job":null}'
-aigit-agent-next stop codex/会话号
-aigit-agent-next start --session codex/会话号 --prompt '接着检查'
-aigit-agent-next stop codex/会话号 --end
+aigit-agent start codex --prompt '检查当前改动' --tags '{"job":"review"}'
+aigit-agent sessions --match '{"tags":{"job":"review"}}'
+aigit-agent tag codex/会话号 --set '{"stage":"reading","job":null}'
+aigit-agent stop codex/会话号
+aigit-agent start --session codex/会话号 --prompt '接着检查'
+aigit-agent stop codex/会话号 --end
 ```
 
 - 给了 `--prompt` 就由服务启动一轮，宿主报出真实会话号后返回。`--unattended` 让宿主免询问执行，Codex 可另选 `--speed standard|fast`。`--dry-run` 只看计划。命令行省略首条消息时交给前台终端，DSH 单轮模式需要首条消息。
@@ -170,10 +170,10 @@ aigit-agent-next stop codex/会话号 --end
 `on-event` 由内核运行，不给人用。它把内核事件转成 `aigit.<种类>` 发给插件，编号是 `aigit/<内核的序号>`，内核重发也只发一次。要哪几种，登记时写明：
 
 ```sh
-aigit plugin add agent-next --on-event --events landed --events noop --events rejected --events canceled --events reverted
+aigit plugin add agent --status --on-event --events landed --events noop --events rejected --events canceled --events reverted
 ```
 
-没登记就收不到，`aigit-autoland` 也就不知道排队的结果和撤回。第 7 步由安装程序登记，那时名字改成 `agent`。
+没登记就收不到，`aigit-autoland` 也就不知道排队的结果和撤回。`aigit agent install` 同时登记五类事件、状态查询和 `aigit.daemon.agent=v1`。后台从 Git 目录调用 `_tick`，让机器重启后定时和流程能接着运行。用 `aigit agent status --json` 核对，卸载用 `aigit agent uninstall`。
 
 ### 回答的样子
 

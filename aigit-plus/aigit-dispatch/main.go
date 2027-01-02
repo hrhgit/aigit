@@ -25,8 +25,14 @@ type dispatch struct {
 	root string
 }
 
-func (d *dispatch) file(id, ext string) string      { return filepath.Join(d.root, id+"."+ext) }
-func (d *dispatch) running(id string) (bool, error) { return kit.LockBusy(d.file(id, "lock")) }
+func (d *dispatch) file(id, ext string) string { return filepath.Join(d.root, id+"."+ext) }
+func (d *dispatch) running(id string) (bool, error) {
+	busy, err := kit.LockBusy(d.file(id, "lock"))
+	if err != nil || busy {
+		return busy, err
+	}
+	return kit.LockBusy(d.file(id, "host-lock"))
+}
 func (d *dispatch) openLog(id string) (*os.File, error) {
 	return os.OpenFile(d.file(id, "log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
 }
@@ -57,12 +63,17 @@ func exists(path string) bool {
 func main() {
 	app := kit.Start("aigit-dispatch", "aigit dispatch [选项] <命令>", "任务卡派给谁，就请谁来做")
 	defer app.Recover()
-	var all, fromCard bool
+	var all, fromCard, publish bool
+	var on string
 	command := kit.FirstCommand()
 	if command == "help" {
 		command = kit.HelpCommand()
 	}
 	switch command {
+	case "models":
+		app.Flags.BoolVar(&all, "all-machines", false, "查看所有机器")
+		app.Flags.StringVar(&on, "on", "", "查看指定机器")
+		app.Flags.BoolVar(&publish, "publish", false, "更新本机模型清单")
 	case "run":
 		app.UsageTail = "[OPTIONS] <IDS>..."
 	case "status":
@@ -70,18 +81,18 @@ func main() {
 		app.Flags.BoolVar(&fromCard, "from-card", false, "从标准输入读取同一轮的任务卡状态，供汇总显示时复用")
 	}
 	cmd, args := app.RequireCommand(map[string]string{
-		"install":     "在这个仓库里启用。派出去的 agent 不询问权限",
-		"uninstall":   "在这个仓库里停用派工",
-		"settings":    "列出可以设置的项（供 aigit settings 调用）",
-		"status":      "在跑的、停着的和中断的卡",
+		"install":   "在这个仓库里启用。派出去的 agent 不询问权限",
+		"uninstall": "在这个仓库里停用派工",
+		"settings":  "列出可以设置的项（供 aigit settings 调用）",
+		"_tick":     "", "models": "派工机器的模型清单", "status": "在跑的、停着的和中断的卡",
 		"cards-ready": "aigit-card 告诉有哪些卡能开工",
 		"pre-land":    "复验修复候选",
 		"run":         "做一张卡或一批到点的卡，直到 agent 退出",
-	}, []string{"install", "uninstall", "settings", "status", "cards-ready", "pre-land", "run"}, "cards-ready", "pre-land", "run")
+	}, []string{"install", "uninstall", "settings", "status", "models", "cards-ready", "pre-land", "run"}, "cards-ready", "pre-land", "run", "_tick")
 	if cmd == "run" && len(args) == 0 {
 		app.UsageError("the following required arguments were not provided:\n  <IDS>...", app.Name+" run"+app.OptionsUsed(cmd)+" <IDS>...")
 	}
-	if cmd != "run" && len(args) > 0 {
+	if cmd != "run" && cmd != "models" && len(args) > 0 {
 		app.Unexpected(cmd, args[0], "")
 	}
 	if cmd == "settings" {
@@ -98,6 +109,10 @@ func main() {
 	}
 	d := dispatch{git, dir, filepath.Join(git.DataDir(), "dispatch")}
 	switch cmd {
+	case "models":
+		err = d.models(app, args, on, publish)
+	case "_tick":
+		err = d.refreshModels()
 	case "install", "uninstall":
 		err = d.register(app, cmd == "install")
 	case "status":
@@ -162,6 +177,24 @@ func (d *dispatch) register(app *kit.App, on bool) error {
 	changed, err := d.git.Daemon("card", on)
 	if err != nil {
 		return err
+	}
+	tick, err := d.git.Daemon("dispatch", on)
+	if err != nil {
+		return err
+	}
+	changed = changed || tick
+	if !on {
+		fact, err := d.git.ConfigAll(modelFact, true)
+		if err != nil {
+			return err
+		}
+		if len(fact) > 0 && fact[len(fact)-1] == "v1:publish" {
+			removed, err := d.git.UnsetLocalConfig(modelFact)
+			if err != nil {
+				return err
+			}
+			changed = changed || removed
+		}
 	}
 	for _, cfg := range []kit.ConfigEntry{ready, {Key: searchKey, Value: path}} {
 		if !on {

@@ -14,6 +14,10 @@ fn role_defaults_match_design() {
         Role::Local.default_plugins(),
         vec![
             Plugin::Agent,
+            Plugin::Run,
+            Plugin::Autoland,
+            Plugin::Notice,
+            Plugin::Who,
             Plugin::Crosscheck,
             Plugin::Bigfile,
             Plugin::Card,
@@ -42,6 +46,10 @@ fn resolve_preserves_saved_and_updates_filters() {
         skip: Some(vec![Plugin::Bigfile]),
         managed: vec![
             Plugin::Agent,
+            Plugin::Run,
+            Plugin::Autoland,
+            Plugin::Notice,
+            Plugin::Who,
             Plugin::Crosscheck,
             Plugin::Card,
             Plugin::Mergedriver,

@@ -2,7 +2,9 @@ package main
 
 import (
 	"cmp"
+	"encoding/json/v2"
 	"fmt"
+	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -206,21 +208,34 @@ func (s source) tell(req, out object) (int, object) {
 			return usage(out, dir+" 不是这台机器上用着 aigit 的工作目录（aigit dirs 里没有）")
 		}
 	}
-	args := []string{"-C", dir, "agent", "tell", "--key", "web-" + decimal(time.Now().UnixMilli())}
-	if to != "" {
-		args = append(args, "--to", to)
-	} else {
-		args = append(args, "--to-writers")
+	if to == "" {
+		writers, err := kit.Writers(dir, paths, false)
+		if err != nil {
+			return failed(out, kit.AsError(err).Code, err.Error())
+		}
+		raw, _ := json.Marshal(writers)
+		to = string(raw)
+	} else if !strings.Contains(to, "/") {
+		sessions, err := kit.AgentSessions(dir)
+		if err != nil {
+			return failed(out, "sessions", err.Error())
+		}
+		var address string
+		for _, item := range sessions {
+			if item.Dir == dir && strings.HasSuffix(item.Session, "/"+to) {
+				if address != "" {
+					return usage(out, "请指定宿主和会话号")
+				}
+				address = item.Session
+			}
+		}
+		if address == "" {
+			return failed(out, "no_session", "找不到收件会话")
+		}
+		to = address
 	}
-	if todo {
-		args = append(args, "--todo")
-	}
+	args := append([]string{"-C", dir}, kit.SayArgs("web", "web-"+decimal(time.Now().UnixMilli()), to, "aigit-web："+text, paths, todo)...)
 	input := ""
-	if len(paths) > 0 {
-		args = append(args, "--paths-from", "-")
-		input = strings.Join(paths, "\n") + "\n"
-	}
-	args = append(args, "--text", "aigit-web："+text)
 	out["command"], out["answer"] = "aigit "+strings.Join(args, " ")+" --json", nil
 	r, err := s.command(args, input)
 	if err != nil {
@@ -241,5 +256,5 @@ func (s source) tell(req, out object) (int, object) {
 	if code == "no_paths" {
 		msg = cmp.Or(msg, "知道就行的附注要挂在文件上（paths）；不挂文件的只能是要它办的事")
 	}
-	return failed(out, cmp.Or(code, "tell_failed"), cmp.Or(msg, r.stderr, "aigit agent tell 没有成功"))
+	return failed(out, cmp.Or(code, "tell_failed"), cmp.Or(msg, r.stderr, "aigit agent say 没有成功"))
 }

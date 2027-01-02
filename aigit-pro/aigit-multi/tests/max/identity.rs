@@ -19,12 +19,8 @@ fn native_sender_is_saved_and_received_with_a_reply_address() {
         build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent"),
         "aigit-agent",
     );
-    let adapter = build_bin(
-        Path::new(multi_bin()),
-        "aigit-host-codex",
-        "aigit-agent-codex",
-    );
-    sender.inner.link_bin(&adapter, "aigit-agent-codex");
+    let adapter = build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent-hook");
+    sender.inner.link_bin(&adapter, "aigit-agent-hook");
     sender
         .inner
         .config("aigit-agent.host.codex.path", adapter.to_str().unwrap());

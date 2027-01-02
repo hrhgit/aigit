@@ -18,9 +18,9 @@ fn install_agent(author: &Machine) {
 fn author_worktree(author: &Machine, name: &str) -> PathBuf {
     static HOST: OnceLock<PathBuf> = OnceLock::new();
     let work = author.connect(name);
-    let host = plugin_bin(&HOST, "aigit-host-claude", "aigit-agent-claude");
+    let host = plugin_bin(&HOST, "aigit-agent", "aigit-agent-hook");
     author.inner.link_bin(&author.inner.aigit, "aigit");
-    let adapter = author.inner.link_bin(host, "aigit-agent-claude");
+    let adapter = author.inner.link_bin(host, "aigit-agent-hook");
     author.config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
     let event = json!({
         "cwd": work, "session_id": "local-author",
@@ -29,7 +29,7 @@ fn author_worktree(author: &Machine, name: &str) -> PathBuf {
     let started = author.inner.exec(
         adapter,
         &work,
-        &["hook", "SessionStart"],
+        &["claude"],
         &[("AIGIT_NO_RUNNER", "1")],
         Some(event.to_string().as_bytes()),
     );

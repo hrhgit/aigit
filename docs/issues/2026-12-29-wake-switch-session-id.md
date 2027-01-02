@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-29 claude-code-dev bdd85436
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-29 claude-code-dev bdd85436
 **影响：** aigit-agent 的完整测试通不过。是否影响真实叫醒没有查。
 
 **已知原因：** bdd85436 和其后的版本都稳定失败，更早的版本没有对照。可能和换会话后仍列出旧读取记录是同一原因，没有核实。
+
+**处理：** 同一进程换号后只有 s2 活跃，TestSwitchInSameProcess 通过，消息按完整会话地址路由。

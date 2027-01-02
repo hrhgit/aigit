@@ -32,7 +32,7 @@ fn background_exec_keeps_the_running_tree_stable_and_leaves_the_session_free() {
         let result = lab.run_program(
             &adapter,
             &session,
-            &["hook", name],
+            &["claude"],
             &[],
             Some(&payload.to_string()),
         );

@@ -43,11 +43,11 @@ impl Lab {
         );
         for (package, name) in [
             ("aigit-agent", "aigit-agent"),
-            ("aigit-host-codex", "aigit-agent-codex"),
+            ("aigit-agent", "aigit-agent-hook"),
         ] {
             let bin = build_bin(Path::new(card_bin()), package, name);
             copy_bin(&bin, self.repo.bin_dir.join(bin.file_name().unwrap()));
-            if name == "aigit-agent-codex" {
+            if name == "aigit-agent-hook" {
                 self.repo.config(
                     "aigit-agent.host.codex.path",
                     self.repo
@@ -67,9 +67,9 @@ impl Lab {
         let output = self.repo.exec(
             self.repo
                 .bin_dir
-                .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+                .join(format!("aigit-agent-hook{}", std::env::consts::EXE_SUFFIX)),
             &self.a,
-            &["hook", event],
+            &["codex"],
             &[],
             Some(input.to_string().as_bytes()),
         );
@@ -174,7 +174,7 @@ fn git_dir_reads_and_writes_by_id_without_selecting_a_current_card() {
         &["card", "edit", "--goal", "改名"],
         &["card", "done", "--result", "完成"],
         &["card", "drop"],
-        &["card", "agent-turn-start"],
+        &["card", "agent-event"],
     ] {
         let out = run(args);
         assert_eq!(out.json["error"], "not_a_worktree", "{out:?}");
@@ -635,9 +635,9 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
     let out = lab.repo.exec(
         lab.repo
             .bin_dir
-            .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+            .join(format!("aigit-agent-hook{}", std::env::consts::EXE_SUFFIX)),
         &lab.a,
-        &["hook", "PreToolUse"],
+        &["codex"],
         &[],
         Some(pre.to_string().as_bytes()),
     );
@@ -678,9 +678,9 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
     let out2 = lab.repo.exec(
         lab.repo
             .bin_dir
-            .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+            .join(format!("aigit-agent-hook{}", std::env::consts::EXE_SUFFIX)),
         &lab.a,
-        &["hook", "PreToolUse"],
+        &["codex"],
         &[],
         Some(pre2.to_string().as_bytes()),
     );
@@ -727,9 +727,9 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
     let out3 = lab.repo.exec(
         lab.repo
             .bin_dir
-            .join(format!("aigit-agent-codex{}", std::env::consts::EXE_SUFFIX)),
+            .join(format!("aigit-agent-hook{}", std::env::consts::EXE_SUFFIX)),
         &lab.b,
-        &["hook", "PostToolUse"],
+        &["codex"],
         &[],
         Some(post.to_string().as_bytes()),
     );

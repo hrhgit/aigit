@@ -3,22 +3,22 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "aigit-agent-agy hook SessionStart"
+        "command": "aigit-agent-hook agy"
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "aigit-agent-agy hook PreInvocation"
+        "command": "aigit-agent-hook agy"
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|multi_edit_file|multi_replace_file_content|schedule|invoke_subagent|run_workflow|swarm|write_file|write_to_file",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-agy hook PreToolUse"
+            "command": "aigit-agent-hook agy"
           }
         ]
       }
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent-agy hook PostToolUse"
+            "command": "aigit-agent-hook agy"
           }
         ]
       }
@@ -37,7 +37,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "aigit-agent-agy hook Stop",
+        "command": "aigit-agent-hook agy",
         "timeout": 630
       }
     ]

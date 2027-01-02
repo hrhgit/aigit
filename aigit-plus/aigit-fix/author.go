@@ -8,46 +8,21 @@ import (
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-type turn struct {
-	Dir     string `json:"dir"`
-	Agent   string `json:"agent"`
-	Session string `json:"session"`
-	State   string `json:"state" kit:"optional"`
-	Start   int64  `json:"start" kit:"optional"`
-}
-
 type turns struct {
-	Turns []turn `json:"turns" kit:"optional"`
+	Turns []kit.AgentTurn `json:"turns"`
 }
 
-type held struct {
-	Key    string `json:"key"`
-	Sent   bool   `json:"sent" kit:"optional"`
-	Wake   bool   `json:"wake_unconfirmed" kit:"optional"`
-	Reason string `json:"reason" kit:"optional"`
-	Main   string `json:"main" kit:"optional"`
+type mail struct {
+	From   string  `json:"from"`
+	Key    *string `json:"key" kit:"nullable"`
+	State  string  `json:"state"`
+	Origin struct {
+		Dir string `json:"dir"`
+	} `json:"origin"`
 }
-
-type wake struct {
-	OK bool  `json:"ok"`
-	At int64 `json:"at"`
+type inbox struct {
+	Messages []mail `json:"messages"`
 }
-
-type sessionInfo struct {
-	Dir     string `json:"dir"`
-	Agent   string `json:"agent" kit:"optional"`
-	Session string `json:"session" kit:"optional"`
-	Idle    *int64 `json:"idle"`
-	Ended   *int64 `json:"session_ended"`
-	Held    []held `json:"held" kit:"optional"`
-	Woken   *wake  `json:"woken"`
-}
-
-type summary struct {
-	Dirs []sessionInfo `json:"dirs" kit:"optional"`
-	Held []held        `json:"held" kit:"optional"`
-}
-
 type card struct {
 	State string `json:"state"`
 	Goal  string `json:"goal" kit:"optional"`
@@ -55,24 +30,6 @@ type card struct {
 	To    string `json:"to" kit:"optional"`
 	Agent string `json:"agent" kit:"optional"`
 	Start int64  `json:"start" kit:"optional"`
-}
-
-func (a summary) find(dir, host, session string) *sessionInfo {
-	for _, v := range a.Dirs {
-		if v.Dir == dir && v.Agent == host && v.Session == session {
-			return &v
-		}
-	}
-	return nil
-}
-
-func note(list []held, key string) *held {
-	for _, v := range list {
-		if v.Key == key {
-			return &v
-		}
-	}
-	return nil
 }
 
 // true 只表示已经确认可以续会话或另派。可能送到的待办仍归原作者。
@@ -88,113 +45,80 @@ func (s *service) author(j *job, it item) (bool, error) {
 		j.State = "told"
 		return false, nil
 	}
-	host, session, exact := strings.Cut(t.Agent, "/")
+	_, _, exact := strings.Cut(t.Agent, "/")
 	if it.Need != "fix" || !exact {
 		if it.Need == "fix" && it.Recheck && s.dispatch {
 			return true, nil
 		}
 		return false, s.tell(j, it, t.Dir, "", "", same)
 	}
-	var status summary
-	if err := kit.Aigit(t.Dir, &status, "agent", "status", "--summary", "--json"); err != nil {
+	sessions, err := kit.AgentSessions(t.Dir)
+	if err != nil {
 		return false, err
 	}
-	current := status.find(t.Dir, host, session)
-	var history turns
-	if err := kit.Aigit(t.Dir, &history, "agent", "turns", "--agent", t.Agent, "--dir", t.Dir, "--last", "1", "--json"); err != nil {
+	active := false
+	for _, v := range sessions {
+		if v.Session == t.Agent && v.Dir == t.Dir {
+			if v.Phase != "idle" {
+				return false, nil
+			}
+			active = true
+			break
+		}
+	}
+	var pending inbox
+	if err := kit.Aigit(t.Dir, &pending, "agent", "messages", "--to", t.Agent, "--json"); err != nil {
 		return false, err
 	}
-	var state string
-	for _, v := range history.Turns {
-		if v.Agent == host && v.Session == session && v.Dir == t.Dir {
-			state = v.State
+	for _, m := range pending.Messages {
+		if m.From == "fix" && m.Key != nil && *m.Key == it.Key && m.Origin.Dir == t.Dir {
+			if !active || m.State != "waiting" || same {
+				j.State = "told"
+				j.Pending = true
+				return false, nil
+			}
 		}
 	}
-	if (state == "running" || state == "waiting") && (current == nil || current.Ended == nil) {
-		return false, nil
-	}
-	if current == nil || current.Ended != nil {
-		if j.Pending || note(status.Held, it.Key) != nil {
-			j.State = "told"
-			return false, nil
-		}
+	if !active {
 		return true, j.clear()
 	}
-	if current.Idle == nil && state != "done" && state != "failed" {
-		return false, nil
-	}
-	if n := note(current.Held, it.Key); n != nil && (n.Sent || n.Wake) {
-		j.State = "told"
-		j.Pending = true
-		return false, nil
-	}
-	if !s.dispatch && j.Handoff == nil {
-		return false, s.tell(j, it, t.Dir, "", "", same)
-	}
-	before := now()
-	if err := s.tell(j, it, t.Dir, session, "", same); err != nil || !j.Pending {
-		return false, err
-	}
-	var after summary
-	if err := kit.Aigit(t.Dir, &after, "agent", "status", "--summary", "--json"); err != nil {
-		return false, err
-	}
-	c := after.find(t.Dir, host, session)
-	if c != nil && c.Idle != nil && c.Woken != nil && !c.Woken.OK && c.Woken.At >= before {
-		if n := note(c.Held, it.Key); n != nil && n.Main == it.Anchor && n.Reason == "waiting" && !n.Sent && !n.Wake {
-			return true, j.clear()
-		}
-	}
-	return false, nil
+	return false, s.tell(j, it, t.Dir, t.Agent, "", same)
 }
 
 func (s *service) tell(j *job, it item, dir, session, next string, same bool) error {
 	if !s.current() {
 		return nil
 	}
-	args := []string{"agent", "tell", "--key", it.Key}
-	var answer struct {
-		Confirmed bool `json:"confirmed" kit:"optional"`
-		Waiting   bool `json:"waiting" kit:"optional"`
-	}
-	if same && it.Anchor != "" && kit.Aigit(dir, &answer, append(args, "--main", it.Anchor, "--json")...) == nil && answer.Confirmed {
+	if same && !j.Checking && j.Pending {
 		j.Confirmed = it.Anchor
 		j.State = "told"
-		j.Checking = false
 		return nil
 	}
 	if session == "" {
-		args = append(args, "--to-responsible")
-	} else {
-		args = append(args, "--to", session)
-	}
-	if next != "" {
-		args = append(args, "--next-tool", next)
-	}
-	if it.Need != "know" {
-		args = append(args, "--todo")
-	}
-	var data []byte
-	if len(it.Paths) > 0 {
-		args = append(args, "--paths-from", "-")
-		data = []byte(strings.Join(it.Paths, "\n") + "\n")
-	}
-	args = append(args, "--text", it.Text)
-	if it.Anchor != "" {
-		args = append(args, "--main", it.Anchor)
-	}
-	if err := invoke(dir, data, &answer, args...); err != nil {
-		if kit.AsError(err).Code == "plugin_not_found" {
+		targets, err := kit.Writers(dir, it.Paths, true)
+		if err != nil {
 			return err
 		}
-		return kit.Errorf("tell_failed", "发送失败：%v", err)
+		session = targets[0]
+	}
+	args := kit.SayArgs("fix", it.Key, session, it.Text, it.Paths, it.Need != "know")
+	if next != "" {
+		args = kit.SayArgs("fix", it.Key, session, it.Text, nil, true)
+		args[len(args)-1] = `["next","turn.end","idle"]`
+	}
+	var answer inbox
+	if err := invoke(dir, nil, &answer, append(args, "--check")...); err != nil {
+		return err
+	}
+	if len(answer.Messages) != 1 {
+		return kit.Errorf("tell_failed", "没有收到送话回执")
 	}
 	j.TellDir = &dir
 	j.SentKey = it.Key
 	j.SentText = it.Text
 	j.SentPaths = it.Paths
 	j.Confirmed = it.Anchor
-	j.Pending = answer.Waiting
+	j.Pending = answer.Messages[0].State != "delivered"
 	j.Checking = false
 	j.State = "told"
 	if j.Handed == 0 && it.Need == "fix" {
@@ -237,8 +161,8 @@ func (s *service) updateCard(j *job, it item) error {
 			return err
 		}
 		for _, v := range history.Turns {
-			if v.Dir == c.Dir && v.Agent == c.To && v.Start >= c.Start {
-				host, session = v.Agent, v.Session
+			if v.Dir == c.Dir && strings.HasPrefix(v.Session, c.To+"/") && v.Start >= c.Start {
+				host, session, _ = strings.Cut(v.Session, "/")
 			}
 		}
 	}
@@ -246,5 +170,5 @@ func (s *service) updateCard(j *job, it item) error {
 		return nil
 	}
 	it.Paths = nil
-	return s.tell(j, it, c.Dir, session, host, false)
+	return s.tell(j, it, c.Dir, host+"/"+session, host, false)
 }

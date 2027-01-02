@@ -13,7 +13,7 @@ import (
 
 func TestRemoveDuringSession(t *testing.T) {
 	s := setup(t)
-	for name, path := range map[string]string{"aigit-agent-next": "aigit-plus/aigit-agent-next", "aigit-agent-hook": "aigit-plus/aigit-agent-next/hook", "aigit-notice": "aigit-plus/aigit-notice", "aigit-card": "aigit-plus/aigit-card"} {
+	for name, path := range map[string]string{"aigit-agent": "aigit-plus/aigit-agent", "aigit-agent-hook": "aigit-plus/aigit-agent/hook", "aigit-notice": "aigit-plus/aigit-notice", "aigit-card": "aigit-plus/aigit-card"} {
 		s.Install(name, kittest.Program(t, name, path))
 	}
 	home, err := os.MkdirTemp("", "notice")
@@ -29,7 +29,7 @@ func TestRemoveDuringSession(t *testing.T) {
 		}
 	}
 	register("install")
-	srv := s.Command(s.Dir, "aigit-agent-next", "serve")
+	srv := s.Command(s.Dir, "aigit-agent", "serve")
 	srv.Stderr = os.Stderr
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)

@@ -5,25 +5,14 @@
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
-  "types": "./lib/index.d.ts",
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.mjs"
-  },
   "exports": {
-    ".": {
-      "types": "./lib/index.d.ts",
-      "default": "./lib/index.js"
-    },
+    ".": "./lib/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
   "files": [
     "cordis.patch.yml",
-    "lib/",
-    "src/",
-    "README.md"
+    "lib/"
   ],
   "engines": {
     "node": ">=24.0.0",

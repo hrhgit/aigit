@@ -1,7 +1,7 @@
 //! 宿主汇总一行总结与 `aigit-test` 未配测试命令的提示（`setup` 与 `--check` 共用）。
 
 use crate::ext_hosts::HostNotice;
-use aigit_host_kit::Bundled;
+use crate::native::Bundled;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;

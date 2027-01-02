@@ -12,7 +12,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv("AIGIT_CARD_TEST_RECENT") != "1" {
 		os.Exit(m.Run())
 	}
-	if !slices.Equal(os.Args[1:], []string{"agent", "recent", "demo", "--batch", "--last", "5", "--json"}) {
+	if !slices.Equal(os.Args[1:], []string{"agent", "recent", "--input", "--json"}) {
 		os.Exit(2)
 	}
 	var query object
@@ -67,7 +67,7 @@ func TestRecentRelayReadsChangedSessions(t *testing.T) {
 		if err != nil || len(files) != 1 {
 			t.Fatalf("expected a single batch, got %v, %v", files, err)
 		}
-		want := object{"sessions": []string{"gone", "one", "two"}, "known": known}
+		want := object{"host": "demo", "last": 5, "sessions": []string{"gone", "one", "two"}, "known": known}
 		if got, err := os.ReadFile(files[0]); err != nil || string(got) != string(encode(want)) {
 			t.Fatalf("batch %s, want %s: %v", got, encode(want), err)
 		}

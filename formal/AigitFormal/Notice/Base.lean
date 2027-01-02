@@ -1,5 +1,5 @@
 /-!
-Messages in the new base (`aigit-agent-next/message`). A sender names the
+Messages in the new base (`aigit-agent/message`). A sender names the
 session, possibly one of its subagents, so who needs a message is settled.
 What is left is whether the base lets go of one it has accepted.
 

@@ -1,3 +1,4 @@
+from __future__ import annotations
 """Project-scope exclusive config setup (plan/install/check/remove_plan/remove)."""
 
 import contextlib

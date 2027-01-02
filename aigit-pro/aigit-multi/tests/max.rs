@@ -439,7 +439,7 @@ fn saved_thread(machine: &mut Machine, id: &str) {
     machine.install_origin();
     for (package, bin) in [
         ("aigit-agent", "aigit-agent"),
-        ("aigit-host-codex", "aigit-agent-codex"),
+        ("aigit-agent", "aigit-agent-hook"),
     ] {
         let binary = aigit_test_kit::build_bin(Path::new(multi_bin()), package, bin);
         machine.inner.link_bin(binary, bin);
@@ -543,7 +543,7 @@ fn busy_session_without_control_reports_failure_instead_of_deferring() {
             .bin_dir
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     };
-    let adapter = bin("aigit-agent-codex");
+    let adapter = bin("aigit-agent-hook");
     receiver.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
     let hook = |name: &str| {
         let event = serde_json::json!({
@@ -554,7 +554,7 @@ fn busy_session_without_control_reports_failure_instead_of_deferring() {
         let out = receiver.inner.exec(
             &adapter,
             &dir,
-            &["hook", name],
+            &["codex"],
             &[
                 ("AIGIT_AGENT_BIN", bin("aigit-agent").to_str().unwrap()),
                 ("AIGIT_NO_RUNNER", "1"),

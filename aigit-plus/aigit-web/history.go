@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +118,17 @@ func (list *revisionRows) load(s source, available bool, key string, args ...str
 	}
 	list.revision = str(r.value["revision"])
 	list.value = rows(r.value[key])
+	if key == "turns" {
+		for _, row := range list.value {
+			host, id, _ := strings.Cut(str(row["session"]), "/")
+			row["agent"], row["session"] = host, id
+			state := str(row["outcome"])
+			if state == "normal" {
+				state = "done"
+			}
+			row["state"] = state
+		}
+	}
 	return nil
 }
 
@@ -156,6 +168,10 @@ func (s source) workSnapshot(cache *workCache, r *raw, state object, now, from i
 			cache.titles = nil
 		} else if res := s.query("", "agent", "sessions"); res.err == nil {
 			cache.titles = rows(res.value["sessions"])
+			for _, row := range cache.titles {
+				host, id, _ := strings.Cut(str(row["session"]), "/")
+				row["agent"], row["session"] = host, id
+			}
 			cache.titlesAt = time.Now()
 		}
 	}

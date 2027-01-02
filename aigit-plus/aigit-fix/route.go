@@ -113,7 +113,7 @@ func (j *job) clear() error {
 	}
 	dir := *j.TellDir
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		if err := kit.Aigit(dir, &struct{}{}, "agent", "tell", "--key", j.SentKey, "--clear", "--json"); err != nil {
+		if err := kit.Aigit(dir, &struct{}{}, append(kit.RecallArgs("fix", j.SentKey), "--json")...); err != nil {
 			return err
 		}
 	}
@@ -203,9 +203,6 @@ func (s *service) route(id string, j *job) error {
 		it = j.Items[0]
 		if it.Checking {
 			if j.TellDir != nil && !j.Checking && j.Confirmed != "" {
-				if err := kit.Aigit(*j.TellDir, &struct{}{}, "agent", "tell", "--key", j.SentKey, "--checking", "--json"); err != nil {
-					return err
-				}
 				j.Checking = true
 			}
 			return nil

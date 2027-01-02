@@ -59,6 +59,7 @@ def main():
     if cwd is None:
         return 0
     payload["cwd"] = cwd
+    payload["hook_event_name"] = sys.argv[1]
     normalize_paths(payload, ("transcript_path", "agent_transcript_path"), distro)
     tool_input = payload.get("tool_input")
     is_patch = payload.get("tool_name") == "apply_patch"
@@ -77,11 +78,11 @@ def main():
     # The source and release package share this relative layout. Use the
     # release's sibling adapter when installed and the user's current one
     # when invoking the bridge directly from a source checkout.
-    adapter = Path(__file__).absolute().parents[3] / "bin/aigit-agent-codex"
+    adapter = Path(__file__).absolute().parents[3] / "bin/aigit-agent-hook"
     if not adapter.is_file():
-        adapter = Path.home() / ".local/aigit/bin/aigit-agent-codex"
+        adapter = Path.home() / ".local/aigit/bin/aigit-agent-hook"
     process = subprocess.run(
-        [adapter, "hook", sys.argv[1]],
+        [adapter, "codex"],
         input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
     )
     return process.returncode

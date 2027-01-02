@@ -1,20 +1,20 @@
 //! 核对并维护各工作目录的生成物清单（`aigit_plugin_kit::owned`）。
 //!
-//! 默认安装只在从零创建当刻认领文件（见 `aigit_host_kit::setup::baseline_owned`），重跑与 `--check`
+//! 默认安装只在从零创建当刻认领文件（见 `crate::native::setup::baseline_owned`），重跑与 `--check`
 //! 仅按本地清单与摘要核对（与 `aigit-disk` 一致，不跨作用域查宿主配置），去掉不再相符的条目。
 //! 显式运行 `aigit setup --repair` 时，仅把未跟踪、路径真实、且内容完全属于纯插件结构的宿主文件
 //! 补记进本程序清单；任何含用户键、额外文件、软链接或别家 owner 的文件一律不动。
 
 use crate::Result;
 use crate::hosts::Host;
-use aigit_host_kit::setup as host_setup;
+use crate::native::setup as host_setup;
 use aigit_plugin_kit::owned::{self, FileState, Manifest, OwnedFile, Proof};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use aigit_host_kit::setup::Baseline;
+pub use crate::native::setup::Baseline;
 
 /// 写进清单的 `owner`。
 pub const OWNER: &str = host_setup::SETUP_OWNER;
@@ -89,7 +89,7 @@ pub fn refresh(wt: &Path) -> Result<Claims> {
     Ok(claims)
 }
 
-/// 记下 `rels` 现在的底子（委托给 `aigit_host_kit::setup::baseline_owned`）。
+/// 记下 `rels` 现在的底子（委托给 `crate::native::setup::baseline_owned`）。
 pub fn baseline(wt: &Path, rels: &[String]) -> Result<Baseline> {
     host_setup::baseline_owned(wt, rels)
 }

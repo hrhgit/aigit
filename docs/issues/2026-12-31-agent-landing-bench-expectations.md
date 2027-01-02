@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-agent
 seen: 2026-12-31 ruihuas-MacBook-Air.local bb81e2b1
 ---
@@ -13,3 +13,5 @@ seen: 2026-12-31 ruihuas-MacBook-Air.local bb81e2b1
 **影响：** 两条旧预期使整组落地基准返回失败。
 
 **已知原因：** docs/plus/agent/landing.md 规定主、子 agent 适用同一套规则，回合结束时自己的后台任务还开着也落地。基准和说明还在检查旧规则。
+
+**处理：** 旧脚本随旧底座移除。TestQueueDecision、TestChildrenAndTasks 和 TestRunnerKeepsItsHoldAcrossLanding 分别核对入队、子任务、占位与落地。

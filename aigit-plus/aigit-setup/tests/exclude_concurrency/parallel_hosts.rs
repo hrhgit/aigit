@@ -1,9 +1,8 @@
 //! 并行宿主安装与跨工作树反向写入的真实进程屏障回归。
 
 use super::harness::{
-    DEMO_BLOCK, USER_HEADER, agent_host_setup_payload, demo_setup_payload, exclude_lock_path,
-    exclude_text, parse_json_output, prepare_demo_copy, release_barrier, setup_dual_host_env,
-    spawn_with_stdin,
+    DEMO_BLOCK, USER_HEADER, demo_setup_payload, exclude_lock_path, exclude_text,
+    parse_json_output, prepare_demo_copy, release_barrier, setup_dual_host_env, spawn_with_stdin,
 };
 use crate::common::Env;
 use aigit_plugin_kit::fsutil;
@@ -14,33 +13,34 @@ use std::time::Duration;
 #[test]
 #[cfg_attr(not(unix), ignore = "需要 Unix 与 Python 3.10+ 运行真实双宿主竞争回归")]
 fn parallel_hosts_via_agent_setup_preserve_both_blocks_and_user_lines() {
-    let Some((env, _demo)) = setup_dual_host_env("excl-race-parallel") else {
+    let Some((env, demo)) = setup_dual_host_env("excl-race-parallel") else {
         return;
     };
     let barrier_claude = env.repo.root.join("b-claude");
     let barrier_demo = env.repo.root.join("b-demo");
-    let agent_bin = env.repo.bin_dir.join("aigit-agent");
-    let payload =
-        agent_host_setup_payload("install", &[env.repo.repo.as_path()], &["claude", "demo"]);
-
-    let child = spawn_with_stdin(
+    let payload = demo_setup_payload("install", &[&env.repo.repo], &demo);
+    let other = spawn_with_stdin(
         &env,
-        &agent_bin,
+        &demo,
         &env.repo.repo,
-        &["host", "setup"],
-        &[
-            (
-                "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
-                format!("in_lock:{}", barrier_claude.display()),
-            ),
-            (
-                "AIGIT_DEMO_EXCLUDE_TEST_PAUSE",
-                format!("after_plan:{}", barrier_demo.display()),
-            ),
-        ],
+        &["setup"],
+        &[(
+            "AIGIT_DEMO_EXCLUDE_TEST_PAUSE",
+            format!("after_plan:{}", barrier_demo.display()),
+        )],
         Some(&payload),
     );
-
+    let child = spawn_with_stdin(
+        &env,
+        &env.repo.bin_dir.join("aigit-setup"),
+        &env.repo.repo,
+        &["--project", "--host", "claude", "--json"],
+        &[(
+            "AIGIT_SETUP_EXCLUDE_TEST_PAUSE",
+            format!("in_lock:{}", barrier_claude.display()),
+        )],
+        None,
+    );
     // 两个并行宿主分别持各自的 host 锁：claude 已拿公共 exclude 锁待写，demo 已完成锁外规划并停在加锁前。
     wait_until("claude in_lock barrier", Duration::from_secs(4), || {
         barrier_claude.join("reached").exists()
@@ -59,7 +59,9 @@ fn parallel_hosts_via_agent_setup_preserve_both_blocks_and_user_lines() {
     release_barrier(&barrier_demo);
     release_barrier(&barrier_claude);
 
-    let out = wait_child_output("aigit-agent host setup", child, WAIT_LIMIT);
+    let installed = wait_child_output("demo setup", other, WAIT_LIMIT);
+    assert!(installed.status.success(), "{installed:?}");
+    let out = wait_child_output("claude setup", child, WAIT_LIMIT);
     let json = parse_json_output(&out);
     assert_eq!(
         out.status.code(),
@@ -79,28 +81,15 @@ fn parallel_hosts_via_agent_setup_preserve_both_blocks_and_user_lines() {
     assert!(!fsutil::probe_lock_busy(&lock).unwrap());
 
     // 两家只读 check 均报告已安装且完整。
-    let chk_payload =
-        agent_host_setup_payload("check", &[env.repo.repo.as_path()], &["claude", "demo"]);
-    let chk_child = spawn_with_stdin(
-        &env,
-        &agent_bin,
-        &env.repo.repo,
-        &["host", "setup"],
-        &[],
-        Some(&chk_payload),
-    );
-    let chk_out = wait_child_output("host setup check", chk_child, WAIT_LIMIT);
-    let chk_json = parse_json_output(&chk_out);
-    assert_eq!(chk_out.status.code(), Some(0), "{chk_json}");
-    assert_eq!(chk_json["ok"], true, "{chk_json}");
-    assert_eq!(
-        chk_json["hosts"][0]["items"][0]["installed"], true,
-        "{chk_json}"
-    );
-    assert_eq!(
-        chk_json["hosts"][1]["items"][0]["installed"], true,
-        "{chk_json}"
-    );
+    for id in ["claude", "demo"] {
+        let check = env.setup(&["--check", "--project", "--host", id]);
+        assert_eq!(check.code, 0, "{}", check.out);
+        assert_eq!(
+            check.json["hosts"][0]["dirs"][0]["installed"], true,
+            "{}",
+            check.out
+        );
+    }
 }
 
 #[test]

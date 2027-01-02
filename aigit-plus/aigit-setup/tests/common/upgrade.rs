@@ -87,6 +87,7 @@ impl UpgradeEnv {
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", &self.repo.root)
+            .env("AIGIT_INSTALL_ROOT", &self.repo.root)
             .env("CLAUDE_CONFIG_DIR", self.repo.root.join(".claude"))
             .env("XDG_CONFIG_HOME", self.repo.root.join(".config"))
             .env("GIT_CONFIG_GLOBAL", &self.repo.gitconfig)
@@ -184,7 +185,8 @@ pub fn same_canon(a: &str, b: &Path) -> bool {
 /// 把 `install-v1/bin` 里的 `aigit-setup`/`aigit-agent` 换成带旧提交号与调用日志的包装脚本，
 /// 模拟旧版仍在盘上但提交号不同（且旧版 `on-event` 不认识额外宿主）。
 pub fn replace_v1_with_old_stubs(env: &UpgradeEnv, log: &Path) {
-    let ver = env!("CARGO_PKG_VERSION");
+    // 开发构建的提交号为 unknown，用旧版本号也能核对错配。
+    let ver = "0.0.1";
     let v1_setup = env.v1_bin.join(bin_name("aigit-setup"));
     let v1_agent = env.v1_bin.join(bin_name("aigit-agent"));
     let _ = fs::remove_file(&v1_setup);

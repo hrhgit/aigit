@@ -94,6 +94,7 @@ fn make_isolated_bin(dir: &Path, skip: &[&str]) {
             &dir.join("go"),
             r#"printf '%s %s %s %s\n' "$CGO_ENABLED" "$GOOS" "$GOARCH" "$*" >> "$(dirname "$0")/go.log"
 while [ "$1" != "-o" ]; do shift; done
+if [ "${2##*/}" = "${AIGIT_TEST_OMIT_BIN:-}" ]; then exit 0; fi
 mkdir -p "$(dirname "$2")"
 printf '#!/bin/sh\necho stub\n' > "$2"
 chmod +x "$2""#,
@@ -121,7 +122,7 @@ while [ $# -gt 0 ]; do
 done
 out_dir="{target_dir}/$triple/release"
 mkdir -p "$out_dir"
-for b in aigit aigit-agent aigit-who aigit-agent-agy aigit-agent-claude aigit-agent-codex aigit-agent-dsh aigit-bigfile aigit-board aigit-card aigit-crosscheck aigit-disk aigit-dispatch aigit-files aigit-github aigit-issue aigit-line aigit-graph aigit-mergedriver aigit-message aigit-multi aigit-parallel aigit-park aigit-platform aigit-readfs aigit-daemon aigit-review aigit-server aigit-settings aigit-setup aigit-test aigit-versions; do
+for b in aigit aigit-bigfile aigit-board aigit-card aigit-crosscheck aigit-disk aigit-dispatch aigit-files aigit-github aigit-issue aigit-line aigit-graph aigit-mergedriver aigit-message aigit-multi aigit-parallel aigit-park aigit-platform aigit-readfs aigit-daemon aigit-review aigit-server aigit-settings aigit-setup aigit-test aigit-versions; do
     if [ "$b" = "${{AIGIT_TEST_OMIT_BIN:-}}" ]; then continue; fi
     printf '#!/bin/sh\necho stub\n' > "$out_dir/$b"
     chmod +x "$out_dir/$b"
@@ -134,8 +135,8 @@ done"#,
 }
 
 #[test]
-fn package_script_refuses_missing_host_adapters() {
-    for missing in ["aigit-agent-agy", "aigit-agent-codex", "aigit-agent-dsh"] {
+fn package_script_refuses_missing_agent_programs() {
+    for missing in ["aigit-agent", "aigit-agent-hook", "aigit-agent-scripts"] {
         let lab = Lab::empty(&format!("package-missing-{missing}"));
         let bin = lab.root.join("bin");
         let target = lab.root.join("target");
@@ -296,9 +297,8 @@ fn package_script_verifies_elf_glibc_bounds_and_writes_release_txt() {
     assert!(
         cargo_args.contains("zigbuild")
             && cargo_args.contains("--target x86_64-unknown-linux-gnu.2.28")
-            && cargo_args.contains("-p aigit-host-agy")
-            && cargo_args.contains("-p aigit-host-codex")
-            && cargo_args.contains("-p aigit-host-dsh"),
+            && !cargo_args.contains("-p aigit-host-")
+            && !cargo_args.contains("-p aigit-agent"),
         "cargo_args={cargo_args}"
     );
     // Rust 程序都要核对。Go 程序是静态编译的，按清单认，不核对。
@@ -315,13 +315,11 @@ fn package_script_verifies_elf_glibc_bounds_and_writes_release_txt() {
     for name in included_line(&plan).split_whitespace() {
         assert_eq!(checked.contains(&name), !go.contains(name), "{name}：{out}");
     }
-    for name in [
-        "aigit",
-        "aigit-agent-agy",
-        "aigit-agent-codex",
-        "aigit-agent-dsh",
-    ] {
-        assert!(checked.contains(&name), "{name}：{out}");
+    assert!(checked.contains(&"aigit"), "{out}");
+    let builds = fs::read_to_string(bin_ok.join("go.log")).unwrap();
+    for name in ["aigit-agent", "aigit-agent-hook", "aigit-agent-scripts"] {
+        assert!(go.contains(name), "{name}：{out}");
+        assert!(builds.contains(&format!("/{name} ")), "{name}：{builds}");
     }
     let release_txt = assert_default_linux_archive(&out_ok, &archive_name, &pkg_root);
     assert!(

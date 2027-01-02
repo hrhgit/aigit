@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"maps"
 	"os"
@@ -44,17 +43,26 @@ type turnAnswer struct {
 }
 
 func (r repository) fetchTurns(known sources) *turnAnswer {
-	cmd := kit.Command(r.work, "", "agent", "turns", "--delta", "--json")
-	cmd.Stdin = bytes.NewReader(encode(known))
-	data, err := cmd.Output()
-	var a turnAnswer
-	if err != nil || kit.Decode(data, &a) != nil {
+	var answer struct {
+		Revision string                     `json:"revision"`
+		Sources  sources                    `json:"sources"`
+		Updates  map[string][]kit.AgentTurn `json:"updates"`
+	}
+	if err := kit.AigitWithInput(r.work, encode(object{"known": known}), &answer, "agent", "turns", "--input", "--json"); err != nil {
 		return nil
 	}
-	if a.Revision != nil && a.Sources != nil && a.Updates != nil || a.Turns != nil {
-		return &a
+	updates := map[string][]*turn{}
+	for key, rows := range answer.Updates {
+		updates[key] = []*turn{}
+		for _, row := range rows {
+			host, id, ok := strings.Cut(row.Session, "/")
+			if !ok {
+				return nil
+			}
+			updates[key] = append(updates[key], &turn{Agent: host, Session: id, Dir: row.Dir, Start: row.Start, End: row.End, Text: row.Text, Reply: row.Reply, State: row.State()})
+		}
 	}
-	return nil
+	return &turnAnswer{Revision: &answer.Revision, Sources: &answer.Sources, Updates: &updates}
 }
 
 func (r repository) history() *history { return r.fromSessions(nil) }

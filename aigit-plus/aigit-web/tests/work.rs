@@ -281,8 +281,8 @@ fn same_cards_on_web_and_bare_site() {
     let dir = lab.connect("work");
     let bin = build_bin(
         Path::new(crate::common::web_bin()),
-        "aigit-host-codex",
-        "aigit-agent-codex",
+        "aigit-agent",
+        "aigit-agent-hook",
     );
     let program = lab.bin_dir.join(bin.file_name().unwrap());
     copy_bin(&bin, &program);
@@ -291,7 +291,7 @@ fn same_cards_on_web_and_bare_site() {
     let hook = lab.exec(
         program,
         &dir,
-        &["hook", "UserPromptSubmit"],
+        &["codex"],
         &[],
         Some(input.to_string().as_bytes()),
     );

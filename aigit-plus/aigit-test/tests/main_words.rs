@@ -51,10 +51,9 @@ fn told(lab: &Lab, dir: &Path) -> Vec<Value> {
 /// The agent in `dir` ends its turn (Claude Code's Stop, nothing landed):
 /// what the hook hands over, empty when nothing.
 fn turn_end(lab: &Lab, dir: &Path) -> String {
-    let claude = lab.bin_dir.join(format!(
-        "aigit-agent-claude{}",
-        std::env::consts::EXE_SUFFIX
-    ));
+    let claude = lab
+        .bin_dir
+        .join(format!("aigit-agent-hook{}", std::env::consts::EXE_SUFFIX));
     let payload = json!({
         "session_id": "s1",
         "transcript_path": "/dev/null",
@@ -62,13 +61,7 @@ fn turn_end(lab: &Lab, dir: &Path) -> String {
         "hook_event_name": "Stop",
         "stop_hook_active": false,
     });
-    let out = lab.run_program(
-        &claude,
-        dir,
-        &["hook", "Stop"],
-        &[],
-        Some(&payload.to_string()),
-    );
+    let out = lab.run_program(&claude, dir, &["claude"], &[], Some(&payload.to_string()));
     assert_eq!(out.code, 0, "{out:?}");
     let text = out.out;
     if text.trim().is_empty() {
@@ -210,13 +203,7 @@ fn two_authors_in_one_landing_receive_only_their_own_block() {
             "hook_event_name":"PostToolUse", "tool_name":"Edit",
             "tool_input":{"file_path":dir.join(path)}, "tool_response":{"success":true}
         });
-        let out = lab.run_program(
-            &adapter,
-            &dir,
-            &["hook", "PostToolUse"],
-            &[],
-            Some(&payload.to_string()),
-        );
+        let out = lab.run_program(&adapter, &dir, &["claude"], &[], Some(&payload.to_string()));
         assert_eq!(out.code, 0, "{out:?}");
     }
     let main = lab.land_keep_change(&dir, "src/b", "changed");

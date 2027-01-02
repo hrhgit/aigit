@@ -80,7 +80,7 @@ fn a_missing_program_is_reported_and_registered_once_it_is_there() {
     let bin = build_bin(Path::new(setup_bin()), "aigit-issue", "aigit-issue");
     env.repo.link_bin(bin, "aigit-issue");
     assert_eq!(env.setup(&["_tick"]).code, 0);
-    assert_eq!(local(&env, "aigit.onEvent").matches("issue").count(), 1);
+    assert_eq!(local(&env, "aigit.status").matches("issue").count(), 1);
     assert_eq!(kinds(&env), [] as [&str; 0]);
     let checked = env.setup(&["--check"]);
     assert_eq!(checked.code, 0, "{} {}", checked.out, checked.err);

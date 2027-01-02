@@ -67,15 +67,15 @@ Mac arm64，已装 aigit 0.4.0 (0cbbb370)，临时中心、一个接入目录、
 
 ## 通知的复测
 
-四家共用 [notices_test.go](../../aigit-plus/aigit-agent-next/notices_test.go) 的场景，真实的 aigit、底座和两个插件，只有宿主是替身。[恢复测试](../../aigit-plus/aigit-agent-next/notices_recovery_test.go) 在收下、存好、交给宿主前后、宿主回答后各杀一次底座。写不进宿主时，要它动手的改从外面叫醒再说，看看就行的下一轮再说。新通知正在送时再交旧通知的成功和失败回执，核对新通知仍等自己的回执。
+四家共用 [notices_test.go](../../aigit-plus/aigit-agent/notices_test.go) 的场景，真实的 aigit、底座和两个插件，只有宿主是替身。[恢复测试](../../aigit-plus/aigit-agent/notices_recovery_test.go) 在收下、存好、交给宿主前后、宿主回答后各杀一次底座。写不进宿主时，要它动手的改从外面叫醒再说，看看就行的下一轮再说。新通知正在送时再交旧通知的成功和失败回执，核对新通知仍等自己的回执。
 
 ```sh
-aigit run --full "四家通知" -- go test -count=1 -run 'TestNotices|TestKernelEvents' ./aigit-plus/aigit-agent-next
+aigit run --full "四家通知" -- go test -count=1 -run 'TestNotices|TestKernelEvents' ./aigit-plus/aigit-agent
 aigit run --full "通知插件" -- go test -count=1 -run 'TestTells|TestAlarms|TestReverted|TestQuietWhileQueued|TestStrayedIntoMainCheckout' ./aigit-plus/aigit-autoland ./aigit-plus/aigit-notice
-AIGIT_LIVE=codex aigit run --full "临时会话" -- go test -count=1 -v -parallel 2 -run TestLiveNotices ./aigit-plus/aigit-agent-next
+AIGIT_LIVE=codex aigit run --full "临时会话" -- go test -count=1 -v -parallel 2 -run TestLiveNotices ./aigit-plus/aigit-agent
 ```
 
-最后一条开真实会话，花额度，平时不跑。换成 `agy`、`dsh` 或 `claude` 可单跑一家。[实跑](../../aigit-plus/aigit-agent-next/notices_live_test.go)用临时仓库和临时 hook 配置，核对收件会话、底座的送达记录、宿主自己的会话记录和模型复述。Codex 和 dsh 用临时配置目录，agy 和 Claude 借用本机登录，在临时项目中指定 hook。Mac 上 dsh 用 `magpie-responses/codex/gpt-6.2-sol`，agy 用 `gemini-4-neon-low`。
+最后一条开真实会话，花额度，平时不跑。换成 `agy`、`dsh` 或 `claude` 可单跑一家。[实跑](../../aigit-plus/aigit-agent/notices_live_test.go)用临时仓库和临时 hook 配置，核对收件会话、底座的送达记录、宿主自己的会话记录和模型复述。Codex 和 dsh 用临时配置目录，agy 和 Claude 借用本机登录，在临时项目中指定 hook。Mac 上 dsh 用 `magpie-responses/codex/gpt-6.2-sol`，agy 用 `gemini-4-neon-low`。
 
 2027-01-02 在 Linux 上用 Claude Code（haiku）跑，7 个场景都通过：
 

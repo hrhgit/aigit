@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "id": "autoland",
+  "entrypoints": [
+    "aigit-autoland"
+  ],
+  "go": {
+    "aigit-autoland": "aigit-plus/aigit-autoland"
+  },
+  "interfaces": {
+    "kernel_request": 2
+  },
+  "capabilities": {
+    "commands": [
+      "autoland"
+    ],
+    "points": [
+      "status"
+    ]
+  }
+}

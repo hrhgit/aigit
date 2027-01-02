@@ -11,7 +11,8 @@ import (
 	kit "github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
-const turnKey = "aigit-agent.turnEnd.keep"
+const turnKey = "aigit-agent.on.keep"
+const turnListener = `{"v":1,"match":{"type":"turn.end"}}`
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "pre-push" {
@@ -25,17 +26,17 @@ func main() {
 	defer app.Recover()
 	remote := app.Flags.String("sync", "", "声明时打开同步，指定专用私有裸库")
 	cmd, args := app.Command(map[string]string{
-		"add":            "声明目录并安装忽略与推送检查",
-		"save":           "保存本机变化，可指定目录",
-		"log":            "列出目录版本",
-		"resolve":        "用当前目录解决冲突，指定对方版本",
-		"restore":        "把旧版恢复为新的一版",
-		"status":         "查看声明和登记",
-		"install":        "登记轮末保存",
-		"uninstall":      "停止轮末保存，保留历史和推送检查",
-		"settings":       "列出设置",
-		"agent-turn-end": "",
-	}, "agent-turn-end")
+		"add":         "声明目录并安装忽略与推送检查",
+		"save":        "保存本机变化，可指定目录",
+		"log":         "列出目录版本",
+		"resolve":     "用当前目录解决冲突，指定对方版本",
+		"restore":     "把旧版恢复为新的一版",
+		"status":      "查看声明和登记",
+		"install":     "登记轮末保存",
+		"uninstall":   "停止轮末保存，保留历史和推送检查",
+		"settings":    "列出设置",
+		"agent-event": "",
+	}, "agent-event")
 	if cmd == "settings" {
 		app.SaySettings()
 		return
@@ -55,41 +56,35 @@ func main() {
 	if err != nil {
 		app.Fail(err)
 	}
-	app.Say(result, text)
+	if cmd != "agent-event" {
+		app.Say(result, text)
+	}
 	if result["ok"] == false {
 		// 轮末调用方只转发失败命令的标准错误。
-		if cmd == "agent-turn-end" && app.JSON {
+		if cmd == "agent-event" && app.JSON {
 			fmt.Fprintln(os.Stderr, text)
 		}
 		os.Exit(1)
 	}
 }
 
-type turn struct {
-	Protocol int    `json:"protocol"`
-	Agent    string `json:"agent"`
-	Session  string `json:"session"`
-	Dir      string `json:"dir"`
-	At       int64  `json:"at"`
-}
-
 func execute(g *kit.Git, cmd string, args []string, remote string) (map[string]any, string, error) {
 	result := map[string]any{"ok": true}
-	if cmd == "agent-turn-end" {
+	if cmd == "agent-event" {
 		data, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return nil, "", err
 		}
-		var event turn
+		var event kit.PeerEvent
 		if err := kit.Decode(data, &event); err != nil {
 			return nil, "", err
 		}
-		if event.Protocol != 1 || event.Dir != g.WorkTree {
+		if event.V != 1 || event.Type != "turn.end" || event.Dir != g.WorkTree {
 			return nil, "", kit.Errorf("protocol", "轮末请求与当前目录不符")
 		}
 		result["protocol"] = 1
 	}
-	if cmd == "agent-turn-end" || (cmd == "save" && len(args) == 0) {
+	if cmd == "agent-event" || (cmd == "save" && len(args) == 0) {
 		dirs, err := g.KeepDirs()
 		if err != nil || len(dirs) == 0 {
 			return result, "", err
@@ -151,7 +146,7 @@ func execute(g *kit.Git, cmd string, args []string, remote string) (map[string]a
 		}
 		return result, "已恢复并保存", nil
 	}
-	return saveAll(g, dirs, len(args) == 0, cmd == "agent-turn-end", result)
+	return saveAll(g, dirs, len(args) == 0, cmd == "agent-event", result)
 }
 
 func registration(g *kit.Git, dirs []string, cmd string) (map[string]any, string, error) {
@@ -159,10 +154,10 @@ func registration(g *kit.Git, dirs []string, cmd string) (map[string]any, string
 	if err != nil {
 		return nil, "", err
 	}
-	registered := value != nil && *value == "v1"
+	registered := value != nil && *value == turnListener
 	changed := false
 	if cmd == "install" && len(dirs) > 0 && !registered {
-		if err := g.SetConfig(turnKey, "v1"); err != nil {
+		if err := g.SetConfig(turnKey, turnListener); err != nil {
 			return nil, "", err
 		}
 		registered, changed = true, true

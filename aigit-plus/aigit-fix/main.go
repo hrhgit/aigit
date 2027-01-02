@@ -41,9 +41,9 @@ func main() {
 		"install": "启用跟进", "uninstall": "停用跟进",
 		"settings": "列出设置", "status": "查看进度",
 		"sync": "报告当前问题", "take": "接手修复", "release": "结束接手",
-		"guard": "复查一项修复", "_tick": "重试未完成的交付",
+		"agent-event": "", "guard": "复查一项修复", "_tick": "重试未完成的交付",
 	}
-	cmd, args := app.RequireCommand(commands, []string{"install", "uninstall", "settings", "status", "sync", "take", "release", "guard", "_tick"}, "_tick")
+	cmd, args := app.RequireCommand(commands, []string{"install", "uninstall", "settings", "status", "sync", "take", "release", "guard", "_tick", "agent-event"}, "_tick", "agent-event")
 	if cmd == "settings" {
 		app.SaySettings(kit.Enabled("fix", true, "跟进修复"), kit.Setting{Key: "aigit-fix.fixer", Scope: "machine", Type: "text", Group: "修复", Title: "自动修复的宿主，可附模型和思考强度"})
 		return
@@ -58,6 +58,8 @@ func main() {
 	}
 	s := service{git: git, root: filepath.Join(git.DataDir(), "fix")}
 	switch cmd {
+	case "agent-event":
+		err = s.checkMessage()
 	case "install", "uninstall":
 		err = s.register(app, cmd == "install")
 	case "status":

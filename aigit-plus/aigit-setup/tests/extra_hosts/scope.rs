@@ -58,7 +58,7 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
             "config",
             "--local",
             "aigit-agent.host.demo.path",
-            "/abs/demo",
+            env.repo.bin_dir.join("aigit-agent-demo").to_str().unwrap(),
         ],
     );
     let before = base_calls(&env).len();
@@ -85,7 +85,7 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
     assert_eq!(calls.len(), before + 1);
     assert_eq!(calls[before]["scope"], "global");
     assert_eq!(calls[before]["dirs"], serde_json::json!([]));
-    assert_eq!(calls[before]["hosts"], serde_json::json!(["demo"]));
+    assert_eq!(calls[before]["id"], "demo");
     let preview = env.setup_in(&bare, &["--dry-run", "--global", "--host", "demo"]);
     assert_eq!(preview.code, 0, "{}", preview.out);
     let preview_step = step(&preview.json, "extra-hosts");
@@ -102,6 +102,12 @@ fn worktree_invocation_covers_main_skips_deleted_and_keeps_bare() {
 #[test]
 fn mixed_registrations_keep_global_only_out_of_project_batches() {
     let env = env_with_fake_base("extra-mixed-scopes");
+    env.write_bin(
+        "codex",
+        "#!/bin/sh
+exit 0
+",
+    );
     register(&env, "codex");
     register(&env, "demo");
     let installed = env.setup(&["--only", "agent"]);
@@ -126,18 +132,11 @@ fn mixed_registrations_keep_global_only_out_of_project_batches() {
     }
     let calls = base_calls(&env);
     let mut project_ops = Vec::new();
-    let mut probes = 0;
     for call in &calls {
-        if call["scope"] == "global" {
-            assert_eq!(call["hosts"], serde_json::json!(["codex"]));
-            assert_eq!(call["op"], "check");
-            probes += 1;
-        } else {
-            assert_eq!(call["hosts"], serde_json::json!(["demo"]));
-            project_ops.push(call["op"].as_str().unwrap());
-        }
+        assert_eq!(call["scope"], "project");
+        assert_eq!(call["id"], "demo");
+        project_ops.push(call["op"].as_str().unwrap());
     }
-    assert_eq!(probes, 3, "{calls:?}");
     assert_eq!(
         project_ops,
         [
