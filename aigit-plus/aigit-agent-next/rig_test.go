@@ -53,11 +53,15 @@ var rigs = []string{"claude", "codex", "agy", "dsh"}
 func newRig(t *testing.T, name string) *rig {
 	t.Helper()
 	r := &rig{scene: newScene(t), host: name}
-	r.to = name + "/" + map[string]string{"claude": "s1", "codex": "s1", "agy": "s1", "dsh": "s1"}[name]
-	map[string]func(){"claude": r.claude, "codex": r.codex, "agy": r.agy, "dsh": r.dsh}[name]()
+	r.fake()
+	return r
+}
+
+func (r *rig) fake() {
+	r.to = r.host + "/s1"
+	map[string]func(){"claude": r.claude, "codex": r.codex, "agy": r.agy, "dsh": r.dsh}[r.host]()
 	r.write(r.path, "")
 	r.scene.env = append(r.scene.env, "AIGIT_AGENT_DIE="+filepath.Join(r.base, "die"))
-	return r
 }
 
 // dieAt 让底座走到这一步时当场没了。

@@ -67,15 +67,15 @@ Mac arm64，已装 aigit 0.4.0 (0cbbb370)，临时中心、一个接入目录、
 
 ## 通知的复测
 
-七种通知的共用场景和预期写在底座的 [notices_test.go](../../aigit-plus/aigit-agent-next/notices_test.go)：真实的 aigit、底座和两个插件，只有宿主是替身。`TestNoticesSurvive` 在收下、存好、交给宿主前后、宿主回答后各杀一次底座，都不丢、不重复。`TestNoticesUnwritten` 让 hook 写不进宿主：要它动手的改从外面叫醒再说，看看就行的下一轮再说。
+四家共用 [notices_test.go](../../aigit-plus/aigit-agent-next/notices_test.go) 的场景，真实的 aigit、底座和两个插件，只有宿主是替身。[恢复测试](../../aigit-plus/aigit-agent-next/notices_recovery_test.go) 在收下、存好、交给宿主前后、宿主回答后各杀一次底座。写不进宿主时，要它动手的改从外面叫醒再说，看看就行的下一轮再说。新通知正在送时再交旧通知的成功和失败回执，核对新通知仍等自己的回执。
 
 ```sh
-aigit run -- go test -count=1 -run 'TestNotices|TestKernelEvents' ./aigit-plus/aigit-agent-next
-aigit run -- go test -count=1 ./aigit-plus/aigit-autoland ./aigit-plus/aigit-notice
-AIGIT_LIVE=claude go test -count=1 -v -timeout 30m -run TestLiveNotices ./aigit-plus/aigit-agent-next
+aigit run --full "四家通知" -- go test -count=1 -run 'TestNotices|TestKernelEvents' ./aigit-plus/aigit-agent-next
+aigit run --full "通知插件" -- go test -count=1 -run 'TestTells|TestAlarms|TestReverted|TestQuietWhileQueued|TestStrayedIntoMainCheckout' ./aigit-plus/aigit-autoland ./aigit-plus/aigit-notice
+AIGIT_LIVE=codex aigit run --full "临时会话" -- go test -count=1 -v -parallel 2 -run TestLiveNotices ./aigit-plus/aigit-agent-next
 ```
 
-最后一条开真实会话，花额度，平时不跑。它只用临时仓库和临时 hook 配置，核对底座记着已送到，并且宿主自己的会话记录里有这段话。
+最后一条开真实会话，花额度，平时不跑。换成 `agy`、`dsh` 或 `claude` 可单跑一家。[实跑](../../aigit-plus/aigit-agent-next/notices_live_test.go)用临时仓库和临时 hook 配置，核对收件会话、底座的送达记录、宿主自己的会话记录和模型复述。Codex 和 dsh 用临时配置目录，agy 和 Claude 借用本机登录，在临时项目中指定 hook。Mac 上 dsh 用 `magpie-responses/codex/gpt-6.2-sol`，agy 用 `gemini-4-neon-low`。
 
 2027-01-02 在 Linux 上用 Claude Code（haiku）跑，7 个场景都通过：
 
@@ -88,6 +88,20 @@ AIGIT_LIVE=claude go test -count=1 -v -timeout 30m -run TestLiveNotices ./aigit-
 | 误写到主检出 | 附在那次写文件的结果里 |
 
 `claude -p` 做完一轮就退出，所以闲着时从外面叫醒只用替身试过。
+
+2027-01-02，任务卡 `65d1b955` 在 Mac 上逐家实跑。Claude 登录过期，Mac 复测用替身，表中 Claude 的真实会话依据是上面的 Linux 结果。每家另用替身验证作者仍在时别人不收、作者离开后两种顺序、再次碰文件不重复。
+
+| 通知 | Claude Code | Codex | agy | dsh |
+|---|---|---|---|---|
+| 非冲突原因未落地 | 拒绝后轮末说 | 同左 | 同左 | 同左 |
+| 没记下版本 | 轮末说 | 同左 | 同左 | 同左 |
+| 落地环境出错 | 只报警 | 同左 | 同左 | 同左 |
+| 排队过久 | 排队时安静，被拒后续开时说 | 同左 | 续开后停下时说 | 续开时说 |
+| 检查没过阻止落地 | 认出失败 | 结果未知 | 结果未知 | 认出失败 |
+| 普通撤回 | 别人读文件、作者回来各一次 | 别人用补丁写文件、作者回来各一次 | 别人读文件后调模型、作者回来各一次 | 别人读文件、作者回来各一次 |
+| 误写主检出 | 随工具结果 | 随补丁结果 | 下一次调模型 | 随工具结果 |
+
+对照用的 `make check` 退出 1。Codex 和 agy 的工具结果没有结构化退出码，替身场景中该版本仍会落地。四家遇到落地前检查明确拒绝时都能拦住。Codex 的 Bash 不报读写路径，实测用 `apply_patch` 触发文件提示。agy 的工具结束不能附话，且自身不报会话结束，实跑由底座管理进程，退出时补记离开。临时会话结束后等续开，外部叫醒仍只用替身核对。
 
 **接一家新宿主：** 在 `noticeHosts` 加上名字，在 `after` 里写它报工具结果的原文，再在 `liveHosts` 里写怎样开一轮、怎样接着原来的会话。场景和预期不用改。
 

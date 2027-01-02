@@ -21,7 +21,7 @@ import (
 // 场景和预期不用改。单跑一家：
 //
 //	aigit run -- go test -count=1 -run 'TestNotices/claude' ./aigit-plus/aigit-agent-next
-var noticeHosts = []string{"claude"}
+var noticeHosts = rigs
 
 // stage 是接好一个工作目录的真实中心。
 type stage struct {
@@ -30,11 +30,30 @@ type stage struct {
 }
 
 func newStage(t *testing.T, host string) *stage {
+	s := setupStage(t, host)
+	s.fake()
+	if host == "agy" {
+		// agy 无结束通知，走底座启动和收尾，按实际进程退出补记。
+		self, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.copy(self, filepath.Join(filepath.Dir(s.exe), "agy"))
+		s.scene.env = append(s.scene.env, "CONTROL_HOST=agy")
+		s.check([]string{"start", "agy", "--prompt", "改一下"}, s.to)
+		t.Cleanup(func() { _, _ = s.try("stop", s.to, "--end") })
+	}
+	s.fire(onStart, "startup")
+	s.fire(onPrompt, "改一下")
+	return s
+}
+
+func setupStage(t *testing.T, host string) *stage {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("落地前的检查用 sh 写")
 	}
-	r := newRig(t, host)
+	r := &rig{scene: newScene(t), host: host}
 	s := &stage{rig: r, main: r.dir}
 	bin := filepath.Dir(s.exe)
 	s.copy(kittest.Program(t, "aigit", ""), filepath.Join(bin, "aigit"))
@@ -59,8 +78,6 @@ func newStage(t *testing.T, host string) *stage {
 	s.aigit("", "plugin", "add", "agent-next", "--on-event", "--events", "landed", "--events", "noop", "--events", "rejected", "--events", "canceled", "--events", "reverted")
 	s.run("", "aigit-autoland", "install")
 	s.run("", "aigit-notice", "install")
-	s.fire(onStart, "startup")
-	s.fire(onPrompt, "改一下")
 	t.Cleanup(func() {
 		if t.Failed() {
 			for _, op := range [][]string{{"crashes"}, {"events", "--last", "40"}} {
@@ -116,7 +133,7 @@ func (s *stage) preLand(script string) {
 func (s *stage) after(hook, kind, path string) string {
 	s.t.Helper()
 	if s.host != "claude" {
-		s.t.Fatalf("还没写 %s 怎样报工具结果", s.host)
+		return s.nativeTool(hook, kind, path)
 	}
 	raw, old := map[string]payload{
 		"write": {"tool_name": "Write", "tool_input": payload{"file_path": path, "content": "x"}, "tool_response": payload{"type": "update"}},
@@ -134,7 +151,58 @@ func (s *stage) after(hook, kind, path string) string {
 		for key, value := range raw {
 			p[key] = value
 		}
-		p["tool_use_id"] = "n-" + kind + fmt.Sprint(s.turn)
+		p["tool_use_id"] = "n-" + kind + s.call()
+		return p
+	}
+	return s.fire("", "")
+}
+
+// Codex 只报补丁的路径。用同一文件的写入检验碰到它时的提示。
+func (s *stage) nativeTool(hook, kind, path string) string {
+	old := s.raw
+	defer func() { s.raw = old }()
+	s.raw = func(string, string) payload {
+		p := old(onWrite, path)
+		id := "n-" + kind + s.call()
+		switch s.host {
+		case "codex":
+			p["hook_event_name"], p["tool_use_id"] = hook, id
+			if kind == "shell-read" {
+				p["tool_name"], p["tool_input"] = "Bash", payload{"command": "cat f"}
+			}
+			if kind == "check" {
+				p["tool_name"], p["tool_input"] = "Bash", payload{"command": "go test ./..."}
+				p["tool_response"] = "Process exited with code 1"
+			} else {
+				p["tool_response"] = "Done"
+			}
+		case "agy":
+			p["hookEventName"] = hook
+			call := p["toolCall"].(payload)
+			call["id"] = id
+			p["result"], p["error"] = "ok", ""
+			if kind == "read" {
+				call["name"] = "read_file"
+			}
+			if kind == "check" {
+				call["name"], call["args"] = "run_command", payload{"CommandLine": "go test ./..."}
+				p["result"] = "Exit code: 1"
+			}
+		case "dsh":
+			p["hook"], p["callId"] = "tools/pre-execute", id
+			if kind == "read" {
+				p["name"] = "read"
+			}
+			value := payload{}
+			if kind == "check" {
+				p["name"], p["args"] = "bash", payload{"command": "go test ./..."}
+				value = payload{"kind": "foreground", "exitCode": 1}
+			}
+			if hook == "PostToolUse" {
+				p["hook"] = "tools/post-execute"
+				p["result"] = payload{"isError": false, "value": value}
+			}
+		}
 		return p
 	}
 	return s.fire("", "")
@@ -142,7 +210,16 @@ func (s *stage) after(hook, kind, path string) string {
 
 func (s *stage) tool(kind, path string) string {
 	s.t.Helper()
-	return s.after("PreToolUse", kind, path) + s.after("PostToolUse", kind, path)
+	s.calls++
+	before := s.after("PreToolUse", kind, path)
+	after := s.after("PostToolUse", kind, path)
+	if s.host == "agy" {
+		if strings.Contains(before+after, "· ") {
+			s.t.Error("工具前后都不能附话", before, after)
+		}
+		after += s.fire(onStep, "")
+	}
+	return before + after
 }
 
 // others 换成另一个会话做一件事。
@@ -151,7 +228,14 @@ func (s *stage) others(session string, do func() string) string {
 	defer func() { s.raw = old }()
 	s.raw = func(kind, arg string) payload {
 		p := old(kind, arg)
-		p["session_id"] = session
+		switch s.host {
+		case "agy":
+			p["conversationId"], p["rootConversationId"] = session, session
+		case "dsh":
+			p["session"], p["root"] = session, session
+		default:
+			p["session_id"] = session
+		}
 		return p
 	}
 	return do()
@@ -207,6 +291,15 @@ var noticeScenes = []struct {
 	{"检查没过", func(s *stage) {
 		s.write(s.file(), "v1\n")
 		s.tool("check", "")
+		if s.host == "agy" || s.host == "codex" {
+			s.fire(onStop, "")
+			s.delivered(0)
+			if s.main1() != "v1" {
+				s.t.Error("未知结果被当成了失败")
+			}
+			s.t.Log("宿主未给结构化退出码，检查失败无法识别")
+			return
+		}
 		s.has(s.fire(onStop, ""), "这次的改动没进主干", "`go test`")
 		if got := s.fire(onStop, ""); strings.Contains(got, "· ") {
 			s.t.Errorf("说了第二次：%s", got)
@@ -266,6 +359,7 @@ var noticeScenes = []struct {
 		text := s.arrived(1)
 		s.has(text, "编译不过")
 		s.remember(s.line(text)) // 宿主把它记成用户说的话
+		s.fire(onPrompt, text)
 		s.delivered(1)
 	}},
 	// 作者下一轮开头看到自己的，不被叫醒。
@@ -281,7 +375,7 @@ var noticeScenes = []struct {
 		if got := s.others("s3", func() string { return s.tool("read", s.file()) }); strings.Contains(got, "撤回") {
 			s.t.Error("作者还在，不用告诉别人", got)
 		}
-		s.has(s.fire(onPrompt, "继续"), "你落地的", "撤回")
+		s.has(s.fire(onPrompt, "继续"), "你落地的", "撤回", landing[:12])
 		s.delivered(1)
 	}},
 	{"撤回后别人先碰文件", func(s *stage) { s.reverted(false) }},
@@ -305,7 +399,11 @@ func (s *stage) landAndLeave(end string) string {
 		s.t.Fatal("没有落地", got)
 	}
 	if end != "" {
-		s.fire(onEnd, "")
+		if s.host == "agy" {
+			s.check([]string{"stop", s.to, "--end"}, s.to)
+		} else {
+			s.fire(onEnd, "")
+		}
 	}
 	cmd := exec.Command("git", "rev-parse", "refs/aigit/main")
 	cmd.Dir, cmd.Env = s.main, s.scene.env
@@ -329,11 +427,15 @@ func (s *stage) sent(n int) {
 // reverted 是作者离开后被撤回。back 是它先回来。
 func (s *stage) reverted(back bool) {
 	s.t.Helper()
-	s.aigit("claude/bob", "revert", s.landAndLeave("end"))
+	landing := s.landAndLeave("end")
+	s.aigit("claude/bob", "revert", landing)
 	s.sent(1)
 	author := func() {
+		if s.host == "agy" {
+			s.check([]string{"start", "--session", s.to, "--prompt", "继续"}, s.to)
+		}
 		s.fire(onStart, "resume")
-		s.has(s.fire(onPrompt, "继续"), "你落地的", "撤回")
+		s.has(s.fire(onPrompt, "继续"), "你落地的", "撤回", landing[:12])
 		if got := s.fire(onPrompt, "再来"); strings.Contains(got, "撤回") {
 			s.t.Error("作者又看到一次", got)
 		}
@@ -342,8 +444,13 @@ func (s *stage) reverted(back bool) {
 		author()
 	}
 	other := func() string { return s.tool("read", s.file()) }
+	if s.host == "codex" {
+		if got := s.others("s2", func() string { return s.tool("shell-read", s.file()) }); strings.Contains(got, "撤回") {
+			s.t.Error("命令没有报出读取路径", got)
+		}
+	}
 	first := s.others("s2", other)
-	s.has(first, "撤回")
+	s.has(first, "供参考", "撤回", landing[:12])
 	if strings.Contains(first, "你落地的") || strings.Contains(first, s.to) {
 		s.t.Error("给别人的应当是中性的", first)
 	}
@@ -353,7 +460,14 @@ func (s *stage) reverted(back bool) {
 	if !back {
 		author()
 	}
+	if got := s.tool("read", s.file()); strings.Contains(got, "撤回") {
+		s.t.Error("作者碰文件又看到一次", got)
+	}
 	s.delivered(1)
+	s.to = s.host + "/s2"
+	s.delivered(1)
+	s.to = s.host + "/s3"
+	s.delivered(0)
 }
 
 func TestNotices(t *testing.T) {
@@ -365,61 +479,4 @@ func TestNotices(t *testing.T) {
 			})
 		}
 	}
-}
-
-// 收下和送出前后杀掉底座，不丢也不多说。
-func TestNoticesSurvive(t *testing.T) {
-	for _, where := range []string{"say.before", "say.saved", "hook.before", "hook.sending", "hook.answered"} {
-		t.Run(where, func(t *testing.T) {
-			t.Parallel()
-			s := newStage(t, "claude")
-			s.write(s.file(), "v1\n")
-			s.tool("check", "")
-			s.dieAt(where)
-			s.has(s.fire(onStop, ""), "`go test`")
-			s.died()
-			s.delivered(1)
-			if got := s.fire(onStop, ""); strings.Contains(got, "· ") {
-				t.Errorf("说了第二次：%s", got)
-			}
-		})
-	}
-}
-
-// unheard 跑一次 hook，但宿主那头写不进去。
-func (s *stage) unheard(kind, arg string) {
-	s.t.Helper()
-	deaf, err := os.Open(os.Args[0]) // 只读，写就失败
-	if err != nil {
-		s.t.Fatal(err)
-	}
-	defer func() { _ = deaf.Close() }()
-	s.stdout = deaf
-	defer func() { s.stdout = nil }()
-	s.fire(kind, arg)
-}
-
-// 写给宿主失败不算说过，要它动手的从外面叫醒它再说，看看就行的下一轮再说。
-func TestNoticesUnwritten(t *testing.T) {
-	t.Run("没进主干", func(t *testing.T) {
-		t.Parallel()
-		s := newStage(t, "claude")
-		s.write(s.file(), "v1\n")
-		s.tool("check", "")
-		s.unheard(onStop, "")
-		text := s.arrived(1)
-		s.has(text, "这次的改动没进主干", "`go test`")
-		s.remember(s.line(text))
-		s.delivered(1)
-	})
-	t.Run("被撤回", func(t *testing.T) {
-		t.Parallel()
-		s := newStage(t, "claude")
-		s.aigit("claude/bob", "revert", s.landAndLeave(""))
-		s.sent(1)
-		s.unheard(onPrompt, "继续")
-		s.fire(onStop, "")
-		s.has(s.fire(onPrompt, "再来"), "你落地的", "撤回")
-		s.delivered(1)
-	})
 }

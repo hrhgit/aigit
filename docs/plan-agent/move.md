@@ -10,7 +10,7 @@
 |---|---|---|
 | 1（已做完） | 服务、事件、条件、Claude 适配器、录样例和重放、每次一启的插件、崩溃恢复和崩溃记录 | 临时仓库里开一个真实 Claude 会话，事件齐全，附话、拦下、改写各成功一次。服务中途被杀，会话照常，后台查得到这次崩溃 |
 | 2（已做完） | Codex、`agy`、`dsh` 适配器 | 四家过同一套测试，各跑一次真实会话。见[宿主实测](hosts.md#四家现在能做到什么) |
-| 3（已做完） | 送话 | 插话、排队、挂在文件上、轮末、叫醒都走 `say`。每个中断点都不丢、不重复。见[送话](messages.md)，真实会话只在 Claude Code 上试过，[另外三家还没有](hosts.md#四家怎样从外面送话) |
+| 3（已做完） | 送话 | 插话、排队、挂在文件上、轮末、叫醒都走 `say`。见[送话](messages.md)、[七种通知实测](../plan-local/aigit-autoland.md#通知的复测)和[从外面送话](hosts.md#四家怎样从外面送话) |
 | 4（已做完） | 脚本规则、长开的插件 | [scripts.md](scripts.md) 的规则例子照原文能跑，`why` 能说清每次结果的来由。另写了一个长开的 Go 插件和一个 shell 插件，在 [`examples/agent-plugins/`](../../examples/agent-plugins/)，只用公开接口。[速度](service.md#规则和长开的插件)已在 Linux 上量过 |
 | 5（已做完） | 启动、续开、停下，查记录、模型、额度 | [会话和查询](interface.md#会话)四家过同一套测试。三家真实会话停下后同号续开，Claude Code 未登录。四家模型和额度已与旧版[逐项对照](hosts.md#启动和查询实测) |
 | 6（已做完） | 流程、定时 | [审查例子](scripts.md#流程)在两个真实 Codex 会话上走完，审查中途重启服务，只有一次审查启动。见[第 6 步实测](#第-6-步实测) |
@@ -51,7 +51,9 @@
 
 **删掉旧底座以前，上一段那些必须先有去处。** 现在每天的自动记版本和自动落地都在旧底座里，直接删就没有了。它们的去处取决于正在讨论的协作方案，不挡第 1 到 6 步。
 
-**[每种通知](../plan-local/notice-rules.md#新底座上每种通知归谁)也要先有去处。** 26 种逐条核对，还有标着“没人管”的就不删。2027-01-02 已没有“没人管”的，[七种共用通知](../plan-local/aigit-autoland.md#通知的复测)在 Claude Code 上用真实会话核对过，另外三家还没有。旧底座 `tests/host_receipts.rs`、`host_receipts/delivery_gaps.rs` 和 `landing_reverted/authors.rs` 里的中断、离开再回来、写出失败，要在新底座上各有对应的用例。
+**[每种通知](../plan-local/notice-rules.md#新底座上每种通知归谁)也要先有去处。** 26 种逐条核对，还有标着“没人管”的就不删。2027-01-02 已没有“没人管”的，[七种共用通知](../plan-local/aigit-autoland.md#通知的复测)已在四家核对。旧底座 `tests/host_receipts.rs`、`host_receipts/delivery_gaps.rs` 和 `landing_reverted/authors.rs` 里的中断、离开再回来、写出失败，见新底座的 `TestNotices`、`TestNoticesSurvive`、`TestNoticesUnwritten` 和 `TestNoticesLateAck`。
+
+第 7 步可继续汇合验收。切换前仍要处理能力缺口或由负责人确认接受这些限制。Codex、agy 缺命令退出码，Codex 缺命令读文件路径，agy 缺工具结果附话和自行启动时的会话结束通知。四家闲着时从外面叫醒的通知还要用真实常驻会话核对。
 
 撤回时按落地记录中的作者和收件人分别生成提示。原作者离开后，其他人碰到相关文件只收到一次中性提示。原作者回来仍收到给自己的那条。两种先后顺序都要核对，并复跑 `no_prose_match`。[旧底座按提示文字判断收件场景的问题](../issues/2027-01-02-agent-revert-prose.md)
 
