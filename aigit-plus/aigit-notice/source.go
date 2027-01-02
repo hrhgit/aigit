@@ -71,6 +71,31 @@ func otherSources(dir string, ids []string, exclude string) map[string]string {
 	}
 	return result
 }
+
+// 撤回提交由撤回者创建。先前作者已经收到对应的撤回通知，不再把撤回提交报成同伴改动。
+func revertedBy(dir, commit, agent string) bool {
+	if !kit.ValidOID(commit) || agent == "" {
+		return false
+	}
+	data, ok := git(dir, "show", "-s", "--format=%H%x00%(trailers:key=Aigit-Agent,valueonly)%x00%(trailers:key=Aigit-Revert,valueonly)%x00%(trailers:key=Aigit-Rollback,valueonly)", commit)
+	if !ok {
+		return false
+	}
+	fields := strings.Split(strings.TrimSpace(data), "\x00")
+	if len(fields) < 4 || fields[1] == agent {
+		return false
+	}
+	for _, target := range strings.Fields(fields[2] + " " + fields[3]) {
+		if !kit.ValidOID(target) {
+			continue
+		}
+		original, ok := git(dir, "show", "-s", "--format=%(trailers:key=Aigit-Agent,valueonly)", target)
+		if ok && strings.TrimSpace(original) == agent {
+			return true
+		}
+	}
+	return false
+}
 func latest(dir, base, target, path string) string {
 	if !kit.ValidOID(base) || !kit.ValidOID(target) || base == target || !local(path) {
 		return ""

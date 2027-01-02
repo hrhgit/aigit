@@ -85,6 +85,9 @@ func (s *state) touched(e *event, c call, path string) string {
 	from := ""
 	if id != "" {
 		key = id
+		if revertedBy(e.Dir, id, e.Session) {
+			return ""
+		}
 		from = otherSources(e.Dir, []string{id}, e.Session)[id]
 	}
 	if key == "" || s.Seen[path] == key {
