@@ -154,9 +154,9 @@ aigit card new --goal "复核扫描结果" --model sol
 aigit card new --goal "复核扫描结果" --model sol --effort xhigh
 ```
 
-本仓库约定 `sol` 代表 Codex 的 `codex/gpt-6.2-sol`，默认强度 `high`。也可以临时指定强度。快捷词按原样匹配，写了 `--to` 时直接使用给出的模型名。发卡时仍按目标机器核对模型和强度。普通派卡和 `card watch new` 都在创建时保存完整配置，改约定只影响之后新建的卡和规则。
+本仓库约定 `sol` 代表 Codex 的 `auto/gpt-6.2-sol`，默认强度 `high`。也可以临时指定强度。快捷词按原样匹配，写了 `--to` 时直接使用给出的模型名。发卡时仍按目标机器核对模型和强度。普通派卡和 `card watch new` 都在创建时保存完整配置，改约定只影响之后新建的卡和规则。
 
-在仓库的 `.aigit/config` 中给 `[aigit-card]` 加一行 `modelAlias = sol codex codex/gpt-6.2-sol high`，落地后各机采用。每行依次写快捷词、宿主、完整模型名和默认强度，快捷词不能重复。也可以用 `aigit settings set aigit-card.modelAlias 'sol codex codex/gpt-6.2-sol high'`，一次给出要保留的全部约定，每条单独加引号。
+在仓库的 `.aigit/config` 中给 `[aigit-card]` 加一行 `modelAlias = sol codex auto/gpt-6.2-sol high`，落地后各机采用。每行依次写快捷词、宿主、完整模型名和默认强度，快捷词不能重复。也可以用 `aigit settings set aigit-card.modelAlias 'sol codex auto/gpt-6.2-sol high'`，一次给出要保留的全部约定，每条单独加引号。
 
 - `new --to` 不会换掉发卡人现在开着的卡。排队、等前置、启动失败且核实没有改动的卡可以用 `edit` 改派。见[按卡号换配置](dispatch.md#按卡号换配置)。
 - 本机排着的卡到达 `wait.check_at` 且所有 `--after` 前置条件满足后可以开工。已经开工、还没结束的卡也一起告诉，让派工插件发现中断了就接着做。到点后由定时核对（`aigit daemon` 每分钟调 `_tick`）、写卡和请求开头的检查通知派工。
