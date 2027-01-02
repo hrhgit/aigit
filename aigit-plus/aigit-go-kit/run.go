@@ -96,7 +96,12 @@ func aigit(dir string, input []byte, args ...string) (output, error) {
 // Aigit 在 dir 里跑一条 aigit，把标准输出的 JSON 读进 into。退出码不是 0，或回答里
 // 没有说 ok，就给出它报的错误。
 func Aigit(dir string, into any, args ...string) error {
-	out, err := aigit(dir, nil, args...)
+	return AigitWithInput(dir, nil, into, args...)
+}
+
+// AigitWithInput 把 input 送到标准输入，按 Aigit 的规则检查退出码和回答。
+func AigitWithInput(dir string, input []byte, into any, args ...string) error {
+	out, err := aigit(dir, input, args...)
 	if err != nil {
 		return err
 	}

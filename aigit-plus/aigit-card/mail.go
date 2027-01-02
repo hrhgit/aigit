@@ -125,6 +125,8 @@ type mail struct {
 type outbox struct {
 	mail
 	Settled map[string]settled `json:"settled,omitempty" kit:"optional"`
+	// 与本机回答一起保存，远端快照只带 mail。
+	RecentVersions map[string]recentVersion `json:"recent_versions,omitempty" kit:"optional"`
 }
 
 func (r repository) outbox() (outbox, error) {

@@ -52,6 +52,7 @@ func (cs *cards) receiveRequests(me string, h *history) ([]string, bool, error) 
 	changed := cs.acknowledge()
 	requests := cs.inbox(me)
 	answers := map[string]object{}
+	reads := recentBatches{}
 	var drop []string
 	manual := false
 	for _, key := range requestOrder(requests) {
@@ -88,7 +89,7 @@ func (cs *cards) receiveRequests(me string, h *history) ([]string, bool, error) 
 		if c.Moving != nil && c.Moving.Key == key {
 			continue
 		}
-		answer, err := cs.applyRequest(c, h, me, key, req)
+		answer, err := cs.applyRequest(c, h, me, key, req, reads)
 		if err != nil {
 			answers[key] = failure(err)
 			continue
@@ -106,6 +107,9 @@ func (cs *cards) receiveRequests(me string, h *history) ([]string, bool, error) 
 			answers[key] = answer
 		}
 	}
+	versions := reads.resolve(cs.work, b, answers)
+	versionsChanged := !maps.Equal(versions, b.RecentVersions)
+	b.RecentVersions = versions
 	if manual {
 		if err := cs.finishManual(h); err != nil {
 			return nil, false, err
@@ -133,19 +137,19 @@ func (cs *cards) receiveRequests(me string, h *history) ([]string, bool, error) 
 			changed = true
 		}
 	}
-	if changed {
+	if changed || versionsChanged {
 		err = b.save(cs.root)
 	}
 	return drop, changed, err
 }
 
-func (cs *cards) applyRequest(c *card, h *history, me, key string, q request) (object, error) {
+func (cs *cards) applyRequest(c *card, h *history, me, key string, q request, reads recentBatches) (object, error) {
 	if c.Generation != q.Generation || c.On != nil {
 		return nil, kit.Errorf("moved", "执行机器已经更换")
 	}
 	op := q.Operation
 	if op.Op == "read" {
-		return h.readDetails(c, op)
+		return h.readDetails(c, op, key, reads)
 	}
 	if c.State == closed {
 		return nil, kit.Errorf("closed", "任务已经结束")
@@ -186,7 +190,7 @@ func (cs *cards) applyRequest(c *card, h *history, me, key string, q request) (o
 	return answer, nil
 }
 
-func (h *history) readDetails(c *card, op operation) (object, error) {
+func (h *history) readDetails(c *card, op operation, key string, reads recentBatches) (object, error) {
 	data := object{"ok": true}
 	if op.Full {
 		row := h.detail(c)
@@ -209,8 +213,12 @@ func (h *history) readDetails(c *card, op operation) (object, error) {
 			return nil, kit.Errorf("remote", "会话在别的机器上，这里读不到它的记录")
 		}
 		host, session, ok := strings.Cut(value(h.worker(c)), "/")
-		if !ok {
+		if !ok || host == "" || strings.TrimSpace(session) == "" {
 			return nil, kit.Errorf("no_session", "还不知道是哪个会话在做这张卡")
+		}
+		if reads != nil {
+			reads.add(host, session, *op.Recent, key)
+			return data, nil
 		}
 		reply, err := command(h.work, "agent", "recent", host, session, "--last", strconv.Itoa(*op.Recent))
 		if err != nil {
@@ -274,7 +282,7 @@ func (cs *cards) details(h *history, w *card, op operation, row object) error {
 		}
 	} else {
 		var err error
-		data, err = h.readDetails(w, op)
+		data, err = h.readDetails(w, op, "", nil)
 		if err != nil {
 			return err
 		}
