@@ -101,6 +101,11 @@ native)
   stale_result) begin "$3"
     if [ -z "$3" ]; then echo mine > left.txt; aigit card done "$4" --result 第一轮
     else aigit land -m next; echo 第二轮未写结果; fi ;;
+  edited_result) begin "$3"
+    if [ -z "$3" ]; then
+      echo mine > left.txt; aigit card done "$4" --result 旧计划的结果
+      AIGIT_AGENT=codex/boss aigit card edit "$4" --goal 新目标 --json > "$0.edit"
+    else aigit land -m next; echo 第二轮未写结果; fi ;;
   stubborn) begin "$3"; echo mine > left.txt; aigit card done "$4" --result 没管落地 ;;
   interrupt) begin "$3"
     if [ -z "$3" ]; then
@@ -947,11 +952,33 @@ fn normal_exit_without_result_blocks_even_with_unlanded_files() {
 }
 
 #[test]
-fn auto_retry_requires_a_result_from_the_new_execution() {
-    let lab = Lab::new("stale-result");
+fn a_written_result_is_not_asked_for_again_when_only_landing_is_left() {
+    let lab = Lab::new("kept-result");
     lab.repo.config("aigit-dispatch.retry", "0");
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     let id = lab.send("stale_result", &[]);
+    let card = lab.wait(&id, "done");
+    assert_eq!(card["result"], "第一轮", "{card}");
+    let requests = lab.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let prompt = requests[1]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("只差收尾") && !prompt.contains("还没完"),
+        "{prompt}"
+    );
+    assert_eq!(
+        lab.repo
+            .git(&lab.repo.repo, &["show", "refs/aigit/main:left.txt"]),
+        "mine"
+    );
+}
+
+#[test]
+fn a_result_for_an_older_plan_is_not_accepted() {
+    let lab = Lab::new("stale-result");
+    lab.repo.config("aigit-dispatch.retry", "0");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    let id = lab.send("edited_result", &[]);
     let after = lab.send("mail", &["--after", &id]);
     let card = lab.wait(&id, "blocked");
     assert!(
@@ -959,7 +986,7 @@ fn auto_retry_requires_a_result_from_the_new_execution() {
         "{card}"
     );
     assert_eq!(lab.requests().len(), 2);
-    assert_eq!(card["execution_results"][0]["result"], "第一轮");
+    assert_eq!(card["execution_results"][0]["result"], "旧计划的结果");
     assert_eq!(lab.show(&after)["state"], "waiting");
     assert_eq!(
         lab.repo

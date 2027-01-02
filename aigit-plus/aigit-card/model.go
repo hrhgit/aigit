@@ -140,6 +140,7 @@ type card struct {
 	Generation        uint64             `json:"generation" kit:"optional"`
 	Revision          uint64             `json:"revision,omitzero" kit:"optional"`
 	EditPending       bool               `json:"edit_pending,omitzero" kit:"optional"`
+	Started           *uint64            `json:"started_revision,omitzero" kit:"optional"` // 上次开工时给的是哪版计划
 	Execution         *string            `json:"execution,omitzero" kit:"optional"`
 	Launch            *evidence          `json:"launch,omitzero" kit:"optional"`
 	ResumeOnly        bool               `json:"resume_only,omitzero" kit:"optional"`

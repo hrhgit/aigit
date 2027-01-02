@@ -267,6 +267,9 @@ func (cs *cards) reportChange(app *kit.App, a *action, h *history, c *card, answ
 	if a.name == "start" && c.EditPending {
 		row["include_updated_plan"] = true
 	}
+	if a.name == "start" && c.Result != nil {
+		row["result_kept"] = true
+	}
 	cs.observe(c, row)
 	addNote := func(s string) {
 		answer["note"] = s

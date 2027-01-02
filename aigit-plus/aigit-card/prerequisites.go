@@ -53,7 +53,7 @@ func (cs *cards) finishManual(h *history) error {
 	}
 	h.invalidate()
 	cs.trunk = nil
-	if err := h.changes(cs, true, nil); err != nil {
+	if err := h.changes(cs, true); err != nil {
 		return err
 	}
 	for _, c := range cs.items {
@@ -104,7 +104,7 @@ func (cs *cards) prepare(h *history) error {
 		if h == nil {
 			h = cs.history()
 		}
-		if err := h.changes(cs, true, nil); err != nil {
+		if err := h.changes(cs, true); err != nil {
 			return err
 		}
 	}
@@ -219,7 +219,7 @@ func (r repository) checkCards(h *history, remote, reportRecords bool) (*cards, 
 		if h == nil {
 			h = r.history()
 		}
-		if err = h.changes(cs, true, nil); err != nil {
+		if err = h.changes(cs, true); err != nil {
 			return nil, err
 		}
 		need = slices.ContainsFunc(cs.items, func(c *card) bool {

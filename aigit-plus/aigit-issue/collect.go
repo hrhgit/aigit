@@ -4,7 +4,6 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -25,7 +24,6 @@ type signal struct {
 	Starts []int64 `json:"starts"`
 	Last   int64   `json:"last"`
 	Active bool    `json:"active"`
-	Told   bool    `json:"told" kit:"optional"`
 	Done   bool    `json:"done" kit:"optional"`
 }
 type state struct {
@@ -240,6 +238,8 @@ func (r *repo) tick() error {
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
+	// 自己的警报就是还没记的候选，再收进来会无限套下去。
+	names = slices.DeleteFunc(names, func(name string) bool { return name == "issue" })
 	var items []sight
 	var pending []string
 	for _, name := range names {
@@ -275,55 +275,31 @@ func (r *repo) tick() error {
 	now := time.Now().Unix()
 	return r.update(func(s *state) error { s.absorb(items, now); return nil })
 }
-func (s *state) fresh() []candidate {
-	return slices.DeleteFunc(s.candidates(time.Now().Unix()), func(c candidate) bool { return s.Signals[c.ID].Told })
-}
-func (r *repo) events() error {
-	enabled, err := r.ConfigBool("aigit-issue.tell", true)
+
+// alarms 把还没记的候选合成一条给人看，不交给正在干活的 agent。
+func (r *repo) alarms() ([]any, error) {
+	alarms := []any{}
+	enabled, err := r.ConfigBool("aigit-issue.collect", true)
 	if err != nil || !enabled {
-		return err
-	}
-	input, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return err
-	}
-	var change *string
-	for line := range strings.Lines(string(input)) {
-		var event struct {
-			Kind   string  `json:"kind"`
-			Change *string `json:"change"`
-		}
-		if kit.Decode([]byte(line), &event) == nil && event.Kind == "landed" && event.Change != nil {
-			change = event.Change
-		}
-	}
-	if change == nil {
-		return nil
+		return alarms, err
 	}
 	s, err := r.readState()
-	if err != nil || len(s.fresh()) == 0 {
-		return err
+	if err != nil {
+		return alarms, err
 	}
-	return r.update(func(s *state) error {
-		list := s.fresh()
-		if len(list) == 0 {
-			return nil
-		}
-		var lines []string
-		for _, c := range list {
-			lines = append(lines, c.line())
-		}
-		text := "这几天反复出现、还没记成问题的：\n" + strings.Join(lines, "\n") + "\n先运行 aigit issue list 看有没有记过。值得记：aigit issue new <英文短名> --from <候选号> --area <哪一块> --title <一句话>。已经记过：aigit issue seen <问题> --from <候选号>。不值得：aigit issue skip <候选号>。不用现在修，这几条只提这一次。"
-		if kit.TellResponsible(r.start, *change, "aigit-issue:candidates", text) == nil {
-			for _, c := range list {
-				s.Signals[c.ID].Told = true
-			}
-		}
-		return nil
-	})
+	list := s.candidates(time.Now().Unix())
+	if len(list) == 0 {
+		return alarms, nil
+	}
+	since := list[0].First
+	for _, c := range list {
+		since = min(since, c.First)
+	}
+	text := fmt.Sprintf("%d 个问题反复出现，还没记下。用 aigit issue list 看，值得记的用 aigit issue new --from <候选号>，不值得的用 aigit issue skip <候选号>", len(list))
+	return append(alarms, map[string]any{"kind": "candidates", "text": text, "since": since}), nil
 }
 func (r *repo) registration(app *kit.App, cmd string) error {
-	points := []kit.Point{kit.OnEvent}
+	points := []kit.Point{kit.Status}
 	if cmd == "status" {
 		reg, err := r.CheckPoints("issue", points, "aigit issue install")
 		if err != nil {
@@ -336,15 +312,24 @@ func (r *repo) registration(app *kit.App, cmd string) error {
 				return err
 			}
 		}
-		text := "没有启用自动收集和提醒，记和查照常能用"
+		alarms := []any{}
+		text := "没有启用自动收集，记和查照常能用"
 		if installed {
-			text = "已启用自动收集和提醒"
+			text = "已启用自动收集"
+			if alarms, err = r.alarms(); err != nil {
+				return err
+			}
 		}
-		app.Say(map[string]any{"ok": true, "installed": installed, "registration": reg, "alarms": []any{}, "held": []any{}}, text)
+		app.Say(map[string]any{"ok": true, "installed": installed, "registration": reg, "alarms": alarms, "held": []any{}}, text)
 		return nil
 	}
 	on := cmd == "install"
-	result, err := r.SetPoints("issue", points, on, "landed")
+	result, err := r.SetPoints("issue", points, on)
+	if err != nil {
+		return err
+	}
+	// 以前登记过落地事件，现在不听了。
+	old, err := r.SetPoints("issue", []kit.Point{kit.OnEvent}, false)
 	if err != nil {
 		return err
 	}
@@ -352,10 +337,10 @@ func (r *repo) registration(app *kit.App, cmd string) error {
 	if err != nil {
 		return err
 	}
-	text := "已停用自动收集和提醒，记下的问题都留着"
+	text := "已停用自动收集，记下的问题都留着"
 	if on {
-		text = "已启用：反复出现的问题会攒成候选，落地后提醒一次"
+		text = "已启用：反复出现的问题会攒成候选，在 aigit status 里报"
 	}
-	app.Say(map[string]any{"ok": true, "installed": on, "changed": changed || result.Changed}, text)
+	app.Say(map[string]any{"ok": true, "installed": on, "changed": changed || result.Changed || old.Changed}, text)
 	return nil
 }

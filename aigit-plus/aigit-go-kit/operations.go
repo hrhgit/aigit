@@ -202,21 +202,6 @@ func PluginStatus(dir, name string, into any) error {
 	}
 	return decodeErr
 }
-func TellResponsible(dir, change, key, text string) error {
-	var shown struct {
-		Dir struct {
-			Path string `json:"path"`
-			Gone bool   `json:"gone"`
-		} `json:"dir"`
-	}
-	if err := Aigit(dir, &shown, "show", change, "--json"); err != nil {
-		return err
-	}
-	if shown.Dir.Gone {
-		return Errorf("dir_gone", "目录已消失")
-	}
-	return Aigit(dir, &struct{}{}, "-C", shown.Dir.Path, "agent", "tell", "--key", key, "--to-responsible", "--todo", "--text", text, "--json")
-}
 func (a *App) FailPaths(err error, paths []string) {
 	if a.JSON {
 		e := AsError(err)

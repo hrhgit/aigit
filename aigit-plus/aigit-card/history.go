@@ -15,11 +15,6 @@ type cards struct {
 	trunk     *trunk
 }
 
-type opening struct {
-	current *card
-	since   int64
-}
-
 type batch struct {
 	owner *card
 	base  string
@@ -44,7 +39,7 @@ func addUnique(list []string, id string) []string {
 }
 
 func (h *history) collect(cs *cards) error {
-	if err := h.changes(cs, false, nil); err != nil {
+	if err := h.changes(cs, false); err != nil {
 		return err
 	}
 	for _, c := range cs.items {
@@ -53,27 +48,25 @@ func (h *history) collect(cs *cards) error {
 	return nil
 }
 
-func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
-	if start == nil {
-		cs.items = slices.DeleteFunc(cs.items, func(c *card) bool { return c.ephemeral })
-		for _, c := range cs.items {
-			if c.machine == nil {
-				c.actual = nil
-				c.actualTotal = 0
-				c.ledger = ledger{}
-				if c.On == nil {
-					c.localDelivery = &delivery{}
-				}
-				c.resetParts()
-				c.last = c.Start
+func (h *history) changes(cs *cards, landingsOnly bool) error {
+	cs.items = slices.DeleteFunc(cs.items, func(c *card) bool { return c.ephemeral })
+	for _, c := range cs.items {
+		if c.machine == nil {
+			c.actual = nil
+			c.actualTotal = 0
+			c.ledger = ledger{}
+			if c.On == nil {
+				c.localDelivery = &delivery{}
 			}
+			c.resetParts()
+			c.last = c.Start
 		}
 	}
 	snap, err := h.snapshot()
 	if err != nil {
 		return err
 	}
-	if start == nil && snap.Main != nil && (cs.trunk == nil || !equal(cs.trunk.Main, snap.Main)) && slices.ContainsFunc(snap.Changes, func(ch change) bool { return len(ch.Landings) > 0 }) {
+	if snap.Main != nil && (cs.trunk == nil || !equal(cs.trunk.Main, snap.Main)) && slices.ContainsFunc(snap.Changes, func(ch change) bool { return len(ch.Landings) > 0 }) {
 		cs.trunk, err = h.readTrunk(*snap.Main)
 		if err != nil {
 			return err
@@ -95,27 +88,25 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 		own := map[*card][]int{}
 		path := ch.path()
 		for pos, v := range ch.Versions {
-			if v.Who.Agent == nil && path == "" || start != nil && v.Created < min(start.current.Start, start.since) {
+			if v.Who.Agent == nil && path == "" {
 				continue
 			}
 			c, ambiguous := owners.attribute(v, path)
-			if c == nil && !ambiguous && !landingsOnly && start == nil {
+			if c == nil && !ambiguous && !landingsOnly {
 				c = h.automatic(v, path, auto, cs)
 			}
-			if c == nil || start != nil && c != start.current && (c.State != active || c.Start <= start.since) {
+			if c == nil {
 				continue
 			}
 			c.last = max(c.last, v.Created)
-			if start == nil {
-				own[c] = append(own[c], pos)
-				for _, l := range ch.Landings {
-					if l.Version != v.Commit {
-						continue
-					}
-					c.land(l)
-					if l.Live && (cs.trunk == nil || !cs.trunk.parked[l.MainCommit]) {
-						c.live = addUnique(c.live, l.MainCommit)
-					}
+			own[c] = append(own[c], pos)
+			for _, l := range ch.Landings {
+				if l.Version != v.Commit {
+					continue
+				}
+				c.land(l)
+				if l.Live && (cs.trunk == nil || !cs.trunk.parked[l.MainCommit]) {
+					c.live = addUnique(c.live, l.MainCommit)
 				}
 			}
 			if !landingsOnly {
@@ -144,20 +135,18 @@ func (h *history) changes(cs *cards, landingsOnly bool, start *opening) error {
 			return err
 		}
 	}
-	if start == nil {
-		for _, c := range cs.items {
-			if c.here() &&
-				c.Reason == done &&
-				c.Handoff != nil &&
-				c.Handoff.Version != nil &&
-				c.localDelivery != nil &&
-				!c.localDelivery.covers(checks, c.Handoff, c.landed) &&
-				!c.receivedLanding(checks, snap.Changes) {
-				c.localDelivery = nil
-			}
+	for _, c := range cs.items {
+		if c.here() &&
+			c.Reason == done &&
+			c.Handoff != nil &&
+			c.Handoff.Version != nil &&
+			c.localDelivery != nil &&
+			!c.localDelivery.covers(checks, c.Handoff, c.landed) &&
+			!c.receivedLanding(checks, snap.Changes) {
+			c.localDelivery = nil
 		}
-		cs.collected = true
 	}
+	cs.collected = true
 	return nil
 }
 

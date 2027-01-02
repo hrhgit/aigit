@@ -19,6 +19,7 @@ type assignment struct {
 	Speed      *string  `json:"speed"`
 	ResumeOnly bool     `json:"resume_only" kit:"optional"`
 	Updated    bool     `json:"include_updated_plan" kit:"optional"`
+	Kept       bool     `json:"result_kept" kit:"optional"`
 	Goal       *string  `json:"goal"`
 	DoneWhen   *string  `json:"done_when"`
 	Plan       *string  `json:"plan"`
@@ -51,6 +52,9 @@ func (a *assignment) prompt(session, why string, verified *guardReply) string {
 		goal = verified.Handoff.Text
 	} else if why != "" {
 		follow = fmt.Sprintf("任务卡 %[1]s 还没完：%[2]s。\n接着做完，不要停下来提问。做不下去就运行 `aigit card stop %[1]s --blocked \"<原因>\"`。做完才运行 `aigit card done %[1]s --result \"<一句结果>\"`。", a.ID, why)
+		if session != "" && !a.Updated && a.Kept {
+			return fmt.Sprintf("任务卡 %[1]s 的结果已经写好，只差收尾：%[2]s。\n处理好就结束，不要停下来提问，也不用重写结果。结果因此变了才重新运行 `aigit card done %[1]s --result \"<一句结果>\"`。做不下去就运行 `aigit card stop %[1]s --blocked \"<原因>\"`。", a.ID, why) + a.partsLeft()
+		}
 		if session != "" && !a.Updated {
 			return follow + a.partsLeft()
 		}

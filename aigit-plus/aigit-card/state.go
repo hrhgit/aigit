@@ -158,7 +158,18 @@ func (c *card) expectExecutor(execution *string, dir string, agent *string) erro
 	return nil
 }
 
+// keepsResult 说明已写的结果还能用：它回答的就是现在这版计划。
+// 开工以后才改的计划按没回答算，接着做时重新写。
+func (c *card) keepsResult() bool {
+	return c.Result != nil && c.Started != nil && *c.Started == c.Revision
+}
+
 func (c *card) recordResult(result string, lessons, left []string) {
+	// 写结果也算卡变了一版，计划没变，要一起往前挪。
+	if c.Started != nil && *c.Started == c.Revision {
+		c.Started = ptr(c.Revision + 1)
+	}
+	c.Revision++
 	if c.Execution != nil {
 		r := executionResult{*c.Execution, result, lessons, left}
 		n := len(c.ExecutionResults)
@@ -199,8 +210,14 @@ func (c *card) pause(why reason, result *string) {
 	c.Execution = nil
 	c.State, c.Reason = paused, why
 	c.Wait = nil
-	c.Result = result
+	c.Result, c.Started = result, nil // 这里写的是停下的原因，不是做完的结果
 	c.setOrder(nil)
+}
+
+func (c *card) dropStaleResult() {
+	if !c.keepsResult() {
+		c.Result, c.Lessons, c.Left = nil, nil, nil
+	}
 }
 
 func (c *card) resume(say *string) {
@@ -251,9 +268,7 @@ func (c *card) retry(why *string, checkAt, orderAt *int64) error {
 	if c.State == active {
 		c.State = waiting
 		c.Launch = nil
-		c.Result = nil
-		c.Lessons = nil
-		c.Left = nil
+		c.dropStaleResult()
 		c.Wait = w
 		return nil
 	}

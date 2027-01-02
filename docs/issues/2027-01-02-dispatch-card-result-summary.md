@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 area: aigit-dispatch
 seen: 2027-01-02 ruihuas-MacBook-Air.local 7fc805e4
 ---
@@ -13,3 +13,5 @@ seen: 2027-01-02 ruihuas-MacBook-Air.local 7fc805e4
 **影响：** 派工回归有一项失败，需要与发卡结果投递的现行约定一起核对。
 
 **已知原因：** 56ecb3b93 的 aigit-card/notify.go 改为直接给原会话留结果，取消发卡人会话查询。
+
+**解决：** 2027-01-02，这是 56ecb3b93 有意改的行为，结果一律留给原会话，不用先查它在不在。断言改为只有两次 tell。

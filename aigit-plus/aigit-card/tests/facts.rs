@@ -235,7 +235,7 @@ fn unchanged_refresh_and_bad_sources_keep_previous_snapshot() {
 }
 
 #[test]
-fn opening_and_new_use_fresh_remote_cards_even_for_same_session() {
+fn new_uses_fresh_remote_cards_and_an_open_card_is_not_repeated() {
     let repo = solo();
     new(&repo, "本机");
     let now = now();
@@ -275,9 +275,7 @@ fn opening_and_new_use_fresh_remote_cards_even_for_same_session() {
         "agent-turn-start",
         json!({"protocol":1,"agent":"codex","session":"s","dir":repo.repo,"start":now+1}),
     );
-    let text = out.json["text"].as_str().unwrap();
-    assert_eq!(text.matches("aaaaaaaa").count(), 1, "{out:?}");
-    assert!(!text.contains("00000000"));
+    assert!(out.json["text"].is_null(), "{out:?}");
     assert!(
         fs::read_dir(repo.data_dir().join("card/received"))
             .unwrap()

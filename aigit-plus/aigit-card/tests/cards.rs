@@ -394,12 +394,14 @@ fn landing_after_the_result_still_belongs_to_the_card() {
 }
 
 #[test]
-fn opening_has_one_new_overlap() {
+fn opening_asks_once_then_stays_quiet() {
     let lab = Lab::new();
     lab.agent();
     lab.repo.aigit(&lab.a, &["card", "install"]);
     let first = lab.hook("UserPromptSubmit");
-    assert!(first.to_string().contains("aigit card new"), "{first}");
+    let text = first.to_string();
+    assert!(text.contains("aigit card new"), "{first}");
+    assert!(text.contains("aigit card done"), "{first}");
     let a = lab.card("codex/a", &["new", "--goal", "甲", "--file", "src/"]);
     let start = a["card"]["start"].as_i64().unwrap();
     wait_for("下一秒的新卡", || now() > start);
@@ -411,12 +413,10 @@ fn opening_has_one_new_overlap() {
     }
     lab.card("codex/d", &["new", "--goal", "约定", "--alters", "变化"]);
     let second = lab.hook("UserPromptSubmit");
-    let text = second["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(text.contains("aigit card done"), "{text}");
-    assert_eq!(text.matches("src/a.rs").count(), 1);
-    assert!(!text.contains("约定"));
+    let text = second.to_string();
+    for noise in ["任务卡", "aigit card", "src/a.rs", "约定"] {
+        assert!(!text.contains(noise), "{second}");
+    }
 }
 
 #[test]

@@ -240,7 +240,7 @@ fn claim_rechecks_a_directory_taken_since_the_batch_read() {
 }
 
 #[test]
-fn reporting_several_pending_cards_asks_for_one_agent_summary() {
+fn pending_reports_are_left_for_the_sender_without_asking_if_it_is_running() {
     let lab = Lab::new("batch-report");
     queue_only(&lab);
     let a = lab.send("quiet", &["--by", "demo/boss"]);
@@ -269,8 +269,6 @@ esac
     let out = lab.card(&["_tick"]);
     assert_eq!(out.code, 0, "{out:?}");
     let calls = fs::read_to_string(spy.with_extension("calls")).unwrap();
-    assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
-        ["status --summary --json", "tell", "tell"]
-    );
+    // 发卡的会话结束了也留着给它，所以不用先查它还在不在。
+    assert_eq!(calls.lines().collect::<Vec<_>>(), ["tell", "tell"]);
 }

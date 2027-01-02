@@ -28,11 +28,11 @@ var commands = map[string]string{
 	"close":     "了结一条。和修复放在同一个提交里",
 	"skip":      "这个候选不值得记，以后不再提",
 	"report":    "整理成可以发给别的项目的一份，只打印不发送",
-	"install":   "在这个仓库里启用自动收集和提醒",
-	"uninstall": "撤掉自动收集和提醒",
+	"install":   "在这个仓库里启用自动收集",
+	"uninstall": "撤掉自动收集",
 	"status":    "有没有启用自动收集",
 	"settings":  "列出可以设置的项（供 aigit settings 调用）",
-	"on-event":  "", "_tick": "",
+	"_tick":     "",
 }
 
 func main() {
@@ -91,15 +91,15 @@ func parseOptions(app *kit.App) options {
 		}
 	}
 	var args []string
-	if cmd != "" && cmd != "help" && commands[cmd] == "" && cmd != "on-event" && cmd != "_tick" {
+	if cmd != "" && cmd != "help" && commands[cmd] == "" && cmd != "_tick" {
 		app.UsageError("unrecognized subcommand '"+cmd+"'", "aigit-issue [OPTIONS] <COMMAND>")
 	}
-	o.cmd, args = app.Command(commands, "on-event", "_tick")
+	o.cmd, args = app.Command(commands, "_tick")
 	if flags.ArgsLenAtDash() == 0 {
 		app.UsageError("unexpected argument '"+o.cmd+"' found\n\n  tip: subcommand '"+o.cmd+"' exists; to use it, remove the '--' before it", "aigit-issue [OPTIONS] <COMMAND>")
 	}
 	if o.cmd == "" {
-		app.UsageError("'aigit-issue' requires a subcommand but one was not provided\n  [subcommands: new, list, seen, close, skip, report, install, uninstall, status, settings, on-event, _tick, help]", "aigit-issue [OPTIONS] <COMMAND>")
+		app.UsageError("'aigit-issue' requires a subcommand but one was not provided\n  [subcommands: new, list, seen, close, skip, report, install, uninstall, status, settings, _tick, help]", "aigit-issue [OPTIONS] <COMMAND>")
 	}
 	value := func(key string) string {
 		if v := values[key]; v != nil {
@@ -192,7 +192,7 @@ func run(app *kit.App, o options) error {
 		setting := func(key, typ, value, title string) kit.Setting {
 			return kit.Setting{Key: "aigit-issue." + key, Scope: "repo", Type: typ, Default: &value, Group: "问题记录", Title: title}
 		}
-		app.SaySettings(kit.Enabled("issue", true, "攒反复出现的问题，落地后提醒记下"), setting("dir", "text", defaultDir, "问题放在仓库的哪个目录"), setting("collect", "switch", "true", "自动攒反复出现的候选"), setting("tell", "switch", "true", "落地后把新候选告诉 agent"))
+		app.SaySettings(kit.Enabled("issue", true, "攒反复出现的问题，在 aigit status 里报"), setting("dir", "text", defaultDir, "问题放在仓库的哪个目录"), setting("collect", "switch", "true", "自动攒反复出现的候选"))
 		return nil
 	}
 	start, err := app.Dir()
@@ -229,8 +229,6 @@ func run(app *kit.App, o options) error {
 		app.Say(map[string]any{"ok": true, "text": text}, text+"\n（没有发送。看过没有不该给出去的内容，再自己发。）")
 	case "install", "uninstall", "status":
 		return r.registration(app, o.cmd)
-	case "on-event":
-		return r.events()
 	case "_tick":
 		return r.tick()
 	}

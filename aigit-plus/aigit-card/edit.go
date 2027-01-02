@@ -61,7 +61,6 @@ func (cs *cards) apply(c *card, op operation, by *caller) (string, error) {
 		}
 		if !equal(c.Result, op.Result) || !slices.Equal(c.Lessons, op.Lesson) || !slices.Equal(c.Left, op.Left) {
 			c.recordResult(*op.Result, op.Lesson, op.Left)
-			c.Revision++
 		}
 	case "drop":
 		result := op.Result

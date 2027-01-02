@@ -57,7 +57,7 @@ func TestSameSecondAttribution(t *testing.T) {
 					h.snap.Changes[0].State = "closed"
 					h.snap.Changes[0].Landings = []landedVersion{{Version: "version", MainCommit: "landing"}}
 				}
-				if err := h.changes(cs, true, nil); err != nil {
+				if err := h.changes(cs, true); err != nil {
 					t.Fatal(err)
 				}
 				for _, c := range cs.items {

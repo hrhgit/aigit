@@ -33,6 +33,18 @@ func TestPromptListsParts(t *testing.T) {
 	if again := a.prompt("session", "没写结果", nil); !strings.Contains(again, "还没标记做完的模块：接口、网页。") || strings.Contains(again, "目标：") {
 		t.Error(again)
 	}
+	// 结果还能用时只说差哪步。会话没拿过这版计划时仍给全文。
+	a.Kept = true
+	if again := a.prompt("session", "和主干冲突", nil); !strings.Contains(again, "只差收尾：和主干冲突") || strings.Contains(again, "还没完") || strings.Contains(again, "目标：") {
+		t.Error(again)
+	}
+	for session, updated := range map[string]bool{"": false, "session": true} {
+		a.Updated = updated
+		if again := a.prompt(session, "和主干冲突", nil); !strings.Contains(again, "目标：目标") || strings.Contains(again, "只差收尾") {
+			t.Error(again)
+		}
+	}
+	a.Kept, a.Updated = false, false
 	a.Parts = nil
 	if text := a.prompt("", "", nil); strings.Contains(text, "模块") {
 		t.Error(text)

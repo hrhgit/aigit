@@ -44,6 +44,40 @@ func TestRetry(t *testing.T) {
 	}
 }
 
+func TestResultSurvivesOnlyTheSamePlan(t *testing.T) {
+	at := now() + 60
+	written := func() *card {
+		c := dispatched()
+		c.Started = ptr(c.Revision)
+		c.recordResult("做完了", nil, []string{"没跑全仓"})
+		return c
+	}
+	c := written()
+	if err := c.retry(ptr("quota"), &at, nil); err != nil || value(c.Result) != "做完了" || len(c.Left) != 1 {
+		t.Fatal(err, c.Result, c.Left)
+	}
+	// 开工以后改过计划，旧结果不能拿来交差。
+	c = written()
+	c.Revision++
+	if err := c.retry(ptr("quota"), &at, nil); err != nil || c.Result != nil || c.Left != nil {
+		t.Fatal(err, c.Result, c.Left)
+	}
+	// 先改计划再写结果也一样：开工时给的还是旧计划。
+	c = dispatched()
+	c.Started = ptr(c.Revision)
+	c.Revision++
+	c.recordResult("做完了", nil, nil)
+	if c.keepsResult() {
+		t.Fatal(c.Result)
+	}
+	// 停下时写进去的是原因。
+	c = written()
+	c.pause(stopped, ptr("额度用完"))
+	if c.keepsResult() {
+		t.Fatal(c.Result)
+	}
+}
+
 func TestStaleRetry(t *testing.T) {
 	c := dispatched()
 	c.pause(stopped, nil)

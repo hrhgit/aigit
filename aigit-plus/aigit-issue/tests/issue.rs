@@ -205,10 +205,10 @@ fn the_folder_is_a_setting() {
     assert_eq!(lab.run(&["list"]).json["error"], "config");
 }
 
-/// 反复出现的攒成候选，落地后交给做这个改动的 agent 一次，记下以后不再提。
+/// 反复出现的攒成候选，只在状态里报给人看，不交给落地的 agent，记下以后不再报。
 #[cfg(unix)]
 #[test]
-fn a_repeated_alarm_is_offered_once_then_recorded() {
+fn a_repeated_alarm_is_shown_in_status_until_recorded() {
     let lab = Lab::new("collect");
     let reply = lab.root.join("noisy.json");
     let told = lab.root.join("told");
@@ -249,22 +249,21 @@ fn a_repeated_alarm_is_offered_once_then_recorded() {
     );
     let id = one["id"].as_str().unwrap().to_string();
 
-    let land = |text: &str| {
-        lab.write(&lab.repo, "f.txt", text);
-        lab.aigit(&lab.repo, &["land", "-m", text]);
-        wait_center_idle(&lab.data_dir(), &[], std::time::Duration::from_secs(20));
-    };
-    land("two\n");
-    let said = || fs::read_to_string(&told).unwrap_or_default();
-    aigit_test_kit::wait_for("候选交给 agent", || said().contains(&id));
-    assert!(
-        said().contains("--to-responsible") && said().contains("--todo"),
-        "{}",
-        said()
-    );
-    let count = said().matches(&id).count();
-    land("three\n");
-    assert_eq!(said().matches(&id).count(), count, "同一条只提一次");
+    let alarms = || lab.ok(&["status"])["alarms"].clone();
+    assert_eq!(alarms()[0]["kind"], "candidates", "{}", alarms());
+    // 自己的警报不会又变成候选。
+    let mut v: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(v["signals"].as_object().unwrap().len(), 1, "{v}");
+    v["checked"] = json!(0);
+    fs::write(&state, v.to_string()).unwrap();
+    lab.ok(&["_tick"]);
+    assert_eq!(lab.ok(&["list"])["candidates"].as_array().unwrap().len(), 1);
+
+    lab.write(&lab.repo, "f.txt", "two\n");
+    lab.aigit(&lab.repo, &["land", "-m", "two"]);
+    wait_center_idle(&lab.data_dir(), &[], std::time::Duration::from_secs(20));
+    let said = fs::read_to_string(&told).unwrap_or_default();
+    assert!(!said.contains(&id) && !said.contains("tell"), "{said}");
 
     let made = lab.ok(&[
         "new",
@@ -279,6 +278,7 @@ fn a_repeated_alarm_is_offered_once_then_recorded() {
     let text = fs::read_to_string(lab.repo.join(made["path"].as_str().unwrap())).unwrap();
     assert!(text.contains("又满了"), "{text}");
     assert_eq!(lab.ok(&["list"])["candidates"], json!([]));
+    assert_eq!(alarms(), json!([]));
     assert_eq!(lab.run(&["skip", "nope"]).json["error"], "not_found");
 }
 

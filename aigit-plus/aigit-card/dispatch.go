@@ -218,9 +218,11 @@ func (cs *cards) start(c *card, dir string, log *string, fresh, syncDir, expect 
 	}
 	c.Execution = ptr(randomID(8))
 	c.Launch = nil
-	c.Result = nil
-	c.Lessons = nil
-	c.Left = nil
+	if incoming {
+		c.Started = nil
+	}
+	c.dropStaleResult()
+	c.Started = ptr(c.Revision)
 	if fresh {
 		c.Agent = nil
 	}

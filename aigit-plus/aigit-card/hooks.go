@@ -164,56 +164,14 @@ func (r repository) turnStart() error {
 			c = nil
 		}
 	}
-	text := "改任何代码或文件前请先开任务卡：`aigit card new --title … --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。只是问答不用写。"
-	if c != nil {
-		if c.EditPending {
-			cs.notifyEdit(c)
-		}
-		if err = cs.loadFacts(); err != nil {
-			return err
-		}
-		text = fmt.Sprintf("当前任务卡 %s：%s。接着做不用管它，换了一件事就写新卡，做完写一句结果：`aigit card done --result …`。", c.ID, oneLine(value(c.Goal)))
-		if c.To != nil {
-			text = "" // 派工内容里已经写明了。
-		}
-		other := func(v *card) bool { return v.fresh() && !v.owns(&agent, start.Dir) }
-		if slices.ContainsFunc(cs.items, other) {
-			h := r.history()
-			since := start.Start
-			skipped := false
-			for _, t := range slices.Backward(h.bySession[agent]) {
-				if t.Start > start.Start {
-					continue
-				}
-				if !skipped && t.Start == start.Start {
-					skipped = true
-					continue
-				}
-				since = t.Start
-				break
-			}
-			if slices.ContainsFunc(cs.items, func(v *card) bool { return v.machine == nil && v.Start > since && other(v) }) {
-				if err = h.changes(cs, false, &opening{c, since}); err != nil {
-					return err
-				}
-			}
-			for _, v := range cs.items {
-				if v.Start > since && v.State == active {
-					if row := relation(c, v); row != nil && row.Why == "files" {
-						text = strings.TrimPrefix(text+"\n"+row.display(), "\n")
-						break
-					}
-				}
-			}
-		}
+	if c != nil && c.EditPending {
+		cs.notifyEdit(c)
 	}
-	if c == nil && r.history().asked(agent, start.Start) {
-		text = "" // 同一个会话只在第一次请求时提醒开卡。
-	}
-	if text == "" {
+	// 卡是它自己开的，或派工内容里写过，不再复述。没开卡的会话只在第一次请求时说一次。
+	if c != nil || r.history().asked(agent, start.Start) {
 		hookResponse(nil)
 	} else {
-		hookResponse(&text)
+		hookResponse(ptr("改任何代码或文件前请先开任务卡：`aigit card new --title … --goal …`（即使是很小的改动；未开卡时改文件也会自动生成任务卡）。换了一件事就另开一张，做完写一句结果：`aigit card done --result …`。只是问答不用写。"))
 	}
 	_, err = cs.notify(nil)
 	return err

@@ -4,6 +4,6 @@
   "entrypoints": ["aigit-issue"],
   "go": {"aigit-issue": "aigit-plus/aigit-issue"},
   "interfaces": {"kernel_request": 2},
-  "capabilities": {"commands": ["issue"], "points": ["on-event"]},
+  "capabilities": {"commands": ["issue"], "points": ["status"]},
   "assets": {"skill": "skills/aigit-issue"}
 }
