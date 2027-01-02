@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -141,8 +142,24 @@ func Home(variable, sub string) string {
 	return cmp.Or(os.Getenv(variable), kit.HomeDir()+string(os.PathSeparator)+sub)
 }
 
+// Program 在构造命令前按本次启动的路径找程序。等到设置 cmd.Env 时，exec.Command 已经查完了。
+func (a Launch) Program(name string) string {
+	if filepath.Base(name) != name {
+		return name
+	}
+	for _, dir := range filepath.SplitList(a.Env["PATH"]) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		if path, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+			return path
+		}
+	}
+	return name
+}
+
 func Native(a Launch, args ...string) *exec.Cmd {
-	cmd := exec.Command(a.Host, args...)
+	cmd := exec.Command(a.Program(a.Host), args...)
 	cmd.Dir = a.Dir
 	return cmd
 }

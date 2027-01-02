@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"os"
@@ -144,10 +145,19 @@ func (d *dispatch) searchPath() (string, error) {
 	return strings.Join(dirs, string(os.PathListSeparator)), nil
 }
 
-func (d *dispatch) agentCommand(dir string, args ...string) (*exec.Cmd, error) {
+func (d *dispatch) agentCommand(dir string, launchEnv map[string]string, args ...string) (*exec.Cmd, error) {
 	path, err := d.searchPath()
 	if err != nil {
 		return nil, err
+	}
+	// 查询在命令行里执行，宿主由已运行的服务启动，需要把搜索路径随请求传过去。
+	if launchEnv != nil {
+		launchEnv["PATH"] = path
+		env, err := json.Marshal(launchEnv)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--env", string(env))
 	}
 	cmd := kit.Command(dir, "", append([]string{"agent"}, args...)...)
 	kit.RemoveEnv(cmd, "AIGIT_AGENT")

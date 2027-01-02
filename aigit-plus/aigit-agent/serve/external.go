@@ -112,7 +112,7 @@ func (h external) Plan(a host.Launch) (*exec.Cmd, func(), error) {
 	if plan.V != 1 || plan.Program == "" {
 		return nil, nil, kit.Errorf("protocol", "启动计划无效")
 	}
-	return kit.Command(a.Dir, plan.Program, plan.Args...), nil, nil
+	return kit.Command(a.Dir, a.Program(plan.Program), plan.Args...), nil, nil
 }
 func (external) SessionID(line []byte) string {
 	var row struct {

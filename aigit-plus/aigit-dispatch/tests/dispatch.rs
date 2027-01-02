@@ -242,10 +242,11 @@ impl Lab {
     }
 
     fn requests(&self) -> Vec<Value> {
-        fs::read_to_string(format!("{}.requests", self.host.display()))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["launch"].take())
+        // 假宿主可能还在分段写最后一条请求，写到换行才算这一条完成。
+        let data = fs::read(format!("{}.requests", self.host.display())).unwrap_or_default();
+        data.split_inclusive(|&byte| byte == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap()["launch"].take())
             .collect()
     }
 }

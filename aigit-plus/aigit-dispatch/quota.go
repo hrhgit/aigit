@@ -28,7 +28,7 @@ type quotaAnswer struct {
 }
 
 func (d *dispatch) ask(c *card, args ...string) (quotaAnswer, error) {
-	cmd, err := d.agentCommand(c.Dir, append(args, "--json")...)
+	cmd, err := d.agentCommand(c.Dir, nil, append(args, "--json")...)
 	if err != nil {
 		return quotaAnswer{}, err
 	}

@@ -11,14 +11,21 @@ fn git_dir_dispatch_status_answers() {
 #[test]
 fn git_dir_drop_still_notifies_the_sender_with_an_inherited_agent() {
     let lab = Lab::new("git-drop");
+    lab.sender();
     let repo = &lab.repo.repo;
     lab.repo.aigit(repo, &["dispatch", "install"]);
     let first = lab.card(&["new", "--goal", "前置任务"]).json["card"]["id"].clone();
     let id = lab.send("mail", &["--after", first.as_str().unwrap()]);
     let out = lab.card_at(&repo.join(".git"), &["drop", &id]);
     assert_eq!(out.code, 0, "{out:?}");
-    let status = lab.repo.aigit(repo, &["agent", "status"]);
-    assert_eq!(status["held"][0]["key"], format!("card-{id}"));
+    let status = lab
+        .repo
+        .aigit(repo, &["agent", "messages", "--to", "codex/boss", "--json"]);
+    assert_eq!(
+        status["messages"][0]["key"],
+        format!("card-{id}"),
+        "{status}"
+    );
     assert_eq!(lab.show(first.as_str().unwrap())["state"], "active");
 }
 

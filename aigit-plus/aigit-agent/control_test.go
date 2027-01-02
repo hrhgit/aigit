@@ -141,6 +141,18 @@ func TestControl(t *testing.T) {
 			if name != "dsh" {
 				r.check([]string{"start", name, "--dry-run"}, "program", name)
 			}
+			// 服务已经在运行，派工这次指定的搜索路径应当优先于服务启动时的路径。
+			tools := t.TempDir()
+			program := filepath.Join(tools, exeName(name))
+			r.copy(exe, program)
+			env, err := json.Marshal(map[string]string{"PATH": tools})
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview := r.check(append(first, "--dry-run", "--env", string(env)), "program")
+			if preview["plan"].(map[string]any)["program"] != program {
+				t.Fatal(preview)
+			}
 			pid := r.check(first, r.to)["pid"]
 			if pid == nil || r.check(first)["pid"] != pid {
 				t.Fatal("重复启动")

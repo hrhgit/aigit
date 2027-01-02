@@ -88,15 +88,12 @@ func (w *worker) launch(a *assignment, session, why string, verified *guardReply
 		args = append(args, "--resume", session)
 	}
 
-	env, err := json.Marshal(map[string]string{"AIGIT_CARD_ID": a.ID, "AIGIT_CARD_EXECUTION": a.Execution})
-	if err != nil {
-		return -1, err
-	}
+	env := map[string]string{"AIGIT_CARD_ID": a.ID, "AIGIT_CARD_EXECUTION": a.Execution}
 	tags, err := json.Marshal(map[string]string{"execution": a.Execution})
 	if err != nil {
 		return -1, err
 	}
-	cmd, err := w.agentCommand(w.dir, append(args, "--log", log.Name(), "--env", string(env), "--lock", w.file(a.ID, "host-lock"), "--tags", string(tags), "--json")...)
+	cmd, err := w.agentCommand(w.dir, env, append(args, "--log", log.Name(), "--lock", w.file(a.ID, "host-lock"), "--tags", string(tags), "--json")...)
 	if err != nil {
 		return -1, err
 	}

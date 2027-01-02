@@ -29,8 +29,8 @@ fn a_machine_message_starts_one_fresh_session_per_key_in_a_free_directory() {
     assert_eq!(requests.len(), 3, "{requests:?}");
     for request in &requests[1..] {
         assert!(request["session"] == "", "{request}");
-        assert!(request["model"].is_null());
-        assert!(request["effort"].is_null());
+        assert_eq!(request["model"], "", "{request}");
+        assert_eq!(request["effort"], "", "{request}");
         assert!(request["prompt"].as_str().unwrap().contains("检查新消息"));
     }
 }
