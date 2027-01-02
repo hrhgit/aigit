@@ -1,4 +1,7 @@
 # 整个仓库共用的设置，落地后各机自动采用，见 docs/plus/settings.md。
+[aigit]
+	# 只查这次落地改到的 Rust 文件的排版，通常一秒左右。编译和测试留到落地以后。
+	preLand = rustfmt
 [aigit-test]
 	# ruihuas-MacBook-Air，测完一轮至少歇 6 小时，期间的落地攒在一起测。
 	runner = 3e028f729c195290c32fbeb3d4991c38

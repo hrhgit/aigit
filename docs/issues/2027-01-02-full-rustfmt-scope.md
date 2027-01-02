@@ -1,5 +1,5 @@
 ---
-status: open
+status: fixed
 kind: need
 area: aigit-setup
 seen: 2027-01-02 ruihuas-MacBook-Air.local 8bc61b58
@@ -18,3 +18,5 @@ seen: 2027-01-02 ruihuas-MacBook-Air.local 8bc61b58
 ## 希望达到的效果
 
 日常只查本次改动的文件，需要时扩大到相关包。汇合或发布时如需全仓检查，单独报告结果，标明出现差异的文件和所属包，区分本次引入的差异和已有差异。
+
+**处理：** 清掉 3 个存量文件，主干设置重新登记落地前检查 rustfmt，只查这次落地改到的 Rust 文件。AGENTS.md 写明平时只查自己改的文件，全仓检查留给汇合和发布。
