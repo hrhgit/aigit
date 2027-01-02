@@ -265,7 +265,9 @@ fn new_uses_fresh_remote_cards_and_an_open_card_is_not_repeated() {
     assert_eq!(reply["related"].as_array().unwrap().len(), 3);
     assert_eq!(reply["more"], 1);
     assert_eq!(list(&repo).as_array().unwrap().len(), 7);
-    let turns = json!({"ok":true,"turns":[{"agent":"codex","session":"s","dir":repo.repo,"start":now-20,"end":now-15,"state":"done"}]});
+    let rows = json!([{"session":"codex/s","dir":repo.repo,"start":now-20,"end":now-15,"outcome":"normal","text":null,"reply":null}]);
+    let turns =
+        json!({"ok":true,"revision":"one","sources":{"s":"one"},"updates":{"s":rows},"turns":rows});
     repo.write_exec(
         repo.bin_dir.join("aigit-agent"),
         &format!("#!/bin/sh\necho '{turns}'\n"),
@@ -335,7 +337,7 @@ fn a_card_for_another_machine_is_taken_there_and_followed_here() {
     {
         let check = |dispatch: bool, effort: &str| {
             let reply = json!({"ok":true,"dispatch":dispatch,"complete":true,"models":[{"model":"m","efforts":[effort]}]});
-            a.write_exec(a.bin_dir.join("aigit-agent"),&format!("#!/bin/sh\ncase \" $* \" in *' models codex '*' --on '*) echo '{reply}';; *) echo '{{\"ok\":false}}';; esac\n"));
+            a.write_exec(a.bin_dir.join("aigit-dispatch"),&format!("#!/bin/sh\ncase \" $* \" in *' models codex '*' --on '*) echo '{reply}';; *) echo '{{\"ok\":false}}';; esac\n"));
         };
         check(false, "high");
         assert_eq!(send("beta").json["error"], "no_dispatcher");

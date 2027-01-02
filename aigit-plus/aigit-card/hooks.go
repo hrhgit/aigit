@@ -36,6 +36,28 @@ func (r repository) agentEvent() error {
 	if e.Type == "turn.start" {
 		return r.turnStart(e)
 	}
+	if e.Type == "autoland.recorded" {
+		var recorded struct {
+			Session  string  `json:"session"`
+			Actor    *string `json:"actor" kit:"nullable"`
+			Reported bool    `json:"reported"`
+			Before   string  `json:"before"`
+			After    string  `json:"after"`
+		}
+		if err := kit.Decode(e.Data, &recorded); err != nil {
+			return err
+		}
+		if recorded.Reported || recorded.Actor != nil || recorded.Session == "" || confirmed(r.root, &recorded.Session, e.Dir) {
+			return nil
+		}
+		// 命令没有报告路径，按这次记下的前后两个版本核对实际改动。
+		changed, err := r.git.DiffNamesBatch([][2]string{{recorded.After, recorded.Before}})
+		if err != nil || len(changed[0]) == 0 {
+			return err
+		}
+		e.Session = recorded.Session
+		return r.onWrite(e, changed[0])
+	}
 	if e.Type != "tool.start" {
 		return nil
 	}

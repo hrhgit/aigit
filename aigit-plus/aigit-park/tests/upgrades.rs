@@ -74,7 +74,7 @@ fi
                 .lines()
                 .find(|line| {
                     line.starts_with(dir.to_str().unwrap())
-                        && line.contains("--todo")
+                        && line.contains(r#""need":"act""#)
                         && line.contains(&format!("aigit park join {id}"))
                 })
                 .unwrap_or_else(|| panic!("no upgrade todo for {dir:?}: {tells}"));
@@ -149,7 +149,8 @@ fn both_directories_must_adapt_even_when_the_first_fix_already_compiles() {
             tells
                 .lines()
                 .any(|line| line.starts_with(dir.to_str().unwrap())
-                    && line.contains(&format!("--key aigit-park:upgrade:{} --clear", up.id)))
+                    && line.contains(" recall ")
+                    && line.contains(&format!(r#""key":"aigit-park:upgrade:{}""#, up.id)))
         );
         assert_eq!(lab.read(dir, "second.txt"), "call=new\n");
         assert_eq!(lab.read(dir, "first.txt"), "call=new\nfirst\n");

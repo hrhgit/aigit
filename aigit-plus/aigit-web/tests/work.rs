@@ -21,8 +21,8 @@ fn answers(lab: &Lab, name: &str, replies: &[(&str, Value)]) -> PathBuf {
 }
 
 fn turn(start: i64, end: Value, state: &str, text: &str) -> Value {
-    json!({"agent": "codex", "session": "s1", "dir": "/w", "start": start, "end": end,
-        "state": state, "text": text, "text_cut": false, "reply": "做好了", "reply_cut": false,
+    json!({"session": "codex/s1", "dir": "/w", "start": start, "end": end,
+        "outcome": if state == "done" { "normal" } else { state }, "text": text, "text_cut": false, "reply": "做好了", "reply_cut": false,
         "last_seen": start})
 }
 
@@ -41,7 +41,7 @@ fn a_request_its_landing_and_its_end_reach_the_page() {
             ),
             (
                 "sessions",
-                json!({"ok": true, "sessions": [{"agent": "codex", "session": "s1", "dir": "/w", "title": "修一处"}]}),
+                json!({"ok": true, "sessions": [{"session": "codex/s1", "dir": "/w", "title": "修一处"}]}),
             ),
             (
                 "turns",
@@ -296,7 +296,13 @@ fn same_cards_on_web_and_bare_site() {
         Some(input.to_string().as_bytes()),
     );
     assert_eq!(hook.code, 0, "{hook:?}");
-    lab.aigit(&dir, &["card", "new", "--goal", "扫描", "--file", "src/"]);
+    let opened = lab.aigit_raw(
+        &dir,
+        &["card", "new", "--goal", "扫描", "--file", "src/"],
+        &[("CODEX_THREAD_ID", "s1")],
+        None,
+    );
+    assert_eq!(opened.json["card"]["agent"], "codex/s1", "{opened:?}");
     lab.aigit(&dir, &["message", "setup"]);
     lab.aigit(&dir, &["multi", "run", "--once"]);
     let web = get_json(lab.start(), "/api/work");
@@ -315,7 +321,7 @@ fn same_cards_on_web_and_bare_site() {
             .unwrap()
             .iter()
             .find(|s| s["session"] == "s1")
-            .unwrap()["cards"]
+            .unwrap_or_else(|| panic!("{view}"))["cards"]
             .clone()
     };
     assert_eq!(cards(&web)[0]["goal"], "扫描", "{web}");

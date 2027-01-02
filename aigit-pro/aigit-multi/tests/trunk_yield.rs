@@ -9,6 +9,21 @@ fn agent_bin() -> std::path::PathBuf {
     aigit_test_kit::build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent")
 }
 
+fn install_rules(m: &Machine) {
+    for name in ["autoland", "notice"] {
+        let bin = format!("aigit-{name}");
+        let program = aigit_test_kit::build_bin(Path::new(multi_bin()), &bin, &bin);
+        m.inner.link_bin(program, &bin);
+        let out = m.inner.aigit_raw(
+            m.repo(),
+            &[name, "install"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
+        assert_eq!(out.code, 0, "{out:?}");
+    }
+}
+
 fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Value {
     let base = m
         .inner
@@ -16,7 +31,7 @@ fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Va
         .join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
     let out = m.inner.exec(
         agent,
-        m.repo(),
+        Path::new(payload["cwd"].as_str().unwrap()),
         &[
             if m.inner
                 .git_try(
@@ -82,7 +97,7 @@ fn check_yield_notification(host: &str) {
         "agent install: {} {}",
         inst_agent.out, inst_agent.err
     );
-    b.config("aigit-agent.turnEndWait", "30");
+    install_rules(b);
 
     let wa = a.connect("wa");
     let wb = b.connect("wb");
@@ -135,7 +150,7 @@ fn check_yield_notification(host: &str) {
     let final_main = a.main_commit();
     assert_yield_history_and_contents(a, b, &cluster, &final_main, &beta_landing);
 
-    // 工作目录跟上主干，验证 aigit-agent 在 status 和 Stop hook 中照平常转述撤回说明一次。
+    // 工作目录跟上主干，验证 aigit-agent 在 messages 和下一轮开始时照平常转述撤回说明一次。
     b.sync_workdir(&wb);
     assert_eq!(
         fs::read_to_string(wb.join("shared.txt")).unwrap(),
@@ -161,6 +176,12 @@ fn land_via_agent_session(
             "hook_event_name": "SessionStart",
             "source": "startup",
         }),
+    );
+    run_agent_hook(
+        m,
+        agent,
+        "UserPromptSubmit",
+        &json!({"cwd":wt,"session_id":session_id,"hook_event_name":"UserPromptSubmit","prompt":"edit"}),
     );
     m.write(wt, "shared.txt", content);
     run_agent_hook(
@@ -261,7 +282,7 @@ fn assert_agent_delivered_yield_revert_once(
 ) {
     let agent_st = b.inner.aigit_plain(
         wb,
-        &["agent", "status", "--json"],
+        &["agent", "messages", "--json"],
         &[("AIGIT_NO_RUNNER", "1")],
         None,
     );
@@ -270,59 +291,64 @@ fn assert_agent_delivered_yield_revert_once(
         "agent status: {} {}",
         agent_st.out, agent_st.err
     );
-    let held = agent_st.json["held"].as_array().expect("held array");
+    let held = agent_st.json["messages"]
+        .as_array()
+        .expect("messages array");
+    let show = format!("git show {}", &beta_landing[..12]);
+    let notices: Vec<_> = held
+        .iter()
+        .filter(|m| {
+            m["from"] == "autoland" && m["text"].as_str().is_some_and(|t| t.contains(&show))
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{held:?}");
+    let notice = notices[0];
+    assert_eq!(notice["need"], "read");
+    assert_eq!(notice["when"][0]["type"], "turn.start");
     assert!(
-        held.iter().any(|n| {
-            let txt = n["text"].as_str().unwrap_or("");
-            txt.contains("被撤回了")
-                && txt.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）")
-                && txt.contains(&format!("git show {beta_landing}"))
-        }),
-        "expected yield revert notice in aigit agent status held={held:?}"
+        notice["to"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/{session_id}"))
     );
-    assert_eq!(agent_st.json["alarms"], json!([]));
-
-    let stop_after = run_agent_hook(
-        b,
-        agent,
-        "Stop",
-        &json!({
-            "cwd": wb,
-            "session_id": session_id,
-            "hook_event_name": "Stop",
-            "stop_hook_active": false,
-            "background_tasks": [],
-        }),
-    );
-    let said = stop_after["reason"]
+    let undo = notice["key"]
         .as_str()
-        .or(stop_after["hookSpecificOutput"]["additionalContext"].as_str())
-        .unwrap_or("");
-    assert!(said.contains("被撤回了"), "{stop_after}");
+        .unwrap()
+        .strip_prefix("reverted/")
+        .unwrap();
+    let reason = b.inner.git(wb, &["show", "-s", "--format=%B", undo]);
     assert!(
-        said.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）"),
-        "{stop_after}"
+        reason.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）"),
+        "{reason}"
     );
+    let status = b.inner.aigit_raw(wb, &["agent", "status"], &[], None);
+    assert_eq!(status.json["alarms"], json!([]), "{status:?}");
+    let prompt = |text: &str| {
+        run_agent_hook(
+            b,
+            agent,
+            "UserPromptSubmit",
+            &json!({
+                "cwd":wb,"session_id":session_id,"hook_event_name":"UserPromptSubmit","prompt":text
+            }),
+        )
+    };
+    let first = prompt("continue");
+    let said = first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
     assert!(
-        said.contains(&format!("git show {beta_landing}")),
-        "{stop_after}"
+        said.contains("被撤回了") && said.contains("shared.txt") && said.contains(&show),
+        "{first}"
     );
-    let stop_again = run_agent_hook(
+    let stop = run_agent_hook(
         b,
         agent,
         "Stop",
-        &json!({
-            "cwd": wb,
-            "session_id": session_id,
-            "hook_event_name": "Stop",
-            "stop_hook_active": false,
-            "background_tasks": [],
-        }),
+        &json!({"cwd":wb,"session_id":session_id,"hook_event_name":"Stop","stop_hook_active":false}),
     );
-    assert!(
-        stop_again.is_null(),
-        "must not repeat revert notice: {stop_again}"
-    );
+    assert!(stop.is_null(), "{stop}");
+    assert!(prompt("again").is_null());
 }
 
 /// 场景 3 补充：本机连续落 3 笔（L1 不冲突、L2 改冲突文件、L3 压在后面），
@@ -523,7 +549,7 @@ fn scenario3_second_conflict_falls_back_to_merge_base() {
 
 /// 两端都先在本机打开，再收到对方的同文件版本。只在一台机器的编辑结果里说一次。
 #[test]
-fn two_centers_choose_the_same_side_for_peer_notes() {
+fn two_centers_track_conflicting_drafts_without_interrupting_either_author() {
     let c = Cluster::new("peer-order", &["alpha", "beta"]);
     let agent = agent_bin();
     let host = aigit_test_kit::build_bin(Path::new(multi_bin()), "aigit-agent", "aigit-agent-hook");
@@ -541,12 +567,19 @@ fn two_centers_choose_the_same_side_for_peer_notes() {
             None,
         );
         assert_eq!(installed.code, 0, "{installed:?}");
+        install_rules(m);
         let wt = m.connect(&m.name);
         run_agent_hook(
             m,
             &adapter,
             "SessionStart",
             &json!({"cwd":wt,"session_id":m.name,"hook_event_name":"SessionStart","source":"startup"}),
+        );
+        run_agent_hook(
+            m,
+            &adapter,
+            "UserPromptSubmit",
+            &json!({"cwd":wt,"session_id":m.name,"hook_event_name":"UserPromptSubmit","prompt":"edit"}),
         );
         m.write(&wt, "shared.txt", &format!("{}\nbase line 2\n", m.name));
         let edit = json!({"cwd":wt,"session_id":m.name,"hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{"file_path":wt.join("shared.txt")}});
@@ -573,9 +606,12 @@ fn two_centers_choose_the_same_side_for_peer_notes() {
         let status =
             m.inner
                 .aigit_plain(wt, &["status", "--json"], &[("AIGIT_NO_RUNNER", "1")], None);
-        assert_eq!(
-            text.contains("也在改"),
-            id > &work[1 - i].3,
+        let changes = m.open_changes();
+        let draft = changes.iter().find(|c| c["id"] == *id).unwrap();
+        assert_eq!(draft["conflicts"][0]["with"], work[1 - i].3, "{draft}");
+        assert_eq!(draft["conflicts"][0]["paths"], json!(["shared.txt"]));
+        assert!(
+            text.is_empty(),
             "{response} {} {:?}",
             status.out,
             m.open_changes()

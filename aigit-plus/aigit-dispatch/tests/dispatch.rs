@@ -56,23 +56,21 @@ agent-host)
   printf '{"v":1,"program":"%s","args":["native","%s","%s","%s"]}\n' "$0" "$model" "$session" "$card" ;;
 native)
   if [ "$2" = breaks ]; then echo 没有额度了; exit 3; fi
+  if [ "$2" = refused ] || [ "$2" = inherited_forbidden ]; then
+    test -n "$3" && test -f kept.txt || exit 1
+    error=service_tier_not_allowed
+    if [ "$2" = inherited_forbidden ]; then error=fast_request_forbidden; fi
+    printf '{"protocol":1,"host":"demo","session":"%s","speed":"fast","confirmed":false,"error":"%s"}\n' "$3" "$error" | aigit card launched --json
+    exit 1
+  fi
   printf '{"session":"%s"}\n' "${3:-s$$}"
   echo "agent=[$AIGIT_AGENT]"
   case "$2" in
   switch)
     printf '{"protocol":1,"host":"demo","session":"s%s","confirmed":false}\n' "$$" | aigit card launched --json || exit 1
     echo saved > kept.txt; aigit card stop "$4" --blocked 等切换 ;;
-  switched|refused|inherited_forbidden)
+  switched)
     [ "$AIGIT_CARD_ID" = "$4" ] && [ -n "$3" ] && [ -f kept.txt ] || exit 1
-    error=
-    case "$2" in
-      refused) error=service_tier_not_allowed ;;
-      inherited_forbidden) error=fast_request_forbidden ;;
-    esac
-    if [ -n "$error" ]; then
-      printf '{"protocol":1,"host":"demo","session":"%s","speed":"fast","confirmed":false,"error":"%s"}\n' "$3" "$error" | aigit card launched --json
-      exit 1
-    fi
     printf '{"protocol":1,"host":"demo","session":"%s","model":"switched","effort":"xhigh","speed":"standard","confirmed":true}\n' "$3" | aigit card launched --json || exit 1
     aigit land -m saved; aigit card done "$4" --result 完成 ;;
   writes) echo done > made.txt; aigit land -m made; aigit card done "$4" --result 写好了 ;;

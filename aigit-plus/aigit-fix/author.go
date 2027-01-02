@@ -37,7 +37,7 @@ func (s *service) author(j *job, it item) (bool, error) {
 	t := j.Target
 	if j.TellDir != nil && (*j.TellDir != t.Dir || it.Key != j.SentKey) {
 		if err := j.clear(); err != nil {
-			return false, err
+			return false, kit.Errorf(noticeError(err), "%v", err)
 		}
 	}
 	same := j.TellDir != nil && j.SentText == it.Text && slices.Equal(j.SentPaths, it.Paths)
@@ -54,7 +54,7 @@ func (s *service) author(j *job, it item) (bool, error) {
 	}
 	sessions, err := kit.AgentSessions(t.Dir)
 	if err != nil {
-		return false, err
+		return false, kit.Errorf(noticeError(err), "%v", err)
 	}
 	active := false
 	for _, v := range sessions {
@@ -68,7 +68,7 @@ func (s *service) author(j *job, it item) (bool, error) {
 	}
 	var pending inbox
 	if err := kit.Aigit(t.Dir, &pending, "agent", "messages", "--to", t.Agent, "--json"); err != nil {
-		return false, err
+		return false, kit.Errorf(noticeError(err), "%v", err)
 	}
 	for _, m := range pending.Messages {
 		if m.From == "fix" && m.Key != nil && *m.Key == it.Key && m.Origin.Dir == t.Dir {
@@ -94,21 +94,24 @@ func (s *service) tell(j *job, it item, dir, session, next string, same bool) er
 		j.State = "told"
 		return nil
 	}
+	var actor string
 	if session == "" {
-		targets, err := kit.Writers(dir, it.Paths, true)
-		if err != nil {
-			return err
+		writers, err := kit.ReadWriters(dir, kit.Aigit)
+		if err == nil {
+			session, actor, err = writers.Responsible(it.Paths)
 		}
-		session = targets[0]
+		if err != nil {
+			return kit.Errorf(noticeError(err), "%v", err)
+		}
 	}
-	args := kit.SayArgs("fix", it.Key, session, it.Text, it.Paths, it.Need != "know")
+	args := kit.WriterArgs("fix", it.Key, session, actor, it.Text, it.Paths, it.Need != "know")
 	if next != "" {
 		args = kit.SayArgs("fix", it.Key, session, it.Text, nil, true)
 		args[len(args)-1] = `["next","turn.end","idle"]`
 	}
 	var answer inbox
 	if err := invoke(dir, nil, &answer, append(args, "--check")...); err != nil {
-		return err
+		return kit.Errorf(noticeError(err), "%v", err)
 	}
 	if len(answer.Messages) != 1 {
 		return kit.Errorf("tell_failed", "没有收到送话回执")

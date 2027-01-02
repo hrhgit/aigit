@@ -9,13 +9,24 @@ use std::{fs, path::Path, sync::OnceLock};
 
 const AGENT: &str = r#"#!/bin/sh
 case "$1" in
-  turns|status)
+  turns|sessions|messages|files)
     printf '%s\n' "$*" >> "$0.queries"
     if [ -x "$0-real" ]; then exec "$0-real" "$@"; fi
-    cat "$0.$1" ;;
-  tell)
-    printf '%s\n' "$*" >> "$0.tells"
-    printf '{"ok":true,"waiting":false}\n' ;;
+    case "$1" in
+      messages) echo '{"ok":true,"messages":[]}' ;;
+      files) echo '{"ok":true,"files":[]}' ;;
+      *) cat "$0.$1" ;;
+    esac ;;
+  say|recall)
+    if [ "$2" = --input ]; then
+        input=$(cat)
+        printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$1" "$input" >> "$0.tells"
+        printf '{"ok":true,"protocol":1,"results":%s}' "$(printf %s "$input" | sed 's/^{"items"://; s/}$//; s/"key":/"ok":true,"key":/g')"
+        exit 0
+    fi
+    printf 'cwd=%s args=%s\n' "$PWD" "$*" >> "$0.tells"
+    printf '{"ok":true,"messages":[{"from":"fix","key":null,"state":"waiting","origin":{"dir":"%s"}}]}' "$PWD" ;;
+  join) echo '{"ok":true,"exit":0,"error_code":""}' ;;
   start)
     printf '%s\n' "$*" >> "$0.starts"
     if [ -f "$0.fix" ]; then
@@ -27,7 +38,8 @@ case "$1" in
       aigit land --json > "$0.landed"
     elif [ -f "$0.wait" ]; then
       while :; do sleep 0.1; done
-    fi ;;
+    fi
+    printf '{"ok":true,"session":"demo/fixer","run":"repair","log":"%s.log","pid":%s}' "$0" "$$" ;;
   *) printf '{"ok":true}\n' ;;
 esac
 "#;
@@ -81,23 +93,20 @@ fi
     }
 
     fn turn(&self, dir: Option<&Path>, state: &str) {
-        let turns =
-            dir.map(|dir| json!({"dir":dir,"agent":"demo","session":"author","state":state}));
-        let dirs = dir.map(|dir| {
-            json!({
-                "dir":dir,"agent":"demo","session":"author",
-                "idle":(state=="done").then(now),"session_ended":null,"held":[]
-            })
-        });
+        let active = state == "running";
+        let phase = if active { "busy" } else { "idle" };
+        let outcome = if active { "running" } else { "normal" };
+        let turns: Vec<_> = dir.into_iter().map(|dir| json!({"dir":dir,"session":"demo/author","start":now(),"end":(!active).then(now),"outcome":outcome,"text":null,"reply":null})).collect();
+        let sessions: Vec<_> = dir
+            .into_iter()
+            .map(|dir| json!({"dir":dir,"session":"demo/author","phase":phase,"last":now()}))
+            .collect();
         for (file, data) in [
             (
                 "turns",
-                json!({"ok":true,"turns":turns.into_iter().collect::<Vec<_>>()}),
+                json!({"ok":true,"turns":turns,"revision":state,"sources":{"demo":state},"updates":{"demo":[]}}),
             ),
-            (
-                "status",
-                json!({"ok":true,"dirs":dirs.into_iter().collect::<Vec<_>>(),"alarms":[],"held":[]}),
-            ),
+            ("sessions", json!({"ok":true,"sessions":sessions})),
         ] {
             fs::write(self.agent_file(file), data.to_string()).unwrap();
         }
@@ -232,7 +241,7 @@ fn an_idle_authors_exact_session_gets_one_todo() {
         .wait_until("handoff", || lab.job(&bad)["tell_dir"].is_string());
     lab.tick();
     let tells = fs::read_to_string(lab.agent_file("tells")).unwrap();
-    assert_eq!(tells.matches("--to author").count(), 1, "{tells}");
+    assert_eq!(tells.matches("--to demo/author").count(), 1, "{tells}");
     assert!(lab.show_cards().is_empty());
 }
 
@@ -244,6 +253,7 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
     let agent = build_bin(Path::new(test_bin()), "aigit-agent", "aigit-agent");
     let adapter = build_bin(Path::new(test_bin()), "aigit-agent", "aigit-agent-hook");
     lab.0.link_bin(&agent, "aigit-agent-real");
+    lab.0.link_bin(&adapter, "aigit-agent-hook");
     lab.0
         .config("aigit-agent.host.claude.path", adapter.to_str().unwrap());
     let hook = |name: &str| {
@@ -258,6 +268,7 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
         assert_eq!(result.code, 0, "{result:?}");
     };
     assert_eq!(lab.0.test_run(false)["passed"], true);
+    hook("SessionStart");
     hook("UserPromptSubmit");
     let bad = lab.land(&author, "claude/author", &[("a/file.txt", "bad\n")]);
     assert_eq!(lab.0.test_run(false)["passed"], false);
@@ -268,14 +279,11 @@ fn an_idle_authors_exact_session_gets_one_todo_from_scoped_turns() {
         .wait_until("handoff", || lab.job(&bad)["tell_dir"].is_string());
     lab.tick();
     let tells = fs::read_to_string(lab.agent_file("tells")).unwrap();
-    assert_eq!(tells.matches("--to author").count(), 1, "{tells}");
+    assert_eq!(tells.matches("--to claude/author").count(), 1, "{tells}");
     let queries = fs::read_to_string(lab.agent_file("queries")).unwrap();
-    assert!(queries.contains("status --summary"), "{queries}");
+    assert!(queries.contains("sessions --json"), "{queries}");
     assert!(
-        queries.contains(&format!(
-            "turns --agent claude/author --dir {} --last 1",
-            author.display()
-        )),
+        queries.contains("messages --to claude/author --json"),
         "{queries}"
     );
     // With real turns, card ls reconstructs the author's original work.
@@ -564,6 +572,7 @@ fn dispatch_checks_and_lands_a_candidate_that_repairs_the_failure() {
 fn stale_snapshot_cannot_clear_newer_todo() {
     let lab = RepairLab::new("late-sync");
     let author = lab.0.connect("author");
+    lab.turn(Some(&author), "done");
     let sync = |seq: u64, items: Value| {
         let data = json!({"version":1,"main":lab.0.main(),"seq":seq,"items":items});
         let out = lab.0.aigit_raw(
@@ -583,12 +592,12 @@ fn stale_snapshot_cannot_clear_newer_todo() {
     assert_eq!(sync(2, json!([]))["stale"], true);
     let tells = fs::read_to_string(lab.agent_file("tells")).unwrap();
     assert_eq!(tells.lines().count(), 1, "{tells}");
-    assert!(tells.contains("--text new"));
+    assert!(tells.contains(r#""text":"new""#));
     sync(3, json!([]));
     assert!(
         fs::read_to_string(lab.agent_file("tells"))
             .unwrap()
-            .contains("--clear")
+            .contains("recall")
     );
 }
 
@@ -646,7 +655,7 @@ fn invalid_source_state_never_withdraws_a_todo() {
     assert!(
         !fs::read_to_string(lab.agent_file("tells"))
             .unwrap()
-            .contains("--clear")
+            .contains("recall")
     );
 }
 
@@ -686,7 +695,7 @@ fn without_dispatch_the_author_still_finishes_the_turn_first() {
     assert!(
         fs::read_to_string(lab.agent_file("tells"))
             .unwrap()
-            .contains("--todo")
+            .contains("--need act")
     );
     assert!(lab.show_cards().is_empty());
 }

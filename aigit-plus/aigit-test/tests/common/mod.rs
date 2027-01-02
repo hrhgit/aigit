@@ -113,6 +113,9 @@ impl Lab {
         });
         let out = self.run_program(&adapter, dir, &[host], &[], Some(&payload.to_string()));
         assert_eq!(out.code, 0, "{out:?}");
+        let prompt = serde_json::json!({"hook_event_name":"UserPromptSubmit", "session_id":id, "cwd":dir, "prompt":"edit"});
+        let out = self.run_program(&adapter, dir, &[host], &[], Some(&prompt.to_string()));
+        assert_eq!(out.code, 0, "{out:?}");
         adapter
     }
 
@@ -412,28 +415,49 @@ impl Lab {
     /// Answer the scheduler's identity lookup separately from the log of
     /// notifications and other actions checked by the delivery tests.
     pub fn install_mock_agent(&self) {
-        let log = self.root.join("agent.log");
-        let script = format!(
-            r#"#!/bin/sh
-case "$*" in
-    'whoami --json'|'--json whoami')
-        printf '{{"ok":true,"agent":"mock/session"}}\n'
+        self.write_exec(self.bin_dir.join("aigit-agent"), r#"#!/bin/sh
+case "$1" in
+  whoami) echo '{"ok":true,"agent":"mock/session"}' ;;
+  files) echo '{"ok":true,"files":[]}' ;;
+  sessions) printf '{"ok":true,"sessions":[{"session":"mock/session","dir":"%s","phase":"idle","last":1}]}' "$PWD" ;;
+  say|recall)
+    if [ "$2" = --input ]; then
+        input=$(cat)
+        printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$1" "$input" >> "$HOME/agent.log"
+        printf '{"ok":true,"protocol":1,"results":%s}' "$(printf %s "$input" | sed 's/^{"items"://; s/}$//; s/"key":/"ok":true,"key":/g')"
         exit 0
-        ;;
-    'status --summary --json')
-        printf '{{"ok":true,"dirs":[{{"dir":"%s","agent":"mock","session":"session","idle":1}}]}}\n' "$PWD"
-        exit 0 ;;
-    turns*)
-        printf '{{"ok":true,"turns":[{{"dir":"%s","agent":"mock","session":"session","state":"done"}}]}}\n' "$PWD"
-        exit 0 ;;
-esac
-stdin_data=$(cat | tr '\n' ',')
-printf 'cwd=%s args=%s stdin=%s\n' "$PWD" "$*" "$stdin_data" >> '{}'
-printf '{{"ok":true}}\n'
-"#,
-            log.display()
-        );
-        self.write_exec(self.bin_dir.join("aigit-agent"), &script);
+    fi
+    printf 'cwd=%s args=%s\n' "$PWD" "$*" >> "$HOME/agent.log"
+    printf '{"ok":true,"messages":[{"from":"fix","key":null,"state":"waiting","origin":{"dir":"%s"}}]}' "$PWD" ;;
+  messages) echo '{"ok":true,"messages":[]}' ;;
+  *) echo '{"ok":true}' ;;
+esac"#);
+    }
+
+    pub fn fix_messages(&self, dir: &Path) -> Vec<Value> {
+        let result = self.aigit_ok(dir, &["agent", "messages"]);
+        let top = self.git(dir, &["rev-parse", "--show-toplevel"]);
+        result["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["origin"]["dir"] == top && m["from"] == "fix" && m["state"] == "waiting")
+            .cloned()
+            .collect()
+    }
+
+    pub fn fix_job(&self, message: &Value) -> Value {
+        let state: Value =
+            serde_json::from_slice(&fs::read(self.data().join("fix/state.json")).unwrap()).unwrap();
+        state["jobs"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|job| {
+                job["tell_dir"] == message["origin"]["dir"] && job["sent_key"] == message["key"]
+            })
+            .unwrap_or_else(|| panic!("missing sender for {message}: {state}"))
+            .clone()
     }
 
     /// Put the real `aigit-readfs` on `PATH`. Whether it can mount here

@@ -44,6 +44,7 @@ impl Lab {
         for (package, name) in [
             ("aigit-agent", "aigit-agent"),
             ("aigit-agent", "aigit-agent-hook"),
+            ("aigit-autoland", "aigit-autoland"),
         ] {
             let bin = build_bin(Path::new(card_bin()), package, name);
             copy_bin(&bin, self.repo.bin_dir.join(bin.file_name().unwrap()));
@@ -58,6 +59,7 @@ impl Lab {
                 );
             }
         }
+        self.repo.aigit(&self.a, &["autoland", "install"]);
     }
     fn hook(&self, event: &str) -> Value {
         self.hook_for(event, "a")
@@ -476,11 +478,13 @@ fn registration_is_repeatable_and_keeps_cards() {
 fn lost_request_stops_when_the_next_one_starts() {
     let lab = Lab::new();
     let at = now();
-    let turns = json!({"ok":true,"turns":[
-        {"agent":"codex","session":"a","dir":lab.a,"state":"lost","start":at-100,"last_seen":at,"end":null,"text":"旧请求"},
-        {"agent":"codex","session":"a","dir":lab.a,"state":"failed","start":at-80,"end":null,"text":"中断"},
-        {"agent":"codex","session":"a","dir":lab.a,"state":"running","start":at-10,"end":null,"text":"当前请求"}
-    ]});
+    let rows = json!([
+        {"session":"codex/a","dir":lab.a,"outcome":"unknown","start":at-100,"end":null,"reply":null,"text":"旧请求"},
+        {"session":"codex/a","dir":lab.a,"outcome":"failed","start":at-80,"end":null,"reply":null,"text":"中断"},
+        {"session":"codex/a","dir":lab.a,"outcome":"running","start":at-10,"end":null,"reply":null,"text":"当前请求"}
+    ]);
+    let turns =
+        json!({"ok":true,"revision":"1","sources":{"a":"1"},"updates":{"a":rows},"turns":rows});
     lab.repo.write_exec(
         lab.repo.bin_dir.join("aigit-agent"),
         &format!("#!/bin/sh\necho '{turns}'\n"),
@@ -503,7 +507,8 @@ fn native_identity_owns_card_and_matches_hook_recording() {
     };
     let whoami = &["agent", "whoami", "--json"];
     let machine_only = run(whoami, &[]);
-    assert_eq!(machine_only["source"], "machine");
+    assert_eq!(machine_only["source"], "unknown");
+    assert!(machine_only["machine"].is_string());
     assert!(machine_only["agent"].is_null(), "{machine_only}");
     let manual = run(&["card", "new", "--goal", "终端任务"], &[]);
     assert!(manual["card"]["agent"].is_null(), "{manual}");
@@ -552,29 +557,12 @@ fn native_identity_owns_card_and_matches_hook_recording() {
 }
 
 #[cfg(unix)]
-fn path_text(path: &Path) -> &str {
-    path.to_str().unwrap()
-}
-
-#[cfg(unix)]
 #[test]
 fn directory_attribution_requires_host_evidence_and_one_running_session() {
     let lab = Lab::new();
     lab.agent();
     lab.hook_for("UserPromptSubmit", SESSION);
 
-    let probe = lab.repo.bin_dir.join("current-session-probe");
-    lab.repo.write_exec(
-        &probe,
-        r#"#!/bin/sh
-test "$1" = current-session || exit 1
-if test "$TEST_IN_CODEX" = 1; then
-    echo '{"version":1,"id":"codex","current_session":null,"in_agent":true}'
-fi
-"#,
-    );
-    let key = "aigit-agent.host.codex.path";
-    let register = || lab.repo.config(key, probe.to_str().unwrap());
     let whoami = |env: &[(&str, &str)]| {
         let result = lab
             .repo
@@ -582,34 +570,29 @@ fi
         assert_eq!(result.code, 0, "{result:?}");
         result.json
     };
-    register();
     assert!(whoami(&[])["agent"].is_null());
-    let env = [("TEST_IN_CODEX", "1")];
+    let env = [
+        ("CODEX_THREAD_ID", SESSION),
+        ("CLAUDE_CODE_SESSION_ID", "second"),
+    ];
     let identified = whoami(&env);
     assert_eq!(identified["source"], "directory", "{identified}");
     assert_eq!(identified["session"], SESSION);
 
-    let turns = lab.repo.data_dir().join("agent").join("turns");
-    fs::create_dir_all(&turns).unwrap();
-    let second = json!({
-        "kind": "start",
-        "at": 1,
-        "agent": "codex",
-        "session": "019c0000-0000-7000-8000-000000000002",
-        "dir": path_text(&lab.a),
-        "text": null,
-        "text_cut": false,
-    });
-    fs::write(
-        turns.join("another-session.jsonl"),
-        format!("{second}{}", char::from(10)),
-    )
-    .unwrap();
+    let second = json!({"cwd":lab.a, "session_id":"second", "hook_event_name":"UserPromptSubmit", "prompt":"第二个请求"});
+    let out = lab.repo.exec(
+        lab.repo.bin_dir.join("aigit-agent-hook"),
+        &lab.a,
+        &["claude"],
+        &[],
+        Some(second.to_string().as_bytes()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
     let ambiguous = whoami(&env);
-    assert_eq!(ambiguous["source"], "machine");
+    assert_eq!(ambiguous["source"], "unknown");
     assert!(ambiguous["agent"].is_null(), "{ambiguous}");
     let ambiguous = whoami(&env);
-    assert_eq!(ambiguous["source"], "machine");
+    assert_eq!(ambiguous["source"], "unknown");
     assert!(ambiguous["agent"].is_null(), "{ambiguous}");
 }
 
@@ -628,9 +611,9 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
         "cwd": lab.a,
         "hook_event_name": "PreToolUse",
         "session_id": "auto-s1",
-        "tool_name": "Edit",
+        "tool_name": "apply_patch",
         "tool_use_id": "u1",
-        "tool_input": {"file_path": f1}
+        "tool_input": {"command":format!("*** Begin Patch\n*** Add File: {}\n+one\n*** End Patch", f1.display())}
     });
     let out = lab.repo.exec(
         lab.repo
@@ -671,9 +654,9 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
         "cwd": lab.a,
         "hook_event_name": "PreToolUse",
         "session_id": "auto-s1",
-        "tool_name": "Edit",
+        "tool_name": "apply_patch",
         "tool_use_id": "u2",
-        "tool_input": {"file_path": f2}
+        "tool_input": {"command":format!("*** Begin Patch\n*** Add File: {}\n+two\n*** End Patch", f2.display())}
     });
     let out2 = lab.repo.exec(
         lab.repo
@@ -734,14 +717,16 @@ fn write_without_card_auto_creates_persisted_card_before_edit_and_after_shell() 
         Some(post.to_string().as_bytes()),
     );
     assert_eq!(out3.code, 0, "{out3:?}");
-    let all = lab.repo.aigit(&lab.b, &["card", "ls", "--all"])["cards"]
-        .as_array()
-        .unwrap()
-        .clone();
-    let shell_card = all
-        .iter()
-        .find(|c| c["agent"] == "codex/auto-s2")
-        .unwrap_or_else(|| panic!("应为 shell 改动自动建卡：{all:?}"));
+    let shell_card = aigit_test_kit::wait_for_ok("命令记下版本后自动开卡", || {
+        let all = lab.repo.aigit(&lab.b, &["card", "ls", "--all"]);
+        all["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["agent"] == "codex/auto-s2")
+            .cloned()
+            .ok_or(all)
+    });
     assert_eq!(shell_card["auto"], true);
     assert_eq!(shell_card["goal"], "修改 src/c.rs");
 }

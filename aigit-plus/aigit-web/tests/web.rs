@@ -204,16 +204,16 @@ fn missing_plugin_hides_its_block_and_plugin_changes_reach_the_page() {
 }
 
 #[test]
-fn web_reads_the_agent_status_summary() {
-    let lab = Lab::new("agent-summary");
+fn web_reads_the_agent_status() {
+    let lab = Lab::new("agent-status");
     lab.write_exec(
         lab.bin_dir.join("aigit-agent"),
         r#"#!/bin/sh
 case "$1 $2" in
-  'status --summary')
+  'status --json')
     echo '{"ok":true,"installed":true,"dirs":[],"alarms":[],"held":[]}' ;;
   'status '*)
-    echo '{"ok":false,"error":"usage","message":"需要 --summary"}'
+    echo '{"ok":false,"error":"usage","message":"底座 status 不支持附加参数"}'
     exit 1 ;;
   *) echo '{"ok":true,"turns":[],"sessions":[]}' ;;
 esac

@@ -112,8 +112,10 @@ exit 0
     );
     let log = lab.agent_log();
     assert!(
-        log.contains(wa.to_str().unwrap()) && log.contains(&c6),
-        "author A must be notified and confirmed on latest main {c6}:\n{log}"
+        log.contains(wa.to_str().unwrap())
+            && log.contains(&c2)
+            && st["notifications"][0]["main"] == c6,
+        "author A must be notified and confirmed on latest main {c6}: {st}\n{log}"
     );
 
     // Count executions per commit: every commit compiles at most once, proving

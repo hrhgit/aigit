@@ -1,4 +1,4 @@
-//! End-to-end tests for bisect, flaky detection, `aigit agent tell` & `--clear`,
+//! End-to-end tests for bisect, flaky detection, `aigit agent say` & `recall`,
 //! 3-subsequent-failure alerting, missing agent / gone dir fallback, and external commits.
 
 use crate::common::Lab;
@@ -82,8 +82,8 @@ fn bisect_finds_middle_culprit_and_only_runs_broken_block() {
         "bisect must only run broken block a:\n{ran_lines}"
     );
 
-    // Verify `aigit -C <dir> agent tell` was called in w3's dir, with the failing block and culprit,
-    // `--todo`, `--paths-from -`, changed paths on stdin, and failure output.
+    // Verify `aigit -C <dir> agent say` was called in w3's dir, with the failing block and culprit,
+    // `--need act`, `--when`, changed paths in the condition, and failure output.
     let agent_log = norm_str(&lab.agent_log());
     assert!(
         agent_log.contains(&format!("cwd={}", norm(&w3))),
@@ -91,11 +91,16 @@ fn bisect_finds_middle_culprit_and_only_runs_broken_block() {
     );
     assert!(
         agent_log.contains(&format!(
-            "args=tell --key aigit-test:block:a:{c3} --to-responsible --todo --paths-from - --text"
+            "args=say --from fix --key aigit-test:block:a:{c3} --to mock/session --text"
         )),
         "{agent_log}"
     );
-    assert!(agent_log.contains("stdin=a/file.txt,"), "{agent_log}");
+    assert!(
+        agent_log.contains("\"path\":[\"a/file.txt\"]"),
+        "{agent_log}"
+    );
+    assert!(agent_log.contains("--need act"), "{agent_log}");
+    assert!(agent_log.contains("--when"), "{agent_log}");
     assert!(agent_log.contains("block a failed"), "{agent_log}");
 }
 
@@ -268,8 +273,8 @@ fn alarm_after_configured_subsequent_failures_and_clear_on_fix() {
         "no alarm on first failure: {st0}"
     );
     assert_eq!(st0["failures"][0]["culprit"]["commit"], culprit);
-    assert!(lab.agent_log().contains("--todo"));
-    assert!(lab.agent_log().contains("--paths-from -"));
+    assert!(lab.agent_log().contains("--need act"));
+    assert!(lab.agent_log().contains("--when"));
 
     // 2 subsequent main tests (matching aigit-test.alarmAfter=2) where block `a` stays broken.
     let w2 = lab.connect("w2");
@@ -332,10 +337,10 @@ fn alarm_after_configured_subsequent_failures_and_clear_on_fix() {
     let log = norm_str(&lab.agent_log());
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-test:block:a:{culprit} --clear",
+            "cwd={} args=recall --from fix --key aigit-test:block:a:{culprit}",
             norm(&w1)
         )),
-        "expected --clear via -C in agent log:\n{log}"
+        "expected recall via -C in agent log:\n{log}"
     );
 }
 

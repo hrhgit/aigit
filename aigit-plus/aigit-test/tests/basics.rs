@@ -350,6 +350,8 @@ fn status_without_data_dir_is_readonly() {
 #[test]
 fn help_matches_install_config() {
     let lab = Lab::new("help-reg");
+    // 按配置键比较安装前后，先卸下夹具中同样登记到 aigit.status 的 fix。
+    lab.aigit_ok(&lab.repo(), &["fix", "uninstall"]);
     let added = aigit_test_kit::assert_help_matches_install_config(
         &lab,
         common::test_bin(),

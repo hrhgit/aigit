@@ -2,23 +2,31 @@
 
 use crate::common::{Cluster, Machine, Out, multi_bin};
 use serde_json::Value;
-use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+#[cfg(unix)]
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use tungstenite::Message;
 
 mod identity;
 
-fn request(socket: &mut tungstenite::WebSocket<std::net::TcpStream>) -> Value {
+#[cfg(unix)]
+fn request(socket: &mut tungstenite::WebSocket<UnixStream>) -> Value {
     let frame = socket.read().unwrap();
     serde_json::from_str(frame.to_text().unwrap()).unwrap()
 }
 
-fn app_server(listener: TcpListener, session: &str, body: &str) -> JoinHandle<()> {
+#[cfg(unix)]
+fn app_server(listener: UnixListener, session: &str, body: &str) -> JoinHandle<()> {
     let session = session.to_owned();
     let body = body.to_owned();
     std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
         let initialize = request(&mut socket);
         assert_eq!(initialize["method"], "initialize");
@@ -66,7 +74,8 @@ fn app_server(listener: TcpListener, session: &str, body: &str) -> JoinHandle<()
         let start = request(&mut socket);
         assert_eq!(start["method"], "turn/start");
         assert_eq!(start["params"]["threadId"], session);
-        assert_eq!(start["params"]["input"][0]["text"], body);
+        let prompt = start["params"]["input"][0]["text"].as_str().unwrap();
+        assert_eq!(unpack_message(prompt), body);
         socket.send(Message::text(serde_json::json!({"id":start["id"],"result":{"turn":{"id":"new-turn","status":"inProgress"}}}).to_string())).unwrap();
     })
 }
@@ -109,25 +118,15 @@ fn background_sync_exchanges_new_history_in_both_directions() {
         link_plugins(machine);
         machine.install_origin();
         assert_ok(&run(machine, "message", &["setup"]));
-        let history = serde_json::json!({
-            "ok": true, "errors": [],
-            "sessions": [{
-                "dir": machine.repo(), "agent": "codex", "session": format!("history-{index}"),
-                "ended_at": 123,
-                "title": if index == 0 { "History-1" } else { "Other title" }
-            }]
-        });
-        let status = serde_json::json!({
-            "ok": true, "dirs": [{
-                "dir": machine.repo(), "agent": "codex", "session": format!("history-{index}"),
-                "idle": 456
-            }]
-        });
+        let history = serde_json::json!({"ok":true,"sessions":[{
+            "dir":machine.repo(), "session":format!("codex/history-{index}"),
+            "phase":"idle","idle_at":456000,"tags":{"title":if index == 0 { "History-1" } else { "Other title" }}
+        }]});
         machine.inner.write_exec(
             machine.inner.bin_dir.join("aigit-agent"),
             &format!(
-                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{}' ;;\nesac\n",
-                history, status
+                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nesac\n",
+                history
             ),
         );
         machine.start_sync();
@@ -278,32 +277,15 @@ fn messages_resolve_machine_names_and_session_titles() {
         } else {
             "Remote communication test"
         };
-        let history = serde_json::json!({
-            "ok": true,
-            "errors": [],
-            "sessions": [{
-                "dir": machine.repo().join("earlier-directory"),
-                "agent": "codex",
-                "session": "session-named",
-                "ended_at": 123,
-                "title": title
-            }]
-        });
-        let status = serde_json::json!({
-            "ok": true,
-            "dirs": [{
-                "dir": machine.repo(),
-                "agent": "codex",
-                "session": "session-named",
-                "session_ended": null,
-                "idle": 456
-            }]
-        });
+        let history = serde_json::json!({"ok":true,"sessions":[{
+            "dir":machine.repo(), "session":"codex/session-named",
+            "phase":"idle","idle_at":456000,"tags":{"title":title}
+        }]});
         machine.inner.write_exec(
             &agent,
             &format!(
-                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nstatus) printf '%s\\n' '{}' ;;\nesac\n",
-                history, status
+                "#!/bin/sh\ncase \"$1\" in\nsessions) printf '%s\\n' '{}' ;;\nesac\n",
+                history
             ),
         );
         assert_ok(&run(machine, "message", &["setup"]));
@@ -434,6 +416,15 @@ fn only_the_addressed_machine_can_confirm_receipt() {
     cluster.stop_and_assert_clean();
 }
 
+fn codex_home(machine: &Machine) -> std::path::PathBuf {
+    // Keep the Unix socket path short on macOS, even for long test names.
+    std::env::temp_dir().join(format!(
+        "c7-{}-{}",
+        std::process::id(),
+        machine.machine_id().get(..12).unwrap()
+    ))
+}
+
 fn saved_thread(machine: &mut Machine, id: &str) {
     link_plugins(machine);
     machine.install_origin();
@@ -444,17 +435,49 @@ fn saved_thread(machine: &mut Machine, id: &str) {
         let binary = aigit_test_kit::build_bin(Path::new(multi_bin()), package, bin);
         machine.inner.link_bin(binary, bin);
     }
-    let home = machine.inner.root.join("saved-threads");
+    let home = codex_home(machine);
     machine.inner.set_env("CODEX_HOME", home.to_str().unwrap());
+    machine.inner.link_bin(&machine.inner.aigit, "aigit");
     let old_dir = machine.inner.root.join("former-worktree");
-    machine.config(
-        "aigit-agent.host.codex.historyRoot",
-        old_dir.to_str().unwrap(),
-    );
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     let header = serde_json::json!({"type":"session_meta", "payload":{"cwd":old_dir, "id":id}});
     std::fs::write(home.join("sessions/thread.jsonl"), header.to_string()).unwrap();
+    codex_hook(machine, machine.repo(), id, "SessionStart");
+    codex_hook(machine, machine.repo(), id, "UserPromptSubmit");
     assert_ok(&run(machine, "message", &["setup"]));
+}
+
+fn codex_hook(receiver: &Machine, dir: &Path, session: &str, name: &str) -> Value {
+    let bin = |name: &str| {
+        receiver
+            .inner
+            .bin_dir
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    let adapter = bin("aigit-agent-hook");
+    receiver.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
+
+    let event = serde_json::json!({
+        "cwd":dir, "transcript_path":codex_home(receiver).join("sessions/thread.jsonl"), "session_id":session, "hook_event_name":name,
+        "tool_name":"Bash", "tool_input":{"command":"pwd"}, "tool_response":"ok",
+        "prompt":"start", "stop_hook_active":false
+    });
+    let out = receiver.inner.exec(
+        &adapter,
+        &dir,
+        &["codex"],
+        &[
+            ("AIGIT_AGENT_BIN", bin("aigit-agent").to_str().unwrap()),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        Some(event.to_string().as_bytes()),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    if out.out.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&out.out).unwrap()
+    }
 }
 
 fn install_queue_recorder(receiver: &Machine) {
@@ -488,6 +511,11 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
     let session = "019f05d4-7bd4-7612-8e27-487bd87f0e43";
     install_queue_recorder(receiver);
     saved_thread(receiver, session);
+    let locks = codex_home(receiver).join("thread-writer-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let writer = std::fs::File::create(locks.join(format!("{session}.lock"))).unwrap();
+    writer.lock().unwrap();
+    codex_hook(receiver, receiver.repo(), session, "Stop");
     let dest = receiver.machine_id();
     let sent = assert_ok(&run(
         sender,
@@ -504,22 +532,23 @@ fn saved_session_without_control_connection_queues_once_during_sync() {
     ));
 
     receiver.run_once_ok();
-    let log = receiver.inner.root.join("saved-threads/queue.log");
-    assert!(log.is_file(), "sync did not queue the message");
+    let log = codex_home(receiver).join("queue.log");
+    crate::common::wait_for("sync queues the message", || log.is_file());
     receiver.run_once_ok();
     for _ in 0..2 {
         let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
         let attempt = &inbox["deliveries"][0]["attempts"][0];
         assert_eq!(attempt["outcome"]["status"], "queued", "{attempt}");
-        assert_eq!(attempt["answer"]["queued"], true);
-        assert_eq!(attempt["steer_error"], "server_unavailable");
+        assert_eq!(attempt["outcome"]["confirmed"], true, "{attempt}");
     }
     let body = message_text(sender, &sent, "下一轮");
     let args = std::fs::read_to_string(log).unwrap();
-    assert_eq!(
-        args,
-        format!("queue\n--thread\n{session}\n--message\n{body}\n--resume\n")
-    );
+    let prompt = args
+        .strip_prefix(&format!("queue\n--thread\n{session}\n--message\n"))
+        .unwrap();
+    assert_eq!(unpack_message(prompt), format!("{body}\n"));
+    drop(writer);
+    std::fs::remove_dir_all(codex_home(receiver)).unwrap();
     cluster.stop_and_assert_clean();
 }
 
@@ -536,38 +565,7 @@ fn busy_session_without_control_reports_failure_instead_of_deferring() {
     saved_thread(receiver, session);
     install_queue_recorder(receiver);
     let dir = receiver.connect("busy");
-    receiver.inner.link_bin(&receiver.inner.aigit, "aigit");
-    let bin = |name: &str| {
-        receiver
-            .inner
-            .bin_dir
-            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-    };
-    let adapter = bin("aigit-agent-hook");
-    receiver.config("aigit-agent.host.codex.path", adapter.to_str().unwrap());
-    let hook = |name: &str| {
-        let event = serde_json::json!({
-            "cwd":dir, "session_id":session, "hook_event_name":name,
-            "tool_name":"Bash", "tool_input":{"command":"pwd"}, "tool_response":"ok",
-            "prompt":"start", "stop_hook_active":false
-        });
-        let out = receiver.inner.exec(
-            &adapter,
-            &dir,
-            &["codex"],
-            &[
-                ("AIGIT_AGENT_BIN", bin("aigit-agent").to_str().unwrap()),
-                ("AIGIT_NO_RUNNER", "1"),
-            ],
-            Some(event.to_string().as_bytes()),
-        );
-        assert_eq!(out.code, 0, "{out:?}");
-        if out.out.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&out.out).unwrap()
-        }
-    };
+    let hook = |name: &str| codex_hook(receiver, &dir, session, name);
     hook("UserPromptSubmit");
     let dest = receiver.machine_id();
     let text = "立即补充细节";
@@ -589,9 +587,13 @@ fn busy_session_without_control_reports_failure_instead_of_deferring() {
         let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
         let attempt = &inbox["deliveries"][0]["attempts"][0];
         assert_eq!(attempt["outcome"]["status"], "failed", "{attempt}");
-        assert_eq!(attempt["outcome"]["code"], "server_unavailable");
+        assert_eq!(attempt["outcome"]["code"], "no_interrupt");
         assert_eq!(attempt["dir"], serde_json::json!(dir));
     };
+    crate::common::wait_for("interrupt refusal is recorded", || {
+        let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
+        inbox["deliveries"][0]["attempts"][0]["outcome"]["status"] != "queued"
+    });
     check();
     assert!(hook("PostToolUse").is_null());
     hook("Stop");
@@ -599,10 +601,12 @@ fn busy_session_without_control_reports_failure_instead_of_deferring() {
     check();
     assert!(hook("PostToolUse").is_null());
     assert!(hook("Stop").is_null());
-    assert!(!receiver.inner.root.join("saved-threads/queue.log").exists());
+    assert!(!codex_home(receiver).join("queue.log").exists());
+    std::fs::remove_dir_all(codex_home(receiver)).unwrap();
     cluster.stop_and_assert_clean();
 }
 
+#[cfg(unix)]
 #[test]
 fn direct_messages_interrupt_then_restart_during_sync_once_each_way() {
     let mut cluster = Cluster::new("max-direct-steer", &["first", "second"]);
@@ -613,11 +617,9 @@ fn direct_messages_interrupt_then_restart_during_sync_once_each_way() {
     let mut servers = Vec::new();
     for (machine, id) in cluster.machines.iter_mut().zip(ids) {
         saved_thread(machine, id);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        machine
-            .inner
-            .set_env("AIGIT_CODEX_APP_SERVER", format!("ws://{address}"));
+        let dir = codex_home(machine).join("app-server-control");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("app-server-control.sock")).unwrap();
         servers.push(Some(listener));
     }
     for (index, text) in ["ping", "pong"].into_iter().enumerate() {
@@ -644,7 +646,9 @@ fn direct_messages_interrupt_then_restart_during_sync_once_each_way() {
         let body = message_text(sender, &sent, text);
         let server = app_server(servers[1 - index].take().unwrap(), target, &body);
         receiver.run_once_ok();
+        crate::common::wait_for("Codex accepts the interrupt", || server.is_finished());
         server.join().unwrap();
+        std::fs::remove_dir_all(codex_home(receiver)).unwrap();
         receiver.run_once_ok();
         let inbox = assert_ok(&run(receiver, "message", &["inbox", "--agent", &address]));
         assert_eq!(
@@ -652,11 +656,21 @@ fn direct_messages_interrupt_then_restart_during_sync_once_each_way() {
             "steered"
         );
         assert_eq!(
-            inbox["deliveries"][0]["attempts"][0]["answer"]["turn"],
-            "new-turn"
+            inbox["deliveries"][0]["attempts"][0]["outcome"]["confirmed"],
+            true
         );
     }
     cluster.stop_and_assert_clean();
+}
+
+fn unpack_message(prompt: &str) -> &str {
+    let (id, text) = prompt
+        .strip_prefix("[message · ")
+        .unwrap()
+        .split_once("] ")
+        .unwrap();
+    assert!(!id.is_empty());
+    text
 }
 
 fn message_text(sender: &Machine, sent: &Value, text: &str) -> String {
@@ -668,7 +682,7 @@ fn message_text(sender: &Machine, sent: &Value, text: &str) -> String {
 }
 
 #[test]
-fn message_inbox_uses_the_common_agent_tell_entrypoint() {
+fn message_inbox_uses_the_common_agent_say_entrypoint() {
     let cluster = Cluster::new("max-message-tell", &["sender", "receiver"]);
     let sender = &cluster.machines[0];
     let receiver = &cluster.machines[1];
@@ -681,35 +695,19 @@ fn message_inbox_uses_the_common_agent_tell_entrypoint() {
     }
 
     let session = "session-b";
-    let status = serde_json::json!({
-        "ok": true,
-        "installed": true,
-        "dirs": [
-            {"dir": receiver.repo(), "agent": "codex", "session": session, "session_ended": null, "idle": 123},
-            {"dir": receiver.repo().join("elsewhere"), "agent": "claude", "session": session},
-            {"dir": receiver.repo().join("busy"), "agent": "codex", "session": "busy"},
-            {"dir": receiver.repo().join("closed"), "agent": "codex", "session": session, "session_ended": 456},
-            {"dir": receiver.repo().join("empty"), "agent": "codex", "session": null}
-        ],
-        "alarms": [],
-        "held": []
-    });
-    let tell = serde_json::json!({
-        "ok": true,
-        "dir": receiver.repo(),
-        "key": "aigit-message",
-        "todo": true,
-        "waiting": true,
-        "confirmed": false
-    });
-    let agent = receiver.inner.bin_dir.join("aigit-agent");
-    receiver.inner.write_exec(
-        &agent,
-        &format!(
-            "#!/bin/sh\ncase \"$1\" in\nstatus) printf '%s\\n' '{}' ;;\ntell) printf '%s\\n' '{}' ;;\nesac\n",
-            status, tell
-        ),
-    );
+    let status = serde_json::json!({"ok":true, "sessions":[
+        {"dir":receiver.repo(), "session":"codex/session-b","phase":"idle","idle_at":123000},
+        {"dir":receiver.repo().join("elsewhere"), "session":"claude/session-b","phase":"busy"},
+        {"dir":receiver.repo().join("busy"),"session":"codex/busy","phase":"busy"},
+        {"dir":receiver.repo().join("closed"),"session":"codex/session-b","phase":"ended"},
+        {"dir":receiver.repo().join("empty"),"session":null}
+    ]});
+    receiver.inner.write_exec(receiver.inner.bin_dir.join("aigit-agent"),&format!(r#"#!/bin/sh
+case "$1" in
+sessions) echo '{status}' ;;
+say) cat > received; echo '{{"ok":true,"messages":[{{"to":"codex/session-b","state":"waiting"}}]}}' ;;
+esac
+"#));
 
     let recipient = receiver.machine_id();
     let local = assert_ok(&run(
@@ -752,6 +750,10 @@ fn message_inbox_uses_the_common_agent_tell_entrypoint() {
     ));
     let inbox = assert_ok(&run(receiver, "message", &["inbox"]));
     let attempts = inbox["deliveries"][0]["attempts"].as_array().unwrap();
+    let request: Value =
+        serde_json::from_str(&receiver.inner.read(receiver.repo(), "received")).unwrap();
+    assert_eq!(request["to"], "codex/session-b");
+    assert_eq!(request["need"], "act");
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0]["dir"], serde_json::json!(receiver.repo()));
     assert_eq!(attempts[0]["agent"], "codex");
@@ -774,22 +776,13 @@ fn async_file_note_reaches_only_the_named_session_and_reports_back() {
         machine.install_origin();
         assert_ok(&run(machine, "message", &["setup"]));
     }
-    let status = serde_json::json!({"ok":true,"dirs":[{"dir":receiver.repo(),"agent":"demo","session":"s1"}]});
+    let status = serde_json::json!({"ok":true,"sessions":[{"dir":receiver.repo(),"session":"demo/s1","phase":"busy"}]});
     receiver.inner.write_exec(receiver.inner.bin_dir.join("aigit-agent"),&format!(r#"#!/bin/sh
 case "$1" in
-status) echo '{status}' ;;
-tell)
-    test "$4 $5 $6 $7" = "--to s1 --paths-from -" || exit 42
-    cat >> received-paths
-    echo '{{"ok":true,"confirmed":false}}'
-    ;;
-recent)
-    if test "$4" = --find; then
-        echo '{{"ok":true,"agent":"demo","session":"s1","marker_match":"found"}}'
-    else
-        echo '{{"ok":true,"agent":"demo","session":"s1","recent":[{{"at":54,"who":"tool","text":"check"}}]}}'
-    fi
-    ;;
+sessions) echo '{status}' ;;
+say) cat >> received-paths; echo '{{"ok":true,"messages":[{{"to":"demo/s1","state":"waiting"}}]}}' ;;
+messages) test -f proof && cat proof ;;
+recent) cat >/dev/null; echo '{{"ok":true,"agent":"demo","results":[{{"session":"s1","ok":true,"recent":[{{"at":54,"who":"tool","text":"check"}}]}}]}}' ;;
 esac
 "#));
     let cached = |machine: &Machine, args: &[&str]| {
@@ -836,6 +829,15 @@ esac
     assert_eq!(inbox()["messages"], serde_json::json!([]));
     receiver.run_once_ok();
     assert_eq!(inbox()["messages"][0]["id"], id);
+    let request: Value =
+        serde_json::from_str(&receiver.inner.read(receiver.repo(), "received-paths")).unwrap();
+    assert_eq!(request["to"], "demo/s1");
+    assert_eq!(
+        request["when"][0]["path"],
+        serde_json::json!(["file with spaces.rs"])
+    );
+    assert_eq!(request["key"], format!("aigit-message:{id}"));
+    std::fs::write(receiver.repo().join("proof"),serde_json::json!({"ok":true,"messages":[{"to":"demo/s1","from":"message","key":request["key"],"at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),"state":"delivered"}]}).to_string()).unwrap();
     assert_ok(&run(receiver, "message", &["inbox", "--agent", "demo/s1"]));
     receiver.run_once_ok();
     sender.run_once_ok();
@@ -847,8 +849,9 @@ esac
         "{receipt}"
     );
     assert_eq!(
-        receiver.inner.read(receiver.repo(), "received-paths"),
-        "file with spaces.rs\n"
+        serde_json::from_str::<Value>(&receiver.inner.read(receiver.repo(), "received-paths"))
+            .unwrap(),
+        request
     );
     cluster.stop_and_assert_clean();
 }

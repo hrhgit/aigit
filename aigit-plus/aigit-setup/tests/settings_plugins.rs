@@ -195,7 +195,7 @@ fn two_machines_follow_one_repository_and_see_each_other() {
     env.link_multi();
     let other = Env::empty("plugins-two-b");
     other.repo.link_bin(settings_bin(), "aigit-settings");
-    for name in ["aigit-test", "aigit-crosscheck"] {
+    for name in ["aigit-test", "aigit-run", "aigit-fix", "aigit-crosscheck"] {
         let bin = build_bin(Path::new(setup_bin()), name, name);
         other.repo.link_bin(bin, name);
     }

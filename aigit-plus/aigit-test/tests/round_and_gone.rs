@@ -15,15 +15,8 @@ fn install_real_agent(lab: &Lab) {
 }
 
 fn agent_words(lab: &Lab, dir: &Path, key: &str) -> Vec<Value> {
-    let st = lab.aigit_raw(&lab.repo(), &["agent", "status", "--json"], &[], None);
-    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
-    let top = lab.git(dir, &["rev-parse", "--show-toplevel"]);
-    st.json["dirs"]
-        .as_array()
+    lab.fix_messages(dir)
         .into_iter()
-        .flatten()
-        .filter(|d| d["dir"] == top.as_str())
-        .flat_map(|d| d["held"].as_array().cloned().unwrap_or_default())
         .filter(|w| match key {
             "aigit-test" => w["key"]
                 .as_str()
@@ -80,8 +73,8 @@ fn pruned_block_survives_run_units_error_and_clears_tell_on_next_success() {
     // `--checking` was released (not stuck 30m) and `m1` remains anchored.
     let mid = agent_words(&lab, &w1, "aigit-test");
     assert_eq!(mid.len(), 1, "{mid:?}");
-    assert!(mid[0]["checking"].is_null(), "{mid:?}");
-    assert_eq!(mid[0]["main"], m1.as_str(), "{mid:?}");
+    assert!(lab.fix_job(&mid[0])["checking"] == false, "{mid:?}");
+    assert_eq!(lab.fix_job(&mid[0])["confirmed"], m1.as_str(), "{mid:?}");
 
     // Fix `aigit-test.dir`: next run succeeds, prunes `block.old`, and sends `--clear`!
     lab.git(&repo, &["config", "--unset", "aigit-test.dir"]);
@@ -123,7 +116,7 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
         let key = format!("aigit-test:block:{block}:{m1}");
         let word = words.iter().find(|w| w["key"] == key).unwrap();
         assert_eq!(
-            word["paths"],
+            word["when"][0]["path"],
             serde_json::json!([format!("{block}/file.txt")])
         );
         let text = word["text"].as_str().unwrap();
@@ -152,8 +145,8 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
     let words_err = agent_words(&lab, &w1, "aigit-test");
     assert_eq!(words_err.len(), 2);
     for word in words_err {
-        assert!(word["checking"].is_null(), "{word}");
-        assert_eq!(word["main"], m1.as_str(), "{word}");
+        assert!(lab.fix_job(&word)["checking"] == false, "{word}");
+        assert_eq!(lab.fix_job(&word)["confirmed"], m1.as_str(), "{word}");
     }
 
     // Remove poison and re-run on `m2`: `a` passes, `b` stays failing, and agent tell
@@ -168,7 +161,11 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
     assert_eq!(notifications.as_array().unwrap().len(), 1);
     assert_eq!(notifications[0]["key"], words_ok[0]["key"]);
     assert_eq!(notifications[0]["main"], m2);
-    assert_eq!(words_ok[0]["main"], m2.as_str(), "{words_ok:?}");
+    assert_eq!(
+        lab.fix_job(&words_ok[0])["confirmed"],
+        m2.as_str(),
+        "{words_ok:?}"
+    );
     let text = words_ok[0]["text"].as_str().unwrap_or("");
     assert!(text.contains("bfail"), "{text}");
     assert!(!text.contains("afail"), "stale block a text leaked: {text}");
@@ -228,7 +225,14 @@ fn part_mode_retries_held_failure_on_unrun_and_rerun_blocks() {
     lab.land_keep_change(&w2, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     let pending = lab.test_status();
-    assert_eq!(pending["held"][0]["block"], "b");
+    assert!(
+        pending["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["block"] == "b" && entry["reason"] == "no_agent"),
+        "{pending}"
+    );
     assert_eq!(
         pending["notifications"],
         serde_json::json!([]),

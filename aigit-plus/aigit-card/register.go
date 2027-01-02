@@ -85,7 +85,7 @@ func declared(app *kit.App) {
 
 func (r repository) keys(all bool) ([]kit.ConfigEntry, error) {
 	keys := []kit.ConfigEntry{
-		{Key: "aigit-agent.on.card", Value: `{"v":1,"match":{"type":["turn.start","tool.start"]},"answer":true}`},
+		{Key: "aigit-agent.on.card", Value: `{"v":1,"match":{"type":["turn.start","tool.start","autoland.recorded"]},"answer":true}`},
 		{Key: "aigit-agent.origin.card", Value: "v1"},
 		{Key: "aigit-multi.fact.card", Value: "v1:both"},
 		{Key: "aigit-multi.factRefresh.card", Value: "60"},

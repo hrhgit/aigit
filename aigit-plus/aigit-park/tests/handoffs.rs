@@ -12,12 +12,27 @@ set -eu
 case "$1" in
   turns)
     if [ -f "$0.worker-turn" ]; then cat "$0.worker-turn"; else cat "$0.turns"; fi ;;
-  status) cat "$0.status" ;;
-  tell)
+  sessions) cat "$0.status" ;;
+  files) echo '{"ok":true,"files":[]}' ;;
+  messages) echo '{"ok":true,"messages":[]}' ;;
+  say|recall)
     printf '%s %s\n' "$PWD" "$*" >> "$HOME/tells"
-    echo '{"ok":true,"waiting":false}' ;;
+    printf '{"ok":true,"messages":[{"from":"fix","key":null,"state":"waiting","origin":{"dir":"%s"}}]}' "$PWD" ;;
   start)
     printf '%s\n' "$*" > "$0.prompt"
+    while [ "$1" != --tags ]; do shift; done
+    tags=$2
+    while [ "$1" != --env ]; do shift; done
+    AIGIT_CARD_ID=$(printf %s "$2" | sed 's/.*"AIGIT_CARD_ID":"\([^"]*\)".*/\1/')
+    AIGIT_CARD_EXECUTION=$(printf %s "$2" | sed 's/.*"AIGIT_CARD_EXECUTION":"\([^"]*\)".*/\1/')
+    export AIGIT_CARD_ID AIGIT_CARD_EXECUTION
+    "$0" worker "$tags" </dev/null > "$0.worker-log" 2>&1 &
+    printf '{"ok":true,"session":"demo/fixer","run":"repair","log":"%s.worker-log","pid":%s}' "$0" "$!" ;;
+  join)
+    while [ ! -f "$0.exited" ] && [ -d "$HOME/repo" ]; do sleep 0.05; done
+    printf '{"ok":true,"exit":%s,"error_code":""}' "$(cat "$0.exited")" ;;
+  worker)
+    trap 'echo $? > "$0.exited"' EXIT
     if [ -f "$0.edit-first" ]; then
         grep -qx value=broken api.txt
         sed 's/beta=initial/beta=repaired/' api.txt > edited
@@ -27,9 +42,10 @@ case "$1" in
         grep -qx value=old api.txt
     fi
     started=$(date +%s)
-    printf '{"ok":true,"turns":[{"agent":"demo","session":"fixer","dir":"%s","start":%s,"state":"running"}]}\n' "$PWD" "$started" > "$0.worker-turn"
-    printf '{"protocol":1,"agent":"demo","session":"fixer","dir":"%s","start":%s}\n' "$PWD" "$started" |
-        aigit card agent-turn-start --json > "$0.claim"
+    row=$(printf '{"session":"demo/fixer","dir":"%s","start":%s,"end":null,"text":null,"reply":null,"outcome":"running"}' "$PWD" "$started")
+    printf '{"ok":true,"revision":"worker","sources":{"demo":"worker"},"updates":{"demo":[%s]},"turns":[%s]}' "$row" "$row" > "$0.worker-turn"
+    printf '{"v":1,"type":"turn.start","id":"repair","seq":1,"session":"demo/fixer","actor":null,"at":%s000,"dir":"%s","repo":"%s/repo/.git","data":null,"tags":%s}' "$started" "$PWD" "$HOME" "$2" |
+        aigit card agent-event > "$0.claim"
     printf '%s\n' "$PWD" >> "$0.starts"
     while [ ! -f "$0.go" ] && [ -d "$HOME/repo" ]; do sleep 0.05; done
     if [ -f "$0.abandoned" ]; then exit 0; fi
@@ -42,6 +58,7 @@ case "$1" in
     AIGIT_AGENT=demo/fixer aigit publish --json > "$0.published"
     while [ ! -f "$0.finish" ] && [ -d "$HOME/repo" ]; do sleep 0.05; done
     AIGIT_AGENT=demo/fixer aigit card done --result repaired --json > "$0.done"
+
     ;;
   *) echo '{"ok":true}' ;;
 esac
@@ -80,21 +97,22 @@ impl HandoffLab {
 
     fn author_turn(&self, author: Option<&Path>, active: bool) {
         let turns = author.map(|dir| {
-            json!({"dir":dir,"agent":"demo","session":"author","start":now(),
-                "state":if active { "running" } else { "done" }})
+            json!({"dir":dir,"session":"demo/author","start":now(), "text":null,"reply":null,"end":(!active).then(now),
+                "outcome":if active { "running" } else { "normal" }})
         });
         let dirs = author.map(|dir| {
-            json!({"dir":dir,"agent":"demo","session":"author","idle":(!active).then(now),
-                "session_ended":null,"held":[]})
+            json!({"dir":dir,"session":"demo/author","phase":if active {"busy"} else {"idle"},"last":now()*1000})
         });
+        let turns = turns.into_iter().collect::<Vec<_>>();
+        let rev = turns.len().to_string() + if active { "busy" } else { "idle" };
         fs::write(
             self.file("turns"),
-            json!({"ok":true,"turns":turns.into_iter().collect::<Vec<_>>()}).to_string(),
+            json!({"ok":true,"revision":rev,"sources":{"demo":rev},"updates":{"demo":turns},"turns":turns}).to_string(),
         )
         .unwrap();
         fs::write(
             self.file("status"),
-            json!({"ok":true,"dirs":dirs.into_iter().collect::<Vec<_>>()}).to_string(),
+            json!({"ok":true,"sessions":dirs.into_iter().collect::<Vec<_>>()}).to_string(),
         )
         .unwrap();
     }
@@ -154,7 +172,7 @@ impl HandoffLab {
 
     fn fixer_dir(&self) -> PathBuf {
         self.wait("dispatch starts the fixer", || {
-            self.file("starts").is_file()
+            fs::read_to_string(self.file("starts")).is_ok_and(|s| !s.trim().is_empty())
         });
         fs::read_to_string(self.file("starts"))
             .unwrap()
@@ -221,7 +239,7 @@ fn parking_keeps_the_authors_turn_and_reuses_the_authors_task_card() {
     });
     lab.tick();
     let told = lab.tells();
-    assert_eq!(told.matches("--to author").count(), 1, "{told}");
+    assert_eq!(told.matches("--to demo/author").count(), 1, "{told}");
     assert!(told.contains(&format!("aigit park join {id}")));
     lab.write(&author, "api.txt", FIXED);
     lab.as_author(&author, &["publish"]);
@@ -280,7 +298,9 @@ fn parking_mid_repair_reuses_the_live_dispatch_and_preserves_its_recorded_work()
     let instruction = format!("aigit park join {id}");
     lab.wait("in-flight fixer hears the handoff", || {
         let tells = lab.tells();
-        tells.contains(&instruction) && tells.contains("--to fixer --next-tool demo")
+        tells.contains(&instruction)
+            && tells.contains("--to demo/fixer ")
+            && tells.contains(r#"--when ["next","turn.end","idle"]"#)
     });
     let cards = lab.repair_cards(&origin);
     assert_eq!(cards.len(), 1, "{cards:?}");
@@ -391,7 +411,8 @@ fi"#,
     lab.wait("verifying", || lab.root.join("verifying").exists());
     lab.wait("worker done", || lab.file("done").exists());
     let check = lab.aigit(&lab.repo, &["fix", "guard", &origin]);
-    assert_eq!(lab.repair_cards(&origin)[0]["state"], "active");
+    let card = lab.repair_cards(&origin)[0].clone();
+    assert_eq!(card["state"], "active", "{card}");
     fs::write(lab.root.join("verified"), "").unwrap();
     assert_eq!(check["state"], "verifying", "{check}");
     lab.wait("original card completes", || {

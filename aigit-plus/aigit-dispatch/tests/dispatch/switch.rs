@@ -2,26 +2,6 @@ use super::Lab;
 
 fn setup(name: &str) -> Lab {
     let lab = Lab::new(name);
-    let agent = lab.repo.bin_dir.join("aigit-agent");
-    std::fs::rename(&agent, lab.repo.bin_dir.join("aigit-agent-real")).unwrap();
-    lab.repo.write_exec(&agent, r#"#!/bin/sh
-if [ "$1" = start ]; then
-    shift 2
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --unattended) shift; continue ;;
-            --model) model="$2" ;;
-            --effort) effort="$2" ;;
-            --resume) session="$2" ;;
-            --speed) speed="$2" ;;
-        esac
-        shift 2
-    done
-    printf '{"model":"%s","effort":"%s","session":"%s","speed":"%s"}\n' "$model" "$effort" "$session" "$speed" >> "$0-demo.requests"
-    exec "$0-demo" native "$model" "$session" "$AIGIT_CARD_ID"
-fi
-exec "$0-real" "$@"
-"#);
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     lab
 }

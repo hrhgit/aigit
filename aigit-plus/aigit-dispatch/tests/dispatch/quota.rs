@@ -7,27 +7,37 @@ mod move_recovery;
 // 启动和记录请求沿用原来的假宿主，查询只读本次测试准备的答复。
 const QUERIES: &str = r#"#!/bin/sh
 case "$1" in
-metadata)
-  echo '{"version":1,"id":"demo","session_launch":true,"unattended_launch":true,"stop_reason":true,"quota":true}'
-  exit 0 ;;
 stop-reason|quota)
-  cat >> "$0.$1.calls"
-  echo >> "$0.$1.calls"
-  if [ "$1" = stop-reason ] && [ -e "$0.network-once" ]; then
-    rm "$0.network-once"
-    echo '{"version":1,"id":"demo","ok":true,"stop_reason":{"reason":"network"}}'
-    exit 0
+  host="$0-demo"
+  if [ "$1" = stop-reason ]; then
+    printf '{"session":"%s","start":%s}\n' "$2" "$4" >> "$host.$1.calls"
+    if [ -e "$host.network-once" ]; then
+        rm "$host.network-once"
+        echo '{"ok":true,"reason":"network","state":"network","reset_at":null}'
+        exit 0
+    fi
+  else
+    printf '{"model":"%s"}\n' "$4" >> "$host.$1.calls"
   fi
-  cat "$0.$1"
-  exit 0 ;;
-native)
-  [ -e "$0.no-session" ] && exit 1 ;;
+  cat "$host.$1"
+  exit $? ;;
 esac
+exec "$0-real" "$@"
 "#;
 
 fn setup(name: &str) -> Lab {
     let lab = Lab::new(name);
-    lab.repo.write_exec(&lab.host, &format!("{QUERIES}{HOST}"));
+    let agent = lab.repo.bin_dir.join("aigit-agent");
+    fs::rename(&agent, lab.repo.bin_dir.join("aigit-agent-real")).unwrap();
+    lab.repo.write_exec(&agent, QUERIES);
+    lab.repo.write_exec(
+        &lab.host,
+        &HOST.replace(
+            "native)",
+            r#"native)
+    [ -e "$0.no-session" ] && exit 1"#,
+        ),
+    );
     lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
     lab.repo.config("aigit-dispatch.retry", "0");
     lab
@@ -35,15 +45,14 @@ fn setup(name: &str) -> Lab {
 
 impl Lab {
     fn stop_reason(&self, reason: &str, reset: Option<i64>) {
-        let reply = json!({"version":1,"id":"demo","ok":true,
-            "stop_reason":{"reason":reason,"reset_at":reset}});
+        let reply = json!({"ok":true,"state":reason,"reason":reason,"reset_at":reset});
         fs::write(self.host.with_extension("stop-reason"), reply.to_string()).unwrap();
     }
 
     fn quota(&self, state: &str, reset: Option<i64>) {
-        let reply = json!({"version":1,"id":"demo","ok":true,"quota":{
+        let reply = json!({"ok":true,
             "state":state,"reset_at":reset,"read_at":now(),"source":"demo",
-            "reason":"sample","windows":[],"complete":true}});
+            "reason":"sample","windows":[],"complete":true});
         fs::write(self.host.with_extension("quota"), reply.to_string()).unwrap();
     }
 
@@ -136,7 +145,10 @@ fn restart_resumes_original_session_and_directory_and_explains_missing_daemon() 
     let launches = lab.requests();
     assert_eq!(launches.len(), 2);
     assert!(launches[1]["session"].is_string());
-    assert_eq!(launches[1]["session"], stops[0]["session"]);
+    assert_eq!(
+        format!("demo/{}", launches[1]["session"].as_str().unwrap()),
+        stops[0]["session"]
+    );
     assert_eq!(launches[1]["model"], "runsout");
     assert_eq!(launches[1]["effort"], "high");
 }
@@ -163,7 +175,7 @@ fn exhausted_without_session_opens_a_new_session_when_available() {
     assert_eq!(lab.wait(&id, "done")["dir"], waiting["dir"]);
     let requests = lab.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests[1]["session"].is_null());
+    assert_eq!(requests[1]["session"], "");
 }
 
 #[test]

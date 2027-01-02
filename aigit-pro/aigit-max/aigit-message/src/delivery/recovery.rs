@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::path::Path;
 
 pub(super) enum Recovery {
-    Delivered,
+    Delivered { interrupted: bool },
+    Refused,
     Retry(AgentSession),
     Wait,
 }
@@ -54,7 +55,10 @@ pub(super) fn check(start: &Path, message: &Message, receipt: &Value) -> Recover
         return Recovery::Wait;
     };
     match item["state"].as_str() {
-        Some("delivered") => Recovery::Delivered,
+        Some("delivered") => Recovery::Delivered {
+            interrupted: item["via"] == "interrupt",
+        },
+        Some("dropped") if item["reason"] == "no_interrupt" => Recovery::Refused,
         Some("dropped")
             if let Some(target) = ready
                 && idle().as_ref() == Some(&target) =>

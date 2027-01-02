@@ -74,7 +74,7 @@ fn refresh_retries_delivery_while_the_author_is_absent_without_retesting() {
     lab.wait_until("the stored failure is delivered", || {
         lab.test_status()["notifications"][0]["main"] == main
     });
-    assert!(lab.agent_log().contains(" --todo "));
+    assert!(lab.agent_log().contains(" --need act "));
     assert_eq!(count(), initial_count);
     assert_eq!(run_records(), initial_records);
 }

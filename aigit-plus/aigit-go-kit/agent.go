@@ -28,10 +28,11 @@ func (t AgentTurn) State() string {
 }
 
 type AgentSession struct {
-	Session string `json:"session"`
-	Dir     string `json:"dir"`
-	Phase   string `json:"phase"`
-	Last    int64  `json:"last"`
+	Session string   `json:"session"`
+	Dir     string   `json:"dir"`
+	Phase   string   `json:"phase"`
+	Last    int64    `json:"last"`
+	Actors  []string `json:"actors" kit:"optional"`
 }
 
 func AgentSessions(dir string) ([]AgentSession, error) {
@@ -62,12 +63,14 @@ type WriterList struct {
 	dir     string
 	query   AgentQuery
 	current string
+	actors  map[string][]string
 	err     error
 
 	Files []struct {
-		Session string `json:"session"`
-		Dir     string `json:"dir"`
-		Path    string `json:"path"`
+		Session string  `json:"session"`
+		Dir     string  `json:"dir"`
+		Path    string  `json:"path"`
+		Actor   *string `json:"actor" kit:"optional"`
 	} `json:"files"`
 }
 
@@ -80,6 +83,54 @@ func ReadWriters(dir string, run AgentQuery) (*WriterList, error) {
 	return &list, nil
 }
 
+func matchesWrite(path string, paths []string) bool {
+	return len(paths) == 0 || slices.ContainsFunc(paths, func(p string) bool {
+		return path == p || strings.HasPrefix(path, strings.TrimSuffix(p, "/")+"/")
+	})
+}
+
+// Responsible 保留最后一次写入的子会话身份。子会话已经结束时由所属会话接手。
+func (w *WriterList) Responsible(paths []string) (string, string, error) {
+	names, err := w.Pick(paths, true)
+	if err != nil {
+		return "", "", err
+	}
+	name := names[0]
+	for _, f := range slices.Backward(w.Files) {
+		if f.Dir != w.dir || f.Session != name || !matchesWrite(f.Path, paths) {
+			continue
+		}
+		if f.Actor != nil {
+			if err := w.loadSessions(); err != nil {
+				return "", "", err
+			}
+			if slices.Contains(w.actors[name], *f.Actor) {
+				return name, *f.Actor, nil
+			}
+		}
+		break
+	}
+	return name, "", nil
+}
+
+func (w *WriterList) loadSessions() error {
+	if w.query == nil {
+		return w.err
+	}
+	sessions, err := agentSessions(w.dir, w.query)
+	w.err, w.query = err, nil
+	w.actors = map[string][]string{}
+	for _, s := range sessions {
+		if s.Dir == w.dir {
+			if w.current == "" {
+				w.current = s.Session
+			}
+			w.actors[s.Session] = s.Actors
+		}
+	}
+	return err
+}
+
 func (w *WriterList) Pick(paths []string, single bool) ([]string, error) {
 	dir := w.dir
 	var names []string
@@ -87,7 +138,7 @@ func (w *WriterList) Pick(paths []string, single bool) ([]string, error) {
 		if f.Dir != dir || slices.Contains(names, f.Session) {
 			continue
 		}
-		if len(paths) > 0 && !slices.ContainsFunc(paths, func(p string) bool { return f.Path == p || strings.HasPrefix(f.Path, strings.TrimSuffix(p, "/")+"/") }) {
+		if !matchesWrite(f.Path, paths) {
 			continue
 		}
 		names = append(names, f.Session)
@@ -96,18 +147,8 @@ func (w *WriterList) Pick(paths []string, single bool) ([]string, error) {
 		}
 	}
 	if len(names) == 0 && single {
-		if w.query != nil {
-			sessions, err := agentSessions(dir, w.query)
-			w.err, w.query = err, nil
-			for _, s := range sessions {
-				if s.Dir == dir {
-					w.current = s.Session
-					break
-				}
-			}
-		}
-		if w.err != nil {
-			return nil, w.err
+		if err := w.loadSessions(); err != nil {
+			return nil, err
 		}
 		if w.current != "" {
 			return []string{w.current}, nil
@@ -120,23 +161,39 @@ func (w *WriterList) Pick(paths []string, single bool) ([]string, error) {
 }
 
 func DeliveryWhen(paths []string, act bool) []any {
+	return WriterWhen(paths, act, "")
+}
+
+// 子会话只能在它自己的工具调用或结束时接话。
+func WriterWhen(paths []string, act bool, actor string) []any {
 	var when []any
 	if len(paths) > 0 {
 		when = append(when, map[string]any{"type": "tool.*", "path": paths})
 	}
 	if act || len(paths) == 0 {
-		when = append(when, "turn.end", "idle")
+		when = append(when, "turn.end")
+		if actor == "" {
+			when = append(when, "idle")
+		}
 	}
 	return when
 }
 
 func SayArgs(from, key, to, text string, paths []string, act bool) []string {
+	return WriterArgs(from, key, to, "", text, paths, act)
+}
+
+func WriterArgs(from, key, to, actor, text string, paths []string, act bool) []string {
 	need := "read"
 	if act {
 		need = "act"
 	}
-	when, _ := json.Marshal(DeliveryWhen(paths, act))
-	return []string{"agent", "say", "--from", from, "--key", key, "--to", to, "--text", text, "--need", need, "--when", string(when)}
+	when, _ := json.Marshal(WriterWhen(paths, act, actor))
+	args := []string{"agent", "say", "--from", from, "--key", key, "--to", to, "--text", text, "--need", need, "--when", string(when)}
+	if actor != "" {
+		args = append(args, "--actor", actor)
+	}
+	return args
 }
 func RecallArgs(from, key string) []string {
 	return []string{"agent", "recall", "--from", from, "--key", key}

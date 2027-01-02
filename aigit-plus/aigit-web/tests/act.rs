@@ -579,7 +579,7 @@ case "$*" in
   *) echo '{"ok":false,"error":"unexpected"}'; exit 1 ;;
 esac
 "#;
-    for name in ["agent", "card", "message"] {
+    for name in ["agent", "card", "message", "dispatch"] {
         let path = lab.bin_dir.join(format!("aigit-{name}"));
         lab.write_exec(&path, script);
         lab.config(&format!("aigit.{name}.program"), path.to_str().unwrap());

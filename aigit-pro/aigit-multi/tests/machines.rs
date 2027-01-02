@@ -34,7 +34,12 @@ fn machines_match_status_without_reading_history_or_work_trees() {
     ] {
         assert_eq!(said.json[key], status[key], "{key}");
     }
-    let ran = fs::read_to_string(&trace).unwrap();
+    // 内置 Git 直接读取时没有子进程，也就没有跟踪文件。
+    let ran = match fs::read_to_string(&trace) {
+        Ok(log) => log,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("{e}"),
+    };
     for command in [" log ", " add ", " diff-index ", " ls-files "] {
         assert!(!ran.contains(command), "多读了{command}：{ran}");
     }

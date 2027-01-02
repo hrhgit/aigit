@@ -102,7 +102,7 @@ fn flaky_block_later_real_failure_bisects_and_blames_culprit() {
     let log = lab.agent_log().replace('\\', "/");
     let w2_s = w2.to_string_lossy().replace('\\', "/");
     assert!(
-        log.contains(&format!("cwd={w2_s}")) && log.contains("--todo"),
+        log.contains(&format!("cwd={w2_s}")) && log.contains("--need act"),
         "real failure after flaky must notify culprit author: {log}"
     );
 }

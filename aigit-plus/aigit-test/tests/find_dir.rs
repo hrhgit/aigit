@@ -45,12 +45,12 @@ fn one_step_land_still_finds_the_directory() {
     let log = norm(&lab.agent_log());
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-test:@all:{culprit} --to-responsible --todo --paths-from -",
+            "cwd={} args=say --from fix --key aigit-test:@all:{culprit} --to mock/session",
             norm(dir)
         )),
         "expected tell via -C to {dir} in agent log:\n{log}"
     );
-    assert!(log.contains("stdin=a/file.txt,"), "{log}");
+    assert!(log.contains("\"path\":[\"a/file.txt\"]"), "{log}");
 }
 
 const FAR_CHANGE: &str = "0123456789abcdef0123456789abcdef";

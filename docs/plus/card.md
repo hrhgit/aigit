@@ -128,28 +128,7 @@ aigit card install / uninstall / status [--all-machines]
 
 ## 请求开头的一句话
 
-`aigit-agent` 加一个通用的口子，别的插件也能用：
-
-| Git 配置 | 值 | 意思 |
-|---|---|---|
-| `aigit-agent.turnStart.<名字>` | `v1` | 每次请求开头问一次 `aigit-<名字> agent-turn-start --json` |
-| `aigit-agent.onWrite.<名字>` | `v1` | 写文件前（`phase: "before"`）或 shell 等未申报写路径的工具改完文件后（`phase: "after"`）问一次 `aigit-<名字> agent-on-write --json` |
-| `aigit-agent.origin.<名字>` | `v1` | 送出主干并入的来源附注时，问一次 `aigit-<名字> agent-origin --json`，格式见[送话](agent/delivery.md#问插件这次落地在做什么) |
-
-标准输入和标准输出各一个 JSON：
-
-```json
-{"protocol":1,"agent":"codex","session":"01a2…","dir":"/w/a","start":1798384000}
-```
-
-```json
-{"ok":true,"protocol":1,"text":"…"}
-```
-
-- `text` 为 `null` 就什么都不说。有话就并进这次 hook 本来的回复。宿主在请求开头带不了话的，不问。
-- 几家一起问，每家限时 1 秒，`text` 最多 1000 个字符，超过就截断并标明。没登记时不增加任何进程。
-- 失败、超时、协议不对，只写标准错误，不影响记版本、送话和落地。
-- 子 agent 的开始不算请求，不问。
+`aigit-card` 通过 `aigit-agent.on.card` 登记事件，底座把事件交给 `aigit card agent-event`。请求开头看 `turn.start`，写文件前看 `tool.start` 的写入路径。命令没报路径时，等 `autoland.recorded`，用这次记录前后的两个 Git 版本查出改动文件，给原会话补开卡。重复事件沿用已开的卡。子会话、推断和迟到的事件跳过。见[事件接口](../plan-agent/interface.md)。
 
 `aigit-card` 在这里说：
 

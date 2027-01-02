@@ -33,7 +33,7 @@ func (c *card) recordLaunch(report launchReport, execution, work string) error {
 		return kit.Errorf("protocol", "确认启动需要会话号，且不能同时报告失败")
 	}
 	c.Agent = first(c.Agent, agent)
-	if prev := c.Launch; prev != nil && prev.Execution == execution && (prev.Confirmed || prev.Error != nil) && !report.Confirmed && report.Error == nil {
+	if prev := c.Launch; prev != nil && prev.Execution == execution && (prev.Confirmed || prev.Error != nil) && !report.Confirmed && (report.Error == nil || prev.Error != nil) {
 		return nil
 	}
 	e := &evidence{Execution: execution, Error: report.Error, Model: report.Model, Effort: report.Effort, Speed: report.Speed}

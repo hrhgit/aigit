@@ -538,7 +538,7 @@ fn compile_failure_is_confirmed_attributed_and_cleared_independently() {
     assert!(lab.aigit_ok(&w, &["status"])["main_note"].is_null());
     lab.land_file(&w, "a/file.txt", "fixed\n");
     assert_eq!(fast(&lab)["checks"][0]["passed"], true);
-    assert!(lab.agent_log().contains("--clear"));
+    assert!(lab.agent_log().contains("recall"));
 }
 
 #[test]
@@ -581,7 +581,7 @@ fn first_event_checks_parent_and_disabling_removes_the_diagnosis() {
     lab.git(&lab.repo(), &["config", "--unset", key]);
     assert_eq!(lab.test_cmd(&["_fast"]).code, 0);
     assert!(lab.test_status()["fast"].is_null());
-    assert!(lab.agent_log().contains("--clear"));
+    assert!(lab.agent_log().contains("recall"));
 }
 
 #[test]

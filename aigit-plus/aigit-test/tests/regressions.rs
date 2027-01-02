@@ -11,7 +11,6 @@
 use crate::common::{Lab, agent_bin};
 use aigit_test::config::Config;
 use aigit_test::git::Repo;
-use serde_json::Value;
 use std::fs;
 use std::process::Command;
 
@@ -167,18 +166,11 @@ fn check_block_fallback_path(host: &str) {
         "fallback path should deliver cleanly: {st}"
     );
 
-    let agent_st = lab.aigit_raw(&lab.repo(), &["agent", "status", "--json"], &[], None);
+    let words = lab.fix_messages(&w2);
     let w2_top = lab.git(&w2, &["rev-parse", "--show-toplevel"]);
-    let words: Vec<&Value> = agent_st.json["dirs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["dir"] == w2_top.as_str())
-        .flat_map(|d| d["held"].as_array().unwrap().iter())
-        .collect();
-    assert_eq!(words.len(), 1, "{:?}", agent_st.json);
+    assert_eq!(words.len(), 1, "{words:?}");
     assert_eq!(
-        words[0]["paths"],
+        words[0]["when"][0]["path"],
         serde_json::json!(["a"]),
         "{:?}",
         words[0]
@@ -190,11 +182,12 @@ fn check_block_fallback_path(host: &str) {
         lab.write(&w2, rel, "edited\n");
         let abs = w2.join(rel);
         let payload = serde_json::json!({
-            "hook_event_name": "PostToolUse",
+            "hook_event_name": "PreToolUse",
+            "tool_use_id":rel,
             "session_id": "s-fallback",
             "cwd": w2_top,
-            "tool_name": "Edit",
-            "tool_input": { "file_path": abs.to_string_lossy() }
+            "tool_name": if host == "codex" {"apply_patch"} else {"Edit"},
+            "tool_input": { "file_path": abs.to_string_lossy(), "command":format!("*** Begin Patch\n*** Update File: {rel}\n@@\n+edited\n*** End Patch") }
         })
         .to_string();
         lab.run_program(&adapter, &w2, &[host], &[], Some(&payload))
@@ -373,7 +366,7 @@ fn removed_config_block_does_not_leave_zombie_failure() {
     // Next run passes (exit 0), prunes the zombie row, writes pass note, and clears agent tell!
     let r = lab.test_run(false);
     assert_eq!(r["passed"], true, "{r}");
-    assert!(lab.agent_log().contains("--clear"), "{}", lab.agent_log());
+    assert!(lab.agent_log().contains("recall"), "{}", lab.agent_log());
 }
 
 #[test]
@@ -409,22 +402,17 @@ fn checking_is_cleared_when_run_units_errors() {
     assert_eq!(run.code, 2, "run error exits 2: {} {}", run.out, run.err);
 
     // `checking` must have been cleared immediately rather than stuck for 30 minutes!
-    let agent_st = lab.aigit_raw(&lab.repo(), &["agent", "status", "--json"], &[], None);
-    let w1_top = lab.git(&w1, &["rev-parse", "--show-toplevel"]);
-    let word = agent_st.json["dirs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["dir"] == w1_top.as_str())
-        .flat_map(|d| d["held"].as_array().unwrap().iter())
+    let word = lab
+        .fix_messages(&w1)
+        .into_iter()
         .find(|w| w["key"] == format!("aigit-test:@all:{m1}"))
         .expect("aigit-test todo still present");
     assert!(
-        word["checking"].is_null(),
+        lab.fix_job(&word)["checking"] == false,
         "checking must be cleared after run_units error: {word}"
     );
     assert_eq!(
-        word["main"],
+        lab.fix_job(&word)["confirmed"],
         m1.as_str(),
         "must stay anchored on m1: {word}"
     );
@@ -475,9 +463,9 @@ fn resend_preserves_junit_failed_files() {
     assert_eq!(lab.test_run(false)["passed"], false);
 
     let log = lab.agent_log();
-    assert!(log.contains("--todo"), "expected resend tell: {log}");
+    assert!(log.contains("--need act"), "expected resend tell: {log}");
     assert!(
-        log.contains("stdin=") && log.contains("a/spec.rs"),
+        log.contains("--when") && log.contains("a/spec.rs"),
         "resend must preserve JUnit failed_files on stdin: {log}"
     );
 }

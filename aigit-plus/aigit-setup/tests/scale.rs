@@ -49,53 +49,32 @@ fn check_claude_lists(log: &Path, expected: usize) {
     );
 }
 
-/// 在 `aigit-agent` 入口记下各批请求，保留适配器登记路径和实际执行程序的一致性校验。
-fn log_host_batches(env: &Env) -> PathBuf {
-    env.repo.link_bin(env.real_bin("aigit-agent"), "real-agent");
-    env.remove_bin("aigit-agent");
-    env.write_bin(
-        "aigit-agent",
-        r#"#!/bin/sh
-set -eu
-real="$HOME/bin/real-agent"
-if [ "$*" = "host setup" ]; then
-  request=$(cat)
-  printf '%s\n' "$request" >> "$HOME/batches.log"
-  printf '%s' "$request" | "$real" "$@"
-else
-  exec "$real" "$@"
-fi
-"#,
-    );
-    env.repo.root.join("batches.log")
-}
-
-/// 未登记的 Codex 和 DSH 对所有工作树共用一次全局预演，原生 CLI 零调用。
-fn check_global_probe(env: &Env, batches: &Path, dirs: &[PathBuf]) {
-    let calls: Vec<Value> = read_lines(batches)
-        .iter()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|req| {
-            req["hosts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|id| id == "codex" || id == "dsh")
-        })
-        .collect();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    let call = &calls[0];
-    assert_eq!(call["hosts"], serde_json::json!(["codex", "dsh"]));
-    assert_eq!(call["scope"], "global");
-    assert_eq!(call["op"], "plan");
-    assert_eq!(call["dirs"], serde_json::json!(dirs));
-    assert_eq!(
-        call["candidates"],
-        serde_json::json!({
-            "codex": env.repo.bin_dir.join("aigit-agent-hook"),
-            "dsh": env.repo.bin_dir.join("aigit-agent-hook")
-        })
-    );
+/// 内置宿主在 setup 进程内检查。未登记的全局宿主不应调用原生 CLI 或写入配置。
+fn check_global_probe(env: &Env, dirs: &[PathBuf], output: &Value) {
+    if output.get("hosts").is_none() {
+        assert_eq!(
+            output["host_summary"]["needs_global"],
+            serde_json::json!(["codex", "dsh"]),
+            "{output}"
+        );
+    } else {
+        for id in ["codex", "dsh"] {
+            let rows = output["hosts"].as_array().unwrap();
+            let matches: Vec<_> = rows.iter().filter(|row| row["name"] == id).collect();
+            assert_eq!(matches.len(), 1, "{rows:?}");
+            let host = matches[0];
+            assert_eq!(host["supports_project"], false, "{host}");
+            assert_eq!(host["program"], "", "{host}");
+            assert!(host["scope"].is_null(), "{host}");
+            assert_eq!(
+                dir_list(host),
+                dirs.iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>(),
+                "{host}"
+            );
+        }
+    }
     assert!(!env.repo.root.join("codex.log").exists());
     assert_eq!(count_lines(&env.repo.root.join("dsh.log")), 0);
     assert_eq!(
@@ -308,17 +287,11 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let env = Env::new("scale-10-realistic");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
     write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
 
     let dirs = prepare_n_ready_workdirs(&env, 10, true);
-    let logs = [
-        claude_log.as_path(),
-        agy_log.as_path(),
-        batches.as_path(),
-        dsh_log.as_path(),
-    ];
+    let logs = [claude_log.as_path(), agy_log.as_path(), dsh_log.as_path()];
 
     // 1. `--check`：每家宿主全局查询只跑 1 次，0 写子进程，顺序严格匹配 dirs。
     clear_logs(&logs);
@@ -327,7 +300,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     assert_eq!(chk.json["ok"], true);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &chk.json);
     assert_eq!(count_lines(&dsh_log), 0, "{:?}", read_lines(&dsh_log));
 
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
@@ -362,7 +335,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     assert_eq!(rerun.json["changed"], false);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &rerun.json);
     assert_eq!(count_lines(&dsh_log), 0);
 
     // 3. 删掉 2 个目录的 hook：`--check` 仍只查 1 次并精准列出 2 个缺失目录；
@@ -374,7 +347,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     clear_logs(&logs);
     let chk_bad = env.setup(&["--check"]);
     assert_eq!(chk_bad.code, 1, "{}", chk_bad.out);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &chk_bad.json);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1, "{:?}", read_lines(&agy_log));
     let expected_missing = vec![dirs[3].display().to_string(), dirs[7].display().to_string()];
@@ -391,7 +364,7 @@ fn multi_workdir_check_and_rerun_deduplicate_host_probes_and_preserve_order() {
     let repair = env.setup(&[]);
     assert_eq!(repair.code, 0, "{} {}", repair.out, repair.err);
     assert_eq!(repair.json["changed"], true);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &repair.json);
     let claude_calls = read_lines(&claude_log);
     let install_calls: Vec<&String> = claude_calls
         .iter()
@@ -415,7 +388,6 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
     let env = Env::new("scale-10-per-dir");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
     write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
 
@@ -424,7 +396,7 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
     let dirs = prepare_n_ready_workdirs(&env, 10, false);
 
     // 1. 单目录假 claude：10 个目录查 10 次（不再是改前的 20 次），agy/codex 各 1 次，顺序一致。
-    clear_logs(&[&claude_log, &agy_log, &batches]);
+    clear_logs(&[&claude_log, &agy_log]);
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert_eq!(
@@ -434,7 +406,7 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
         read_lines(&claude_log)
     );
     assert_eq!(count_lines(&agy_log), 1);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &chk.json);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
 
@@ -453,9 +425,9 @@ fn per_dir_claude_fallback_and_local_override_stay_accurate() {
     )
     .unwrap();
 
-    clear_logs(&[&claude_log, &batches]);
+    clear_logs(&[&claude_log]);
     let chk_override = env.setup(&["--check"]);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &chk_override.json);
     assert_eq!(
         chk_override.code, 1,
         "local override disabling plugin must fail check: {}",
@@ -481,17 +453,11 @@ fn eighty_workdirs_check_and_rerun_scale() {
     let env = Env::new("scale-80-realistic");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
     write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
 
     let dirs = prepare_n_ready_workdirs(&env, 80, true);
-    let logs = [
-        claude_log.as_path(),
-        agy_log.as_path(),
-        batches.as_path(),
-        dsh_log.as_path(),
-    ];
+    let logs = [claude_log.as_path(), agy_log.as_path(), dsh_log.as_path()];
 
     clear_logs(&logs);
     let t0 = Instant::now();
@@ -500,7 +466,7 @@ fn eighty_workdirs_check_and_rerun_scale() {
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &chk.json);
     assert_eq!(count_lines(&dsh_log), 0);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
@@ -514,7 +480,7 @@ fn eighty_workdirs_check_and_rerun_scale() {
     assert_eq!(rerun.json["changed"], false);
     check_claude_lists(&claude_log, 1);
     assert_eq!(count_lines(&agy_log), 1);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &rerun.json);
     assert_eq!(count_lines(&dsh_log), 0);
 
     eprintln!("[scale-80-realistic] --check={check_ms}ms rerun={rerun_ms}ms");
@@ -528,13 +494,12 @@ fn eighty_workdirs_per_dir_claude_fallback_runs_in_parallel() {
     let env = Env::new("scale-80-per-dir");
     let claude_log = env.repo.root.join("claude.log");
     let agy_log = env.repo.root.join("agy.log");
-    let batches = log_host_batches(&env);
     let dsh_log = env.repo.root.join("dsh.log");
     write_realistic_fake_hosts(&env, &claude_log, &agy_log, &dsh_log);
     write_per_dir_fake_claude(&env, &claude_log, 20);
 
     let dirs = prepare_n_ready_workdirs(&env, 80, false);
-    clear_logs(&[&claude_log, &agy_log, &batches]);
+    clear_logs(&[&claude_log, &agy_log]);
 
     let t0 = Instant::now();
     let chk = env.setup(&["--check"]);
@@ -542,7 +507,7 @@ fn eighty_workdirs_per_dir_claude_fallback_runs_in_parallel() {
     assert_eq!(chk.code, 0, "{} {}", chk.out, chk.err);
     assert_eq!(count_lines(&claude_log), 80);
     assert_eq!(count_lines(&agy_log), 1);
-    check_global_probe(&env, &batches, &dirs);
+    check_global_probe(&env, &dirs, &chk.json);
     let expected_dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     assert_eq!(dir_list(find_host(&chk.json, "claude")), expected_dirs);
 

@@ -106,7 +106,12 @@ func (w *worker) launch(a *assignment, session, why string, verified *guardReply
 		if code != "" {
 			reason = &code
 		}
-		report, err := json.Marshal(map[string]any{"protocol": 1, "host": a.To, "session": sessionID, "confirmed": reason == nil, "error": reason, "model": model, "effort": effort, "speed": a.Speed})
+		// 拿到会话号只能确认开了哪一轮。配置是否生效由宿主报告。
+		fields := map[string]any{"protocol": 1, "host": a.To, "session": sessionID, "confirmed": false, "error": reason}
+		if code == "service_tier_not_allowed" || code == "fast_request_forbidden" {
+			fields["speed"] = "fast"
+		}
+		report, err := json.Marshal(fields)
 		if err != nil {
 			return err
 		}

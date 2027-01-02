@@ -77,12 +77,11 @@ fn receive(client: &Machine, ci: &Machine, blob: &str) -> Value {
 }
 
 fn agent_notes(m: &Machine, key: &str) -> Vec<Value> {
-    let status = call(m, &["agent", "status"], 0);
-    status["dirs"]
+    let status = call(m, &["agent", "messages"], 0);
+    status["messages"]
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|d| d["held"].as_array().into_iter().flatten())
         .filter(|w| w["key"].as_str().is_some_and(|k| k.starts_with(key)))
         .cloned()
         .collect()
@@ -105,6 +104,8 @@ fn resume_runner(receiver: &Machine, runner: &Machine) {
 }
 
 fn install(c: &Cluster) {
+    static FIX: OnceLock<PathBuf> = OnceLock::new();
+    let fix = plugin_bin(&FIX, "aigit-fix", "aigit-fix");
     static TESTS: OnceLock<PathBuf> = OnceLock::new();
     static RUN: OnceLock<PathBuf> = OnceLock::new();
     let tests = plugin_bin(&TESTS, "aigit-test", "aigit-test");
@@ -112,6 +113,8 @@ fn install(c: &Cluster) {
     let runner = c.machines[0].machine_id();
     for (i, m) in c.machines.iter().enumerate() {
         m.inner.link_bin(&tests, "aigit-test");
+        m.inner.link_bin(&fix, "aigit-fix");
+        call(m, &["fix", "install"], 0);
         m.inner.link_bin(&run, "aigit-run");
         m.config("aigit-test.cmd", "test ! -f broken.txt");
         m.config("aigit-test.readSet", "false");
@@ -384,6 +387,7 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     assert_eq!(held["held"][0]["reason"], "no_agent", "{held}");
     std::fs::rename(saved, agent).unwrap();
     call(author, &["test", "_tick"], 0);
+    call(author, &["fix", "_tick"], 0);
     common::wait_for("the receiver retries the stored notification", || {
         notes(author).len() == 1
     });
@@ -401,11 +405,14 @@ fn one_runner_receivers_use_exact_evidence_and_only_the_local_author_gets_a_todo
     assert!(record["rounds"][0]["attempts"].as_array().unwrap().len() >= 5);
     let words = notes(author);
     assert_eq!(words.len(), 1, "{words:?}");
-    assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
-    assert_eq!(words[0]["todo"], true);
-    assert_eq!(words[0]["paths"], json!(["broken.txt"]));
+    assert_eq!(words[0]["to"], "claude/local-author");
+    assert_eq!(words[0]["need"], "act");
+    assert_eq!(words[0]["when"][0]["path"], json!(["broken.txt"]));
     author.run_once_ok();
-    assert_eq!(notes(author), words);
+    let again = notes(author);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0]["id"], words[0]["id"]);
+    assert_eq!(again[0]["text"], words[0]["text"]);
     call(author, &["test", "install", "--runner", "local"], 0);
     assert!(
         notes(author).is_empty(),
@@ -472,8 +479,8 @@ fn a_side_landing_never_seen_as_a_draft_is_attributed_and_revertible() {
     observer.run_once_ok();
     let words = notes(author);
     assert_eq!(words.len(), 1, "{words:?}");
-    assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
-    assert_eq!(words[0]["paths"], json!(["broken.txt"]));
+    assert_eq!(words[0]["to"], "claude/local-author");
+    assert_eq!(words[0]["when"][0]["path"], json!(["broken.txt"]));
     for m in [ci, observer] {
         let status = call(m, &["test", "status"], 0);
         assert_eq!(
@@ -730,9 +737,9 @@ fn passing_junit_disappearances_are_local_notes_and_clear_on_restore() {
     let key = "aigit-test-gone:all";
     let words = agent_notes(author, key);
     assert_eq!(words.len(), 1, "{words:?}");
-    assert_eq!(words[0]["to"]["ids"], json!(["local-author"]));
-    assert_eq!(words[0]["todo"], false);
-    assert_eq!(words[0]["paths"], json!(["suite.xml"]));
+    assert_eq!(words[0]["to"], "claude/local-author");
+    assert_eq!(words[0]["need"], "read");
+    assert_eq!(words[0]["when"][0]["path"], json!(["suite.xml"]));
     author.run_once_ok();
     assert_eq!(agent_notes(author, key), words);
     call(author, &["test", "uninstall"], 0);

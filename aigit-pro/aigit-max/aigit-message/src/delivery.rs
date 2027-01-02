@@ -125,9 +125,18 @@ fn recover(
             continue;
         }
         match recovery::check(start, message, receipt) {
-            Recovery::Delivered => {
+            Recovery::Refused => {
                 let agent = receipt["agent"].as_str().unwrap().to_owned();
-                if uncertain {
+                receipt["route"] = json!("steer");
+                receipt["outcome"] = json!({"status":"failed", "code":"no_interrupt"});
+                saved.record(&message.id, &agent, receipt)?;
+            }
+            Recovery::Delivered { interrupted } => {
+                let agent = receipt["agent"].as_str().unwrap().to_owned();
+                if interrupted {
+                    receipt["route"] = json!("steer");
+                    receipt["outcome"]["status"] = json!("steered");
+                } else if uncertain {
                     receipt["outcome"]["status"] = json!("delivered");
                 }
                 receipt["outcome"]["confirmed"] = json!(true);

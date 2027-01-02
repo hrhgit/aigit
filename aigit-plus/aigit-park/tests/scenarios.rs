@@ -159,7 +159,7 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
     let initial_notices = lab
         .tells()
         .lines()
-        .filter(|line| line.contains("--todo"))
+        .filter(|line| line.contains("--need act"))
         .count();
     lab.aigit(&lab.repo, &["test", "install"]);
     lab.install();
@@ -181,7 +181,7 @@ echo '<testsuite><testcase classname="api" name="secondary"/></testsuite>' > rep
     assert_eq!(
         lab.tells()
             .lines()
-            .filter(|line| line.contains("--todo"))
+            .filter(|line| line.contains("--need act"))
             .count(),
         initial_notices + 1
     );
@@ -334,7 +334,7 @@ fn daemon_rebuilds_lost_state_and_drop_releases_while_preserving_trunk() {
     assert!(
         lab.tells()
             .lines()
-            .any(|line| line.contains(&key) && line.contains("--clear"))
+            .any(|line| line.contains(&key) && line.contains(" recall "))
     );
     let repair = lab.aigit(&lab.repo, &["fix", "guard", &origin]);
     assert_eq!(repair["state"], "abandoned", "{repair}");

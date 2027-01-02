@@ -25,21 +25,14 @@ fn lab_with_agent(name: &str) -> (Lab, PathBuf) {
     let repo = lab.repo();
     lab.git(&repo, &["config", "aigit-test.block.a.cmd", &cmd]);
     lab.git(&repo, &["config", "aigit-test.block.a.paths", "a/**"]);
-    lab.git(&repo, &["config", "aigit-agent.confirmWait", "1"]);
+
     assert_eq!(lab.test_run(false)["passed"], true);
     assert_eq!(lab.test_cmd(&["install"]).code, 0);
     (lab, gate)
 }
 
-/// What waits in `dir` from aigit-test (`aigit agent status --json`).
 fn told(lab: &Lab, dir: &Path) -> Vec<Value> {
-    let r = lab.aigit_raw(&lab.repo(), &["agent", "status", "--json"], &[], None);
-    assert_eq!(r.code, 0, "agent status: {} {}", r.out, r.err);
-    let status = r.json;
-    let dir = lab.git(dir, &["rev-parse", "--show-toplevel"]);
-    let found = status["dirs"].as_array().into_iter().flatten();
-    let found = found.filter(|d| d["dir"] == dir.as_str());
-    let held = found.flat_map(|d| d["held"].as_array().cloned().unwrap_or_default());
+    let held = lab.fix_messages(dir).into_iter();
     held.filter(|w| {
         w["key"]
             .as_str()
@@ -55,7 +48,7 @@ fn turn_end(lab: &Lab, dir: &Path) -> String {
         .bin_dir
         .join(format!("aigit-agent-hook{}", std::env::consts::EXE_SUFFIX));
     let payload = json!({
-        "session_id": "s1",
+        "session_id": if dir.ends_with("w2") { "s2" } else { "s1" },
         "transcript_path": "/dev/null",
         "cwd": dir,
         "hook_event_name": "Stop",
@@ -79,8 +72,8 @@ fn broken(lab: &Lab) -> (PathBuf, String) {
     lab.wait_tested(&m1);
     let t = told(lab, &w1);
     assert_eq!(t.len(), 1, "{t:?}");
-    assert_eq!(t[0]["main"], m1.as_str(), "{t:?}");
-    assert_eq!(t[0]["todo"], true, "{t:?}");
+    assert_eq!(lab.fix_job(&t[0])["confirmed"], m1.as_str(), "{t:?}");
+    assert_eq!(t[0]["need"], "act", "{t:?}");
     (w1, m1)
 }
 
@@ -92,13 +85,13 @@ fn while_the_fix_is_tested_the_old_please_fix_is_not_handed_over() {
     // its test runs until the gate opens.
     fs::remove_file(&gate).unwrap();
     let m2 = lab.land_keep_change(&w1, "a/file.txt", "fixed\n");
-    lab.wait_until("aigit-test to check its words again", || {
-        told(&lab, &w1)
-            .first()
-            .is_some_and(|w| w["checking"].is_u64())
+    lab.wait_until("checking the fix", || {
+        let status = lab.test_status();
+        let pending = told(&lab, &w1);
+        status["running"].is_object()
+            && pending.len() == 1
+            && lab.fix_job(&pending[0])["checking"] == true
     });
-    let t = told(&lab, &w1);
-    assert_eq!(t[0]["reason"], "unconfirmed", "{t:?}");
     // The turn ends past the confirmation wait: still being tested, so the
     // old "please fix" is not handed over.
     let said = turn_end(&lab, &w1);
@@ -122,14 +115,17 @@ fn a_newer_main_still_failing_confirms_the_please_fix() {
     let t = told(&lab, &w1);
     assert_eq!(t.len(), 1, "{t:?}");
     assert_eq!(
-        t[0]["main"],
+        lab.fix_job(&t[0])["confirmed"],
         m2.as_str(),
         "confirmed for the new main: {t:?}"
     );
     assert_ne!(m1, m2);
-    assert_eq!(t[0]["reason"], "waiting", "{t:?}");
+    assert_eq!(t[0]["state"], "waiting", "{t:?}");
     let said = turn_end(&lab, &w1);
-    assert!(said.starts_with("aigit 转交：aigit-test："), "{said}");
+    assert!(
+        said.starts_with("[fix · ") && said.contains("] aigit-test："),
+        "{said}"
+    );
     assert!(said.contains("a broke"), "{said}");
     assert!(!said.contains("可能已经过时"), "{said}");
 }
@@ -139,10 +135,8 @@ fn regression_tells_only_culprit_dir_on_changed_files_and_clears_on_fix() {
     let (lab, _gate) = lab_with_agent("main-words-culprit-only");
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
-    lab.register_host("claude");
-    // Ensure both directories have active agent states before the failure.
-    assert!(turn_end(&lab, &w1).is_empty());
-    assert!(turn_end(&lab, &w2).is_empty());
+    lab.start_session(&w1, "claude", "s1");
+    lab.start_session(&w2, "claude", "s2");
 
     // `w2` lands a clean change; `w1` breaks block `a` by editing `a/file.txt`.
     let _m_ok = lab.land_file(&w2, "other.txt", "innocent\n");
@@ -152,8 +146,8 @@ fn regression_tells_only_culprit_dir_on_changed_files_and_clears_on_fix() {
     // Only culprit `w1` is told, hung on `a/file.txt`; innocent `w2` gets nothing.
     let t1 = told(&lab, &w1);
     assert_eq!(t1.len(), 1, "culprit w1 must be told: {t1:?}");
-    assert_eq!(t1[0]["paths"], json!(["a/file.txt"]), "{t1:?}");
-    assert_eq!(t1[0]["todo"], true, "{t1:?}");
+    assert_eq!(t1[0]["when"][0]["path"], json!(["a/file.txt"]), "{t1:?}");
+    assert_eq!(t1[0]["need"], "act", "{t1:?}");
     assert!(
         told(&lab, &w2).is_empty(),
         "non-culprit w2 must NOT be pushed regression: {:?}",
@@ -197,27 +191,31 @@ fn two_authors_in_one_landing_receive_only_their_own_block() {
     let adapter = lab.start_session(&dir, "claude", "s1");
     for block in ["a", "b"] {
         let path = format!("src/{block}");
-        lab.write(&dir, &path, "changed");
-        let payload = json!({
-            "session_id":"s1", "agent_id": block, "cwd":dir,
-            "hook_event_name":"PostToolUse", "tool_name":"Edit",
-            "tool_input":{"file_path":dir.join(path)}, "tool_response":{"success":true}
-        });
-        let out = lab.run_program(&adapter, &dir, &["claude"], &[], Some(&payload.to_string()));
-        assert_eq!(out.code, 0, "{out:?}");
+        for event in ["SubagentStart", "PreToolUse", "PostToolUse"] {
+            if event == "PostToolUse" {
+                lab.write(&dir, &path, "changed");
+            }
+            let payload = json!({
+                "session_id":"s1", "agent_id": block, "cwd":dir, "agent_type":"Explore",
+                "hook_event_name":event, "tool_name":"Edit", "tool_use_id":block,
+                "tool_input":{"file_path":dir.join(&path)}, "tool_response":{"success":true}
+            });
+            let out = lab.run_program(&adapter, &dir, &["claude"], &[], Some(&payload.to_string()));
+            assert_eq!(out.code, 0, "{out:?}");
+        }
     }
     let main = lab.land_keep_change(&dir, "src/b", "changed");
     assert_eq!(lab.test_run(false)["passed"], false);
-    // Even with dispatch disabled, wait for the author to finish the turn.
-    assert!(told(&lab, &dir).is_empty());
-    turn_end(&lab, &dir);
+    // 收件人是各自的子会话，主会话结束一轮时也不能拿走。
+    assert!(turn_end(&lab, &dir).is_empty());
     lab.aigit_ok(&dir, &["fix", "_tick"]);
     let words = told(&lab, &dir);
     assert_eq!(words.len(), 2, "{words:?}");
     for block in ["a", "b"] {
         let key = format!("aigit-test:block:{block}:{main}");
         let word = words.iter().find(|w| w["key"] == key).unwrap();
-        assert_eq!(word["to"]["ids"], json!([block]), "{word}");
-        assert_eq!(word["paths"], json!([format!("src/{block}")]));
+        assert_eq!(word["to"], "claude/s1", "{word}");
+        assert_eq!(word["actor"], block, "{word}");
+        assert_eq!(word["when"][0]["path"], json!([format!("src/{block}")]));
     }
 }

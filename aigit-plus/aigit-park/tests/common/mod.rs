@@ -92,10 +92,23 @@ if test -f pending.txt && grep -q call=new pending.txt && ! grep -q api=new api.
         lab.config("aigit-test.cmd", "true");
         lab.write_exec(
             lab.bin_dir.join("aigit-agent"),
-            &format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$PWD\" \"$*\" >> '{}'\necho '{{\"ok\":true}}'\n",
-                lab.root.join("tells").display()
-            ),
+            r#"#!/bin/sh
+case "$1" in
+  files) echo '{"ok":true,"files":[]}' ;;
+  sessions) printf '{"ok":true,"sessions":[{"session":"demo/author","dir":"%s","phase":"idle","last":1}]}' "$PWD" ;;
+  say|recall)
+    if [ "$2" = --input ]; then
+        input=$(cat)
+        printf '%s %s %s\n' "$PWD" "$1" "$input" >> "$HOME/tells"
+        printf '{"ok":true,"protocol":1,"results":%s}' "$(printf %s "$input" | sed 's/^{"items"://; s/}$//; s/"key":/"ok":true,"key":/g')"
+        exit 0
+    fi
+    printf '%s %s\n' "$PWD" "$*" >> "$HOME/tells"
+    printf '{"ok":true,"messages":[{"from":"fix","key":null,"state":"waiting","origin":{"dir":"%s"}}]}' "$PWD" ;;
+  messages) echo '{"ok":true,"messages":[]}' ;;
+  *) echo '{"ok":true}' ;;
+esac
+"#,
         );
         Self(lab)
     }

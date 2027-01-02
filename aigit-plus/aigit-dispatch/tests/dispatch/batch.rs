@@ -69,6 +69,7 @@ fn other_session(lab: &Lab, args: &[&str]) -> super::RunOut {
 #[test]
 fn only_the_sender_collecting_a_result_consumes_its_notification() {
     let lab = Lab::new("collect-result");
+    lab.sender();
     queue_only(&lab);
     let new = lab.card(&[
         "new", "--goal", "test", "--to", "demo", "--model", "quiet", "--effort", "high",
@@ -79,12 +80,12 @@ fn only_the_sender_collecting_a_result_consumes_its_notification() {
     let waiting = || {
         let status = lab
             .repo
-            .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
-        status["held"]
+            .aigit(&lab.repo.repo, &["agent", "messages", "--json"]);
+        status["messages"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|n| n["key"] == format!("card-{id}"))
+            .any(|n| n["key"] == format!("card-{id}") && n["state"] == "waiting")
     };
     assert_eq!(collect().json["acknowledged"], false);
     assert_eq!(other_session(&lab, &["card", "stop", id]).code, 0);
@@ -126,8 +127,8 @@ fn collecting_before_retry_prevents_a_late_report() {
     assert_eq!(lab.card(&["_tick"]).code, 0);
     let status = lab
         .repo
-        .aigit(&lab.repo.repo, &["agent", "status", "--json"]);
-    assert_eq!(status["held"], json!([]), "{status}");
+        .aigit(&lab.repo.repo, &["agent", "messages", "--json"]);
+    assert_eq!(status["messages"], json!([]), "{status}");
 }
 
 #[test]
@@ -250,10 +251,11 @@ fn pending_reports_are_left_for_the_sender_without_asking_if_it_is_running() {
         &spy,
         r#"#!/bin/sh
 case "$1" in
-  status) test -f "$0.ready" || exit 1
+  sessions) test -f "$0.ready" || exit 1
           echo "$*" >> "$0.calls"
           echo '{"ok":true,"dirs":[]}' ;;
-  tell)   echo tell >> "$0.calls"
+  say)    test -f "$0.ready" || exit 1
+          echo say >> "$0.calls"
           echo '{"ok":true}' ;;
   *)      exec aigit-agent "$@" ;;
 esac
@@ -270,5 +272,5 @@ esac
     assert_eq!(out.code, 0, "{out:?}");
     let calls = fs::read_to_string(spy.with_extension("calls")).unwrap();
     // 发卡的会话结束了也留着给它，所以不用先查它还在不在。
-    assert_eq!(calls.lines().collect::<Vec<_>>(), ["tell", "tell"]);
+    assert_eq!(calls.lines().collect::<Vec<_>>(), ["say", "say"]);
 }

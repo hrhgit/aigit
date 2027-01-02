@@ -89,7 +89,7 @@ fn test_pass_to_fail_lists_failed_tests_in_please_fix() {
     assert!(log.contains(&format!("cwd={}", norm(&w1))), "{log}");
     assert!(
         log.contains(&format!(
-            "--key aigit-test:block:a:{culprit} --to-responsible --todo"
+            "--key aigit-test:block:a:{culprit} --to mock/session"
         )),
         "{log}"
     );
@@ -142,18 +142,9 @@ fn test_disappeared_sends_note_raises_alarm_and_expires_after_gone_days() {
     );
 
     // Real `aigit-agent` accepted the non-todo note attached to the relevant files (including JUnit `file`).
-    let agent_st = lab.aigit_raw(&lab.repo(), &["agent", "status", "--json"], &[], None);
-    assert_eq!(agent_st.code, 0, "{} {}", agent_st.out, agent_st.err);
-    let w1_top = lab.git(&w1, &["rev-parse", "--show-toplevel"]);
-    let words: Vec<&Value> = agent_st.json["dirs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["dir"] == w1_top.as_str())
-        .flat_map(|d| d["held"].as_array().unwrap().iter())
-        .collect();
-    assert_eq!(words.len(), 1, "{:?}", agent_st.json);
-    assert_eq!(words[0]["todo"], false, "{:?}", words[0]);
+    let words = lab.fix_messages(&w1);
+    assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(words[0]["need"], "read", "{:?}", words[0]);
     assert_eq!(words[0]["key"], "aigit-test-gone:a", "{:?}", words[0]);
     let note_text = words[0]["text"].as_str().unwrap();
     assert!(note_text.contains("math::test_sub"), "{note_text}");
@@ -161,7 +152,7 @@ fn test_disappeared_sends_note_raises_alarm_and_expires_after_gone_days() {
         note_text.contains("是有意删的就不用管，不是就补回来"),
         "{note_text}"
     );
-    let paths: Vec<&str> = words[0]["paths"]
+    let paths: Vec<&str> = words[0]["when"][0]["path"]
         .as_array()
         .unwrap()
         .iter()
@@ -225,7 +216,10 @@ fn test_skipped_triggers_tests_gone_and_restoring_clears_alarm() {
     );
 
     let log = lab.agent_log();
-    assert!(!log.contains("--todo"), "must be a non-todo note:\n{log}");
+    assert!(
+        !log.contains("--need act"),
+        "must be a non-todo note:\n{log}"
+    );
     assert!(log.contains("suite::t2"), "{log}");
     assert!(log.contains("是有意删的就不用管，不是就补回来"), "{log}");
 
@@ -264,7 +258,7 @@ fn test_renamed_lists_both_removed_and_added_together() {
     assert!(alarm_text.contains("pkg::test_new"), "{alarm_text}");
 
     let log = lab.agent_log();
-    assert!(!log.contains("--todo"), "{log}");
+    assert!(!log.contains("--need act"), "{log}");
     assert!(log.contains("pkg::test_old"), "{log}");
     assert!(log.contains("pkg::test_new"), "{log}");
     assert!(log.contains("是有意删的就不用管，不是就补回来"), "{log}");

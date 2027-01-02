@@ -84,15 +84,26 @@ fn stopped_predecessor_waits_and_editing_dependencies_keeps_the_session_link() {
 #[test]
 fn missing_session_never_opens_a_new_one() {
     let lab = Lab::new("append-missing");
-    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    // 直接用派工接口模拟一张没拿到会话号的卡。新底座启动成功必有会话号。
+    lab.repo.write_exec(
+        lab.repo.bin_dir.join("aigit-save"),
+        "#!/bin/sh\ncat >/dev/null\necho '{\"ok\":true}'\n",
+    );
+    lab.repo.config("aigit-card.ready.save", "v1");
     let first = lab.send("waits", &[]);
-    lab.wait(&first, "active");
+    let dir = lab.repo.connect("first");
+    let started = lab.card(&["start", &first, "--dir", dir.to_str().unwrap()]);
+    assert_eq!(started.code, 0, "{started:?}");
     let second = append(&lab, &first, "排队");
-    fs::write(format!("{}.go", lab.host.display()), "").unwrap();
+    let revision = started.json["card"]["dispatch_revision"].as_str().unwrap();
+    let ended = lab.card(&["end", &first, "--expect", revision]);
+    assert_eq!(ended.code, 0, "{ended:?}");
+    lab.repo.aigit(&lab.repo.repo, &["dispatch", "install"]);
+    lab.card(&["_tick"]);
     lab.wait(&first, "done");
     let stopped = lab.wait(second["id"].as_str().unwrap(), "blocked");
     assert!(stopped["result"].as_str().unwrap().contains("会话"));
     let out = lab.card(&["new", "--append", &first, "--goal", "再试"]);
     assert_eq!(out.json["error"], "no_session", "{out:?}");
-    assert_eq!(lab.requests().len(), 1);
+    assert!(lab.requests().is_empty());
 }

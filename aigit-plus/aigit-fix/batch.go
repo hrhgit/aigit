@@ -63,7 +63,7 @@ func sendBatch(dir, path string, calls []noticeCall, clear bool) []string {
 		it := c.it
 		params := reply{"key": it.Key, "from": "fix"}
 		if !clear {
-			names, err := writers.Pick(it.Paths, true)
+			name, actor, err := writers.Responsible(it.Paths)
 			if err != nil {
 				failed[i] = noticeError(err)
 				continue
@@ -72,8 +72,11 @@ func sendBatch(dir, path string, calls []noticeCall, clear bool) []string {
 			if it.Need == "act" {
 				need = "act"
 			}
-			params["to"], params["text"], params["check"] = names[0], it.Text, true
-			params["need"], params["when"] = need, kit.DeliveryWhen(it.Paths, need == "act")
+			params["to"], params["text"], params["check"] = name, it.Text, true
+			params["need"], params["when"] = need, kit.WriterWhen(it.Paths, need == "act", actor)
+			if actor != "" {
+				params["actor"] = actor
+			}
 		}
 		indices = append(indices, i)
 		items = append(items, params)

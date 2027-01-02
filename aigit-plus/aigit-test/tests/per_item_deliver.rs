@@ -1,4 +1,4 @@
-//! Integration tests for per-item failure reconciliation, failed `--clear`
+//! Integration tests for per-item failure reconciliation, failed `recall`
 //! retry, unified fast+full single todo lifecycle, 10-item per-round cap, and
 //! multi-machine receiver per-item delivery.
 
@@ -184,52 +184,39 @@ exit "$fail"
 
     let log3 = lab.agent_log();
     assert!(
-        log3.contains("--clear") && log3.contains(&format!("aigit-test:@all:{c1}")),
+        log3.contains("recall") && log3.contains(&format!("aigit-test:@all:{c1}")),
         "A's todo must be cleared:\n{log3}"
     );
     assert!(
-        !log3.contains(&format!("--clear --key aigit-test:@all:{c2}")),
+        !log3.contains(&format!("recall --from fix --key aigit-test:@all:{c2}")),
         "B's todo must NOT be cleared:\n{log3}"
     );
 }
 
-/// Scenario 8: External `aigit-agent tell --clear` fails once; the `tells`
+/// Scenario 8: External `aigit-agent tell recall` fails once; the `tells`
 /// record is preserved (never dropped) and retried cleanly on the next round.
 #[test]
 fn failed_clear_retains_record_and_retries_next_round() {
     let lab = Lab::new("failed-clear-retry");
-    let clear_fail_once = lab.root.join("clear_failed_once");
+    lab.install_mock_agent();
     let log = lab.root.join("agent.log");
-
-    // Custom mock aigit-agent: fails on the VERY FIRST `--clear`, succeeds after.
     let bin = lab.root.join("bin/aigit-agent");
+    fs::rename(&bin, bin.with_extension("real")).unwrap();
     lab.write_exec(
         &bin,
-        &format!(
-            r#"#!/bin/sh
-if [ "${{1:-}}" = "tell" ]; then
-  body=$(cat)
-  is_clear=0
-  for arg in "$@"; do
-    if [ "$arg" = "--clear" ]; then is_clear=1; fi
-  done
-  if [ "$is_clear" -eq 1 ] && [ ! -f '{marker}' ]; then
-    touch '{marker}'
-    printf 'FAIL_CLEAR cwd=%s args=%s\n' "$(pwd)" "$*" >> '{log}'
-    echo '{{"ok":false,"error":"tell_failed","message":"simulated transient clear error"}}'
-    exit 1
-  fi
-  printf 'OK cwd=%s args=%s stdin=%s\n' "$(pwd)" "$*" "$body" >> '{log}'
-  echo '{{"ok":true,"delivered":true}}'
-  exit 0
+        r#"#!/bin/sh
+if [ "$1" = recall ]; then
+    if [ ! -f "$HOME/clear_failed_once" ]; then
+        touch "$HOME/clear_failed_once"
+        echo FAIL_CLEAR >> "$HOME/agent.log"
+        echo '{"ok":false,"error":"tell_failed","message":"simulated transient clear error"}'
+        exit 1
+    fi
+    echo "OK $*" >> "$HOME/agent.log"
 fi
-echo '{{"ok":true}}'
+exec "$0.real" "$@"
 "#,
-            marker = clear_fail_once.display(),
-            log = log.display(),
-        ),
     );
-
     let repo = lab.repo();
     lab.git(
         &repo,
@@ -241,7 +228,7 @@ echo '{{"ok":true}}'
     let c1 = lab.land_file(&wa, "a/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
 
-    // Fix the failure: `--clear` fails once!
+    // Fix the failure: `recall` fails once!
     let _c2 = lab.land_file(&wa, "a/file.txt", "fixed\n");
     assert_eq!(lab.test_run(false)["passed"], true);
 
@@ -254,7 +241,7 @@ echo '{{"ok":true}}'
     assert_eq!(
         outstanding(),
         1,
-        "failed --clear must retain the row for retry"
+        "failed recall must retain the row for retry"
     );
     lab.aigit_ok(&lab.repo(), &["fix", "_tick"]);
     lab.wait_until("failed clear retried and removed", || outstanding() == 0);
@@ -630,7 +617,7 @@ exit "$fail"
     assert_eq!(notifs2[0]["main"], c3);
     let log2 = lab.agent_log();
     assert!(
-        log2.contains("--clear") && log2.contains(&format!("aigit-test:@all:{c1}")),
+        log2.contains("recall") && log2.contains(&format!("aigit-test:@all:{c1}")),
         "receiver must clear A's todo:\n{log2}"
     );
 }

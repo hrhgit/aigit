@@ -50,7 +50,7 @@ func (s source) pluginNames(cache plugins, full bool) map[string]bool {
 
 func (s source) pluginCommand(name string, cards func() result) result {
 	switch name {
-	case "agent", "bigfile":
+	case "bigfile":
 		return s.query("", name, "status", "--summary")
 	case "card":
 		return cards()
