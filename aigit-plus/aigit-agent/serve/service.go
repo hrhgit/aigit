@@ -181,8 +181,8 @@ func (s *Service) watch(listener net.Listener) {
 		case <-tick.C:
 		}
 		s.guard("watch", func() {
-			// 清理临时仓库时服务目录也会被删。旧锁已经失效，不能继续写。
-			if _, err := os.Stat(string(s.home)); errors.Is(err, os.ErrNotExist) {
+			// 清理时服务目录可能被迟到的回调重建，但原来的锁已经消失。
+			if _, err := os.Stat(s.home.Lock()); errors.Is(err, os.ErrNotExist) {
 				s.stop()
 				return
 			}

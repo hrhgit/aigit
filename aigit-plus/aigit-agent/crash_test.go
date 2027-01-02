@@ -239,7 +239,7 @@ func TestGoneSessionAndIdleExit(t *testing.T) {
 }
 
 // 临时仓库清理了整个服务目录，服务不能继续占着已删除的锁。
-func TestRemovedServiceHomeStopsServer(t *testing.T) {
+func TestRemovedServiceLockStopsServer(t *testing.T) {
 	s := newScene(t)
 	cmd := exec.Command(s.exe, "serve", "--idle", "30s")
 	cmd.Env = s.env
@@ -253,13 +253,17 @@ func TestRemovedServiceHomeStopsServer(t *testing.T) {
 	if err := os.RemoveAll(string(s.home)); err != nil {
 		t.Fatal(err)
 	}
+	// An in-flight event can recreate the directory while teardown finishes.
+	if err := os.MkdirAll(string(s.home), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(12 * time.Second):
-		t.Fatal("服务目录已经删除，底座仍在跑")
+		t.Fatal("服务的锁文件已经删除，底座仍在跑")
 	}
 }
 
