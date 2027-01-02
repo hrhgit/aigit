@@ -135,6 +135,7 @@
 | `github.md` | GitHub 私有仓库、规则集与候选检查 |
 | `ssh.md` | SSH 连接和各场景的远端命令次数 |
 | `plugins.md` | 这个系列（aigit-pro）拆成哪几个插件：多机推拉、数据模型、共享黑板、消息和独立外部集成 |
+| [records.md](multi/records.md) | 设计稿：任务卡、消息这类记录改存数据库，机器之间直接传变化 |
 | [max.md](multi/max.md) | `aigit-board` 共享黑板与 `aigit-message` 智能体消息的命令、合并方式、可见范围和扩展边界 |
 | `usage.md` | 上手、命令、配置、状态和警报 |
 | `testing.md` | 怎么证，怎么测：模型、模拟、要测的情况、要量的 |
