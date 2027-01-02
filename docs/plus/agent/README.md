@@ -19,7 +19,7 @@ aigit who src/lib.rs --json
 
 1. 暂停派工，让各会话做完手里的一轮。每个仓库用旧程序执行 `aigit agent status --summary --json`，把每个 `dirs[].held[]` 的目录、收件人、键、原因和正文交给人核对。旧消息原样保留，不导入新队列。核实仍需办理的由人重新发出。
 2. 备份各仓库的 Git 配置、旧 `.git/aigit/agent/` 和宿主设置，记录原安装范围。用旧程序对原来的范围先做 `aigit setup --remove --host <家> --dry-run`，再去掉 `--dry-run` 卸下相应宿主。用旧 `aigit agent uninstall` 撤登记。保留原始记录和用户文件。
-3. 主持方统一换同一构建的程序和四家包，核对 `aigit-agent`、`aigit-agent-hook` 和 `aigit-agent-scripts` 版本。各仓库按原范围运行 `aigit setup --dry-run`、`aigit setup`、`aigit setup --check --json`。检查统一设置和原有筛选项是否启用了新增插件。Codex 在 `/hooks` 重新信任十一项，重开各宿主会话。
+3. 主持方统一换同一构建的程序和四家包，核对 `aigit-agent`、`aigit-agent-hook` 和 `aigit-agent-scripts` 版本。各仓库按原范围运行 `aigit setup --dry-run`、`aigit setup`、`aigit setup --check --json`。检查统一设置和原有筛选项是否启用了新增插件。Codex 在 `/hooks` 重新信任十一项。桌面版要[完全退出并重新启动应用](../../plan-agent/hosts.md#怎么保证不坏)，再重开各宿主会话。
 4. 核对 `aigit agent status --json` 的登记、`git config --get-all aigit.agent.events` 的 landed、noop、rejected、canceled、reverted，以及 `git config --get-all aigit-run.before.autoland` 只有一条 v1。用测试文件核对 who 的前后对象、主干实际内容、轮末送话和 messages 回执后恢复派工。
 
 新服务把会话放在用户状态目录，仓库事件放在 `.git/aigit/agent-service/`。原有分组写入记录仍可用。跨机模型清单由 `aigit dispatch models --publish` 发布，用 `aigit dispatch models --all-machines` 查看。
