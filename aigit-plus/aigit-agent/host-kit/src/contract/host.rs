@@ -480,19 +480,29 @@ pub trait Host {
 
     /// Whether `recent` can answer.
     fn can_read_recent(&self) -> bool {
-        false
+        self.recent_logs().is_some()
+    }
+
+    /// File-backed sessions can compare log revisions before parsing the contents.
+    fn recent_logs(&self) -> Option<crate::recent::LogLookup> {
+        None
     }
 
     /// The last things said and done in a saved session, oldest first.
     fn recent(
         &self,
-        _session: &str,
-        _last: usize,
+        session: &str,
+        last: usize,
     ) -> Result<Vec<crate::recent::Said>, crate::launch::LaunchError> {
-        Err(crate::launch::LaunchError::new(
-            "recent_unsupported",
-            "这个宿主不能读会话记录",
-        ))
+        let Some(mut lookup) = self.recent_logs() else {
+            return Err(crate::launch::LaunchError::new(
+                "recent_unsupported",
+                "这个宿主不能读会话记录",
+            ));
+        };
+        let log = lookup(session)?;
+        let file = std::fs::File::open(log.path).map_err(crate::recent::unreadable)?;
+        (log.read)(file, last).map_err(crate::recent::unreadable)
     }
 
     /// Find a literal marker in delivered input. A reader that cannot account

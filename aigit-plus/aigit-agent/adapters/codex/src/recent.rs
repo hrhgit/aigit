@@ -11,13 +11,19 @@ use aigit_host_kit::{
 use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs::{self, File},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-    let log = tail(open(session)?).map_err(unreadable)?;
-    Ok(recent::read(log, last, meaning))
+pub(super) fn lookup() -> recent::LogLookup {
+    let mut files = Rollouts::default();
+    Box::new(move |session| {
+        Ok(recent::Log {
+            path: files.find(session)?,
+            read: |file, last| recent::read(tail(file)?, last, meaning),
+        })
+    })
 }
 
 pub(super) fn find_marker(
@@ -53,15 +59,7 @@ fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
 }
 
 pub(super) fn open(session: &str) -> Result<File, LaunchError> {
-    let home = super::history::resolve_home()
-        .map_err(|message| LaunchError::new("session_unreadable", message))?;
-    let name = format!("-{session}.jsonl");
-    let path = ["sessions", "archived_sessions"]
-        .into_iter()
-        .filter(|_| is_session_uuid(session))
-        .find_map(|dir| find(&home.join(dir), &name))
-        .ok_or_else(|| unknown_session(session))?;
-    File::open(path).map_err(unreadable)
+    File::open(Rollouts::default().find(session)?).map_err(unreadable)
 }
 
 fn delivered(record: &Value, marker: &str) -> bool {
@@ -84,18 +82,93 @@ fn delivered(record: &Value, marker: &str) -> bool {
         .any(|part| has_marker(&part["text"], marker))
 }
 
-fn find(dir: &Path, name: &str) -> Option<PathBuf> {
-    let mut entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
-    // Date directories: the newest first.
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
-    entries.into_iter().find_map(|entry| {
-        let kind = entry.file_type().ok()?;
-        if kind.is_dir() {
-            return find(&entry.path(), name);
+/// Pause the newest-first walk at each match. The next session can reuse
+/// every file already passed, even if a missing session exhausted the walk.
+#[derive(Default)]
+struct Rollouts {
+    roots: Option<std::array::IntoIter<PathBuf, 2>>,
+    pending: Vec<fs::DirEntry>,
+    seen: HashMap<String, PathBuf>,
+}
+
+impl Rollouts {
+    fn find(&mut self, session: &str) -> Result<PathBuf, LaunchError> {
+        if !is_session_uuid(session) {
+            return Err(unknown_session(session));
         }
-        let hit = entry.file_name().to_str()?.ends_with(name);
-        (hit && kind.is_file()).then(|| entry.path())
-    })
+        if let Some(path) = self.seen.get(session) {
+            return Ok(path.clone());
+        }
+        if self.roots.is_none() {
+            let home = super::history::resolve_home()
+                .map_err(|message| LaunchError::new("session_unreadable", message))?;
+            self.roots = Some([home.join("sessions"), home.join("archived_sessions")].into_iter());
+        }
+        loop {
+            let Some(entry) = self.pending.pop() else {
+                let root = self
+                    .roots
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .ok_or_else(|| unknown_session(session))?;
+                self.visit(root);
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                self.visit(entry.path());
+            } else if kind.is_file()
+                && let Some(id) = entry.file_name().to_str().and_then(rollout_id)
+            {
+                let path = self
+                    .seen
+                    .entry(id.to_owned())
+                    .or_insert_with(|| entry.path());
+                if id == session {
+                    return Ok(path.clone());
+                }
+            }
+        }
+    }
+
+    fn visit(&mut self, dir: PathBuf) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let start = self.pending.len();
+            self.pending.extend(entries.flatten());
+            self.pending[start..].sort_by_cached_key(fs::DirEntry::file_name);
+        }
+    }
+}
+
+fn rollout_id(file: &str) -> Option<&str> {
+    let stem = file.strip_suffix(".jsonl")?;
+    let id = stem.get(stem.len().checked_sub(37)?..)?.strip_prefix('-')?;
+    is_session_uuid(id).then_some(id)
+}
+
+#[test]
+fn one_walk_prefers_newer_active_logs_and_reuses_seen_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let active = temp.path().join("sessions");
+    let archive = temp.path().join("archived_sessions");
+    let a = "e6a1402b-b6b5-4013-80d8-000000000001";
+    let b = "e6a1402b-b6b5-4013-80d8-000000000002";
+    let newer = active.join(format!("2027/rollout-{a}.jsonl"));
+    let older = active.join(format!("2026/rollout-{a}.jsonl"));
+    let archived = archive.join(format!("rollout-{b}.jsonl"));
+    for path in [&newer, &older, &archived] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let mut files = Rollouts {
+        roots: Some([active, archive].into_iter()),
+        ..Default::default()
+    };
+    assert_eq!(files.find(b).unwrap(), archived);
+    assert_eq!(files.seen.get(a), Some(&newer));
+    assert_eq!(files.find(a).unwrap(), newer);
 }
 
 /// What the user typed comes from the `UserMessage` item; the raw message also
@@ -135,7 +208,7 @@ fn reads_what_the_user_typed_the_answer_and_tool_calls() {
 {"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"ls"}}
 {"type":"response_item","payload":{"type":"custom_tool_call_output","output":"files"}}
 "#;
-    let said = recent::read(log.as_bytes(), 9, meaning);
+    let said = recent::read(log.as_bytes(), 9, meaning).unwrap();
     let read: Vec<_> = said.iter().map(|s| (s.who, s.text.as_str())).collect();
     assert_eq!(
         read,

@@ -7,7 +7,7 @@ use crate::{
     launch::{LaunchError, LaunchFrame},
     native,
     quota::{QuotaFrame, StopReasonFrame},
-    recent::RecentFrame,
+    recent::{Activity, LogLookup, RecentFrame},
     replay,
     wire::{SteerResponse, WakeRequest, WakeResponse},
     wsl,
@@ -202,6 +202,9 @@ fn metadata(host: &dyn Host) -> Value {
         metadata["session_recent"] = json!(true);
         metadata["session_recent_batch"] = json!(true);
         metadata["session_recent_window"] = json!(true);
+        if host.recent_logs().is_some() {
+            metadata["session_recent_revision"] = json!(true);
+        }
     }
     add_steer_capability(host, &mut metadata);
     metadata
@@ -252,9 +255,10 @@ fn stop_reason(host: &dyn Host) -> Result<i32, String> {
 fn recent(host: &dyn Host, batch: bool) -> Result<i32, String> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    let mut logs = host.recent_logs();
     loop {
         let request: RecentFrame = frame::read_line(&mut input, "读取会话记录请求")?;
-        let mut reply = recent_reply(host, &request)?;
+        let mut reply = recent_reply(host, &request, logs.as_mut())?;
         if batch {
             reply["session"] = Value::String(request.session);
         }
@@ -265,7 +269,11 @@ fn recent(host: &dyn Host, batch: bool) -> Result<i32, String> {
     }
 }
 
-fn recent_reply(host: &dyn Host, frame: &RecentFrame) -> Result<Value, String> {
+fn recent_reply(
+    host: &dyn Host,
+    frame: &RecentFrame,
+    logs: Option<&mut LogLookup>,
+) -> Result<Value, String> {
     if frame.version != CONTRACT_VERSION || frame.id != host.name() {
         return Err("会话记录请求的宿主名或版本不匹配".into());
     }
@@ -280,8 +288,23 @@ fn recent_reply(host: &dyn Host, frame: &RecentFrame) -> Result<Value, String> {
             found.map(|found| json!(found)),
         ));
     }
-    let said = host.recent(&frame.session, frame.last);
-    Ok(response(host, "said", said.map(|said| json!(said))))
+    let Some(lookup) = logs else {
+        let said = host.recent(&frame.session, frame.last);
+        return Ok(response(host, "said", said.map(|said| json!(said))));
+    };
+    let (mut reply, revision) = match lookup(&frame.session).and_then(|log| log.activity(frame)) {
+        Ok(Activity::Read { said, revision }) => {
+            (response(host, "said", Ok(json!(said))), revision)
+        }
+        Ok(Activity::Unchanged(revision)) => {
+            (response(host, "unchanged", Ok(json!(true))), Some(revision))
+        }
+        Err(error) => return Ok(response(host, "said", Err(error))),
+    };
+    if let Some(revision) = revision {
+        reply["revision"] = Value::String(revision);
+    }
+    Ok(reply)
 }
 
 /// Success carries its value under `key`; a refusal carries a code and a message.

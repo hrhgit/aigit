@@ -15,13 +15,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-    let (file, compressed) = open(session)?;
-    Ok(if compressed {
-        let log = zstd::stream::read::Decoder::new(file).map_err(unreadable)?;
-        recent::read(log, last, meaning)
-    } else {
-        recent::read(tail(file).map_err(unreadable)?, last, meaning)
+pub(super) fn lookup(session: &str) -> Result<recent::Log, LaunchError> {
+    let (path, compressed) = locate(session)?;
+    Ok(recent::Log {
+        path,
+        read: if compressed {
+            |file, last| recent::read(zstd::stream::read::Decoder::new(file)?, last, meaning)
+        } else {
+            |file, last| recent::read(tail(file)?, last, meaning)
+        },
     })
 }
 
@@ -30,7 +32,8 @@ pub(super) fn find_marker(
     marker: &str,
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
-    let (file, compressed) = open(session)?;
+    let (path, compressed) = locate(session)?;
+    let file = File::open(path).map_err(unreadable)?;
     let covers = |record: &Value| {
         window
             .as_ref()
@@ -63,7 +66,7 @@ fn delivered(record: &Value, marker: &str) -> bool {
             .any(|part| part["type"] == "text" && has_marker(&part["text"], marker))
 }
 
-fn open(session: &str) -> Result<(File, bool), LaunchError> {
+fn locate(session: &str) -> Result<(PathBuf, bool), LaunchError> {
     if !session
         .strip_prefix("session-")
         .is_some_and(is_session_uuid)
@@ -71,10 +74,9 @@ fn open(session: &str) -> Result<(File, bool), LaunchError> {
         return Err(unknown_session(session));
     }
     let root = home().map_err(|message| LaunchError::new("session_unreadable", message))?;
-    let (log, compressed) = find(&root, session)
+    find(&root, session)
         .map_err(unreadable)?
-        .ok_or_else(|| unknown_session(session))?;
-    Ok((File::open(log).map_err(unreadable)?, compressed))
+        .ok_or_else(|| unknown_session(session))
 }
 
 fn find(root: &Path, session: &str) -> io::Result<Option<(PathBuf, bool)>> {
@@ -114,7 +116,7 @@ fn reads_messages_and_tool_calls() {
 {"type":"assistant/message","data":{"message":{"content":[{"type":"text","text":"on it"},{"type":"tool-call","name":"bash","arguments":"{}"}]}}}
 {"type":"tool/call","data":{"name":"bash"}}
 "#;
-    let said = recent::read(log.as_bytes(), 9, meaning);
+    let said = recent::read(log.as_bytes(), 9, meaning).unwrap();
     let read: Vec<_> = said.iter().map(|s| (s.who, s.text.as_str())).collect();
     assert_eq!(
         read,

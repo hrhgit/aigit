@@ -11,17 +11,13 @@ use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
 use std::fs::{self, File};
 
-pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-    let log = tail(open(session)?).map_err(unreadable)?;
-    Ok(recent::read(log, last, meaning))
-}
-
 pub(super) fn find_marker(
     session: &str,
     marker: &str,
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
-    recent::find_marker(open(session)?, marker, delivered, |record| {
+    let file = File::open(lookup(session)?.path).map_err(unreadable)?;
+    recent::find_marker(file, marker, delivered, |record| {
         window
             .as_ref()
             .is_some_and(|window| covers_turn(record, window))
@@ -39,12 +35,15 @@ fn covers_turn(record: &Value, window: &MarkerWindow) -> bool {
         && window.covers(millis(&record["timestamp"]))
 }
 
-fn open(session: &str) -> Result<File, LaunchError> {
+pub(super) fn lookup(session: &str) -> Result<recent::Log, LaunchError> {
     let path = super::config_dir()
         .filter(|_| is_session_uuid(session))
         .and_then(|dir| find_session_file(&dir, session))
         .ok_or_else(|| unknown_session(session))?;
-    File::open(path).map_err(unreadable)
+    Ok(recent::Log {
+        path,
+        read: |file, last| recent::read(tail(file)?, last, meaning),
+    })
 }
 
 pub(super) fn find_session_file(
@@ -122,7 +121,7 @@ fn reads_text_and_tool_calls_but_not_results_or_subagents() {
 {"type":"user","message":{"content":[{"type":"tool_result","content":"files"}]}}
 {"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"child"}]}}
 "#;
-    let said = recent::read(log.as_bytes(), 9, meaning);
+    let said = recent::read(log.as_bytes(), 9, meaning).unwrap();
     let read: Vec<_> = said.iter().map(|s| (s.who, s.text.as_str())).collect();
     assert_eq!(
         read,

@@ -23,7 +23,7 @@ use aigit_host_kit::files::read_json;
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
 use aigit_host_kit::quota::{Quota, TurnSelector, TurnStop};
-use aigit_host_kit::recent::{MarkerMatch, Said};
+use aigit_host_kit::recent::{LogLookup, MarkerMatch};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -53,12 +53,8 @@ impl Host for Claude {
         launch::launch(request)
     }
 
-    fn can_read_recent(&self) -> bool {
-        true
-    }
-
-    fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-        recent::read(session, last)
+    fn recent_logs(&self) -> Option<LogLookup> {
+        Some(Box::new(recent::lookup))
     }
 
     fn recent_marker(

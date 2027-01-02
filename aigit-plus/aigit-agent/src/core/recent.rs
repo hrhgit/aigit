@@ -1,9 +1,10 @@
 //! Read recent activity in one or more sessions on a single host.
 
 use crate::extension;
-use aigit_host_kit::recent::MarkerWindow;
+use aigit_host_kit::recent::{Activity, MarkerWindow};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(super) const USAGE: &str = "用法：aigit agent recent <宿主名> <会话号> [--last <条数> | --find <标记> [--after <Unix 毫秒> [--route <投递方式>] [--turn <回合号>]]] [--json]\n      aigit agent recent <宿主名> --batch [--last <条数>] [--json]，从标准输入读取 {\"sessions\":[\"会话号\", …]}";
@@ -39,16 +40,18 @@ fn batch(cwd: &Path, id: &str, last: usize) -> Value {
     #[derive(Deserialize)]
     struct Batch {
         sessions: Vec<String>,
+        known: Option<BTreeMap<String, String>>,
     }
     let input = std::io::read_to_string(std::io::stdin().lock()).map_err(|e| e.to_string());
-    let Ok(Batch { sessions }) = input.and_then(|s| aigit_host_kit::frame::decode(s.as_bytes()))
+    let Ok(Batch { sessions, known }) =
+        input.and_then(|s| aigit_host_kit::frame::decode(s.as_bytes()))
     else {
         return json!({"ok":false,"error":"usage","message":USAGE});
     };
     if sessions.is_empty() || sessions.iter().any(|session| session.trim().is_empty()) {
         return json!({"ok":false,"error":"usage","message":USAGE});
     }
-    let replies = match extension::recent_batch(cwd, id, &sessions, last) {
+    let replies = match extension::recent_batch(cwd, id, &sessions, last, known.as_ref()) {
         Ok(replies) => replies,
         Err(error) => return json!({"ok":false,"error":error.code,"message":error.message}),
     };
@@ -56,7 +59,16 @@ fn batch(cwd: &Path, id: &str, last: usize) -> Value {
         .into_iter()
         .zip(replies)
         .map(|(session, reply)| match reply {
-            Ok(said) => json!({"session":session,"ok":true,"recent":said}),
+            Ok(Activity::Read { said, revision }) => {
+                let mut row = json!({"session":session,"ok":true,"recent":said});
+                if let Some(revision) = revision {
+                    row["revision"] = Value::String(revision);
+                }
+                row
+            }
+            Ok(Activity::Unchanged(revision)) => {
+                json!({"session":session,"ok":true,"unchanged":true,"revision":revision})
+            }
             Err(error) => {
                 json!({"session":session,"ok":false,"error":error.code,"message":error.message})
             }

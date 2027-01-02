@@ -27,7 +27,7 @@ use aigit_host_kit::fields::{
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
 use aigit_host_kit::quota::{TurnSelector, TurnStop};
-use aigit_host_kit::recent::{MarkerMatch, Said};
+use aigit_host_kit::recent::{LogLookup, MarkerMatch};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -81,12 +81,8 @@ impl Host for Agy {
         stop::query(session, selector)
     }
 
-    fn can_read_recent(&self) -> bool {
-        true
-    }
-
-    fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-        recent::read(session, last)
+    fn recent_logs(&self) -> Option<LogLookup> {
+        Some(Box::new(recent::lookup))
     }
 
     fn recent_marker(

@@ -13,7 +13,7 @@ use aigit_host_kit::contract::{
 use aigit_host_kit::fields::{self, Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
 use aigit_host_kit::launch::{LaunchError, LaunchPlan, LaunchRequest};
 use aigit_host_kit::models::ModelList;
-use aigit_host_kit::recent::{MarkerMatch, Said};
+use aigit_host_kit::recent::{LogLookup, MarkerMatch};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -45,12 +45,8 @@ impl Host for Dsh {
         launch::plan(request)
     }
 
-    fn can_read_recent(&self) -> bool {
-        true
-    }
-
-    fn recent(&self, session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-        recent::read(session, last)
+    fn recent_logs(&self) -> Option<LogLookup> {
+        Some(Box::new(recent::lookup))
     }
 
     fn recent_marker(

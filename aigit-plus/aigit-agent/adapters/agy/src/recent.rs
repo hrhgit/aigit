@@ -11,17 +11,13 @@ use aigit_plugin_kit::aigit::SessionRoute;
 use serde_json::Value;
 use std::fs::File;
 
-pub(super) fn read(session: &str, last: usize) -> Result<Vec<Said>, LaunchError> {
-    let log = tail(open(session)?).map_err(unreadable)?;
-    Ok(recent::read(log, last, meaning))
-}
-
 pub(super) fn find_marker(
     session: &str,
     marker: &str,
     window: Option<MarkerWindow>,
 ) -> Result<MarkerMatch, LaunchError> {
-    recent::find_marker(open(session)?, marker, delivered, |record| {
+    let file = File::open(lookup(session)?.path).map_err(unreadable)?;
+    recent::find_marker(file, marker, delivered, |record| {
         window
             .as_ref()
             .is_some_and(|window| covers_turn(record, window))
@@ -46,7 +42,7 @@ fn delivered(record: &Value, marker: &str) -> bool {
     ) && has_marker(&record["content"], marker)
 }
 
-fn open(session: &str) -> Result<File, LaunchError> {
+pub(super) fn lookup(session: &str) -> Result<recent::Log, LaunchError> {
     let gemini = aigit_plugin_kit::platform::home_dir().map(|home| home.join(".gemini"));
     let path = ["antigravity-cli", "antigravity"]
         .into_iter()
@@ -55,7 +51,10 @@ fn open(session: &str) -> Result<File, LaunchError> {
         .map(|brain| brain.join(".system_generated/logs/transcript.jsonl"))
         .find(|path| path.is_file())
         .ok_or_else(|| unknown_session(session))?;
-    File::open(path).map_err(unreadable)
+    Ok(recent::Log {
+        path,
+        read: |file, last| recent::read(tail(file)?, last, meaning),
+    })
 }
 
 fn meaning(record: &Value) -> Vec<Said> {
@@ -80,7 +79,7 @@ fn reads_messages_and_tool_calls() {
 {"type":"PLANNER_RESPONSE","content":"on it","tool_calls":[{"name":"run_command","args":{"c":"ls"}}]}
 {"type":"GENERIC","source":"MODEL","content":"files"}
 "#;
-    let said = recent::read(log.as_bytes(), 9, meaning);
+    let said = recent::read(log.as_bytes(), 9, meaning).unwrap();
     let read: Vec<_> = said.iter().map(|s| (s.who, s.text.as_str())).collect();
     assert_eq!(
         read,

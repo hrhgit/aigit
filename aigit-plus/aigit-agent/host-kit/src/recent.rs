@@ -2,12 +2,13 @@
 //! keeps one JSON record per line; an adapter only says what a record means.
 
 use crate::launch::LaunchError;
-use aigit_plugin_kit::aigit::SessionRoute;
+use aigit_plugin_kit::{aigit::SessionRoute, hash::sha256_hex, platform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 
 const TAIL: u64 = 8 * 1024 * 1024;
 const TEXT_CHARS: usize = 2000;
@@ -35,10 +36,60 @@ pub struct RecentFrame {
     pub id: String,
     pub session: String,
     pub last: usize,
+    /// Present only when the caller wants revisions. Empty requests the initial one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<MarkerWindow>,
+}
+
+/// One lookup per batch, so a host can reuse directory traversal across sessions.
+pub type LogLookup = Box<dyn FnMut(&str) -> Result<Log, LaunchError>>;
+
+pub struct Log {
+    pub path: PathBuf,
+    pub read: fn(File, usize) -> io::Result<Vec<Said>>,
+}
+
+pub enum Activity {
+    Read {
+        said: Vec<Said>,
+        revision: Option<String>,
+    },
+    Unchanged(String),
+}
+
+impl Log {
+    pub(crate) fn activity(&self, request: &RecentFrame) -> Result<Activity, LaunchError> {
+        let before = request
+            .if_revision
+            .as_ref()
+            .and_then(|_| platform::file_stamp(&self.path));
+        // Open even on a hit. A deleted or unreadable file must not revive old activity.
+        let file = File::open(&self.path).map_err(unreadable)?;
+        let revision = before.and_then(|stamp| {
+            let key = (
+                "recent-v1",
+                &request.id,
+                &request.session,
+                request.last,
+                stamp,
+            );
+            Some(sha256_hex(&serde_json::to_vec(&key).ok()?))
+        });
+        if let Some(rev) = &revision
+            && Some(rev) == request.if_revision.as_ref()
+            && before == platform::file_stamp(&self.path)
+        {
+            return Ok(Activity::Unchanged(rev.clone()));
+        }
+        let said = (self.read)(file, request.last).map_err(unreadable)?;
+        // Never label an in-flight append with a revision for a different snapshot.
+        let revision = revision.filter(|_| before == platform::file_stamp(&self.path));
+        Ok(Activity::Read { said, revision })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -131,11 +182,15 @@ impl Said {
 /// The last `last` messages and the last `last` tool calls, oldest first. They
 /// are counted apart, so a long run of tool calls does not hide what was said.
 /// Records that do not parse, such as one still being written, are skipped.
-pub fn read(input: impl Read, last: usize, meaning: impl Fn(&Value) -> Vec<Said>) -> Vec<Said> {
+pub fn read(
+    input: impl Read,
+    last: usize,
+    meaning: impl Fn(&Value) -> Vec<Said>,
+) -> io::Result<Vec<Said>> {
     let mut kept: VecDeque<Said> = VecDeque::new();
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
-    while input.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+    while input.read_until(b'\n', &mut line)? > 0 {
         if let Ok(record) = serde_json::from_slice(&line) {
             for said in meaning(&record) {
                 let same = |old: &Said| (old.who == Who::Tool) == (said.who == Who::Tool);
@@ -149,7 +204,7 @@ pub fn read(input: impl Read, last: usize, meaning: impl Fn(&Value) -> Vec<Said>
         }
         line.clear();
     }
-    kept.into()
+    Ok(kept.into())
 }
 
 /// The end of a long plain-text log. The first line may be cut; `read` skips it.
@@ -202,6 +257,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn same_revision_skips_the_reader_but_io_errors_are_reported() {
+        let mut log = Log {
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+            read: |_, _| Ok(vec![]),
+        };
+        let mut request = RecentFrame {
+            version: 1,
+            id: "demo".into(),
+            session: "a".into(),
+            last: 1,
+            if_revision: Some(String::new()),
+            marker: None,
+            window: None,
+        };
+        let Activity::Read {
+            revision: Some(revision),
+            ..
+        } = log.activity(&request).unwrap()
+        else {
+            panic!("expected initial revision")
+        };
+        request.if_revision = Some(revision);
+        log.read = |_, _| Err(io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(log.activity(&request), Ok(Activity::Unchanged(_))));
+        request.id = "other".into();
+        assert!(matches!(log.activity(&request), Err(error) if error.code == "session_unreadable"));
+    }
+
+    #[test]
     fn keeps_the_latest_entries_and_skips_broken_lines() {
         let log = "cut\"}\n\"a\"\n\"b\"\n\"c\"\n\"x1\"\n\"x2\"\n\"x3\"\n\"half";
         let said = read(log.as_bytes(), 2, |record| {
@@ -212,7 +296,8 @@ mod tests {
                 Who::Agent
             };
             Said::text(None, who, text).into_iter().collect()
-        });
+        })
+        .unwrap();
         let texts: Vec<_> = said.iter().map(|said| said.text.as_str()).collect();
         assert_eq!(texts, ["b", "c", "x2", "x3"]);
     }

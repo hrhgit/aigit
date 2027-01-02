@@ -92,6 +92,8 @@ aigit agent recent <宿主ID> --batch [--last <条数>] [--json]
 {"ok":true,"agent":"demo","results":[{"session":"s1","ok":true,"recent":[]},{"session":"s2","ok":false,"error":"session_not_found","message":"找不到会话 s2 的记录"}]}
 ```
 
+连续刷新时，第一次请求可带 `"known":{}`。成功行有 `revision` 时，把它和对应的 `recent` 一起保存，下次传 `{"sessions":["s1","s2"],"known":{"s1":"上次的版本"}}`。只有返回 `{"session":"s1","ok":true,"unchanged":true,"revision":"上次的版本"}` 时才复用原内容。返回 `recent` 时用新内容替换，没有版本的行下次仍取内容。内置适配器核对宿主、会话、条数、文件身份、长度和修改时间，读取期间文件有变化时只返回内容。
+
 `aigit agent recent <宿主ID> <会话ID> --find <标记> --json` 在原始记录中查找输入里单独成行的标记。`marker_match: "found"` 表示找到了。`--after <Unix 毫秒>` 要求核对投递之后的回合记录，可同时给 `--route <steer|queue|next_tool|tell>` 和 `--turn <回合号>`。`missing` 表示适配器有足够的记录确认该投递缺失，证据不足时返回 `unknown`。是否适合补发由调用方根据会话当前状态决定。
 
 ## 宿主适配协议
@@ -140,6 +142,8 @@ Codex 明确返回速度拒绝码时，上报 `service_tier_not_allowed`。Codex
 ```
 
 同一宿主的批量查询只问一次 `metadata`。适配器同时声明 `session_recent_batch: true` 时，启动一次 `<program> recent-batch`。每个会话的请求沿用上面的格式，标准输入一行一个 JSON 对象，写完后关闭。标准输出按同一顺序逐行返回，每条响应须带对应的 `session`。每行沿用单条请求的 4 MiB 上限，整批共用各次查询原有的等待时间。只声明 `session_recent` 的适配器仍逐个调用 `recent`。
+
+适配器另声明 `session_recent_revision: true` 且调用方传入 `known` 时，批量请求的每一行增加 `if_revision`。空串表示首次获取版本，其他值是该会话上次返回的版本。适配器可以随 `said` 返回非空字符串 `revision`。确认内容可复用时，返回 `unchanged: true` 和相同的非空 `revision`，省略 `said`。
 
 ```json
 {"version":1,"id":"demo","session":"s1","ok":true,"said":[]}

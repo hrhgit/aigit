@@ -4,10 +4,11 @@ use aigit_host_kit::{
     launch::{LaunchError, LaunchFrame, LaunchPlan, LaunchRequest},
     models::ModelList,
     quota::{Quota, QuotaFrame, QuotaState, StopReasonFrame, TurnSelector, TurnStop},
-    recent::{MarkerMatch, MarkerWindow, RecentFrame, Said},
+    recent::{Activity, MarkerMatch, MarkerWindow, RecentFrame, Said},
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -142,6 +143,7 @@ fn recent_frame(id: &str, session: &str, last: usize) -> RecentFrame {
         id: id.to_owned(),
         session: session.to_owned(),
         last,
+        if_revision: None,
         marker: None,
         window: None,
     }
@@ -152,9 +154,12 @@ fn read_recent(program: &Path, cwd: &Path, frame: &RecentFrame) -> Result<Value,
         .map_err(|error| LaunchError::new("recent_failed", error.message()))
 }
 
-type RecentActivity = Result<Vec<Said>, LaunchError>;
-
-pub(crate) fn recent(cwd: &Path, id: &str, session: &str, last: usize) -> RecentActivity {
+pub(crate) fn recent(
+    cwd: &Path,
+    id: &str,
+    session: &str,
+    last: usize,
+) -> Result<Vec<Said>, LaunchError> {
     let (program, _) = recent_adapter(cwd, id)?;
     let reply = read_recent(&program, cwd, &recent_frame(id, session, last))?;
     accepted(reply, id, "said")
@@ -165,29 +170,56 @@ pub(crate) fn recent_batch(
     id: &str,
     sessions: &[String],
     last: usize,
-) -> Result<Vec<RecentActivity>, LaunchError> {
+    known: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<Result<Activity, LaunchError>>, LaunchError> {
     let (program, metadata) = recent_adapter(cwd, id)?;
+    let revisions = known.filter(|_| {
+        metadata["session_recent_batch"] == true && metadata["session_recent_revision"] == true
+    });
     let frames: Vec<_> = sessions
         .iter()
-        .map(|session| recent_frame(id, session, last))
+        .map(|session| {
+            let mut frame = recent_frame(id, session, last);
+            frame.if_revision = revisions.map(|map| map.get(session).cloned().unwrap_or_default());
+            frame
+        })
         .collect();
     if metadata["session_recent_batch"] != true {
         return Ok(frames
             .iter()
             .map(|frame| {
                 let reply = read_recent(&program, cwd, frame)?;
-                accepted(reply, id, "said")
+                accepted(reply, id, "said").map(|said| Activity::Read {
+                    said,
+                    revision: None,
+                })
             })
             .collect());
     }
     let replies = process::invoke_batch(&program, "recent-batch", cwd, &frames)
         .map_err(|message| LaunchError::new("recent_failed", message))?;
     let mut results = Vec::with_capacity(sessions.len());
-    for (reply, session) in replies.into_iter().zip(sessions) {
-        if reply["session"].as_str() != Some(session) {
+    for (reply, frame) in replies.into_iter().zip(frames) {
+        if reply["session"].as_str() != Some(&frame.session) {
             return Err(invalid_reply(id));
         }
-        results.push(accepted(reply, id, "said"));
+        let revision = frame
+            .if_revision
+            .as_ref()
+            .and_then(|_| reply["revision"].as_str())
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        if reply["unchanged"] == true {
+            verify_reply(&reply, id)?;
+            if reply["ok"] != true || revision != frame.if_revision || reply.get("said").is_some() {
+                return Err(invalid_reply(id));
+            }
+            results.push(Ok(Activity::Unchanged(
+                revision.ok_or_else(|| invalid_reply(id))?,
+            )));
+        } else {
+            results.push(accepted(reply, id, "said").map(|said| Activity::Read { said, revision }));
+        }
     }
     Ok(results)
 }
