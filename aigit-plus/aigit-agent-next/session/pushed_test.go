@@ -50,3 +50,28 @@ func TestPushesAreCounted(t *testing.T) {
 		t.Errorf("用户发话应当重新数：%d", st.Pushed)
 	}
 }
+
+// 让它接着做的话没写给宿主，它就是停下了，不能一直当它在忙。
+func TestUnheard(t *testing.T) {
+	st := New("claude/s")
+	hook := func(id string, kind event.Type, data any) *event.Event {
+		e := &event.Event{Type: kind, Data: data, Can: []string{event.CanText, event.CanContinue}}
+		st.Hook(id, 1000, Place{Repo: "/r"}, &host.Report{Turn: event.Ptr("t"), Events: []*event.Event{e}}, false)
+		return e
+	}
+	hook("h1", event.TurnStart, event.Asked{By: event.ByUser})
+	st.After("h2", 1000, hook("h2", event.TurnEnd, event.Turned{Outcome: event.Normal}), Verdict{Continue: true})
+	out := st.Unheard("h2", 2000)
+	if len(out) != 1 || out[0].Type != event.SessionIdle || st.Phase != Idle || st.IdleAt != 2000 || st.Pushed != 0 {
+		t.Fatalf("%v %+v", out, st)
+	}
+	if st.Unheard("h2", 3000) != nil {
+		t.Error("只算一次")
+	}
+	hook("h3", event.TurnStart, event.Asked{By: event.ByUser})
+	st.After("h4", 4000, hook("h4", event.TurnEnd, event.Turned{Outcome: event.Normal}), Verdict{Continue: true})
+	hook("h5", event.ToolAsk, event.Tool{})
+	if st.Unheard("h4", 5000) != nil || st.Phase != Busy {
+		t.Error("后来又有动静，说明它接着做了")
+	}
+}

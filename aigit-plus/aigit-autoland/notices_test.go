@@ -275,11 +275,11 @@ func TestQuietWhileQueued(t *testing.T) {
 func TestStuckBecomesAlarm(t *testing.T) {
 	t.Parallel()
 	s := setup(t)
-	s.Git("config", "aigit.queueAlarm", "1")
 	s.Aigit("hold", "external", "--for", "600")
 	s.write("v1")
 	s.stop()
 	s.alarmed("")
+	s.Git("config", "aigit.queueAlarm", "1") // 先查完不报警再调短，机器慢也不会提前到
 	time.Sleep(1100 * time.Millisecond)
 	s.fire()
 	s.alarmed("一直被占着")

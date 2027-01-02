@@ -51,11 +51,11 @@
 
 **删掉旧底座以前，上一段那些必须先有去处。** 现在每天的自动记版本和自动落地都在旧底座里，直接删就没有了。它们的去处取决于正在讨论的协作方案，不挡第 1 到 6 步。
 
-**[每种通知](../plan-local/notice-rules.md#新底座上每种通知归谁)也要先有去处。** 26 种逐条核对，还有标着“没人管”的就不删。旧底座 `tests/host_receipts.rs`、`host_receipts/delivery_gaps.rs` 和 `landing_reverted/authors.rs` 里的中断、离开再回来、写出失败，要在新底座上各有对应的用例。
+**[每种通知](../plan-local/notice-rules.md#新底座上每种通知归谁)也要先有去处。** 26 种逐条核对，还有标着“没人管”的就不删。2027-01-02 已没有“没人管”的，[七种共用通知](../plan-local/aigit-autoland.md#通知的复测)在 Claude Code 上用真实会话核对过，另外三家还没有。旧底座 `tests/host_receipts.rs`、`host_receipts/delivery_gaps.rs` 和 `landing_reverted/authors.rs` 里的中断、离开再回来、写出失败，要在新底座上各有对应的用例。
 
 撤回时按落地记录中的作者和收件人分别生成提示。原作者离开后，其他人碰到相关文件只收到一次中性提示。原作者回来仍收到给自己的那条。两种先后顺序都要核对，并复跑 `no_prose_match`。[旧底座按提示文字判断收件场景的问题](../issues/2027-01-02-agent-revert-prose.md)
 
-换的时候一次换完：
+换的时候一次换完。安装程序还要给底座[登记内核事件](interface.md#内核事件)，否则没落上和被撤回都没人说。
 
 1. 用到旧命令的插件改成新操作。查到的有 `card`、`web`、`test`、`dispatch`、`message`、`crosscheck`，以及经共用库使用的 `bigfile`、`multi`、`server`、`park`、`issue`。先改 Go 和 Rust 两份共用库，再改各插件。
 2. 四家的安装包换成新的 hook 命令。Codex 要重新信任一次。

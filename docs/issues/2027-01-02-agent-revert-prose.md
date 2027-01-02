@@ -13,3 +13,5 @@ seen: 2027-01-02 ruihuas-MacBook-Air.local 17c6c032
 **影响：** 全仓文字检查报错。第 7 步换掉旧底座时，需核对其他人碰到有关文件时只收到一次中性提示，原作者回来时仍能收到自己的通知。
 
 **已知原因：** neutral_revert 匹配给原作者的通知的开头和结尾，再改成给别人的提示。文案一改就可能漏掉替换。
+
+**新底座：** 已由 `aigit-autoland` 按提交里的记号分别生成两种提示，不看文字。两种先后由 `aigit-plus/aigit-autoland/notices_test.go` 的 TestRevertedWhileAway 核对。旧底座删掉后这条就可以关。

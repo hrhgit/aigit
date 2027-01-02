@@ -154,6 +154,14 @@ func (s *Service) ack(req *wire.Request) (any, error) {
 	}
 	die("ack.saved")
 	if len(to) > 0 {
+		if e := s.known(to[0].To); e != nil && !a.OK {
+			e.mu.Lock()
+			err := s.save(e.st, e.st.Unheard(req.ID, time.Now().UnixMilli()))
+			e.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+		}
 		s.nudge(to[0].To)
 	}
 	return struct{}{}, nil

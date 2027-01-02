@@ -81,6 +81,8 @@ type Done struct {
 	Made []Ref  `json:"made"` // 这次一共产生的，重试时用来认哪句话到了时候
 
 	Finished bool `json:"finished"`
+	// Stayed 是主会话要停下时让它接着做了。
+	Stayed bool `json:"stayed,omitzero"`
 }
 
 // Ref 指向一条存下的事件。
@@ -467,6 +469,25 @@ func (st *State) Gone(id string, at int64) []*event.Event {
 	return s.out
 }
 
+// rest 是主会话这一轮停下了。
+func (s *step) rest(background *bool) {
+	s.Turn, s.Phase, s.IdleAt = nil, Idle, s.at
+	s.emit(&event.Event{Type: event.SessionIdle, Data: event.Idled{Background: background}})
+}
+
+// Unheard 是让它接着做的那句话没能写给宿主，它其实停下了。之后又有动静的不算。
+func (st *State) Unheard(id string, at int64) []*event.Event {
+	done := st.Seen(id)
+	if done == nil || !done.Stayed || st.Phase != Busy || st.Done[len(st.Done)-1].ID != id {
+		return nil
+	}
+	done.Stayed = false
+	st.Pushed--
+	s := &step{State: st, id: id + ".unheard", at: at, place: st.Place}
+	s.rest(nil)
+	return s.out
+}
+
 // Verdict 是问完之后的结果。
 type Verdict struct {
 	Denied   bool
@@ -504,10 +525,10 @@ func (st *State) After(id string, at int64, asked *event.Event, v Verdict) []*ev
 		st.Ending = false
 		if v.Continue {
 			st.Pushed++
+			done.Stayed = true
 			return nil
 		}
-		st.Turn, st.Phase, st.IdleAt = nil, Idle, at
-		s.emit(&event.Event{Type: event.SessionIdle, Data: event.Idled{Background: d.Background}})
+		s.rest(d.Background)
 	case event.Acted:
 		if asked.Type != event.ActorEnd {
 			return nil

@@ -9,7 +9,7 @@
 | 每次一启 | 最省事，写个 shell 脚本就行 | 每个事件运行一次 `aigit-<名字> agent-event`，标准输入给事件，标准输出收回答 |
 | 自己连上来 | 网页、常驻服务 | `aigit agent listen --json`，或用共用库直接连 |
 
-仓库里有两个能直接装的样板：[`overlap`](../../examples/agent-plugins/overlap/main.go) 是长开的 Go 程序，只用标准库；[`pushguard`](../../examples/agent-plugins/pushguard/aigit-pushguard) 是每次一启的 shell 脚本。仓库里的 Go 插件可以用 [PeerPlugin](../../aigit-plus/aigit-go-kit/peer_plugin.go) 统一处理登记、卸载和事件检查，见 [autoland](../../aigit-plus/aigit-autoland/main.go) 和 [notice](../../aigit-plus/aigit-notice/main.go)。
+仓库里有两个能直接装的样板：[`overlap`](../../examples/agent-plugins/overlap/main.go) 是长开的 Go 程序，只用标准库；[`pushguard`](../../examples/agent-plugins/pushguard/aigit-pushguard) 是每次一启的 shell 脚本。仓库里的 Go 插件可以用 [PeerPlugin](../../aigit-plus/aigit-go-kit/peer_plugin.go) 统一处理登记、卸载和事件检查，见 [autoland](../../aigit-plus/aigit-autoland/main.go) 和 [notice](../../aigit-plus/aigit-notice/main.go)。 底下说话用的是 [`kit.ServePeer`](../../aigit-plus/aigit-go-kit/peer.go)，可以单独用。Rust 的客户端还没写。
 
 底座启动插件时，环境变量 `AIGIT_AGENT_PROGRAM` 是底座主程序的路径。shell 脚本用它做任何操作，例如 `"$AIGIT_AGENT_PROGRAM" say …`。
 
@@ -164,6 +164,16 @@ aigit-agent-next stop codex/会话号 --end
 `timer 提醒 --at 2027-01-05T09:00:00+08:00 --every 1h --missed latest` 从指定时间起每小时发一条。`at` 也接受 Unix 毫秒，省略时从现在过一个间隔开始，只写 `at` 就只发一次。用 `timer 提醒 --cancel` 取消。仓库、发送者和定时编号一起认同一个登记，重复登记不会重置进度，改时间要用新编号。
 
 重启时默认 `latest` 只补最近一次，`skip` 跳过所有错过的时刻。两种写法都沿用原节拍。已经开始发出的那一次，重启先核对事件再接着做。`timer.fired` 的 `data.id` 是定时编号，`data.due` 是原定时间的 Unix 毫秒，`at` 是实际发出的时间。同一文件要听自己设的定时，写 `nested: true`。
+
+### 内核事件
+
+`on-event` 由内核运行，不给人用。它把内核事件转成 `aigit.<种类>` 发给插件，编号是 `aigit/<内核的序号>`，内核重发也只发一次。要哪几种，登记时写明：
+
+```sh
+aigit plugin add agent-next --on-event --events landed --events noop --events rejected --events canceled --events reverted
+```
+
+没登记就收不到，`aigit-autoland` 也就不知道排队的结果和撤回。第 7 步由安装程序登记，那时名字改成 `agent`。
 
 ### 回答的样子
 

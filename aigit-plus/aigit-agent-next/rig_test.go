@@ -28,7 +28,8 @@ type rig struct {
 	calls int
 	path  string // 会话记录
 	// raw 写出一次 hook 的原文，extra 是这一次特有的。
-	raw func(kind, arg string) payload
+	raw    func(kind, arg string) payload
+	stdout *os.File // 不空就让 hook 往这里回话
 	// line 写出会话记录里用户说的一行。
 	line func(text string) payload
 
@@ -143,6 +144,9 @@ func (r *rig) launch(kind, arg string) (*exec.Cmd, *strings.Builder) {
 	cmd := exec.Command(r.hookExe, r.host)
 	out := &strings.Builder{}
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = r.dir, append(slices.Clone(r.scene.env), r.env...), strings.NewReader(string(raw)), out, os.Stderr
+	if r.stdout != nil {
+		cmd.Stdout = r.stdout
+	}
 	if err := cmd.Start(); err != nil {
 		r.t.Fatal(err)
 	}

@@ -9,11 +9,29 @@ Go 程序 `aigit-autoland agent-serve` 由新底座按仓库长开。第 7 步�
 - 工具获准才看 `tool.start`。命令、多文件写入先占目录，记下检查前的版本和提交。读和普通单文件编辑不用另起进程占目录。工具结束时，知道路径就只记这些路径，明确没写就跳过，不知道就核对整个目录。失败也按实际文件记。迟到的事件只留在底座。
 - `task.start/end` 和 `actor.start/end` 按会话、调用、任务和子 agent 编号接续占位。工具转后台时先保留占位。回合结束还报有后台工作，同样保留。由底座补齐没报的结束，不从安静了多久猜任务做完。
 - 提交、同一版本检查通过、回合结束是落地机会。按本卡要求，同目录还有后台任务、子 agent 或并行写入时暂存机会，最后一方结束再核对。回合结束全量记一次，包括工具漏报的文件。只向中心排核对过的确切版本，由命令行处理跟上主干，内核处理合并。
+- 排队的结果听内核事件 `aigit.landed`、`noop`、`rejected`、`canceled` 和 `reverted`，由底座转来。底座要先[登记内核事件](../plan-agent/interface.md#内核事件)。
 - 成功时无话。落地遇到同处冲突，到回合结束才交给后落地的会话，用底座 `say` 的稳定请求号去重。未落地的两份草稿相撞不提醒。
+
+## 没落上时怎么说
+
+规则由负责人 2027-01-02 定，见[调度方案](scheduling.md)。哪个原因归谁，按内核给的错误码查表，写在 [unlanded.go](../../aigit-plus/aigit-autoland/unlanded.go) 的 `remedies`。不认识的错误码给人看。
+
+| 情况 | 怎么办 |
+|---|---|
+| 会自己好：排着队、主干刚动过、别的进程占着 | 不说。1 分钟后再核对，间隔翻倍，最长 1 小时。超过 `aigit.queueAlarm`（默认 30 分钟）还没好就转成警报。排队太久由中心自己报警 |
+| 会话能处理：检查没过、落地前的检查没放行、目录里有没做完的合并、版本没接上、排队被取消 | 等它停下，几个原因合成一条，同样的原因只说一次。还没送出就落上了的，撤回 |
+| 会话处理不了：磁盘满、落地前的检查程序自己坏了、不认识的错误 | 不告诉会话，`aigit status` 里出现警报，好了就消失 |
+| 该告诉的会话已经找不到 | 转成警报 |
+
+**落地被别人撤回。** 另一条，说一句事实，不叫醒。原会话下一轮开头看到，离开了就等它回来。它不在时，第一个碰到相关文件的别的会话收到一次中性提示，整个仓库只提示一次。自己撤的不说，被 `aigit-fix` 停放的由它说。谁撤的、谁写的都读提交里的记号，不看提示文字。
+
+取舍由实现时定，未另请负责人确认：排队被取消也告诉会话一次，因为这一版不会再自动落。中性提示只给一个人，不按目录各给一次。
 
 ## 中断后
 
 在公共 git 目录的 `aigit/autoland/` 保存各工作目录的占位、写入者、检查、待落版本和冲突交接信息。每次更新整份替换。进程被杀，底座重送没答的事件。按同一个键占放，按内容记版本；重发前核对目录、改动、版本、上次队列记录和主干，带 `expect.queue` 排队。已排、已落、已取消的不重排。状态读坏先尝试记文件，保留原件并报错。
+
+要说的话先存下编号再交给底座，重发用同一个编号，不会说两遍。撤回记在 `aigit/autoland/reverted.json`，作者还没收下前一直留着。状态格式现在是 2，不读格式 1，遇到就报错并保留原件。
 
 ## 开工前计时
 
@@ -42,10 +60,36 @@ Mac arm64，已装 aigit 0.4.0 (0cbbb370)，临时中心、一个接入目录、
 | holds、landing_turn_end、landing_commit 允许在自己的后台任务运行中落地 | 本卡明确要求后台和子 agent 在跑时不误落，改为先记版本，再等结束。TestChildrenAndTasks 同时检查主干和实际占位 |
 | landing_outcomes/requests 的请求前、中心已接受、答复丢失、重复调用、取消、换版、已关闭 | TestHostRestart 在真实底座里分别于 publish 返回前、enqueue 送出前、中心处理完尚未回信时杀插件。TestQueueDecision 核对当前队列。旧版请求档案、按时间重试和轮询提醒不搬，重问时重查当前版本、已落记录和队列，排队带条件 |
 | landing_outcomes/merge_rules 的同主干规则变化、noop、旧主干拒绝、冲突 | TestQueueDecision、TestConflict。冲突和 noop 允许重核，已取消不再排。同版同处冲突消息只交一次，换版按新事实处理 |
-| landing_outcomes、landing_env_fault、turn_wait_lock 的旧拒绝、缺插件、等待和迟到答复 | 等待时核条目号、改动和版本。长开程序顺序处理，不搬旧宿主并发写同一状态文件的锁和过时报错清理。拒绝和环境错误由中心和底座记录，不生成旧的 land_failed 提醒 |
-| core_turn、landing_signals、multiple_sessions 的整轮结束和冲突归属 | TestConflict、TestHostRestart。轮中不说，同一会话轮末用 continue，异会话或延迟用 say，收件人取版本作者，缺失时取收尾会话。旧的提交提醒、草稿互撞、整文件覆盖拦截均按调度方案去掉 |
-| landing_reverted、authors 的撤回、归因、叫醒及回执 | 撤回后的处理归 aigit-fix，消息投递与回执归底座。插件只交出自己看到的落地冲突 |
+| landing_outcomes、landing_env_fault、turn_wait_lock 的旧拒绝、缺插件、等待和迟到答复 | 等待时核条目号、改动和版本。长开程序顺序处理，不搬旧宿主并发写同一状态文件的锁和过时报错清理。拒绝和环境错误的提醒见[没落上时怎么说](#没落上时怎么说)，由 notices_test.go 的 TestTellsDeniedLanding、TestTellsUnrecorded、TestAlarmsBrokenEnvironment、TestAlarmsBrokenCenter、TestQuietWhileQueued、TestStuckBecomesAlarm 核对 |
+| core_turn、landing_signals、multiple_sessions 的整轮结束和冲突归属 | TestConflict、TestHostRestart。轮中不说，轮末一律用 say，底座在同一次停下里让它接着做，收件人取版本作者，缺失时取收尾会话。旧的提交提醒、草稿互撞、整文件覆盖拦截均按调度方案去掉 |
+| landing_reverted、authors 的撤回、归因、叫醒及回执 | 停放归 aigit-fix，消息投递与回执归底座。普通撤回由 TestRevertedTellsAuthor、TestRevertedWhileAway、TestRevertedSilently、TestRevertedTogether 核对，两种先后都有 |
 | turn_start、core_turns 的原话、回复、宿主重试、插件登记、日志和增量查询 | 底座负责记录和分发，插件仅消费事件。TestHostRestart 用真实 hook 验证登记和重问 |
+
+## 通知的复测
+
+七种通知的共用场景和预期写在底座的 [notices_test.go](../../aigit-plus/aigit-agent-next/notices_test.go)：真实的 aigit、底座和两个插件，只有宿主是替身。`TestNoticesSurvive` 在收下、存好、交给宿主前后、宿主回答后各杀一次底座，都不丢、不重复。`TestNoticesUnwritten` 让 hook 写不进宿主：要它动手的改从外面叫醒再说，看看就行的下一轮再说。
+
+```sh
+aigit run -- go test -count=1 -run 'TestNotices|TestKernelEvents' ./aigit-plus/aigit-agent-next
+aigit run -- go test -count=1 ./aigit-plus/aigit-autoland ./aigit-plus/aigit-notice
+AIGIT_LIVE=claude go test -count=1 -v -timeout 30m -run TestLiveNotices ./aigit-plus/aigit-agent-next
+```
+
+最后一条开真实会话，花额度，平时不跑。它只用临时仓库和临时 hook 配置，核对底座记着已送到，并且宿主自己的会话记录里有这段话。
+
+2027-01-02 在 Linux 上用 Claude Code（haiku）跑，7 个场景都通过：
+
+| 场景 | 会话实际看到 |
+|---|---|
+| 检查没过、落地前的检查没放行、没记下版本 | 停下时各收到一条，写着原因和怎么办，并照原样复述 |
+| 落地环境出错 | 会话没收到任何话，警报里有 |
+| 排队过久后被拒 | 排队时没说，被拒后在下一轮开头收到 |
+| 被撤回，别人先碰文件 | 别人读文件时收到中性的一句，原作者回来时收到“你落地的……被撤回了” |
+| 误写到主检出 | 附在那次写文件的结果里 |
+
+`claude -p` 做完一轮就退出，所以闲着时从外面叫醒只用替身试过。
+
+**接一家新宿主：** 在 `noticeHosts` 加上名字，在 `after` 里写它报工具结果的原文，再在 `liveHosts` 里写怎样开一轮、怎样接着原来的会话。场景和预期不用改。
 
 ## 复测
 

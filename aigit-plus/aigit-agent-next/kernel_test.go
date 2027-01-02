@@ -2,6 +2,7 @@ package main
 
 import (
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -28,7 +29,8 @@ func TestKernelEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.eventually("插件没听到两条", func() bool { return len(s.got("ear")) >= 2 })
-	got := s.got("ear")
+	// 杀的时候插件可能还没答完，会用同一个编号再问，不算多了一条。
+	got := slices.CompactFunc(s.got("ear"), func(a, b map[string]any) bool { return a["id"] == b["id"] })
 	data, _ := got[0]["data"].(map[string]any)
 	if len(got) != 2 || got[0]["type"] != "aigit.reverted" || got[0]["dir"] != s.dir || data["change"] != "c1" || data["landing"] != "abc" || got[1]["type"] != "aigit.landed" {
 		t.Errorf("%v", got)

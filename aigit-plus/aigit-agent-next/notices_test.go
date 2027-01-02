@@ -367,7 +367,7 @@ func TestNotices(t *testing.T) {
 	}
 }
 
-// 收下和送出前后杀掉底座、写给宿主失败，这几种共用通知都不丢也不多说。
+// 收下和送出前后杀掉底座，不丢也不多说。
 func TestNoticesSurvive(t *testing.T) {
 	for _, where := range []string{"say.before", "say.saved", "hook.before", "hook.sending", "hook.answered"} {
 		t.Run(where, func(t *testing.T) {
@@ -384,4 +384,42 @@ func TestNoticesSurvive(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unheard 跑一次 hook，但宿主那头写不进去。
+func (s *stage) unheard(kind, arg string) {
+	s.t.Helper()
+	deaf, err := os.Open(os.Args[0]) // 只读，写就失败
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer func() { _ = deaf.Close() }()
+	s.stdout = deaf
+	defer func() { s.stdout = nil }()
+	s.fire(kind, arg)
+}
+
+// 写给宿主失败不算说过，要它动手的从外面叫醒它再说，看看就行的下一轮再说。
+func TestNoticesUnwritten(t *testing.T) {
+	t.Run("没进主干", func(t *testing.T) {
+		t.Parallel()
+		s := newStage(t, "claude")
+		s.write(s.file(), "v1\n")
+		s.tool("check", "")
+		s.unheard(onStop, "")
+		text := s.arrived(1)
+		s.has(text, "这次的改动没进主干", "`go test`")
+		s.remember(s.line(text))
+		s.delivered(1)
+	})
+	t.Run("被撤回", func(t *testing.T) {
+		t.Parallel()
+		s := newStage(t, "claude")
+		s.aigit("claude/bob", "revert", s.landAndLeave(""))
+		s.sent(1)
+		s.unheard(onPrompt, "继续")
+		s.fire(onStop, "")
+		s.has(s.fire(onPrompt, "再来"), "你落地的", "撤回")
+		s.delivered(1)
+	})
 }
