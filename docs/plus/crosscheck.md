@@ -80,7 +80,7 @@
 
 **记在哪、记什么。** 数据目录下 `crosscheck/state.json`（格式号 `2`），整份写、先写临时文件落盘再换名并同步父目录，放锁后向 `aigit-fix` 报告。读盘错误直接报错。内容损坏或格式号不对时标上 `recovered: true`，写路径把原件挪成 `state.json.bad` 并请 `aigit-fix` 核对残留提醒。只读 `status` 不改原件。每条命中：种类（`name` / `signature` / `unique`）、规则、名字或编号、该被告诉的改动（`change`：用了被删名字的一方，主干在用时是删的一方，或后加重号的一方）及其目录（`dir`）、是不是“主干在用、这个改动要删”（`deletes`）、另一方（`other`，主干上认不出是哪次落地时为 `null`）、另一方目录（`other_dir`，仅对方未落地且可知时有值）、主干侧提交号（`other_commit`，仅 `other_landed` 为 true 时有值）、另一方落没落地（`other_landed`）、两边的文件、行和那一行、所处位置（`within`，唯一编号为 `null`）、签名命中的旧签名和新签名、第一次和最后一次看到的时间、上次检查还在不在（`active`）。同一条按“种类、规则、名字或编号、两个改动”认，两个改动不分先后：两方都在途时记在用的一方，用的一方先落地后改记在删的一方，还是同一条记录（第一次看到的时间不变，`change`、`other`、`deletes`、两边的位置换成新的）。做不到的一种：用的一方落地后在主干上认不出是哪次落地（`other` 为 `null`），就是一条新记录，旧的标成不在。检查时没找到的标成不在；活跃命中永久保留，已失效的命中保留 90 天且最多留 1000 条（超出时按最后看到的时间丢最早的）。
 
-**和测试对照。** `status` 每次现算，不另存：读主干最近 1000 步（按第一父提交线的步排先后，并展开同一步合并提交带进来的侧边提交）和 `refs/notes/aigit` 里 `tests` 来源的最后一段（经 `aigit-plugin-kit::notes` 统一解析 `tests: pass` / `tests: fail` 与结构化 `culprit: <完整提交号>`，不再嵌套调用 `aigit test status`）。命中的 `change` 在第一次看到之后最早的那次落地是 `landing`（带 `landed_at`、`lead_secs`、`tests`）；`other` 不为 `null` 时，它在第一次看到之后最早的那次落地是 `other_landing`（带 `other_landed_at`、`other_lead_secs`、`other_tests`）。`lead_secs` / `other_lead_secs` 是比各自落地早发现多少秒，`tests` / `other_tests` 是各自落地之后第一条 `tests` 来源的最新结果（`pass` / `fail`）。两边谁后落地，测试坏的都是后落的那次，所以 `blamed` 看 `landing` 和 `other_landing`（`other` 为 `null` 时只看 `landing`）：任一次被测试归因到，`blamed` 就是 true。`summary` 合计：命中几条、落了几条、测了几条、失败几条（这三项按 `change` 一方）、怪到它的几条（按两方的 `blamed`）；测试一共怪到了几次落地、其中几次事先没有命中（`missed`，有任一条命中的 `landing` 或 `other_landing` 指到的落地都不算）；另带 `by_within` 按 `code`、`comment`、`string` 分别统计名字命中（仅 `kind == "name"`）的 `hits`、`tested`、`blamed`（口径和总计一样，`within` 为 `null` 或非名字命中的不计入这三项）。
+**和测试对照。** `status` 对照主干最近 1000 步（按第一父提交线的步排先后，并展开同一步合并提交带进来的侧边提交）和 `refs/notes/aigit` 里 `tests` 来源的最后一段（经 `aigit-plugin-kit::notes` 统一解析 `tests: pass` / `tests: fail` 与结构化 `culprit: <完整提交号>`，不再嵌套调用 `aigit test status`）。命中的 `change` 在第一次看到之后最早的那次落地是 `landing`（带 `landed_at`、`lead_secs`、`tests`）；`other` 不为 `null` 时，它在第一次看到之后最早的那次落地是 `other_landing`（带 `other_landed_at`、`other_lead_secs`、`other_tests`）。`lead_secs` / `other_lead_secs` 是比各自落地早发现多少秒，`tests` / `other_tests` 是各自落地之后第一条 `tests` 来源的最新结果（`pass` / `fail`）。两边谁后落地，测试坏的都是后落的那次，所以 `blamed` 看 `landing` 和 `other_landing`（`other` 为 `null` 时只看 `landing`）：任一次被测试归因到，`blamed` 就是 true。`summary` 合计：命中几条、落了几条、测了几条、失败几条（这三项按 `change` 一方）、怪到它的几条（按两方的 `blamed`）；测试一共怪到了几次落地、其中几次事先没有命中（`missed`，有任一条命中的 `landing` 或 `other_landing` 指到的落地都不算）；另带 `by_within` 按 `code`、`comment`、`string` 分别统计名字命中（仅 `kind == "name"`）的 `hits`、`tested`、`blamed`（口径和总计一样，`within` 为 `null` 或非名字命中的不计入这三项）。
 
 **提示开关。** `aigit-crosscheck.tell`，默认 `true`（`.git/config` 语法损坏等配置错误显式报错，不静默当作无配置）。打开后每次检查对每个有可提醒命中（代码里的名字命中、签名命中或唯一编号命中）的本机工作目录，按 `(文件, 是否已落地)` 拆键，交给 `aigit-fix` 送达：另一方已落地的用 `--key aigit-crosscheck:todo:<路径>`（`--todo --path <路径>`），尚未落地的和先扩后收附注用 `--key aigit-crosscheck:note:<路径>`（`--path <路径>`），避免不同文件的附注与待办互串或互相吞掉回合末兜底。面向 agent 的话术写明符号、文件行号、具体对方（并行目录照内核 `aigit status` 写 `目录 <名>（<改动短号>）`，目录名取末段、重名时退回完整路径；主干写 `主干的 <提交短号>`）与统一的并主干步骤（`aigit merge` / `aigit sync`，见 `aigit_plugin_kit::aigit::MERGE_MAIN`），不出现“改动”“版本”“队列”等内部术语。用 `--version` 写明查的是这个改动的哪一版；没有可提醒命中了就 `--clear`（同文件替换通知失败时不误撤旧提醒；关闭开关或 `uninstall` 时先持锁撤掉先前发过的话再撤登记，撤回失败且目录仍在时保留记录以便下次重试）。改动关闭（含普通工作目录被删后立即以 `gone` 关闭）后不再列入 `held`；目录在远端机器（`dir_remote`）时跳过本机送话、不记本机 `held`；改动仍开着但本机缺目录（`dir_gone`，如排队中受 `unless_queued` 保留或撤回重开且原目录已删；以及 `dir_unknown`）或 `tell` 失败（`no_agent`/`tell_failed`）记入 `held` 供 `status` 与 `aigit status` 展示。
 
@@ -94,7 +94,7 @@
 
 **开销。** 每次检查建一次主干的图（按文件内容缓存，热的时候只读缓存）；各改动的基线、最新一版、开始时的基线均按需构建——纯非图文件改动复用基线图，最新一版优先从基线图增量算（只 diff 改动自己碰的文件），无使用方或无对应候选时不建开始时的基线图、不跑 `git diff origin main`。读一次每个改动的 diff，名字在图里查；删名检查先按其他改动（或主干缺失名）的候选集合过滤，无交集时跳过整树 `git grep`；签名只比图，不再起 git，命中了才用 `git log -S` 找是哪次落地；符号消歧的 `Cargo.toml` 依赖闭包只在出现名字或签名候选时按需构建，并按各 `Cargo.toml` 的 `(path, blob)` 缓存在 `crosscheck/pkgmap.json`。唯一编号每条规则读一遍主干里符合通配的文件（进程内复用空树对象），每个改动只跑一次 `git diff --name-only -z --no-renames base tip -- <specs>` 筛变动文件，不再对 `base`/`tip` 扫两遍整树。
 
-量过四次：
+以往的检查耗时：
 
 - 2026-12-07（这个仓库的克隆：461 个文件，348 个 `.rs`；4 个在途改动；release 版，WSL，同时有几个 agent 在编译）：`aigit graph` 建一次主干的图，缓存全空 0.25 秒，热的 0.05 秒；`aigit crosscheck check` 一次，图缓存全空 0.6 秒，热的 0.21～0.26 秒；只按文本查的旧版同样的场景 0.10～0.12 秒。多出来的主要是建主干的图和每个改动的几张增量图。
 - 2026-12-08（唯一编号改动路径筛选优化前后对比，5 个在途改动 × 2 条唯一编号规则，debug 版，WSL）：50 / 200 / 500 个文件下，单次 `aigit-crosscheck check` 的 git 子进程数从 **66 次**（含 22 次 `hash-object`、22 次 `diff --name-only`）降到 **36 次**（1 次 `hash-object`、12 次 `diff --name-only`，唯一编号路径筛选调用减少 70%），中位耗时从 **242.5 / 339.0 / 466.8 ms** 降到 **223.9 / 242.2 / 398.5 ms**。脚本在临时目录里，没有进仓库。
@@ -105,6 +105,20 @@
   - `PackageMap`（`Cargo.toml` 依赖闭包）冷 vs 热缓存：本仓 13 个 `Cargo.toml` P50 **3.12 ms → 0.060 ms**（P95 4.20 → 0.092 ms）；60 个 `Cargo.toml` P50 **9.39 ms → 0.316 ms**（P95 16.20 → 0.422 ms）；无候选时按需跳过（0 ms）。
   - 剩余主要耗时（同基线 4 改动进程内 146.7 ms）：`aigit ls` + `show` 40.6 ms、`Graph::build(main)` 全量读散落 JSON 35.5 ms、各改动增量 `Graph::update` 32.3 ms、`state.json` 落盘 fsync 18.8 ms。更大仓库的进一步优化方向是在 `aigit-graph` 侧增加按 tree OID 的整图快照缓存。
 - 2026-12-09（签名按需调用方规范化 + 目录/短号提示前后同机交替 A/B 对比；本仓库克隆 914 文件，4 个在途改动含 1 处 `mut` 签名变动，release 版，WSL，热缓存 n=25）：同基线 4 改动 P50 **115.46 → 111.70 ms**（-3.25%，P95 135.20 → 130.84 ms）；错开基线 4 改动 P50 **117.75 → 121.11 ms**（+2.86%，P95 239.81 → 227.14 ms）。
+
+### 历史窗口
+
+`status --json` 先复用整份状态快照。命中、跟进等变化后重新计算报告，另从 `crosscheck/history.json` 复用主干历史。主干不动时省掉历史查询；第一父链接到旧端点时只读新步，新增的合并按原顺序展开，窗口另一端按整步移出。测试说明变了、旧端点接不上或缓存读不出时重新取最近 1000 步。设置非空的 `AIGIT_NO_SNAPSHOT` 可跳过两份缓存。
+
+[Lean 证明](../../formal/AigitFormal/CrosscheckFloor.lean)核对了整步拼接的顺序。给定已核对的旧段、测试说明不变、没有额外索引时，如果要找的改动尚未落地，任何一条新记录都可能改变答案，最坏要看遍新记录。这里数不同的历史记录，Git 内部遍历和为恢复合并顺序而重读的记录另计。
+
+2027-01-02，Mac arm64，release，Git 2.56.1，固定主干 `3429a272c` 和说明 `6aa3fd85c`，138 条命中、27 次合并。让完整回答失效，交替运行新旧版各 25 次，输出逐字节相同。下表时间取中位数，Git 输出条数另测，含重复记录。历史缓存 137583 字节。
+
+| 重新查询的情形 | Git log 输出条数 | CPU 用时（毫秒） | 等待时间（毫秒） | 采样编号（改前 / 改后） |
+|---|---:|---:|---:|---|
+| 仅更新跟进状态 | 1831 → 0 | 76.79 → 31.71 | 76.46 → 35.49 | RZCA6MIGK2ITK5H23PGBC6FVOL / HIHTFAFH4HM4NUFLO4PPGCOI7E |
+| 主干直进 1 步 | 1831 → 1 | 77.29 → 35.53 | 75.43 → 39.47 | O4VQXJHB4RV4EXKZ7U6DVQGBYL / FY3ZOB3IKDWIWAL43QLONFOOOO |
+| 首次读取 | 1831 → 1831 | 76.94 → 77.36 | 74.93 → 75.65 | TM2BQC72PSDUNCC2JXRAHOAYZY / 4GHIOQ5ZZ6DJXSDBIWYVPQL4RD |
 
 **以后。** 文件级的依赖拿来直接提醒 agent 会很吵，不做。历史共改（经常一起改的文件）和覆盖率（每个测试跑到了哪些文件）先不做：一个太吵，一个要接各语言的覆盖率工具，还会拖慢测试。
 
