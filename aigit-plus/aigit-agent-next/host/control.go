@@ -11,6 +11,9 @@ import (
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
 
+// Starter 为前台和后台的真实启动设置本次进程专用的参数和环境。
+type Starter interface{ Prepare(*exec.Cmd) }
+
 type Speed interface{ SupportsSpeed() }
 
 // Launch 只给适配器宿主自己的会话号。

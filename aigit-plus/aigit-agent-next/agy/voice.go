@@ -28,7 +28,7 @@ const endpoint = "/exa.language_server_pb.LanguageServerService/SendUserCascadeM
 
 func address(p *payload, env map[string]string) host.Address {
 	a := host.Address{}
-	if token := env["ANTIGRAVITY_SERVER_CSRF_TOKEN"]; token != "" {
+	if token := cmp.Or(env["ANTIGRAVITY_SERVER_CSRF_TOKEN"], env[wakeEnv]); token != "" {
 		a["token"] = token
 	}
 	if p.Transcript != nil && *p.Transcript != "" {
@@ -50,7 +50,7 @@ func address(p *payload, env map[string]string) host.Address {
 func (Host) Wake(ctx context.Context, to host.Target, text string) host.Receipt {
 	token := to.Address["token"]
 	if token == "" {
-		return host.Refuse("启动 agy 时没设 ANTIGRAVITY_SERVER_CSRF_TOKEN，从外面发不了话")
+		return host.Refuse("没有本次启动的叫醒口令，请用 aigit agent start agy 启动")
 	}
 	port, err := findPort(to)
 	if err != nil {

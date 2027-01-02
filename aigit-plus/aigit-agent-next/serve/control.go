@@ -288,6 +288,9 @@ func (c *Call) launch(adapter host.Controller, a host.Launch, place session.Plac
 	if a.DryRun {
 		return map[string]any{"agent": a.Host, "dir": a.Dir, "plan": map[string]any{"program": cmd.Path, "args": cmd.Args[1:]}}, nil
 	}
+	if starter, ok := adapter.(host.Starter); ok {
+		starter.Prepare(cmd)
+	}
 	kit.RemoveEnv(cmd, "AIGIT_AGENT")
 
 	log, err := os.CreateTemp(string(s.home), "start-*.log")

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/crash"
+	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/host"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/serve"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-agent-next/wire"
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -253,8 +254,9 @@ func runOp(app *kit.App, home wire.Home, op *serve.Op, args map[string]any) erro
 	}
 	if interactive {
 		var launch struct {
-			Dir  string `json:"dir"`
-			Plan struct {
+			Agent string `json:"agent"`
+			Dir   string `json:"dir"`
+			Plan  struct {
 				Program string   `json:"program"`
 				Args    []string `json:"args"`
 			} `json:"plan"`
@@ -265,6 +267,9 @@ func runOp(app *kit.App, home wire.Home, op *serve.Op, args map[string]any) erro
 		cmd := exec.Command(launch.Plan.Program, launch.Plan.Args...)
 		cmd.Dir = launch.Dir
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if starter, ok := serve.Hosts[launch.Agent].(host.Starter); ok {
+			starter.Prepare(cmd)
+		}
 		kit.RemoveEnv(cmd, "AIGIT_AGENT")
 		return cmd.Run()
 	}

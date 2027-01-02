@@ -2,6 +2,7 @@ package agy
 
 import (
 	"cmp"
+	"crypto/rand"
 	"encoding/json/v2"
 	"os"
 	"os/exec"
@@ -13,6 +14,16 @@ import (
 
 func (Host) Identify() string {
 	return cmp.Or(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"), os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+}
+
+const wakeEnv = "AIGIT_AGY_WAKE"
+
+// agy 的共享服务可能属于别的会话。独立启动，给进程和它的 hook
+// 同一份一次性口令。agy 会从 hook 的环境中拿掉自己的那个变量。
+func (Host) Prepare(cmd *exec.Cmd) {
+	token := rand.Text()
+	cmd.Args = append(cmd.Args, "--no-server")
+	cmd.Env = append(cmd.Environ(), "ANTIGRAVITY_SERVER_CSRF_TOKEN="+token, wakeEnv+"="+token)
 }
 
 func (Host) Plan(a host.Launch) (*exec.Cmd, func(), error) {

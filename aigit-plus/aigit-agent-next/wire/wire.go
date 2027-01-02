@@ -50,7 +50,7 @@ type Hook struct {
 
 // Env 是读各家的 hook 要用的环境变量，由 hook 程序带过来。
 var Env = map[string][]string{
-	"agy": {"ANTIGRAVITY_SERVER_CSRF_TOKEN"}, // 从外面发话要用的口令
+	"agy": {"ANTIGRAVITY_SERVER_CSRF_TOKEN", "AIGIT_AGY_WAKE"}, // 从外面发话要用的口令
 	"claude": {
 		"CLAUDE_PID", // 用来发现会话被强行关掉
 		"CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CONFIG_DIR",

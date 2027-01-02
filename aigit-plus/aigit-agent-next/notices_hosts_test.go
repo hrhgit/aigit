@@ -71,7 +71,7 @@ func (l *live) configure() {
 			l.t.Fatal(err)
 		}
 		wrapper := filepath.Join(filepath.Dir(l.exe), "agy")
-		l.write(wrapper, "#!/bin/sh\nHOME='"+home+"' '"+program+"' --no-server --model=gemini-4-neon-low \"$@\" | tee '"+filepath.Join(l.base, "answer")+"'\n")
+		l.write(wrapper, "#!/bin/sh\nHOME='"+home+"' '"+program+"' --model=gemini-4-neon-low \"$@\" | tee '"+filepath.Join(l.base, "answer")+"'\n")
 		if err := os.Chmod(wrapper, 0700); err != nil {
 			l.t.Fatal(err)
 		}

@@ -15,7 +15,7 @@ type Host struct{}
 
 func (Host) Name() string { return "agy" }
 func (Host) Private(name string) bool {
-	return strings.HasPrefix(name, "ANTIGRAVITY_")
+	return name == wakeEnv || strings.HasPrefix(name, "ANTIGRAVITY_")
 }
 func (Host) Hooks() []string {
 	return []string{"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"}

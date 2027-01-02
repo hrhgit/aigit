@@ -21,6 +21,7 @@ pub fn isolate_test_env(cmd: &mut Command) {
         "CLAUDE_CODE_MESSAGING_SOCKET",
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+        "AIGIT_AGY_WAKE",
         "GIT_NAMESPACE",
         "GIT_SHALLOW_FILE",
         "GIT_GRAFT_FILE",

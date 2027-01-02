@@ -53,7 +53,7 @@
 
 **[每种通知](../plan-local/notice-rules.md#新底座上每种通知归谁)也要先有去处。** 26 种逐条核对，还有标着“没人管”的就不删。2027-01-02 已没有“没人管”的，[七种共用通知](../plan-local/aigit-autoland.md#通知的复测)已在四家核对。旧底座 `tests/host_receipts.rs`、`host_receipts/delivery_gaps.rs` 和 `landing_reverted/authors.rs` 里的中断、离开再回来、写出失败，见新底座的 `TestNotices`、`TestNoticesSurvive`、`TestNoticesUnwritten` 和 `TestNoticesLateAck`。
 
-第 7 步可继续汇合验收。切换前仍要处理能力缺口或由负责人确认接受这些限制。Codex、agy 缺命令退出码，Codex 缺命令读文件路径，agy 缺工具结果附话和自行启动时的会话结束通知。四家闲着时从外面叫醒的通知还要用真实常驻会话核对。
+第 7 步可继续汇合验收。切换前仍要处理能力缺口或由负责人确认接受这些限制。Codex、agy 直接执行检查时缺退出码，现暂缓落地，按提示排队重跑后能识别实际成败。四家已用[真实会话验证空闲叫醒](hosts.md#四家怎样从外面送话)。Codex 的命令仍缺读写路径，agy 用下次调模型代替工具结果附话，自行启动时缺会话结束通知。
 
 撤回时按落地记录中的作者和收件人分别生成提示。原作者离开后，其他人碰到相关文件只收到一次中性提示。原作者回来仍收到给自己的那条。两种先后顺序都要核对，并复跑 `no_prose_match`。[旧底座按提示文字判断收件场景的问题](../issues/2027-01-02-agent-revert-prose.md)
 

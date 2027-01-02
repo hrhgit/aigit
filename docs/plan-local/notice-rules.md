@@ -52,7 +52,7 @@
 | 和别人未落地的改动撞在一起 | 不说 | [调度方案](scheduling.md#不出声程序或派活的会话办掉)定的：还会变，说不准 |
 | 非冲突原因未落地、没记下版本 | `aigit-autoland` | 停下时合成一条。落地前明确拒绝、记版本失败，四家都能接住 |
 | 落地环境出错、排队太久 | `aigit-autoland` | 环境错误只报警。排队时不说，后来被拒才说，见[怎么说](aigit-autoland.md#没落上时怎么说) |
-| 检查没过阻止落地 | `aigit-autoland` | Claude Code、dsh 能识别。Codex、agy 的命令结果未知，无法据此阻止落地。落地前检查明确拒绝仍能拦住 |
+| 检查没过阻止落地 | `aigit-autoland` | Claude Code、dsh 能识别。Codex、agy 的直接检查结果未知时暂缓落地，排队检查按实际退出码判断。落地前检查明确拒绝仍能拦住 |
 | 落地被别人撤回 | `aigit-autoland` | 已做。弄坏主干被停放的仍由 `aigit-fix` 叫回原会话，这里不再说 |
 | 误写到主检出 | `aigit-notice` | Claude Code、Codex、dsh 附在工具结果里，agy 等下一次调模型。没送到就留着。用命令写的认不出，不说 |
 
