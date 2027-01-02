@@ -545,7 +545,7 @@ fn object_queries_match_git_across_reference_updates() {
             let missing = git
                 .missing_commits(&[tree.clone(), commit.clone()])
                 .unwrap();
-            assert_eq!(missing, [tree.clone()]);
+            assert_eq!(missing, std::slice::from_ref(&tree));
             println!("result={:?}", (rev, tree, refs, parents, objects, missing));
         }
         return;

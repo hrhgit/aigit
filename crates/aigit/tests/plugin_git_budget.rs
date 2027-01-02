@@ -227,6 +227,7 @@ fn commands() -> Vec<(String, &'static str)> {
         }
         match id {
             "agent" => args.extend(["sessions", "turns"]),
+            "delivery" => args.push("agent-serve"),
             "message" => args.extend(["status sender:1", "inbox", "sessions", "turns"]),
             "multi" => args.push("machines"),
             "bigfile" => args.push("rules"),

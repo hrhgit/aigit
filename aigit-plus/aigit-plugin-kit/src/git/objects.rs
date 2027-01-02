@@ -104,7 +104,7 @@ impl Batch {
             self.output.read_exact(&mut bytes)?;
             let mut end = [0];
             self.output.read_exact(&mut end)?;
-            if end != [b'\n'] {
+            if end != *b"\n" {
                 return Err(invalid());
             }
             Some(bytes)

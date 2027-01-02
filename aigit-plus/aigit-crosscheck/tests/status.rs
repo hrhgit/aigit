@@ -245,7 +245,7 @@ fn tell_is_on_by_default() {
     let delta = &after_off[log.len()..];
     assert!(
         crate::common::notice(
-            &delta,
+            delta,
             None,
             "aigit-crosscheck:todo:src/extra.rs",
             "recall",

@@ -418,7 +418,7 @@ fn merge(rows: Vec<Row>) -> Vec<Row> {
         }
     }
     let mut rows: Vec<_> = kept.into_values().collect();
-    rows.sort_by(|a, b| (a.last(), a.id()).cmp(&(b.last(), b.id())));
+    rows.sort_by_key(|row| (row.last(), row.id()));
     rows
 }
 

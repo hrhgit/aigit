@@ -464,7 +464,7 @@ fn codex_hook(receiver: &Machine, dir: &Path, session: &str, name: &str) -> Valu
     });
     let out = receiver.inner.exec(
         &adapter,
-        &dir,
+        dir,
         &["codex"],
         &[
             ("AIGIT_AGENT_BIN", bin("aigit-agent").to_str().unwrap()),

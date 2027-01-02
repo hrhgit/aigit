@@ -99,7 +99,7 @@ pub fn wake(repo: &Repo, config: &Config, refresh: bool) -> Result<()> {
         let previous = snapshot.results;
         let main = repo.main_commit()?;
         let pending_fast = StateDb::open_if_exists(&repo.state_dir)?
-            .map(|db| Ok::<bool, crate::Error>(db.any_pending_fast_failures(config)?))
+            .map(|db| db.any_pending_fast_failures(config))
             .transpose()?
             .unwrap_or(false);
         if main.as_deref() == Some(&previous.main)

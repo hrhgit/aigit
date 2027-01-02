@@ -27,7 +27,7 @@ impl PlainIndex {
 
     pub fn state_matches_tree(state: &State, tree: &str) -> bool {
         Repository::subtree(None, state, state.entries(), 0, None)
-            .is_some_and(|id| id.to_string() == tree)
+            .is_some_and(|id| id.as_ref().to_hex() == tree)
     }
 }
 

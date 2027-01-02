@@ -68,10 +68,9 @@ pub fn deliver(
             && let Some((agent, session)) = message.to_agent.as_deref().map(split_address)
             && let Some(session) = session.or_else(|| message.target_session())
             && filter.is_none_or(|(host, id)| host == agent && id.is_none_or(|id| id == session))
+            && let Some(attempt) = steer_card(start, message, agent, session, &mut saved)?
         {
-            if let Some(attempt) = steer_card(start, message, agent, session, &mut saved)? {
-                attempts.push(attempt);
-            }
+            attempts.push(attempt);
         }
         if attempts.is_empty() || message.to_agent.is_none() {
             for (recipient, channel) in live.get_or_insert_with(|| sessions::targets(start)).iter()

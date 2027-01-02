@@ -469,8 +469,14 @@ fn last_conflict_keeps_shared_landing_and_local_prefix() {
     let git = |args: &[&str]| b.inner.git(b.repo(), args);
     let msg = git(&["show", "-s", "--format=%B", &rollback]);
     use aigit_plugin_kit::git::trailers;
-    assert_eq!(trailers(&msg, "Aigit-Rollback"), [keep.clone()]);
-    assert_eq!(trailers(&msg, "Aigit-Revert"), [withdrawn.clone()]);
+    assert_eq!(
+        trailers(&msg, "Aigit-Rollback"),
+        std::slice::from_ref(&keep)
+    );
+    assert_eq!(
+        trailers(&msg, "Aigit-Revert"),
+        std::slice::from_ref(&withdrawn)
+    );
     assert_eq!(git(&["rev-parse", &format!("{rollback}^1")]), withdrawn);
     assert_eq!(
         git(&["rev-parse", &format!("{rollback}^{{tree}}")]),

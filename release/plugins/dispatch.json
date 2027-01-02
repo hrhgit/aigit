@@ -4,6 +4,6 @@
   "entrypoints": ["aigit-dispatch"],
   "go": {"aigit-dispatch": "aigit-plus/aigit-dispatch"},
   "interfaces": {"kernel_request": 2},
-  "requires": {"card": "^0.4.0", "agent": "^0.4.0"},
+  "requires": {"card": "^0.5.0", "agent": "^0.5.0"},
   "capabilities": {"commands": ["dispatch"], "points": ["status"]}
 }

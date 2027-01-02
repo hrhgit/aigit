@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aigit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-core",
  "aigit-git",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-bigfile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-board"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-max-kit",
  "aigit-plugin-kit",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-fs",
  "aigit-git",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-crosscheck"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-diagnostics-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "serde",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-disk"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-fs",
  "aigit-fs-history",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-fs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "nix",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-fs-history"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-fs",
  "libc",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-git"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-fs",
  "filetime",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-graph"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-max-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-mergedriver"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-message"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-max-kit",
  "aigit-plugin-kit",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-multi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-diagnostics-kit",
  "aigit-multi-kit",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-multi-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "gix",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-parallel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-park"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-diagnostics-kit",
  "aigit-plugin-kit",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-plugin-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-fs",
  "aigit-git",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-readfs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-review"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-setup"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-plugin-kit",
  "aigit-test-kit",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "memmap2",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-test"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-diagnostics-kit",
  "aigit-graph",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-test-kit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aigit-max-kit",
  "aigit-multi-kit",

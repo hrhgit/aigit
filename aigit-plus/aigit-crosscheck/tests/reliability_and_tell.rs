@@ -194,7 +194,7 @@ fn uninstall_clears_told_todos_before_removing_on_event() {
     let delta = &lab.agent_log()[before.len()..];
     assert!(
         crate::common::notice(
-            &delta,
+            delta,
             None,
             "aigit-crosscheck:todo:src/extra.rs",
             "recall",

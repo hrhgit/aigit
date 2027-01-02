@@ -87,7 +87,7 @@ fn emit_result(
         }
         Err(e) => {
             if background::on() {
-                background::note("error", "aigit", &e.code, &e.message);
+                background::note("error", "aigit", e.code, &e.message);
             } else if as_json {
                 // A refused request says too which way of writing them
                 // this center reads up to.

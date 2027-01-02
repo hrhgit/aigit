@@ -45,6 +45,8 @@ struct IgnoreCandidates {
     tmp_only: Vec<Vec<u8>>,
 }
 
+type IgnoreDeltas = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 /// Outcome of `WorkDir::sync_real_ignored`.
 pub(super) struct RealIndexSync {
     pub cache: Option<IgnoredCache>,
@@ -215,10 +217,7 @@ impl WorkDir {
     /// agree, and HEAD entries in the private-only set cannot be removed.
     /// One `check-ignore --no-index` preserves the worktree's full Git rules
     /// while answering candidates from both index files.
-    fn classify_ignored_deltas(
-        &self,
-        candidates: &IgnoreCandidates,
-    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    fn classify_ignored_deltas(&self, candidates: &IgnoreCandidates) -> Result<IgnoreDeltas> {
         let tmp_only = self.exclude_utf8_in_head(&candidates.tmp_only)?;
         let mut paths = Vec::with_capacity(candidates.real_only.len() + tmp_only.len());
         paths.extend(candidates.real_only.iter().cloned());

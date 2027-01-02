@@ -339,10 +339,10 @@ pub fn notice(log: &str, dir: Option<&Path>, key: &str, need: &str, path: &str) 
         let Some((args, raw)) = line.split_once(" stdin=") else {
             return false;
         };
-        if let Some(d) = dir {
-            if !args.starts_with(&format!("cwd={} ", d.display())) {
-                return false;
-            }
+        if let Some(d) = dir
+            && !args.starts_with(&format!("cwd={} ", d.display()))
+        {
+            return false;
         }
         let batch: Value = serde_json::from_str(raw).unwrap();
         batch["items"].as_array().unwrap().iter().any(|it| {

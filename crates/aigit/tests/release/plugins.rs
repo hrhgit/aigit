@@ -375,7 +375,7 @@ fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() 
             LINUX,
             "linux",
             "",
-            "0.4.1-dev.12+deadbeef",
+            "0.5.1-dev.12+deadbeef",
             "deadbeef",
             "0",
             "1",
@@ -399,8 +399,8 @@ fn plugin_manifest_carries_versioned_requires_daemon_and_supports_dev_version() 
     )
     .unwrap();
     assert_eq!(manifest["schema"], 2);
-    assert_eq!(manifest["version"], "0.4.1-dev.12+deadbeef");
-    assert_eq!(manifest["requires"], json!({"card": "^0.4.0"}));
+    assert_eq!(manifest["version"], "0.5.1-dev.12+deadbeef");
+    assert_eq!(manifest["requires"], json!({"card": "^0.5.0"}));
     assert_eq!(manifest["daemon"], true);
     assert!(manifest.get("go").is_none(), "{manifest}");
 
