@@ -14,20 +14,23 @@ import (
 )
 
 type state struct {
-	Format   int             `json:"format"`
-	LastID   string          `json:"last_event"`
-	Reply    *message        `json:"reply"`
-	Notified string          `json:"notified"`
-	DirID    string          `json:"dir_id"`
-	Open     map[string]job  `json:"open"`
-	Writers  map[string]bool `json:"writers"`
-	Author   string          `json:"author"`
-	Change   string          `json:"change"`
-	Version  string          `json:"version"`
-	Failed   map[string]bool `json:"failed"`
-	Due      string          `json:"due"` // 核对通过或提交的版本，只对此版本有效
-	Commit   bool            `json:"commit"`
-	Ending   string          `json:"ending"` // 回合结束时有任务没结束，等最后一个结果
+	Format  int             `json:"format"`
+	At      string          `json:"dir"`
+	LastID  string          `json:"last_event"`
+	DirID   string          `json:"dir_id"`
+	Open    map[string]job  `json:"open"`
+	Writers map[string]bool `json:"writers"`
+	Author  string          `json:"author"`
+	Change  string          `json:"change"`
+	Version string          `json:"version"`
+	Failed  map[string]bool `json:"failed"`
+	Due     string          `json:"due"` // 核对通过或提交的版本，只对此版本有效
+	Commit  bool            `json:"commit"`
+	Ending  string          `json:"ending"` // 谁停下了、改动还没有结局。它开始新的一轮就清掉
+	Asked   string          `json:"asked"`  // 已经申请过落地的版本
+	Release []string        `json:"release"`
+	Fault   *kit.Error      `json:"fault"` // 上一次没能记下版本的原因
+	unlanded
 }
 
 type job struct {
@@ -54,29 +57,41 @@ type tool struct {
 type work struct {
 	event
 	*state
-	path    string
-	release []string
+	path string
+	peer *kit.Peer
 }
 
 func digest(text string) string {
 	return fmt.Sprintf("%016x", kit.FNV1a64(text))
 }
 
-func load(e event) (*work, error) {
-	path := filepath.Join(e.Repo, "aigit", "autoland", digest(e.Dir)+".json")
-	st := &state{Format: 1, Open: map[string]job{}, Writers: map[string]bool{}, Failed: map[string]bool{}}
+func statePath(repo, dir string) string {
+	return filepath.Join(repo, "aigit", "autoland", digest(dir)+".json")
+}
+
+func load(p *kit.Peer, e event) (*work, error) {
+	path := statePath(e.Repo, e.Dir)
+	st := &state{Format: 2, At: e.Dir, Open: map[string]job{}, Writers: map[string]bool{}, Failed: map[string]bool{}}
 	data, err := os.ReadFile(path)
 	if err == nil {
-		if err := kit.Decode(data, st); err != nil {
+		if st, err = decodeState(path, data); err != nil {
 			return nil, err
-		}
-		if st.Format != 1 {
-			return nil, kit.Errorf("format", "无法读取 %s 的格式 %d", path, st.Format)
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return &work{event: e, state: st, path: path}, nil
+	return &work{event: e, state: st, path: path, peer: p}, nil
+}
+
+func decodeState(path string, data []byte) (*state, error) {
+	st := &state{}
+	if err := kit.Decode(data, st); err != nil {
+		return nil, err
+	}
+	if st.Format != 2 {
+		return nil, kit.Errorf("format", "无法读取 %s 的格式 %d", path, st.Format)
+	}
+	return st, nil
 }
 
 func (w *work) save() error {
@@ -87,31 +102,31 @@ func (w *work) save() error {
 	return kit.WriteFileAtomic(w.path, data, false)
 }
 
-func handle(e event) (*message, error) {
-	w, err := load(e)
+func handle(p *kit.Peer, e event) error {
+	// 撤回的提示和这个目录的落地各记各的，一边出错不耽误另一边。
+	told := undone(p, e)
+	switch {
+	case e.Type == "timer.fired":
+		return errors.Join(told, timed(p, e))
+	case strings.HasPrefix(e.Type, "aigit."):
+		return errors.Join(told, decided(p, e))
+	}
+	w, err := load(p, e)
 	if err != nil {
 		if strings.HasSuffix(e.Type, ".end") {
 			_, recordErr := publish(e.Dir, e.Session, nil, nil, false)
 			err = errors.Join(err, recordErr)
 		}
-		return nil, err
+		return errors.Join(told, err)
 	}
 	if w.LastID == e.ID {
-		return w.Reply, nil
+		return told
 	}
-	notice, err := w.apply()
-	if err != nil {
-		return nil, err
+	if err := w.apply(); err != nil {
+		return errors.Join(told, err)
 	}
-	if notice != nil {
-		if notice.ID == w.Notified {
-			notice = nil
-		} else {
-			w.Notified = notice.ID
-		}
-	}
-	w.LastID, w.Reply = e.ID, notice
-	return notice, w.save()
+	w.LastID = e.ID
+	return errors.Join(told, w.save())
 }
 
 func (w *work) key(kind, name string) string {
@@ -161,20 +176,20 @@ func (w *work) close(key string) job {
 	j := w.Open[key]
 	delete(w.Open, key)
 	if j.Hold != "" {
-		w.release = append(w.release, j.Hold)
+		w.Release = append(w.Release, j.Hold)
 	}
 	return j
 }
 
-func (w *work) apply() (*message, error) {
+func (w *work) apply() error {
 	switch w.Type {
 	case "tool.start", "tool.end":
 		var t tool
 		if err := kit.Decode(w.Data, &t); err != nil {
-			return nil, err
+			return err
 		}
 		if err := w.visit(t); err != nil {
-			return nil, err
+			return err
 		}
 		return w.tool(t)
 	case "task.start", "task.end":
@@ -184,29 +199,29 @@ func (w *work) apply() (*message, error) {
 			Outcome *string `json:"outcome"`
 		}
 		if err := kit.Decode(w.Data, &t); err != nil {
-			return nil, err
+			return err
 		}
 		key := w.key("task", t.Task)
 		if w.Type == "task.start" {
 			if _, known := w.Open[key]; known {
-				return nil, nil
+				return nil
 			}
 			call := w.key("tool", value(t.Call))
 			j := w.Open[call]
 			j.Call = value(t.Call)
 			if j.Hold == "" {
 				delete(w.Open, call)
-				return nil, w.start(key, j, true)
+				return w.start(key, j, true)
 			}
 			if !j.Background {
 				if err := w.start(call, j, true); err != nil {
-					return nil, err
+					return err
 				}
 				j = w.Open[call]
 			}
 			delete(w.Open, call)
 			w.Open[key] = j
-			return nil, nil
+			return nil
 		}
 		finished := w.close(key)
 		var ok *bool
@@ -216,21 +231,26 @@ func (w *work) apply() (*message, error) {
 		}
 		return w.record(nil, finished, ok, false)
 	case "actor.start":
-		return nil, w.start(w.key("actor", ""), job{}, true)
+		return w.start(w.key("actor", ""), job{}, true)
 	case "actor.end":
 		w.close(w.key("actor", ""))
 		if !w.Inferred && len(w.Writers) == 0 && w.Ending == "" {
 			w.Ending = w.Session
 		}
+	case "turn.start":
+		if w.Ending == w.Session {
+			w.Ending = ""
+		}
+		return nil
 	case "turn.end":
 		var turn struct {
 			Background *bool `json:"background" kit:"nullable"`
 		}
 		if err := kit.Decode(w.Data, &turn); err != nil {
-			return nil, err
+			return err
 		}
 		if err := w.stop(turn.Background); err != nil {
-			return nil, err
+			return err
 		}
 	case "session.end":
 		for k, j := range w.Open {
@@ -240,7 +260,7 @@ func (w *work) apply() (*message, error) {
 		}
 		delete(w.Writers, w.Session)
 	default:
-		return nil, nil
+		return nil
 	}
 	return w.record(nil, job{}, nil, false)
 }
@@ -272,7 +292,7 @@ func (w *work) stop(background *bool) error {
 	return nil
 }
 
-func (w *work) tool(t tool) (*message, error) {
+func (w *work) tool(t tool) error {
 	key := w.key("tool", value(t.Call))
 	var paths []string
 	if t.Writes != nil {
@@ -282,7 +302,7 @@ func (w *work) tool(t tool) (*message, error) {
 			}
 		}
 		if len(paths) == 0 && w.Open[key].Session == "" && t.Command == nil {
-			return nil, nil
+			return nil
 		}
 	}
 	if w.Type == "tool.start" {
@@ -291,28 +311,29 @@ func (w *work) tool(t tool) (*message, error) {
 			j.Hold = "foreground"
 		}
 		if err := w.start(key, j, kit.Says(t.Background)); err != nil {
-			return nil, err
+			return err
 		}
 		if t.Command != nil {
 			j = w.Open[key]
 			w.parseCheck(key, *t.Command, &j)
 			if j.Receipt.Local || len(j.Checks) > 0 {
-				snap, err := publish(w.Dir, w.Session, nil, nil, false)
-				if err != nil {
-					return nil, err
+				// 没记下时不认这次检查的结果，轮末再记一次。
+				if snap, err := publish(w.Dir, w.Session, nil, nil, false); err != nil {
+					w.Fault = kit.AsError(err)
+				} else {
+					j.Version, j.Head = snap.version(), snap.Head
+					w.observe(snap)
 				}
-				j.Version, j.Head = snap.version(), snap.Head
-				w.observe(snap)
 			} else {
 				data, err := kit.Command(w.Dir, "git", "rev-parse", "HEAD").Output()
 				if err != nil {
-					return nil, err
+					return err
 				}
 				j.Head = strings.TrimSpace(string(data))
 			}
 			w.Open[key] = j
 		}
-		return nil, nil
+		return nil
 	}
 	j := w.Open[key]
 	if kit.Says(t.Background) && !w.Inferred && (t.OK == nil || *t.OK) {
@@ -323,7 +344,7 @@ func (w *work) tool(t tool) (*message, error) {
 			}
 		}
 		if err := w.start(key, j, true); err != nil {
-			return nil, err
+			return err
 		}
 		return w.record(paths, job{}, nil, false)
 	}
@@ -354,24 +375,29 @@ func (w *work) observe(s snapshot) {
 	}
 }
 
-func (w *work) record(paths []string, finished job, ok *bool, command bool) (*message, error) {
+func (w *work) record(paths []string, finished job, ok *bool, command bool) error {
 	follow := len(w.Open) == 0 && len(paths) == 0
-	snap, err := publish(w.Dir, w.Session, paths, w.release, follow)
+	snap, err := publish(w.Dir, w.Session, paths, w.Release, follow)
 	if err != nil {
-		return nil, err
+		w.Fault = kit.AsError(err)
+		if !w.stopped() {
+			return nil
+		}
+		return w.settle(append(w.checksFailed(), recordFailed(w.Fault)))
 	}
+	w.Release, w.Fault = nil, nil
 	w.observe(snap)
 	if w.Version == "" {
 		clear(w.Writers)
-		if len(w.Open) == 0 {
-			w.Ending = ""
+		if len(w.Open) > 0 {
+			return nil
 		}
-		return nil, nil
+		return w.finished()
 	}
 	if command || finished.Head != "" {
 		committed, err := w.committed(snap, finished.Head, command)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if committed {
 			w.Due, w.Commit = w.Version, true
@@ -380,22 +406,30 @@ func (w *work) record(paths []string, finished job, ok *bool, command bool) (*me
 	if finished.Version == w.Version && ok != nil {
 		w.result(finished, snap.Status.Version.Base, *ok)
 	}
-	if len(w.Open) > 0 || (w.Ending == "" && w.Due == "") {
-		return nil, nil
+	if !w.stopped() {
+		return nil
 	}
-	for session := range w.Writers {
-		if session != w.Session || w.Due == "" {
-			return nil, nil
-		}
-	}
-	if !w.Commit && len(w.Failed) > 0 {
-		return nil, nil
+	if failed := w.checksFailed(); len(failed) > 0 {
+		return w.settle(append(failed, snap.unfinished()...))
 	}
 	if len(paths) > 0 {
 		// 单文件快照不能证明没有漏报的其他改动。
 		return w.record(nil, job{}, nil, false)
 	}
 	return w.land(snap)
+}
+
+// stopped 是大家都停下了，或这一版已经可以先落。
+func (w *work) stopped() bool {
+	if len(w.Open) > 0 || w.Ending == "" && w.Due == "" {
+		return false
+	}
+	for session := range w.Writers {
+		if session != w.Session || w.Due == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *work) committed(s snapshot, before string, command bool) (bool, error) {

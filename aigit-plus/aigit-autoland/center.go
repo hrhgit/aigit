@@ -55,8 +55,12 @@ type entry struct {
 	Reason string  `json:"reason"`
 	Main   *string `json:"main"`
 	Detail *struct {
-		Paths []string `json:"paths" kit:"optional"`
-		Main  *string  `json:"main"`
+		Paths   []string `json:"paths" kit:"optional"`
+		Main    *string  `json:"main"`
+		By      string   `json:"by" kit:"optional"`
+		Message string   `json:"message" kit:"optional"`
+		Code    string   `json:"code" kit:"optional"`
+		Infra   bool     `json:"infra" kit:"optional"`
 	} `json:"detail"`
 }
 
@@ -91,7 +95,7 @@ func publish(dir, session string, paths, release []string, follow bool) (snapsho
 		return s, err
 	}
 	if v := s.version(); v != "" && v != value(s.Carried) {
-		return s, kit.Errorf("changed", "目录还没有接上版本 %s", v)
+		return s, kit.Errorf("behind", "这个目录还没接上别人代发的版本 %s", v)
 	}
 	return s, nil
 }
@@ -171,24 +175,38 @@ func enqueue(dir string, s snapshot) (*entry, error) {
 	return &q, nil
 }
 
+// waitSeconds 是收尾时最多等结果多久。底座等插件回答最多 5 秒，
+// 没等到的由内核事件或定时接着核对。
+const waitSeconds = "3"
+
 func finish(dir string, q *entry) (*entry, error) {
 	if q.Number == nil {
 		return nil, kit.Errorf("queue", "排队回答缺少条目号")
 	}
-	cmd := kit.Command(dir, "", "queue", "wait", fmt.Sprint(*q.Number), "--json")
+	cmd := kit.Command(dir, "", "queue", "wait", fmt.Sprint(*q.Number), "--timeout", waitSeconds, "--json")
 	data, err := cmd.Output()
+	// 落了或还在排时条目在最外层，被拒和取消时在错误的 data 里。
 	var result struct {
-		Entry entry `json:"entry"`
+		Entry *entry `json:"entry"`
+		Data  *struct {
+			Entry *entry `json:"entry"`
+		} `json:"data"`
 	}
-	if problem := kit.Decode(bytes.TrimSpace(data), &result); problem != nil {
-		if err != nil {
-			return nil, commandError(cmd, err, data)
-		}
-		return nil, problem
-	}
+	problem := kit.Decode(bytes.TrimSpace(data), &result)
 	got := result.Entry
+	if got == nil && result.Data != nil {
+		got = result.Data.Entry
+	}
+	switch {
+	case got == nil && err != nil:
+		return nil, commandError(cmd, err, data)
+	case problem != nil:
+		return nil, problem
+	case got == nil:
+		return nil, kit.Errorf("queue", "排队回答缺少条目")
+	}
 	if got.Number == nil || *got.Number != *q.Number || got.Change != q.Change || got.Version != q.Version {
 		return nil, kit.Errorf("changed", "等待时队列已换版")
 	}
-	return &got, nil
+	return got, nil
 }

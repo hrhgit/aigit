@@ -141,6 +141,33 @@ func slowHook(host string) {
 	}
 }
 
+// onEvent 由 aigit 启动，标准输入一行一条内核事件。有一条没交给底座就报错，内核会从头重发。
+func onEvent() error {
+	home, err := wire.FindHome()
+	if err != nil {
+		return err
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	return kit.ReceiveEvents(os.Stdin, func(e kit.Event) error {
+		args, err := json.Marshal(map[string]any{"event": e})
+		if err != nil {
+			return err
+		}
+		c, reply, err := request(home, wire.Request{V: wire.Version, Op: "on-event", ID: wire.NewID(), Cwd: cwd, Args: args})
+		if err != nil {
+			return err
+		}
+		_ = c.Close()
+		if !reply.OK {
+			return &kit.Error{Code: reply.Error, Message: reply.Message}
+		}
+		return nil
+	})
+}
+
 // kill 结束卡住的底座，先让它把各处停在哪写进日志。已经换了一个就不动。
 func kill(home wire.Home, run *crash.Run) {
 	now := crash.Running(home)

@@ -1,19 +1,11 @@
 package main
 
-import (
-	"fmt"
-	"strings"
-)
-
-type message struct {
-	ID   string   `json:"id"`
-	To   string   `json:"to"`
-	Text string   `json:"text"`
-	Need string   `json:"need"`
-	When []string `json:"when"`
-}
-
 func (q *entry) active() bool { return q.State == "queued" || q.State == "waiting" }
+
+// broken 是环境出错才被拒的。同一版过会儿再排可能就好了。
+func (q *entry) broken() bool {
+	return q != nil && q.State == "rejected" && q.Detail != nil && q.Detail.Infra
+}
 
 func (s snapshot) needsRequest() bool {
 	v := s.version()
@@ -31,51 +23,43 @@ func (s snapshot) needsRequest() bool {
 	return q.State == "noop" || q.State == "rejected" && (q.Reason == "conflict" || main != "" && main != s.Main)
 }
 
-func (w *work) land(s snapshot) (*message, error) {
-	if s.Unfinished || len(s.Pending) > 0 || len(s.Unresolved) > 0 || s.Missed.Kind() != 'n' {
-		return nil, nil
+func (w *work) land(s snapshot) error {
+	if found := s.unfinished(); len(found) > 0 {
+		return w.settle(found)
+	}
+	if s.Missed.Kind() != 'n' {
+		return w.settle([]trouble{{Kind: "following", By: itself, Text: "目录还没跟上自己先前的落地"}})
 	}
 	held, err := occupied(w.Dir)
-	if err != nil || held {
-		return nil, err
+	if err != nil {
+		return w.settle([]trouble{centerFailed(err)})
+	}
+	if held {
+		return w.settle([]trouble{{Kind: "held", By: itself, Text: "目录一直被占着"}})
 	}
 	q := s.Status.Queue
-	if s.needsRequest() {
+	if s.needsRequest() || w.Type == "timer.fired" && q != nil && q.Version == w.Version && q.broken() {
 		// 被杀后重复核对同一版，已有条目或已经落地时由中心给出结局。
 		if err := w.save(); err != nil {
-			return nil, err
+			return err
 		}
-		q, err = enqueue(w.Dir, s)
-		if err != nil {
-			return nil, err
+		if q, err = enqueue(w.Dir, s); err != nil {
+			return w.settle([]trouble{centerFailed(err)})
 		}
 	}
-	ending := w.Ending
-	w.Ending, w.Due, w.Commit = "", "", false
+	w.Due, w.Commit, w.Asked = "", false, w.Version
 	if q == nil || q.Version != w.Version {
-		return nil, nil
+		return w.finished() // 这一版早就落过了
 	}
-	if q.active() && ending != "" {
-		q, err = finish(w.Dir, q)
-		if err != nil {
-			return nil, err
+	if q.active() && w.Ending != "" {
+		if q, err = finish(w.Dir, q); err != nil {
+			return w.settle([]trouble{centerFailed(err)})
 		}
 	}
 	if q.State == "landed" || q.State == "noop" {
 		clear(w.Failed)
 		clear(w.Writers)
+		return w.finished()
 	}
-	if q.State != "rejected" || q.Reason != "conflict" || ending == "" {
-		return nil, nil
-	}
-	to := w.Author
-	if to == "" {
-		to = ending
-	}
-	files := ""
-	if q.Detail != nil && len(q.Detail.Paths) > 0 {
-		files = "（" + strings.Join(q.Detail.Paths, "、") + "）"
-	}
-	return &message{ID: fmt.Sprintf("autoland/%s/%s/%s", s.DirID, q.Change, q.Version), To: to, Need: "act", When: []string{"turn.end", "idle"},
-		Text: "落地时和主干改到了同一处" + files + "。在 " + w.Dir + " 运行 aigit merge，解决冲突后运行 aigit sync。"}, nil
+	return w.settle([]trouble{q.trouble(s.Status.Version.Base, w.Dir)})
 }

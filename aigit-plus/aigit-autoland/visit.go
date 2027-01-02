@@ -29,7 +29,7 @@ func (w *work) visit(t tool) error {
 	for dir, paths := range groups {
 		e := w.event
 		e.Dir = dir
-		v, err := load(e)
+		v, err := load(w.peer, e)
 		if err != nil {
 			return err
 		}
@@ -43,11 +43,14 @@ func (w *work) visit(t tool) error {
 			}
 		} else {
 			v.close(key)
-			if _, err := publish(dir, w.Session, paths, v.release, false); err != nil {
-				return err
+			// 没记成的留给那个目录自己收尾时再记，不耽误这边。
+			if _, err := publish(dir, w.Session, paths, v.Release, false); err != nil {
+				v.Fault = kit.AsError(err)
+			} else {
+				v.Release, v.Fault = nil, nil
 			}
 		}
-		v.LastID, v.Reply = e.ID, nil
+		v.LastID = e.ID
 		if err := v.save(); err != nil {
 			return err
 		}

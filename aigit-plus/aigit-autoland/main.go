@@ -2,13 +2,9 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
-	"errors"
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
 )
@@ -16,11 +12,12 @@ import (
 const (
 	onKey  = "aigit-agent.on.autoland"
 	runKey = "aigit-agent.run.autoland"
-	listen = `{"v":1,"match":{"type":["tool.start","tool.end","task.*","actor.*","turn.end","session.end"]},"answer":true}`
+	listen = `{"v":1,"match":{"type":["tool.start","tool.end","task.*","actor.*","turn.start","turn.end","session.end",` +
+		`"timer.fired","aigit.landed","aigit.noop","aigit.rejected","aigit.canceled","aigit.reverted"]},"answer":true}`
 )
 
 func main() {
-	app := kit.Start("aigit-autoland", "aigit autoland <install|uninstall|agent-serve>", "按工具、后台任务和回合进度记版本、占目录和落地")
+	app := kit.Start("aigit-autoland", "aigit autoland <install|uninstall|status|agent-serve>", "按工具、后台任务和回合进度记版本、占目录和落地")
 	defer app.Recover()
 	args := app.Parse()
 	if len(args) != 1 {
@@ -31,7 +28,7 @@ func main() {
 		if err := serve(os.Stdin, os.Stdout); err != nil {
 			app.Fail(err)
 		}
-	case "install", "uninstall":
+	case "install", "uninstall", "status":
 		dir, err := app.Dir()
 		if err != nil {
 			app.Fail(err)
@@ -39,6 +36,12 @@ func main() {
 		git, err := kit.Discover(dir)
 		if err != nil {
 			app.Fail(err)
+		}
+		if args[0] == "status" {
+			if err := showAlarms(app, git); err != nil {
+				app.Fail(err)
+			}
+			return
 		}
 		if err := register(git, args[0] == "install"); err != nil {
 			app.Fail(err)
@@ -50,6 +53,9 @@ func main() {
 }
 
 func register(g *kit.Git, install bool) error {
+	if _, err := g.SetPoints("autoland", []kit.Point{kit.Status}, install); err != nil {
+		return err
+	}
 	if !install {
 		if _, err := g.UnsetLocalConfig(onKey); err != nil {
 			return err
@@ -63,19 +69,6 @@ func register(g *kit.Git, install bool) error {
 	return g.SetConfig(onKey, listen)
 }
 
-type envelope struct {
-	Hello *struct {
-		V    int    `json:"v"`
-		Repo string `json:"repo"`
-	} `json:"hello"`
-	N       uint64         `json:"n" kit:"default"`
-	Event   jsontext.Value `json:"event"`
-	Answer  bool           `json:"answer" kit:"default"`
-	ID      string         `json:"id" kit:"default"`
-	OK      *bool          `json:"ok"`
-	Message string         `json:"message" kit:"default"`
-}
-
 type event struct {
 	V        int            `json:"v"`
 	Seq      uint64         `json:"seq"`
@@ -87,77 +80,24 @@ type event struct {
 	Repo     string         `json:"repo"`
 	Late     bool           `json:"late" kit:"default"`
 	Inferred bool           `json:"inferred" kit:"default"`
+	Cause    *string        `json:"cause"`
 	Data     jsontext.Value `json:"data" kit:"nullable"`
 }
 
-func send(out io.Writer, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	_, err = out.Write(append(data, '\n'))
-	return err
-}
-
 // 有回答能力的事件在宿主返回前处理。底座按顺序补发只听的事件，
-// 当前连接丢失时，重问的编号 n 会变，事件 id 不变。
+// 当前连接丢失时重问，事件 id 不变。要说的话都经 say 送，所以从不直接回答。
 func serve(in io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(in)
-	var repo string
-	saying := map[string]uint64{}
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var msg envelope
-		if err := kit.Decode(line, &msg); err != nil {
-			return err
-		}
-		if h := msg.Hello; h != nil {
-			if h.V != 1 || !filepath.IsAbs(h.Repo) {
-				return kit.Errorf("protocol", "长开插件需要 v1 和仓库路径")
-			}
-			repo = h.Repo
-			continue
-		}
-		if msg.ID != "" {
-			answer := map[string]any{"n": saying[msg.ID]}
-			if !kit.Says(msg.OK) {
-				answer["error"] = "交出冲突失败：" + msg.Message
-			}
-			if err := send(out, answer); err != nil {
-				return err
-			}
-			delete(saying, msg.ID)
-			continue
-		}
+	return kit.ServePeer(in, out, func(p *kit.Peer, ask kit.Ask) (any, error) {
 		var e event
-		if err := kit.Decode(msg.Event, &e); err != nil {
-			return err
+		if err := kit.Decode(ask.Event, &e); err != nil {
+			return nil, err
 		}
-		if e.V != 1 || e.Seq == 0 || repo == "" || e.Repo != repo || msg.N == 0 {
-			return kit.Errorf("protocol", "事件的版本、编号或仓库不对")
+		if e.V != 1 || e.Seq == 0 || e.Repo != p.Repo {
+			return nil, kit.Errorf("protocol", "事件的版本、编号或仓库不对")
 		}
-		answer := map[string]any{"n": msg.N}
-		if !e.Late {
-			notice, err := handle(e)
-			switch {
-			case err != nil:
-				answer["error"] = err.Error()
-			case notice == nil:
-			case e.Type == "turn.end" && msg.Answer && e.Session == notice.To:
-				answer["reply"] = map[string]string{"continue": notice.Text}
-			default:
-				saying[e.ID] = msg.N
-				answer = map[string]any{"op": "say", "id": e.ID, "cwd": e.Dir, "args": notice}
-			}
+		if e.Late {
+			return nil, nil
 		}
-		if err := send(out, answer); err != nil {
-			return err
-		}
-	}
+		return nil, handle(p, e)
+	})
 }

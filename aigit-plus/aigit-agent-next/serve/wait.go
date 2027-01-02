@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ func scheduling() []Op {
 	return []Op{
 		{Name: "wait", About: "等第一条对上条件的事件，超时返回 null", Run: waitEvent, Inside: true, Params: []Param{matchParam, {"since", "int", "从这个编号之后查起，默认从现在"}, {"timeout", "string", "等多长时间，例如 30m"}, {"want", "json", "另带哪些内容，例如 [\"reply\"]"}}},
 		{Name: "emit", About: "发一个自己的事件", Inside: true, Writes: true, Run: emit, Args: []string{"type"}, Params: []Param{{"type", "string", "名字.事件"}, {"data", "json", "事件内容"}, {"from", "string", "命令行发送者"}, {"id", "string", "重发用同一编号"}}},
+		{Name: "on-event", About: "把内核的事件转成 aigit.*，由 aigit 从标准输入给，一行一条", Writes: true, Run: relay, Params: []Param{{"event", "json", "一条内核事件"}}},
 		{Name: "timer", About: "到点发 timer.fired", Inside: true, Writes: true, Run: timer, Args: []string{"id"}, Params: []Param{{"id", "string", "定时编号，重发用同一编号"}, {"at", "string", "带时区的时间或 Unix 毫秒"}, {"every", "string", "间隔，例如 30m"}, {"missed", "string", "错过时补最近一次 latest 或跳过 skip"}, {"cancel", "bool", "取消这个定时"}}},
 		{Name: "flows", About: "查流程、看每一步或取消流程", Run: flows, Args: []string{"do", "id"}, Params: []Param{{"do", "string", "show 或 cancel"}, {"id", "string", "流程编号"}, {"all", "bool", "也列出已结束的流程"}}},
 	}
@@ -165,6 +167,35 @@ func emit(c *Call) (any, error) {
 		return nil, err
 	}
 	e := &event.Event{V: event.Version, Type: event.Type(a.Type), ID: "emit/" + a.From + "/" + a.ID, At: time.Now().UnixMilli(), Repo: place.Repo, Dir: place.Dir, Cwd: place.Cwd, Data: a.Data, Cause: &a.From}
+	if err := r.log.AppendDurable(e); err != nil {
+		return nil, err
+	}
+	return map[string]any{"seq": e.Seq}, nil
+}
+
+// relay 原样转来一条内核事件，落盘以后才算收下。内核没收到回答会重发，按它的编号认。
+func relay(c *Call) (any, error) {
+	var a struct {
+		Event jsontext.Value `json:"event"`
+	}
+	if err := c.decode(&a); err != nil {
+		return nil, err
+	}
+	var k kit.Event
+	if err := kit.Decode(a.Event, &k); err != nil {
+		return nil, err
+	}
+	r, place, err := c.listening()
+	if err != nil {
+		return nil, err
+	}
+	data := map[string]any{"change": k.Change}
+	for name, value := range k.Data {
+		data[name] = value
+	}
+	// 内核在公共目录里叫它，事件算主检出的。
+	dir := home(place.Repo)
+	e := &event.Event{V: event.Version, Type: event.Type("aigit." + k.Kind), ID: fmt.Sprintf("aigit/%d", k.Seq), At: time.Now().UnixMilli(), Repo: place.Repo, Dir: dir, Cwd: dir, Can: []string{}, Data: data}
 	if err := r.log.AppendDurable(e); err != nil {
 		return nil, err
 	}

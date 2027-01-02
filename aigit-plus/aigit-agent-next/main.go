@@ -29,6 +29,12 @@ func main() {
 		slowHook(os.Args[2])
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "on-event" {
+		if err := onEvent(); err != nil {
+			app.Fail(err)
+		}
+		return
+	}
 	var op *serve.Op
 	for _, arg := range os.Args[1:] {
 		if op = serve.Find(arg); op != nil {

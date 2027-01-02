@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,6 +30,12 @@ type scene struct {
 	in                   io.WriteCloser
 	out                  *bufio.Reader
 	stderr               bytes.Buffer
+	// 替底座记着插件要它做的。away 是已经离开的会话，unknown 是底座没见过的。
+	said          []kit.Say
+	timers        []string
+	recalled      []string
+	away, unknown map[string]bool
+	refuse        string // 让 say 报这个错误码
 }
 
 func setup(t *testing.T) *scene {
@@ -76,7 +84,16 @@ func (s *scene) begin() {
 }
 func (s *scene) emit(kind string, data fields) string {
 	s.t.Helper()
+	if s.plugin == nil {
+		s.begin()
+	}
 	s.seq++
+	return s.send(fmt.Sprint(s.seq), kind, data)
+}
+
+// send 发一条事件，替底座答完它要的操作，给出它说给这个会话的话。
+func (s *scene) send(id, kind string, data fields) string {
+	s.t.Helper()
 	if s.plugin == nil {
 		s.begin()
 	}
@@ -84,28 +101,108 @@ func (s *scene) emit(kind string, data fields) string {
 	if s.actor != "" {
 		actor = s.actor
 	}
-	e := fields{"v": 1, "id": fmt.Sprint(s.seq), "seq": s.seq, "session": s.session, "actor": actor, "dir": s.Dir, "repo": s.repo, "type": kind, "data": data}
+	e := fields{"v": 1, "id": id, "seq": s.seq, "session": s.session, "actor": actor, "dir": s.Dir, "repo": s.repo, "type": kind, "cause": nil, "data": data}
+	if strings.HasPrefix(kind, "aigit.") || kind == "timer.fired" {
+		e["session"], e["cause"] = "", "autoland"
+	}
 	if data["late"] == true {
 		e["late"] = true
 	}
 	if err := send(s.in, fields{"event": e, "n": s.seq, "answer": true}); err != nil {
 		s.t.Fatal(err)
 	}
-	line, err := s.out.ReadString('\n')
-	if err != nil {
-		s.t.Fatal(err, s.stderr.String())
+	before := len(s.said)
+	for {
+		line, err := s.out.ReadString('\n')
+		if err != nil {
+			s.t.Fatal(err, s.stderr.String())
+		}
+		var up struct {
+			N     int            `json:"n"`
+			Error string         `json:"error"`
+			Op    string         `json:"op"`
+			ID    string         `json:"id"`
+			Args  jsontext.Value `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(line), &up); err != nil {
+			s.t.Fatal(err, line)
+		}
+		if up.Op != "" {
+			if err := send(s.in, s.operate(up.Op, up.ID, up.Args)); err != nil {
+				s.t.Fatal(err)
+			}
+			continue
+		}
+		if up.Error != "" || up.N != s.seq {
+			s.t.Fatalf("%s: %s", kind, line)
+		}
+		break
 	}
-	var response struct {
-		N     int `json:"n"`
-		Reply struct {
-			Continue string `json:"continue"`
-		} `json:"reply"`
-		Error string `json:"error"`
+	var texts []string
+	for _, m := range s.said[before:] {
+		if m.To == s.session {
+			texts = append(texts, m.Text)
+		}
 	}
-	if err := json.Unmarshal([]byte(line), &response); err != nil || response.Error != "" || response.N != s.seq {
-		s.t.Fatalf("%v %s: %s", err, kind, line)
+	return strings.Join(texts, "\n\n")
+}
+
+// operate 照底座的规矩答一个操作。编号相同的话只收一次。
+func (s *scene) operate(op, id string, args jsontext.Value) fields {
+	s.t.Helper()
+	failed := func(code string) fields { return fields{"id": id, "ok": false, "error": code, "message": code} }
+	done := func(data fields) fields { return fields{"id": id, "ok": true, "data": data} }
+	var a struct {
+		kit.Say
+		Match struct {
+			Session string `json:"session"`
+		} `json:"match"`
 	}
-	return response.Reply.Continue
+	if err := json.Unmarshal(args, &a); err != nil {
+		s.t.Fatal(err)
+	}
+	switch op {
+	case "sessions":
+		if s.away[a.Match.Session] || s.unknown[a.Match.Session] {
+			return done(fields{"sessions": []fields{}})
+		}
+		return done(fields{"sessions": []fields{{"phase": "busy"}}})
+	case "say":
+		if s.refuse != "" {
+			return failed(s.refuse)
+		}
+		if s.unknown[a.To] {
+			return failed("no_session")
+		}
+		if !slices.ContainsFunc(s.said, func(m kit.Say) bool { return m.ID == a.ID }) {
+			s.said = append(s.said, a.Say)
+		}
+		return done(fields{"messages": []fields{}})
+	case "messages":
+		// 只在作者离开时问，算它一句都没看到。
+		waiting := []fields{}
+		for _, m := range s.said {
+			if m.To == a.To {
+				waiting = append(waiting, fields{"id": m.ID, "to": m.To, "state": "waiting", "key": m.Key, "from": "autoland"})
+			}
+		}
+		return done(fields{"messages": waiting})
+	case "recall":
+		s.recalled = append(s.recalled, a.Key)
+		return done(fields{"messages": []fields{}})
+	case "timer":
+		s.timers = append(s.timers, a.ID)
+		return done(fields{})
+	}
+	s.t.Fatalf("没料到的操作 %s", op)
+	return nil
+}
+func send(out io.Writer, value any) error {
+	data, err := json.Marshal(value)
+	if err == nil {
+		_, err = out.Write(append(data, '\n'))
+	}
+	return err
 }
 func (s *scene) edit(text string) { s.Write(filepath.Join(s.Dir, "f"), text) }
 func (s *scene) write(text string) {

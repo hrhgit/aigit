@@ -175,6 +175,10 @@ func (t *turn) run() (host.Answer, error) {
 	speaks := false
 	for _, e := range asks {
 		result := t.ask(repo, registry, e)
+		// 插件答这一条时刚说的话，也可能正等着这一条。
+		if err := t.ripen([]*event.Event{e}); err != nil {
+			return none, err
+		}
 		var tool *event.Tool
 		if len(result.Rewrite) > 0 && t.r.Retool != nil {
 			changed, input := t.r.Retool(result.Rewrite)
@@ -198,6 +202,9 @@ func (t *turn) run() (host.Answer, error) {
 		all.Text = join(all.Text, result.Text)
 		if next != nil {
 			all.Text, e = join(all.Text, t.ask(repo, registry, next).Text), next
+			if err := t.ripen([]*event.Event{e}); err != nil {
+				return none, err
+			}
 		}
 		all.Text = clip(all.Text, e)
 		speaks = result.Deny == "" && slices.Contains(e.Can, event.CanText)

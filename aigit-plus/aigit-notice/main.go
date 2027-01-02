@@ -2,13 +2,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/hrhgit/aigit/aigit-plus/aigit-go-kit"
@@ -65,15 +62,6 @@ func register(g *kit.Git, install bool) error {
 }
 
 type fields = map[string]any
-type envelope struct {
-	Hello *struct {
-		V    int    `json:"v"`
-		Repo string `json:"repo"`
-	} `json:"hello"`
-	N      uint64 `json:"n" kit:"default"`
-	Answer bool   `json:"answer" kit:"default"`
-	Event  *event `json:"event"`
-}
 type event struct {
 	V        int            `json:"v"`
 	ID       string         `json:"id"`
@@ -111,46 +99,23 @@ type read struct {
 
 func (e *event) has(can string) bool { return slices.Contains(e.Can, can) }
 func serve(in io.Reader, out io.Writer) error {
-	reader := bufio.NewReader(in)
-	var repo string
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			return nil
+	return kit.ServePeer(in, out, func(p *kit.Peer, ask kit.Ask) (any, error) {
+		e := &event{}
+		if err := kit.Decode(ask.Event, e); err != nil {
+			return nil, err
 		}
-		if err != nil {
-			return err
+		if e.V != 1 || e.Seq == 0 || e.ID == "" || e.Repo != p.Repo {
+			return nil, kit.Errorf("protocol", "事件的版本、编号或仓库不对")
 		}
-		var msg envelope
-		if err = kit.Decode(line, &msg); err != nil {
-			return err
+		if e.Late || e.Inferred {
+			return nil, nil
 		}
-		if h := msg.Hello; h != nil {
-			if h.V != 1 || !filepath.IsAbs(h.Repo) {
-				return kit.Errorf("protocol", "需要 v1 和仓库路径")
-			}
-			repo = h.Repo
-			continue
+		// 改错地方的提示经 say 送，这一次接不住就由底座留着，和当场附话的互不影响。
+		strayed := strayed(p, e)
+		reply, err := handle(e)
+		if err = errors.Join(strayed, err); err != nil || reply == nil {
+			return nil, err
 		}
-		e := msg.Event
-		if e == nil || e.V != 1 || e.Seq == 0 || e.ID == "" || repo == "" || e.Repo != repo || msg.N == 0 {
-			return kit.Errorf("protocol", "事件的版本、编号或仓库不对")
-		}
-		response := fields{"n": msg.N}
-		if !e.Late && !e.Inferred {
-			reply, err := handle(e)
-			if err != nil {
-				response["error"] = err.Error()
-			} else if msg.Answer && reply != nil {
-				response["reply"] = reply
-			}
-		}
-		data, err := json.Marshal(response)
-		if err != nil {
-			return err
-		}
-		if _, err = out.Write(append(data, '\n')); err != nil {
-			return err
-		}
-	}
+		return reply, nil
+	})
 }
