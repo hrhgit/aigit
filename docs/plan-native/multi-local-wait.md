@@ -1,5 +1,20 @@
 # 多机常驻服务在本机等变化
 
+## 空等时每步至少查几处
+
+2027-01-02，按负责人要求先证明再改。通知可能漏掉最后一笔，沿用通知和每 100 ms 复查。在普通 Git 文件布局下，假设每次观察到一致的静止状态，主干和已落盘事件号可独立变化。[EventWait](../../formal/AigitFormal/EventWait.lean) 证明空闲复查至少要看下列两处或三处。每处漏看都能构造一个其余读数相同、应当唤醒的例子。
+
+- 主干单独存放，查主干文件和一次中心快照。主干打包存放，还须先确认单独文件不存在，再核对打包文件的主干行。[读取实现](../../crates/aigit-git/src/repository/ref_check.rs)第一次找到该行，随后只记位置，每次重新打开核对整行和边界。位置失效或遇到间接引用时重新解析。
+- [等待实现](../../crates/aigit-core/src/events.rs)在同一份快照核对中心记下的主干和落盘序号。主干从 A 到 B 再回 A，另一个进程可能已记下 B，但事件还没落盘。只核对 Git 和落盘序号会漏掉回退。
+- 空回答只在核对通过、请求限已落盘事件且序号等于上次实际返回的位置时复用。请求从 2 以后读，最初只落盘到 0，等待中正好补到 2，仍要更新返回的位置。两种先后顺序都在[真程序](../../crates/aigit/tests/kernel_events.rs)重放。
+
+Mac arm64，Rust 1.100.1，Git 2.56.1，release。对照 `3429a272c` 与 `75fa2985ce` 加本次改动。两者涉及的中心和 Git 读取代码基线相同。构建目录 `/tmp/aigit-wait-3cca20ef`，独立 HOME，PATH 从 `/opt/homebrew/bin` 开始，禁用系统和全局 Git 配置，未传 GIT_CONFIG_COUNT，关闭 runner。相同仓库交替运行两版，各 6 轮，每轮单流空等 5 秒，逐次核实事件列表、位置和等待时长，取含进程启动的 CPU 中位数。
+
+| 主干存放 | 改前 | 改后 | 采样编号（前 / 后） |
+|---|---:|---:|---|
+| 567041 字节打包文件 | 46.64 ms | 10.37 ms | D4UPVYY35OQ6HDQIHREZFOXZF4 / FVTMCUKRXCAET63M6VPQA6I5ZU |
+| 单独文件 | 10.97 ms | 10.54 ms | X2F5KCK2V67X7PVZT2GR2RJGOM / FRH66FX2IFEMHFFJOZ3U4IDJIP |
+
 ## 2027-01-02，按序号等已落盘事件（954eb412）
 
 [本机等待](../../aigit-pro/aigit-multi/src/daemon/local.rs) 从上次读到的位置请求 `events(since, on_disk=true, limit=1, wait_ms)`。等待期取到下次同步或闲退的剩余时间与配置轮询间隔（至少一个 100 ms 检查步长）中的较短者。[中心](../../crates/aigit-core/src/events.rs) 先登记文件通知再读，收到通知就复查，通知无声时仍每 100 ms 复查。这样省去空闲时反复发送请求的开销，关闭事件投递时也能发现最后一笔。

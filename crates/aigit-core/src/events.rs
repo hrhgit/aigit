@@ -1,7 +1,7 @@
 //! Kernel event stream reads (`events`).
 use crate::error::Result;
 use crate::store::Connection;
-use crate::store::{MAIN, Store, parsed, test_pause};
+use crate::store::{MAIN, Store, meta_get, parsed, test_pause};
 use aigit_fs::watch::FileWatch;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -111,8 +111,15 @@ pub(crate) fn events(
     let start = Instant::now();
     let path = store.dir.join("state.db");
     let mut watch = FileWatch::open(&path).ok();
+    let ref_check = |id: &str| {
+        if store.git.has_library() {
+            aigit_git::RefCheck::new(&store.git.common, MAIN, id)
+        } else {
+            None
+        }
+    };
     let mut reconciled = main.to_owned();
-    let mut files = store.git.has_library();
+    let mut main_ref = ref_check(&reconciled);
     let mut first = true;
     loop {
         let (reply, durable) = snapshot(store, &ask)?;
@@ -126,32 +133,55 @@ pub(crate) fn events(
         if !durable {
             store.ensure_events_durable()?;
         }
-        ask.since = ask.since.max(reply["next"].as_i64().unwrap_or(ask.since));
+        let next = reply["next"].as_i64().expect("read_in always returns next");
+        ask.since = ask.since.max(next);
         // No read lease or Git packs should stay open while sleeping.
         store.done();
         if first {
             test_pause("events_wait");
             first = false;
         }
-        let pause = wait
-            .saturating_sub(start.elapsed())
-            .min(Duration::from_millis(100));
-        match watch.as_ref().map(|file| file.wait(pause)) {
-            Some(Ok(true)) => watch = FileWatch::open(&path).ok(),
-            Some(Ok(false)) => {}
-            _ => {
-                watch = None;
-                std::thread::sleep(pause);
+        loop {
+            let pause = wait
+                .saturating_sub(start.elapsed())
+                .min(Duration::from_millis(100));
+            match watch.as_ref().map(|file| file.wait(pause)) {
+                Some(Ok(true)) => watch = FileWatch::open(&path).ok(),
+                Some(Ok(false)) => {}
+                _ => {
+                    watch = None;
+                    std::thread::sleep(pause);
+                }
             }
-        }
-        // A Git ref can move without a center write. Only a known loose ref
-        // lets us skip reopening Git. Packed or unusual refs need a full read.
-        if !files
-            || !aigit_git::Repository::loose_ref_id_at(&store.git.common, MAIN)
-                .is_some_and(|id| id.to_string() == reconciled)
-        {
-            (reconciled, _) = store.opening_reconcile_unlocked(false)?;
-            files = store.git.has_library();
+            // A Git ref can move without a center write. Recheck the loose
+            // name and, only if absent, the actual packed row on disk.
+            let same_ref = main_ref
+                .as_mut()
+                .is_some_and(aigit_git::RefCheck::unchanged);
+            // Another process may have recorded B between two observations
+            // of A, even before the A -> B event was flushed to disk.
+            let watermark = if same_ref {
+                store.read_snapshot(|db| {
+                    let same = meta_get(db, "last_main")?.as_deref() == Some(&reconciled);
+                    Ok(same.then_some(Store::event_watermarks_in(db)?.1))
+                })?
+            } else {
+                None
+            };
+            let Some(watermark) = watermark else {
+                (reconciled, _) = store.opening_reconcile_unlocked(false)?;
+                main_ref = ref_check(&reconciled);
+                break;
+            };
+            // The returned cursor is capped at the prior durable number.
+            // If the new watermark equals that cursor it hasn't advanced,
+            // even when the caller asked to start further ahead.
+            if !ask.on_disk || watermark != next {
+                break;
+            }
+            if start.elapsed() >= wait {
+                return Ok((reply, durable));
+            }
         }
     }
 }

@@ -227,6 +227,40 @@ fn wait_checks_durable_cursor_even_without_another_file_write() {
 }
 
 #[test]
+fn waiting_ahead_of_durable_replies_with_the_final_clamped_cursor() {
+    let lab = Lab::new("events-wait-ahead");
+    let (before, last) = seed_events(&lab, 2);
+    assert!(before < last);
+    let gate = lab.root.join("await-final-cursor");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("events_wait={}", gate.display());
+    let req = json!({"protocol":2, "op":"events", "since":last, "on_disk":true,
+                     "wait_ms":500, "limit":1})
+    .to_string();
+    let result = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["request"],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                Some(&req),
+            )
+        });
+        lab.wait_until("initial clamped cursor", || {
+            gate.join("reached").exists() || reader.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        let db = aigit_store::Database::open(&lab.data().join("state.db"), false).unwrap();
+        db.sync_events().unwrap();
+        std::fs::write(gate.join("go"), "").unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(result.code, 0, "{} {}", result.err, result.out);
+    assert_eq!(result.json["events"], json!([]));
+    assert_eq!(result.json["next"], last);
+}
+
+#[test]
 fn waiting_reader_notices_external_main_even_when_git_packs_the_ref() {
     let lab = Lab::new("wait-external-main");
     let repo = lab.repo();
@@ -269,6 +303,51 @@ fn waiting_reader_notices_external_main_even_when_git_packs_the_ref() {
     assert_eq!(result.code, 0, "{} {}", result.err, result.out);
     assert_eq!(
         result.json["events"][0]["data"]["to"], next,
+        "{}",
+        result.out
+    );
+}
+
+#[test]
+fn waiting_reader_reconciles_a_temporary_loose_shadow() {
+    let lab = Lab::new("wait-packed-shadow");
+    let repo = lab.repo();
+    let parent = lab.main();
+    lab.git(&repo, &["pack-refs", "--all", "--prune"]);
+    let next = lab.git(
+        &repo,
+        &["commit-tree", "HEAD^{tree}", "-p", &parent, "-m", "shadow"],
+    );
+    let gate = lab.root.join("before-shadow");
+    std::fs::create_dir(&gate).unwrap();
+    let pause = format!("events_wait={}", gate.display());
+    let req = json!({"protocol":2, "op":"events", "since":durable(&lab),
+                     "wait_ms":30000, "kinds":["main_advanced"]})
+    .to_string();
+    let result = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            lab.run(
+                &repo,
+                &["request"],
+                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_PAUSE", &pause)],
+                Some(&req),
+            )
+        });
+        lab.wait_until("waiting before shadow", || {
+            gate.join("reached").exists() || reader.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        lab.git(&repo, &["update-ref", crate::common::MAIN, &next, &parent]);
+        assert_eq!(lab.request(json!({"op":"main"})).code, 0);
+        std::fs::remove_file(repo.join(".git").join(crate::common::MAIN)).unwrap();
+        assert_eq!(lab.main(), parent);
+        std::fs::write(gate.join("go"), "").unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(result.code, 0, "{} {}", result.err, result.out);
+    assert_eq!(result.json["events"][0]["data"]["to"], next);
+    assert_eq!(
+        result.json["events"][1]["data"]["to"], parent,
         "{}",
         result.out
     );

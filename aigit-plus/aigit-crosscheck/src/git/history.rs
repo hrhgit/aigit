@@ -26,6 +26,15 @@ struct History {
 }
 
 impl Repo {
+    // 浅仓库或改写了父链时，相同的提交号不能保证能读到同一段历史。
+    pub(super) fn stable_history(&self) -> bool {
+        !std::env::var_os(snapshot::DISABLE_ENV).is_some_and(|v| !v.is_empty())
+            && !self.common_dir.join("shallow").exists()
+            && !self.common_dir.join("info/grafts").exists()
+            && std::env::var_os("GIT_SHALLOW_FILE").is_none()
+            && std::env::var_os("GIT_GRAFT_FILE").is_none()
+    }
+
     /// 主干最近 limit 步，每一步的合并记录排在它带进来的侧边提交之前。
     pub fn main_log(&self, limit: usize) -> Result<Vec<MainCommit>> {
         if limit == 0 {
@@ -39,14 +48,7 @@ impl Repo {
             notes: git::resolve_ref_fast(&self.common_dir, &self.common_dir, notes::NOTES_REF),
             limit,
         };
-        // 浅仓库或改写了父链时，相同的提交号不能保证能读到同一段历史。
-        let cacheable = self.state_dir.is_dir()
-            && !std::env::var_os(snapshot::DISABLE_ENV).is_some_and(|v| !v.is_empty())
-            && !self.common_dir.join("shallow").exists()
-            && !self.common_dir.join("info/grafts").exists()
-            && std::env::var_os("GIT_SHALLOW_FILE").is_none()
-            && std::env::var_os("GIT_GRAFT_FILE").is_none();
-        let groups = if cacheable {
+        let groups = if self.state_dir.is_dir() && self.stable_history() {
             log.window(&head)?
         } else {
             log.expand(log.first_parent(&head)?)?

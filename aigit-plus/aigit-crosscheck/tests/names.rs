@@ -35,6 +35,118 @@ fn hit_while_deleter_not_landed() {
 }
 
 #[test]
+fn multiline_trailer_is_one_commit() {
+    use aigit_crosscheck::git::{MainWho, Repo};
+
+    let lab = Lab::new("name-multiline");
+    let dir = lab.repo();
+    let base = lab.git(&dir, &["rev-parse", "HEAD"]);
+    let message = "example\n\nAigit-Change: foo\n  continuation";
+    let tip = lab.git(
+        &dir,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", message],
+    );
+    let repo = Repo::discover(&dir).unwrap();
+    let who = repo
+        .who_on_main_ident_except(&base, &tip, "absent_identifier", None, "other")
+        .unwrap();
+    assert_eq!(who, Some(MainWho::default()));
+}
+
+#[test]
+fn known_self_hit_still_checks_other_changes() {
+    use aigit_crosscheck::git::Repo;
+
+    let lab = Lab::new("name-self");
+    let dir = lab.repo();
+    let base = lab.git(&dir, &["rev-parse", "HEAD"]);
+    let repo = Repo::discover(&dir).unwrap();
+    let commit = |text: &str, who: &str| {
+        lab.write(&dir, "src/local.rs", text);
+        lab.git(&dir, &["add", "src/local.rs"]);
+        let message = format!("example\n\nAigit-Change: {who}");
+        lab.git(&dir, &["commit", "-qm", &message]);
+        lab.git(&dir, &["rev-parse", "HEAD"])
+    };
+    let lookup = |tip: &str| {
+        repo.who_on_main_ident_except(&base, tip, "local_name", None, "mine")
+            .unwrap()
+    };
+    assert_eq!(lookup(&commit("local_name\n", "mine")), None);
+    assert_eq!(lookup(&commit("local_name\nextra\n", "mine")), None);
+    let other = commit("extra\n", "theirs");
+    let hit = lookup(&other).unwrap();
+    assert_eq!(hit.commit, Some(other));
+    assert_eq!(hit.change.as_deref(), Some("theirs"));
+}
+
+#[test]
+fn only_probe_unknown_commits_up_to_the_first_hit() {
+    let lab = Lab::new("name-probes");
+    let (ca, _, a, _) = setup(&lab);
+    let first = lab.land(&a);
+    let cache = lab.data_dir().join("crosscheck/attribution.json");
+    let trace = lab.root.join("probe.trace");
+    let run = || {
+        let _ = std::fs::remove_file(&trace);
+        let report = lab.crosscheck_with_env(
+            &lab.repo(),
+            &["check", "--json"],
+            &[("GIT_TRACE", trace.to_str().unwrap())],
+        );
+        assert_eq!(report["active"], 1, "{report}");
+        let lines = std::fs::read_to_string(&trace).unwrap();
+        lines
+            .lines()
+            .filter(|line| line.contains(" git log ") && line.contains("--pickaxe-regex"))
+            .count()
+    };
+    let facts = || {
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        saved["facts"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone()
+    };
+    let _ = std::fs::remove_file(&cache);
+    assert_eq!(run(), 1);
+    assert_eq!(facts(), serde_json::json!({(first.clone()):true}));
+    assert_eq!(run(), 0);
+    assert_eq!(lab.active()[0]["other"], ca);
+
+    let c = lab.connect("unrelated");
+    lab.write(&c, "docs/new.txt", "unrelated\n");
+    lab.publish(&c);
+    let unrelated = lab.land(&c);
+    assert_eq!(run(), 1);
+    assert_eq!(
+        facts(),
+        serde_json::json!({(unrelated):false, (first):true})
+    );
+    assert_eq!(run(), 0);
+    assert_eq!(lab.active()[0]["other"], ca);
+
+    let d = lab.connect("new-hit");
+    lab.write(&d, "docs/touched.txt", "old_helper\n");
+    let cd = lab.publish(&d);
+    let newer = lab.land(&d);
+    assert_eq!(run(), 1);
+    assert_eq!(facts(), serde_json::json!({(newer):true}));
+    assert_eq!(lab.active()[0]["other"], cd);
+    assert_eq!(run(), 0);
+    std::fs::write(&cache, b"{").unwrap();
+    assert_eq!(run(), 1);
+    assert_eq!(lab.active()[0]["other"], cd);
+    lab.config("diff.renames", "false");
+    assert_eq!(run(), 1);
+    assert_eq!(run(), 0);
+}
+
+#[test]
 fn same_hit_after_deleter_lands() {
     let lab = Lab::new("name-landed");
     let (ca, cb, a, b) = setup(&lab);

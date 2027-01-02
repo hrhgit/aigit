@@ -6,6 +6,8 @@ pub use locate::{Located, locate};
 mod entries;
 mod query;
 mod read;
+mod ref_check;
+pub use ref_check::RefCheck;
 #[cfg(feature = "index")]
 mod tree;
 pub use entries::{DiffKind, ExistingEntry, TreeChange, TreeMode};
@@ -88,9 +90,15 @@ impl Repository {
         Self::loose_ref_id_at(self.repo.common_dir(), name)
     }
 
-    /// Same probe after dropping the repository handle for a long wait.
-    /// Caller must already have established the files backend with open().
     pub fn loose_ref_id_at(common: &Path, name: &str) -> Option<gix::ObjectId> {
+        let path = Self::shared_ref_path(common, name)?;
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        Self::read_loose(&path)
+    }
+
+    fn shared_ref_path(common: &Path, name: &str) -> Option<std::path::PathBuf> {
         if !name.starts_with("refs/")
             || name.starts_with("refs/bisect/")
             || name.starts_with("refs/worktree/")
@@ -104,11 +112,11 @@ impl Repository {
         for part in name.split('/') {
             path.push(part);
         }
-        // Symlinks (e.g. `core.preferSymlinkRefs`) and directories fall back to `gix`.
-        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
+        Some(path)
+    }
+
+    fn read_loose(path: &Path) -> Option<gix::ObjectId> {
+        let bytes = std::fs::read(path).ok()?;
         let text = std::str::from_utf8(&bytes).ok()?;
         let trimmed = text.trim_end_matches(['\n', '\r']);
         if trimmed.len() != 40 || !is_id(trimmed) {

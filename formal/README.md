@@ -6,7 +6,7 @@
 cd formal && ./check.sh
 ```
 
-`check.sh` 先用 `lake build` 编译证明，再用 `Axioms.lean` 列出主要定理依赖的公理，有 `sorryAx` 就失败。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。构建产物放在 `.lake/`。
+`check.sh` 先用 `lake build` 编译证明，再用 `Axioms.lean` 和 `AxiomsBackground.lean` 列出主要定理依赖的公理，有 `sorryAx` 就失败。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。构建产物放在 `.lake/`。
 
 脚本还会重新计算并核对九份对照文件。队列和多机交换用 `queue-v3-golden.jsonl` 和 `multi-golden.jsonl`。`verify_queue_v3_golden.py` 按内容模型独立复算队列轨迹，`verify_exchange.py` 验证改错多机关键动作或条件后相应证明会失败。其余七份由 [Scenarios.lean](Scenarios.lean) 统一核对。
 
@@ -27,6 +27,12 @@ Rust 测试重放 60 组场景，Go 测试另重放新底座的 6 组送话场�
 [WarmCopy](AigitFormal/WarmCopy.lean) 给出和从头编译结果一致的条件、路径漏记的反例与按项选择的编译成本下界。见[复制现成目录](../docs/plan-native/warm-copy.md)。[WarmCost](AigitFormal/WarmCost.lean) 进一步证明多语言请求共用结果时的最低编译工作量、总 CPU 收支条件、用时下界和预估偏差的影响。[WarmReuse](AigitFormal/WarmReuse.lean) 进一步给出核对次数、按块写入、并发取回和多语言混合请求的成本下界。[WarmSchedule](AigitFormal/WarmSchedule.lean) 给出依赖关系已知时的最早完成时间、等待与重新编译的取舍，以及缩短并行分支能省的时间上限。模型前提与实际工具的对照见[多语言并发与总成本](../docs/plan-native/warm-cost.md)和[跨目录复用与剩余开销](../docs/plan-native/warm-edge.md)。
 
 ## 后台需要多少进程
+
+2027-01-02，三处后台工作按观测次数证明。各模型的前提和实测见对应文档。
+
+- [CrosscheckFloor](AigitFormal/CrosscheckFloor.lean) 证明按合并步更新历史窗口的顺序和最坏读取次数。[Attribution](AigitFormal/Attribution.lean) 证明三种归因结果、查到首个匹配的必查前缀、已有结论时的复用和最坏次数。[交叉检查](../docs/plus/crosscheck.md#自动检查的名字归因)
+- [EventWait](AigitFormal/EventWait.lean) 证明主干单独存放和打包存放各需观察几处，给出回退和等待位置的反例。[多机等变化](../docs/plan-native/multi-local-wait.md#空等时每步至少查几处)
+- [DiskFloor](AigitFormal/DiskFloor.lean) 证明完整指纹所需的链接目标查询次数和输入顺序。[磁盘计量](../docs/plus/disk/perf.md#只为链接补完整路径)
 
 [Background.lean](AigitFormal/Background.lean) 把同一目录的目标与独立检查、逐条通知分开，证明在调度时可以共用一个进程，其他目录等待时仍能接活。另证每项最多一份在跑、一次待做，真正需要独立进程时的数量、累计工作量和瞬时占用的条件上界。现行程序的重复启动、内置 Git 对照和模型前提见[后台进程与开销](../docs/plan-native/background.md)。
 

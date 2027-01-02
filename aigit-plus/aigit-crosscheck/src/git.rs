@@ -1,10 +1,12 @@
 //! 跑 git：找仓库、读配置（共用的 `aigit_plugin_kit::git`），读树和文件、搜名字、
 //! 读主干的历史和说明。
 
+mod attribution;
 mod history;
 
 use crate::{Result, err};
 use aigit_plugin_kit::git::{Git, Out};
+use std::cell::RefCell;
 use std::io::Write;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ pub struct Repo {
     git: Git,
     pub state_dir: PathBuf,
     empty_tree: OnceLock<String>,
+    attribution: RefCell<attribution::Lookups>,
 }
 
 impl Deref for Repo {
@@ -56,6 +59,7 @@ impl Repo {
             git,
             state_dir,
             empty_tree: OnceLock::new(),
+            attribution: RefCell::default(),
         })
     }
 
@@ -287,6 +291,11 @@ impl Repo {
         me: &str,
     ) -> Result<Option<MainWho>> {
         let pattern = format!("(^|[^A-Za-z0-9_]){ident}([^A-Za-z0-9_]|$)");
+        if path.is_none()
+            && let Some(index) = self.attribution.borrow_mut().index(self)?
+        {
+            return index.lookup(self, from, to, &pattern, me);
+        }
         self.who_on_main_except_raw(from, to, Some(&pattern), true, path, me)
     }
 
@@ -301,12 +310,7 @@ impl Repo {
     ) -> Result<Option<MainWho>> {
         let range = format!("{from}..{to}");
         let s_arg = needle.map(|n| format!("-S{n}"));
-        let mut args = vec![
-            "log",
-            "--topo-order",
-            "--no-patch",
-            "--format=%H%x1f%P%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
-        ];
+        let mut args = vec!["log", "--topo-order", "--no-patch", AUTHOR_FORMAT];
         if pickaxe_regex && s_arg.is_some() {
             args.push("--pickaxe-regex");
         }
@@ -325,12 +329,8 @@ impl Repo {
         let mut mine = false;
         let mut merge_fallback: Option<MainWho> = None;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let mut parts = line.splitn(3, '\x1f');
-            let commit = parts.next().unwrap_or("");
-            let parents = parts.next().unwrap_or("");
-            let change = parts.next().unwrap_or("");
-            let is_merge = parents.split_whitespace().nth(1).is_some();
-            match (first_change(change), is_merge) {
+            let (commit, change, is_merge) = author(line);
+            match (change, is_merge) {
                 (Some(c), _) if c == me => mine = true,
                 (None, true) => {
                     if merge_fallback.is_none() && !commit.is_empty() {
@@ -354,6 +354,17 @@ impl Repo {
             Ok(Some(merge_fallback.unwrap_or_default()))
         }
     }
+}
+
+const AUTHOR_FORMAT: &str =
+    "--format=%H%x1f%P%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)";
+
+fn author(line: &str) -> (&str, Option<String>, bool) {
+    let mut parts = line.splitn(3, '\x1f');
+    let commit = parts.next().unwrap_or("");
+    let parents = parts.next().unwrap_or("");
+    let change = first_change(parts.next().unwrap_or(""));
+    (commit, change, parents.split_whitespace().nth(1).is_some())
 }
 
 /// `git grep` 的退出码：0 有命中，1 无命中，其余（包括被信号杀死的 -1）都是失败。

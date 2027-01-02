@@ -6,6 +6,50 @@ use crate::common::{How, Repo, library_is_off, said};
 use std::fs;
 
 #[test]
+fn repeated_ref_probe_rechecks_the_row_and_loose_shadow() {
+    let repo = Repo::new("wait-packed-ref");
+    let one = repo.commit("one");
+    let two = repo.commit("two");
+    let gitdir = repo.dir().join(".git");
+    let name = "refs/aigit/main";
+    repo.git(&["update-ref", name, &one]);
+    repo.git(&["pack-refs", "--all", "--prune"]);
+    let mut probe = aigit_git::RefCheck::new(&gitdir, name, &one).unwrap();
+    assert!(probe.unchanged());
+    assert!(probe.unchanged());
+
+    let packed = gitdir.join("packed-refs");
+    let mtime = packed.metadata().unwrap().modified().unwrap();
+    let saved = fs::read_to_string(&packed).unwrap();
+    fs::write(&packed, saved.replace(&one, &two)).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&packed)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert!(!probe.unchanged());
+    // The old bytes could be a suffix of another record, or name a different ref.
+    fs::write(
+        &packed,
+        saved.replace(&format!("\n{one} "), &format!("x{one} ")),
+    )
+    .unwrap();
+    assert!(!probe.unchanged());
+    fs::write(&packed, saved.replace(name, "refs/aigit/else")).unwrap();
+    assert!(!probe.unchanged());
+    fs::write(&packed, saved).unwrap();
+    repo.git(&["update-ref", name, &two]);
+    assert!(!probe.unchanged());
+    repo.git(&["symbolic-ref", name, "refs/heads/main"]);
+    assert!(!probe.unchanged());
+    fs::remove_file(gitdir.join(name)).unwrap();
+    assert!(probe.unchanged());
+    fs::remove_file(packed).unwrap();
+    assert!(!probe.unchanged());
+}
+
+#[test]
 fn loose_refs_skip_packed_refs_and_match_git_parity() {
     if library_is_off() {
         return;

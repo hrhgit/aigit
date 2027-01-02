@@ -54,6 +54,7 @@ fn find(
         hits.extend(unique::check(repo, rule, main, &main_keys, &sides)?);
     }
     peer::attach_dirs(&mut hits, changes);
+    repo.save_attribution();
     Ok(hits)
 }
 

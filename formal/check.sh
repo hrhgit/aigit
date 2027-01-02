@@ -5,12 +5,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.elan/bin:$PATH"
 lake build
-axioms=$(lake env lean Axioms.lean)
-echo "$axioms"
-if grep -q sorryAx <<<"$axioms"; then
-  echo "formal: a result depends on sorry" >&2
-  exit 1
-fi
+for file in Axioms.lean AxiomsBackground.lean; do
+  axioms=$(lake env lean "$file")
+  echo "$axioms"
+  if grep -q sorryAx <<<"$axioms"; then
+    echo "formal: a result depends on sorry" >&2
+    exit 1
+  fi
+done
 lake exe queue_v3_golden > .lake/queue-v3-golden.jsonl
 diff -u queue-v3-golden.jsonl .lake/queue-v3-golden.jsonl
 python3 -B verify_queue_v3_golden.py queue-v3-golden.jsonl

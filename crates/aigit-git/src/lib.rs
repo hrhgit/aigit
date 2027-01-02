@@ -13,7 +13,9 @@ mod repository;
 #[cfg(feature = "index")]
 pub use repository::PlainIndex;
 #[cfg(feature = "read")]
-pub use repository::{DiffKind, ExistingEntry, Located, Repository, TreeChange, TreeMode, locate};
+pub use repository::{
+    DiffKind, ExistingEntry, Located, RefCheck, Repository, TreeChange, TreeMode, locate,
+};
 #[cfg(feature = "read")]
 pub mod query;
 
