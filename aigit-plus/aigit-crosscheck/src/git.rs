@@ -1,6 +1,8 @@
 //! 跑 git：找仓库、读配置（共用的 `aigit_plugin_kit::git`），读树和文件、搜名字、
 //! 读主干的历史和说明。
 
+mod history;
+
 use crate::{Result, err};
 use aigit_plugin_kit::git::{Git, Out};
 use std::io::Write;
@@ -30,7 +32,7 @@ impl Deref for Repo {
 }
 
 /// 主干上的一个提交（含合并提交侧边带进来的提交）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MainCommit {
     pub commit: String,
     pub time: i64,
@@ -352,146 +354,6 @@ impl Repo {
             Ok(Some(merge_fallback.unwrap_or_default()))
         }
     }
-
-    /// 主干最近 `limit` 步（按第一父提交线的步排先后，同一步里由合并提交带进来的侧边提交
-    /// 跟在那一步下面，最新的在前），带落地的改动号和 `refs/notes/aigit` 的说明。
-    pub fn main_log(&self, limit: usize) -> Result<Vec<MainCommit>> {
-        if limit == 0 || self.main_commit()?.is_none() {
-            return Ok(vec![]);
-        }
-        let n = format!("-n{limit}");
-        let text = self.ok(&[
-            "log",
-            "--first-parent",
-            &n,
-            "--notes=aigit",
-            MAIN_LOG_FORMAT,
-            MAIN_REF,
-        ])?;
-        let steps = parse_main_commits(&text);
-        let side_limit = limit.max(256);
-        let mut sides = self.side_history(&steps, side_limit)?;
-        let mut out = Vec::with_capacity(steps.len());
-        for (commit, _) in steps {
-            let group = sides.remove(&commit.commit);
-            out.push(commit);
-            if let Some(group) = group {
-                out.extend(group);
-            }
-        }
-        Ok(out)
-    }
-
-    // 最早一次合并的第一父提交之前的历史，不属于任何一步的新增提交。
-    // 从旧向新认领侧边历史，已经出现过的提交在下一步就不再计入。
-    fn side_history(
-        &self,
-        steps: &[(MainCommit, Vec<String>)],
-        limit: usize,
-    ) -> Result<std::collections::HashMap<String, Vec<MainCommit>>> {
-        use std::collections::HashMap;
-        let mut groups = HashMap::new();
-        let merges: Vec<_> = steps.iter().rev().filter(|(_, p)| p.len() > 1).collect();
-        let Some((_, oldest)) = merges.first() else {
-            return Ok(groups);
-        };
-        if let [(step, parents)] = merges.as_slice() {
-            let side = self.side_log(&parents[1..], &parents[0], Some(limit))?;
-            groups.insert(
-                step.commit.clone(),
-                side.into_iter().map(|(c, _)| c).collect(),
-            );
-            return Ok(groups);
-        }
-        let mut tips = Vec::new();
-        for (_, parents) in &merges {
-            tips.extend_from_slice(&parents[1..]);
-        }
-        let mut remaining: HashMap<_, _> = self
-            .side_log(&tips, &oldest[0], None)?
-            .into_iter()
-            .map(|(c, p)| (c.commit.clone(), (c, p)))
-            .collect();
-        for (step, parents) in steps.iter().rev() {
-            remaining.remove(&step.commit);
-            if parents.len() < 2 {
-                continue;
-            }
-            let mut side = Vec::new();
-            let mut pending = parents[1..].to_vec();
-            let mut branches = false;
-            while let Some(id) = pending.pop() {
-                let Some((commit, previous)) = remaining.remove(&id) else {
-                    continue;
-                };
-                // 有多条可选父链时，仍让 Git 按这一步原有的起点排序。
-                branches |= pending.iter().any(|p| remaining.contains_key(p));
-                pending.extend(previous);
-                if side.len() < limit {
-                    side.push(commit);
-                }
-            }
-            if branches {
-                side = self
-                    .side_log(&parents[1..], &parents[0], Some(limit))?
-                    .into_iter()
-                    .map(|(c, _)| c)
-                    .collect();
-            }
-            groups.insert(step.commit.clone(), side);
-        }
-        Ok(groups)
-    }
-
-    fn side_log(
-        &self,
-        tips: &[String],
-        exclude: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<(MainCommit, Vec<String>)>> {
-        let mut args = vec!["log", "--topo-order", "--notes=aigit", MAIN_LOG_FORMAT];
-        let count;
-        if let Some(n) = limit {
-            count = format!("-n{n}");
-            args.push(&count);
-        }
-        args.push("--stdin");
-        let revisions = format!("{}\n^{exclude}\n", tips.join("\n"));
-        let out = self
-            .run_input(&args, Some(revisions.as_bytes()))?
-            .checked(|| "读取合并带进来的历史".to_owned())?;
-        Ok(parse_main_commits(&out.text()))
-    }
-}
-
-const MAIN_LOG_FORMAT: &str =
-    "--format=%H%x1f%P%x1f%ct%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)%x1f%N%x1e";
-
-fn parse_main_commits(text: &str) -> Vec<(MainCommit, Vec<String>)> {
-    aigit_plugin_kit::git::split_log_records(text)
-        .filter_map(|rec| {
-            let mut f = rec.splitn(5, '\x1f');
-            let commit = f.next()?.trim().to_string();
-            if commit.is_empty() {
-                return None;
-            }
-            let parents = f
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .map(str::to_string)
-                .collect();
-            Some((
-                MainCommit {
-                    commit,
-                    time: f.next()?.trim().parse().unwrap_or(0),
-                    change: first_change(f.next().unwrap_or("")),
-                    note: f.next().unwrap_or("").trim().to_string(),
-                },
-                parents,
-            ))
-        })
-        .collect()
 }
 
 /// `git grep` 的退出码：0 有命中，1 无命中，其余（包括被信号杀死的 -1）都是失败。

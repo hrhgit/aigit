@@ -19,6 +19,96 @@ fn fresh(lab: &Lab) -> Value {
     ask(lab, &[("AIGIT_NO_SNAPSHOT", "1")])
 }
 
+/// 单独丢掉整份回答，核对重算时读了哪段历史。
+fn refresh_logs(lab: &Lab) -> Vec<String> {
+    let trace = lab.root.join("git-trace");
+    let _ = fs::remove_file(lab.data_dir().join("crosscheck/status-snapshot.json"));
+    let _ = fs::remove_file(&trace);
+    let refreshed = ask(lab, &[("GIT_TRACE", trace.to_str().unwrap())]);
+    assert_eq!(refreshed, fresh(lab));
+    fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(" git log "))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn recomputing_status_only_reads_new_history() {
+    let lab = Lab::new("snapshot-history");
+    lab.check();
+    let before = lab.main_commit();
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref=aigit", "add", "-m", "tests: pass", &before],
+    );
+    let _ = ask(&lab, &[]);
+    lab.config("aigit-crosscheck.tell", "false");
+    assert!(refresh_logs(&lab).is_empty());
+
+    let after = lab.git(
+        &lab.repo(),
+        &["commit-tree", "HEAD^{tree}", "-p", &before, "-m", "new"],
+    );
+    lab.git(&lab.repo(), &["update-ref", MAIN, &after]);
+    let logs = refresh_logs(&lab);
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(logs[0].contains(&format!("{before}..{after}")), "{logs:?}");
+
+    // 旧步重跑测试会改变归因，即使主干没有前进。
+    let fail = format!("tests: fail\nculprit: {before}");
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref=aigit", "append", "-m", &fail, &before],
+    );
+    assert_eq!(refresh_logs(&lab).len(), 1);
+    assert_eq!(ask(&lab, &[])["summary"]["missed"][0], before);
+    lab.git(&lab.repo(), &["notes", "--ref=aigit", "remove", &before]);
+    assert_eq!(refresh_logs(&lab).len(), 1);
+    assert_eq!(ask(&lab, &[])["summary"]["blamed_landings"], 0);
+    fs::write(lab.data_dir().join("crosscheck/history.json"), b"{").unwrap();
+    assert_eq!(refresh_logs(&lab).len(), 1);
+}
+
+#[test]
+fn shifting_the_window_retains_whole_merge_steps() {
+    let lab = Lab::new("snapshot-groups");
+    lab.check();
+    let repo = aigit_crosscheck::git::Repo::discover(&lab.repo()).unwrap();
+    let base = lab.main_commit();
+    let commit = |name: &str, parents: &[&str]| {
+        let mut args = vec!["commit-tree", "HEAD^{tree}", "-m", name];
+        for parent in parents {
+            args.extend(["-p", *parent]);
+        }
+        lab.git(&lab.repo(), &args)
+    };
+    let check = |tip: &str, limit: usize, expected: &[&str]| {
+        lab.git(&lab.repo(), &["update-ref", MAIN, tip]);
+        let log = repo.main_log(limit).unwrap();
+        assert_eq!(
+            log.iter().map(|c| c.commit.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    };
+    let side = commit("side", &[&base]);
+    let merge = commit("merge", &[&base, &side]);
+    let next = commit("next", &[&merge]);
+    let last = commit("last", &[&next]);
+    check(&base, 0, &[]);
+    check(&base, 2, &[&base]);
+    check(&merge, 2, &[&merge, &side, &base]);
+    check(&next, 2, &[&next, &merge, &side]);
+    check(&last, 2, &[&last, &next]);
+    check(&merge, 2, &[&merge, &side, &base]);
+    // 改从另一条父链进来，旧端点成了第二父提交，不能把它当作接续点。
+    let other = commit("other", &[&base]);
+    let swapped = commit("swapped", &[&other, &merge]);
+    check(&swapped, 2, &[&swapped, &merge, &side, &other]);
+    check(&swapped, 1, &[&swapped, &merge, &side]);
+}
+
 /// 存下现在的回答，确认下一次一个 git 都不起。
 fn store(lab: &Lab) -> Value {
     settle();
